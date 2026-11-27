@@ -1,4 +1,4 @@
-package adapter
+package client
 
 import (
 	"fmt"
@@ -94,17 +94,34 @@ func TestDedupe_DefaultSize(t *testing.T) {
 }
 
 // TestDedupe_Forget: forgetting an id makes a later sighting new again
-// (the "redeliver until consumed" mechanism in reconnect.go).
+// (the "redeliver until consumed" mechanism of the follower).
 func TestDedupe_Forget(t *testing.T) {
 	d := NewDedupe(8)
 	d.Seen("k")
 	if !d.Seen("k") {
 		t.Fatalf("k should be seen before forget")
 	}
-	d.forget("k")
+	d.Forget("k")
 	if d.Seen("k") {
 		t.Fatalf("after forget, k must be treated as new again")
 	}
 	// forget of an absent id is a no-op.
-	d.forget("absent")
+	d.Forget("absent")
+}
+
+// TestDedupe_Reset: after a reset every id is new again and the bound holds.
+func TestDedupe_Reset(t *testing.T) {
+	d := NewDedupe(4)
+	d.Seen("a")
+	d.Seen("b")
+	d.Reset()
+	if d.Len() != 0 {
+		t.Fatalf("len after reset = %d, want 0", d.Len())
+	}
+	if d.Seen("a") || d.Seen("b") {
+		t.Fatalf("ids must be new after a reset")
+	}
+	if !d.Seen("a") {
+		t.Fatalf("a must be seen again after being recorded")
+	}
 }

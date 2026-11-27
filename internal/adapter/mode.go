@@ -1,3 +1,5 @@
+// Package adapter holds the --adapter mode registry. The modes themselves are
+// layered on top of it, on the shared client library (internal/client).
 package adapter
 
 import (
