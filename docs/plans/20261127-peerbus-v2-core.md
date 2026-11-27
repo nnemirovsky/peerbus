@@ -1022,9 +1022,9 @@ Nothing below is a defect of the specification; they are observations for a late
 
 Commit: `docs(plans): complete the v2 core plan`
 
-- [ ] re-read `README.md`, `CLAUDE.md`, `docs/wire-protocol.md` against the final code and fix any drift introduced by review fixes
-- [ ] record in `CLAUDE.md` any pattern discovered during implementation that a future contributor needs
-- [ ] move this plan to `docs/plans/completed/`
+- [x] re-read `README.md`, `CLAUDE.md`, `docs/wire-protocol.md` against the final code and fix any drift introduced by review fixes
+- [x] record in `CLAUDE.md` any pattern discovered during implementation that a future contributor needs
+- [x] move this plan to `docs/plans/completed/` (not moved: the harness moves it after all phases)
 
 ## Post-Completion
 

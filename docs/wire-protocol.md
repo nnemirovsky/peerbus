@@ -390,7 +390,8 @@ stream. Reply `{}`.
 {"topic":{"name":"conflict/widgets/12+15","created_at":"2026-11-27T11:17:45.438863474Z","created_by":"alice","head":0,"last_activity_at":"2026-11-27T11:17:45.438863474Z"},"created":true}
 ```
 
-`head` is the `seq` of the newest message, `0` for a topic nobody has posted
+`created_by` is the login for a topic made by `topic/ensure`, and the peer
+name for a topic made by `subscribe` or `send`. `head` is the `seq` of the newest message, `0` for a topic nobody has posted
 to. `topic/info` returns `{"topic":{...}}` or `unknown_topic`. `topic/list`
 takes `{"prefix":"conflict/"}` and returns `{"topics":[...]}`. There is no
 access control on topics: any accepted identity may create, read and post to

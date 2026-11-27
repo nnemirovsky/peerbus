@@ -163,7 +163,7 @@ $ peerbus subscribe conflict/widgets/12+15
 subscribed laptop to topic conflict/widgets/12+15: cursor 0, head 1, unread 0
 $ peerbus topic info conflict/widgets/12+15
 topic:    conflict/widgets/12+15
-created:  2026-11-27T11:17:45Z by alice
+created:  2026-11-27T11:17:45Z by alice/laptop
 head:     1
 activity: 2026-11-27T11:18:07Z
 ```
@@ -195,7 +195,8 @@ sent 8a09dde4dee8ffa7620522a07bb76f67 to broadcast seq 1 (unsigned)
 ```
 
 A direct message to a session that does not exist is an error
-(`unknown_recipient`). A topic is created by sending to it. The CLI retries a
+(`unknown_recipient`). A topic is created by sending to it. A session never receives its own
+messages, on any log. The CLI retries a
 failed send with the same bytes, so a retry never produces a second message.
 
 ## Receiving

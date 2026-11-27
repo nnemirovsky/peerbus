@@ -148,8 +148,8 @@ missing or unknown `--adapter`.
   any version and changes nothing.
 - **Exact-match protocol version `v2`**, no negotiation.
 - **Broadcast has no backfill.** A session reads the broadcast log from the
-  head at the moment the session was created. Nobody receives their own
-  messages.
+  head at the moment the session was created.
+- **No echo.** `Unread` leaves out the session's own messages on every log.
 - **A subscribed topic is never pruned.** A topic goes only when it has no
   messages, no subscriptions and no activity inside the retention window.
 - **The broker is a managed long-lived service, never per session.**
@@ -170,6 +170,33 @@ missing or unknown `--adapter`.
 - **Login reuse is handled inside the store call** that records the new holder
   (`UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors and inbox
   of the former holder are deleted in the same transaction.
+
+## Patterns and pitfalls
+
+- **A page is bounded by records and by bytes.** `store.Unread` takes a limit
+  and a byte budget (`Config.pageBytes`, 1 MiB, unexported) and always returns
+  the first unread message. Only `more` says whether a client has everything;
+  never treat a short page as the end. Tests make a page end early with
+  `broker.WithPageBytes` / `brokertest.WithPageBytes`.
+- **Deadlines live in the HTTP layer.** The read deadline of a request body is
+  set in `api.ServeHTTP` before the path is looked at, and the write deadline
+  in `writeJSON`; both scale with size. A handler adds none of its own.
+- **Moving a cursor and reading the stream are ordered by one lock.** Code that
+  places a cursor (`subscribe`, `unsubscribe`) holds `hub.holdPlacement` from
+  before the store write until `subscriptionChanged` has told the stream, or
+  the stream resends records that were already acked.
+- **Test knobs are unexported or injected, never environment variables.**
+  `broker.Config` timing fields, `client.Client.CallTimeout` and
+  `StreamIdle`, `cli.Env.Now` and `cli.Env.Sleep`. A test never waits on real
+  time to get a deterministic result.
+- **Test secrets are built, not written.** The secret scanner blocks a literal
+  32-character secret in a test; build it with `strings.Repeat`.
+- **Windows.** A config file is replaced through `renameOver`, which retries
+  the rename on windows (a reader can hold the file for an instant). The `e2e`
+  suite needs POSIX signals and exits 0 on windows.
+- **Argument errors of an MCP tool are in-band** `isError` results, not
+  JSON-RPC errors. With `WithoutDrain` (cc adapter) `bus_drain` is an unknown
+  tool, not an inert one.
 
 ## Testing conventions
 
