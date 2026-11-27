@@ -24,6 +24,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/broker"
+	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -40,7 +41,7 @@ var brokerEnv = []string{
 	broker.EnvGitHubAllowedOrgs, broker.EnvGitHubAllowedUsers, broker.EnvGitHubDeniedUsers,
 	broker.EnvGitHubOrgToken, broker.EnvGitHubRecheck, broker.EnvGitHubURL, broker.EnvGitHubAPIURL,
 	broker.EnvTokenTTL, broker.EnvRetention, broker.EnvSessionTTL, broker.EnvRateLimit,
-	broker.EnvRateWindow, broker.EnvMaxMessageBytes, broker.EnvLegacyTokens, envHMACSecret,
+	broker.EnvRateWindow, broker.EnvMaxMessageBytes, broker.EnvLegacyTokens, cli.EnvHMACSecret,
 }
 
 // setBrokerEnv clears the broker's variables and sets the given ones, until
@@ -650,7 +651,7 @@ func TestServe_GracefulShutdown(t *testing.T) {
 	setBrokerEnv(t, map[string]string{
 		broker.EnvListen:       "127.0.0.1:0",
 		broker.EnvStaticTokens: "alice:" + staticToken("alice"),
-		envHMACSecret:          strings.Repeat("s", 32),
+		cli.EnvHMACSecret:      strings.Repeat("s", 32),
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -688,7 +689,7 @@ func TestServe_GracefulShutdown(t *testing.T) {
 		t.Errorf("stdout = %q, want the clean-shutdown line", stdout.String())
 	}
 	log := stderr.String()
-	if !strings.Contains(log, envHMACSecret+" is set, but the broker does not use it") {
+	if !strings.Contains(log, cli.EnvHMACSecret+" is set, but the broker does not use it") {
 		t.Errorf("stderr does not warn about the HMAC secret:\n%s", log)
 	}
 	if strings.Contains(log, staticToken("alice")) || strings.Contains(log, strings.Repeat("s", 32)) {
@@ -714,9 +715,9 @@ func TestBrokerSecretWarning(t *testing.T) {
 	if w := brokerSecretWarning(getenv); w != "" {
 		t.Fatalf("warning without the secret set: %q", w)
 	}
-	env[envHMACSecret] = strings.Repeat("x", 32)
-	if w := brokerSecretWarning(getenv); !strings.Contains(w, envHMACSecret) || !strings.Contains(w, "does not use it") {
-		t.Fatalf("warning = %q, want one naming %s", w, envHMACSecret)
+	env[cli.EnvHMACSecret] = strings.Repeat("x", 32)
+	if w := brokerSecretWarning(getenv); !strings.Contains(w, cli.EnvHMACSecret) || !strings.Contains(w, "does not use it") {
+		t.Fatalf("warning = %q, want one naming %s", w, cli.EnvHMACSecret)
 	}
 }
 

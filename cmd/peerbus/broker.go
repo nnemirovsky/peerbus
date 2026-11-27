@@ -22,9 +22,6 @@ import (
 // defaultDBPath is the store location used when --db is not given.
 const defaultDBPath = broker.DefaultDBPath
 
-// envHMACSecret names the end-to-end signing secret. Only clients hold it.
-const envHMACSecret = "PEERBUS_HMAC_SECRET"
-
 // serveUntil implements the `serve` subcommand: it runs the broker until ctx
 // is done. ctx is the signal context of main, the same one every other
 // command runs under, so the first SIGINT or SIGTERM starts the shutdown and
@@ -233,9 +230,9 @@ func brokerAuditVerify(args []string, stdout, stderr io.Writer) int {
 // holds it could sign messages as any peer, which is what end-to-end HMAC is
 // meant to rule out.
 func brokerSecretWarning(getenv func(string) string) string {
-	if getenv(envHMACSecret) == "" {
+	if getenv(cli.EnvHMACSecret) == "" {
 		return ""
 	}
-	return "peerbus: warning: " + envHMACSecret + " is set, but the broker does not use it. " +
+	return "peerbus: warning: " + cli.EnvHMACSecret + " is set, but the broker does not use it. " +
 		"Remove it from the broker's environment so the broker host cannot sign messages; only the adapters need it."
 }
