@@ -487,6 +487,36 @@ func TestFollowBacklogThenLiveAndFlushPerMessage(t *testing.T) {
 	}
 }
 
+// TestFollowPrintsAReplayAfterARewind: `peerbus subscribe TOPIC --from start`
+// run next to a `pull --follow` of the same session makes the broker send the
+// history again, and the follower prints it again instead of dropping it as
+// already seen. A rewind from the CLI is always another process.
+func TestFollowPrintsAReplayAfterARewind(t *testing.T) {
+	b := brokertest.New(t)
+	alice := userWithSession(t, b, "alice", "laptop")
+	bob := userWithSession(t, b, "bob", "desk")
+	runCLI(t, bob, "subscribe", "notes").wantCode(t, 0)
+	sentID(t, alice, "--topic", "notes", "first")
+	sentID(t, alice, "--topic", "notes", "second")
+
+	out := newFollowOutput()
+	cancel, done := runFollow(t, bob, out)
+	out.waitMessages(t, 2)
+	waitUnread(t, b, "bob", "desk", 0)
+
+	r := runCLI(t, bob, "subscribe", "notes", "--from", "start").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "cursor 0, head 2, unread 2") {
+		t.Fatalf("subscribe --from start: %q", r.stdout)
+	}
+	out.waitMessages(t, 4)
+	waitUnread(t, b, "bob", "desk", 0)
+	cancel()
+	waitDone(t, done).wantCode(t, 0)
+	if text := out.text(); strings.Count(text, "| first") != 2 || strings.Count(text, "| second") != 2 {
+		t.Fatalf("the history was not printed twice:\n%s", text)
+	}
+}
+
 func TestFollowJSONIsOneLinePerMessage(t *testing.T) {
 	b := brokertest.New(t)
 	alice := userWithSession(t, b, "alice", "laptop")

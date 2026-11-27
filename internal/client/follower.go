@@ -28,6 +28,15 @@ const (
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
 // message events that ends with caught-up; the follower never reads anything
 // into page boundaries.
+//
+// The seen-id cache of the Receiver holds an id only while its ack is
+// outstanding: the follower forgets it as soon as the ack was confirmed. A
+// record that the broker sends again after that is a replay somebody asked
+// for (a subscribe with an explicit from, by any process), and it reaches the
+// handler again. An id whose ack failed stays in the cache, so the redelivery
+// on the next attach is acked without a second handler call; whatever is
+// still in the cache when that attach reaches caught-up was acked after all
+// (the reply was lost) and is forgotten there.
 type Follower struct {
 	// Client is the broker client. It must not have a Timeout on its
 	// http.Client.
@@ -121,6 +130,11 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 			}
 		case CaughtUp:
 			caughtUp = true
+			// The backlog held every record the broker has no ack for.
+			// An id still in the cache was acked and only the reply was
+			// lost: it will not be redelivered, so it must not shadow a
+			// later replay.
+			f.Receiver.ForgetAll()
 		case Replaced:
 			if f.OnReplaced != nil {
 				f.OnReplaced()
@@ -143,20 +157,23 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 }
 
 // consume handles one record: it classifies it, runs the handler for a
-// surfaced one, and acks it. A non-nil error ends the stream.
+// surfaced one, acks it and, once the ack is confirmed, forgets its id. A
+// non-nil error ends the stream.
 func (f *Follower) consume(ctx context.Context, msg wire.Message) error {
 	s, surface := f.Receiver.Examine(msg)
 	if surface {
 		if err := f.Handler(ctx, s); err != nil {
-			if f.Receiver.Dedupe != nil {
-				f.Receiver.Dedupe.Forget(msg.ID)
-			}
+			f.Receiver.Forget(msg.ID)
 			return err
 		}
 	}
-	_, err := f.Client.Ack(ctx, wire.AckRequest{
+	if _, err := f.Client.Ack(ctx, wire.AckRequest{
 		Session: f.Session,
 		Acks:    []wire.AckEntry{{Log: msg.Log, Seq: msg.Seq}},
-	})
-	return err
+	}); err != nil {
+		// the id stays: the redelivery after the next attach is a duplicate
+		return err
+	}
+	f.Receiver.Forget(msg.ID)
+	return nil
 }

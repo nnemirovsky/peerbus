@@ -242,6 +242,125 @@ func TestFollowerAckAfterConsume(t *testing.T) {
 	h.expectNothing()
 }
 
+// TestFollowerSurfacesAReplayAfterARewind: a subscribe with an explicit from,
+// made by another client of the same session while the follower is attached,
+// makes the broker send acked records again. They are a replay somebody asked
+// for, not a redelivery: the handler sees them again and they are acked again.
+func TestFollowerSurfacesAReplayAfterARewind(t *testing.T) {
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	for _, text := range []string{"m1", "m2", "m3"} {
+		sendText(t, bob, "desk", "bob/desk", topicName, text)
+	}
+	h := newHarness(t, alice, nil)
+	h.start()
+	h.expect("m1", "m2", "m3")
+	waitUnread(t, alice, 0)
+	// the broker has the acks; the follower forgets an id when the reply
+	// of its ack arrives, which is a moment later
+	deadline := time.Now().Add(testTimeout)
+	for h.f.Receiver.Dedupe.Len() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := h.f.Receiver.Dedupe.Len(); n != 0 {
+		t.Fatalf("the seen-id cache holds %d ids after every ack was confirmed, want 0", n)
+	}
+
+	other := client.New(b.URL(), b.Token("alice"))
+	for _, tc := range []struct {
+		from string
+		want []string
+	}{
+		{"start", []string{"m1", "m2", "m3"}},
+		{"seq:1", []string{"m2", "m3"}},
+	} {
+		reply, err := other.Subscribe(testContext(t), wire.SubscribeRequest{Session: "laptop", Topic: topicName, From: tc.from})
+		if err != nil {
+			t.Fatalf("subscribe from %s: %v", tc.from, err)
+		}
+		if int(reply.Subscription.Unread) != len(tc.want) {
+			t.Fatalf("from %s: unread = %d, want %d", tc.from, reply.Subscription.Unread, len(tc.want))
+		}
+		h.expect(tc.want...)
+		waitUnread(t, alice, 0)
+	}
+	h.expectNothing()
+}
+
+// TestFollowerForgetsAnAckWhoseReplyWasLost: the broker applied an ack but
+// the follower never saw the reply, so the id stays in the seen-id cache. The
+// next attach does not bring the record back, and at caught-up the follower
+// knows the ack went through and forgets the id. A replay that arrives later
+// reaches the handler; before caught-up the same record is a redelivery and
+// does not.
+func TestFollowerForgetsAnAckWhoseReplyWasLost(t *testing.T) {
+	const hello = "event: hello\ndata: {\"session\":\"alice/laptop\",\"protocol_version\":\"v2\",\"keepalive_seconds\":20}\n\n"
+	one := record(t, strings.Repeat("a", 32), 1, "bob/desk", wire.KindTopic, topicName, nil)
+	one.Payload = payloadFor(t, one.ID, "bob/desk", wire.KindTopic, topicName, `"one"`)
+	two := record(t, strings.Repeat("b", 32), 2, "bob/desk", wire.KindTopic, topicName, nil)
+	two.Payload = payloadFor(t, two.ID, "bob/desk", wire.KindTopic, topicName, `"two"`)
+	event := func(m wire.Message) string { return "event: message\ndata: " + mustJSON(t, m) + "\n\n" }
+
+	srv, acks := scriptedStream(t, 20, func(n int, w http.ResponseWriter, r *http.Request) {
+		switch n {
+		case 1:
+			// both acks of this attach are lost on the way back
+			emit(t, w, hello+event(one))
+		case 2:
+			// "one" comes back before caught-up: a redelivery
+			emit(t, w, hello+event(one))
+		case 3:
+			// "two" was acked after all and does not come back; after
+			// caught-up both arrive again: a replay
+			emit(t, w, hello+event(two))
+		default:
+			emit(t, w, hello+"event: caught-up\ndata: {}\n\n"+event(one)+event(two))
+		}
+		if n < 4 {
+			return
+		}
+		<-r.Context().Done()
+	})
+	c := client.New(srv.URL, "t")
+	c.HTTP = &http.Client{Transport: &loseAckReplies{next: http.DefaultTransport, lose: map[int32]bool{1: true, 3: true}}}
+	h := newHarness(t, c, nil)
+	h.start()
+	// attach 1: "one" is handled, its ack reply is lost
+	// attach 2: "one" again, a duplicate: acked (reply 2 arrives), not handled
+	// attach 3: "two" is handled, its ack reply is lost
+	// attach 4: caught-up, then the replay of both reaches the handler
+	h.expect("one", "two", "one", "two")
+	h.expectNothing()
+	deadline := time.Now().Add(testTimeout)
+	for acks.Load() < 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if acks.Load() != 5 {
+		t.Errorf("acks = %d, want 5", acks.Load())
+	}
+}
+
+// loseAckReplies lets every ack reach the server and then drops the reply of
+// the ack calls whose 1-based number is in lose, as if the connection broke
+// after the broker had moved the cursor.
+type loseAckReplies struct {
+	next http.RoundTripper
+	lose map[int32]bool
+	n    atomic.Int32
+}
+
+func (l *loseAckReplies) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := l.next.RoundTrip(req)
+	if err != nil || req.URL.Path != wire.PathAck {
+		return resp, err
+	}
+	if l.lose[l.n.Add(1)] {
+		_ = resp.Body.Close()
+		return nil, errors.New("connection reset by peer")
+	}
+	return resp, nil
+}
+
 // TestFollowerHandlerFailure fails on message 2 of 3 in one log: the follower
 // does not ack it, does not process 3 behind it, attaches again, and 2 and 3
 // are delivered.

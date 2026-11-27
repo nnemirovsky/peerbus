@@ -123,7 +123,9 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 			return dropped, apiFail(err, "cannot pull")
 		}
 		var acks []wire.AckEntry
+		var ids []string
 		for _, msg := range reply.Messages {
+			ids = append(ids, msg.ID)
 			s, surface := rcv.Examine(msg)
 			switch {
 			case surface:
@@ -141,6 +143,8 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 					return dropped, apiFail(err, "cannot ack")
 				}
 			}
+			// acked: an id is remembered only while its ack is outstanding
+			rcv.Forget(ids...)
 		} else {
 			for _, e := range acks {
 				floors = raiseFloor(floors, e.Log, e.Seq)

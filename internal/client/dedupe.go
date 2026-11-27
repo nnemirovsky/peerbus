@@ -11,16 +11,24 @@ import (
 // surfaces anything. This is the single implementation; every adapter mode
 // and the follower share it.
 //
-// The set is bounded with LRU eviction. An id old enough to be evicted was
-// acked long ago and the broker will not send it again.
+// An id belongs in the set only while its ack is outstanding: from the moment
+// the record is surfaced until the ack that covers it was confirmed, when the
+// consumer forgets it (Receiver.Forget). A record whose ack was confirmed
+// comes back only when somebody rewinds the cursor on purpose (a subscribe
+// with an explicit from, made by this process or by any other), and such a
+// replay has to be surfaced again. An id that stayed in the set would turn
+// the replay into a silent drop.
+//
+// The set is bounded with LRU eviction as a backstop. An id old enough to be
+// evicted belongs to an ack that was lost long ago.
 
 // DefaultDedupeSize is the default bound for the seen-id cache when a
 // non-positive size is requested. It is comfortably larger than any
 // plausible unacked in-flight window.
 const DefaultDedupeSize = 4096
 
-// Dedupe is a bounded, LRU-evicting set of message ids already surfaced to
-// the host. Safe for concurrent use. Seen reports whether an id was
+// Dedupe is a bounded, LRU-evicting set of the message ids that were surfaced
+// to the host and whose ack is not confirmed yet. Safe for concurrent use. Seen reports whether an id was
 // already observed and records it; the most-recently-seen ids are kept and
 // the oldest are evicted once the configured bound is exceeded.
 type Dedupe struct {
@@ -76,8 +84,9 @@ func (d *Dedupe) Len() int {
 }
 
 // Forget removes id from the cache, so that a later delivery of it counts as
-// new again. A consumer calls it when it failed to consume a message it had
-// already marked as seen. Forgetting an absent id is a no-op.
+// new again. A consumer calls it when the ack that covers the message was
+// confirmed, and when it failed to consume a message it had already marked as
+// seen. Forgetting an absent id is a no-op.
 func (d *Dedupe) Forget(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -87,8 +96,9 @@ func (d *Dedupe) Forget(id string) {
 	}
 }
 
-// Reset empties the cache. A client that subscribes with an explicit start
-// position calls it, because the replay sends ids it has already seen.
+// Reset empties the cache. A consumer calls it when it knows that no ack is
+// outstanding any more: the follower does at the end of a backlog, which held
+// every record the broker had not seen an ack for.
 func (d *Dedupe) Reset() {
 	d.mu.Lock()
 	defer d.mu.Unlock()

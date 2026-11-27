@@ -102,6 +102,46 @@ func TestReceiverFilter(t *testing.T) {
 	}
 }
 
+// TestReceiverForget: an id is remembered only until the caller says its ack
+// was confirmed. After that the same record is new again, because the broker
+// sends it once more only when somebody rewinds the cursor on purpose.
+func TestReceiverForget(t *testing.T) {
+	r := &client.Receiver{Self: selfPeer, Dedupe: client.NewDedupe(16), Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	id := func(n string) string { return strings.Repeat(n, 32) }
+	one := record(t, id("1"), 1, "bob/desk", wire.KindTopic, topicName, nil)
+	two := record(t, id("2"), 2, "bob/desk", wire.KindTopic, topicName, nil)
+	batch := []wire.Message{one, two}
+
+	if surface, _ := r.Filter(batch); len(surface) != 2 {
+		t.Fatalf("first pass surfaced %d, want 2", len(surface))
+	}
+	// the ack is outstanding: a redelivery is a duplicate
+	if surface, acks := r.Filter(batch); len(surface) != 0 || len(acks) != 1 || acks[0].Seq != 2 {
+		t.Fatalf("redelivery: surface %d, acks %+v", len(surface), acks)
+	}
+	// the ack of the first record was confirmed: only that one is new again
+	r.Forget(one.ID, "an-id-the-cache-never-saw")
+	surface, _ := r.Filter(batch)
+	if len(surface) != 1 || surface[0].Message.ID != one.ID {
+		t.Fatalf("after Forget: surface %+v, want only %s", surface, one.ID)
+	}
+	if r.Dedupe.Len() != 2 {
+		t.Fatalf("cache holds %d ids, want 2", r.Dedupe.Len())
+	}
+	r.ForgetAll()
+	if r.Dedupe.Len() != 0 {
+		t.Fatalf("cache holds %d ids after ForgetAll, want 0", r.Dedupe.Len())
+	}
+	if surface, _ := r.Filter(batch); len(surface) != 2 {
+		t.Fatalf("after ForgetAll surfaced %d, want 2", len(surface))
+	}
+
+	// without a cache both calls do nothing
+	bare := &client.Receiver{Self: selfPeer}
+	bare.Forget(one.ID)
+	bare.ForgetAll()
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	b, err := json.Marshal(v)
