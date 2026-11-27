@@ -538,11 +538,13 @@ Commit: `feat(store): prune expired messages, topics, sessions and tokens`
 
 **Files:**
 - Create: `internal/store/retention.go`, `internal/store/retention_test.go`
+- Modify: `internal/store/store_test.go`
+- Modify (chunk gate): `internal/wire/errors.go`, `internal/wire/errors_test.go`, `internal/adapter/dedupe.go`
 
-- [ ] `PruneMessages(olderThan time.Time) (int, error)`; `PruneTopics(inactiveSince time.Time) ([]string, error)` (topic logs with no messages, **no subscriptions** and `last_activity` before the cut-off); `PruneSessions(inactiveSince time.Time) ([]SessionKey, error)` (same effect as `DeleteSession`); the broadcast log is never deleted
-- [ ] write tests with an injected clock: messages pruned by age, a cursor below the pruned range keeps working (unread returns what is left), a topic with retained messages survives, an empty inactive topic without subscribers is deleted, an empty inactive topic that an existing session still subscribes to survives and a later post reaches that subscriber, the same topic is deleted once its last subscriber's session is pruned, session pruning removes inbox and cursors, broadcast log survives
-- [ ] write tests for error paths (closed store)
-- [ ] **chunk A gate:** install `gofumpt@v0.12.0` if missing (`go install mvdan.cc/gofumpt@v0.12.0`), run `gofumpt -l .` (must print nothing), `go vet ./...`, `golangci-lint run ./...` if installed, `go test -race -count=1 ./...`; fix whatever they report - must pass before task 7
+- [x] `PruneMessages(olderThan time.Time) (int, error)`; `PruneTopics(inactiveSince time.Time) ([]string, error)` (topic logs with no messages, **no subscriptions** and `last_activity` before the cut-off); `PruneSessions(inactiveSince time.Time) ([]SessionKey, error)` (same effect as `DeleteSession`); the broadcast log is never deleted — every cut-off is strict (a row stamped exactly at the cut-off stays); each sweep is one transaction; `PruneTopics` returns the names in ascending order and `PruneSessions` the keys by login then name; the zero time prunes nothing
+- [x] write tests with an injected clock: messages pruned by age, a cursor below the pruned range keeps working (unread returns what is left), a topic with retained messages survives, an empty inactive topic without subscribers is deleted, an empty inactive topic that an existing session still subscribes to survives and a later post reaches that subscriber, the same topic is deleted once its last subscriber's session is pruned, session pruning removes inbox and cursors, broadcast log survives
+- [x] write tests for error paths (closed store) — the three sweeps joined the closed-store, audit-only and broken-database tables in `store_test.go`; a session sweep that fails halfway rolls back
+- [x] **chunk A gate:** install `gofumpt@v0.12.0` if missing (`go install mvdan.cc/gofumpt@v0.12.0`), run `gofumpt -l .` (must print nothing), `go vet ./...`, `golangci-lint run ./...` if installed, `go test -race -count=1 ./...`; fix whatever they report - must pass before task 7 — the gate fixed lint findings left by task 2: the doc comments of the error constructors in `internal/wire/errors.go`, a declared type with an initialiser in `errors_test.go`, and the missing package comment of `internal/adapter`
 
 ### Task 7: Identity provider interface, allow/deny policy and the static provider
 

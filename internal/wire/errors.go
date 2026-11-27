@@ -99,77 +99,79 @@ func newError(code, message string) *Error {
 	return &Error{Status: StatusOf(code), Code: code, Message: message}
 }
 
-// BadRequest: malformed input that no more specific code covers.
+// BadRequest reports malformed input that no more specific code covers.
 func BadRequest(message string) *Error { return newError(CodeBadRequest, message) }
 
-// InvalidName: a malformed or non-canonical name.
+// InvalidName reports a malformed or non-canonical name.
 func InvalidName(message string) *Error { return newError(CodeInvalidName, message) }
 
-// InvalidPayload: a payload that ParsePayload rejects.
+// InvalidPayload reports a payload that ParsePayload rejects.
 func InvalidPayload(message string) *Error { return newError(CodeInvalidPayload, message) }
 
-// UnsupportedSig: a signature algorithm this broker does not accept.
+// UnsupportedSig reports a signature algorithm this broker does not accept.
 func UnsupportedSig(message string) *Error { return newError(CodeUnsupportedSig, message) }
 
-// Unsupported: an operation this broker's configuration does not offer, such
-// as the device flow on a static-provider broker.
+// Unsupported reports an operation this broker's configuration does not
+// offer, such as the device flow on a static-provider broker.
 func Unsupported(message string) *Error { return newError(CodeUnsupported, message) }
 
-// Unauthorized: a missing, unknown, expired or revoked token, or a token
-// issued under another provider.
+// Unauthorized reports a missing, unknown, expired or revoked token, or a
+// token issued under another provider.
 func Unauthorized(message string) *Error { return newError(CodeUnauthorized, message) }
 
-// Forbidden: the policy denies the identity.
+// Forbidden reports that the policy denies the identity.
 func Forbidden(message string) *Error { return newError(CodeForbidden, message) }
 
-// SenderMismatch: the payload's `from` is not the caller.
+// SenderMismatch reports that the payload's `from` is not the caller.
 func SenderMismatch(message string) *Error { return newError(CodeSenderMismatch, message) }
 
-// NotAllowed: the login is not on the allowlist.
+// NotAllowed reports that the login is not on the allowlist.
 func NotAllowed(message string) *Error { return newError(CodeNotAllowed, message) }
 
-// NotFound: an unknown path.
+// NotFound reports an unknown path.
 func NotFound(message string) *Error { return newError(CodeNotFound, message) }
 
-// UnknownSession: the caller has no session of that name.
+// UnknownSession reports that the caller has no session of that name.
 func UnknownSession(message string) *Error { return newError(CodeUnknownSession, message) }
 
-// UnknownRecipient: a direct message to a session that does not exist.
+// UnknownRecipient reports a direct message to a session that does not exist.
 func UnknownRecipient(message string) *Error { return newError(CodeUnknownRecipient, message) }
 
-// UnknownTopic: no topic of that name.
+// UnknownTopic reports that there is no topic of that name.
 func UnknownTopic(message string) *Error { return newError(CodeUnknownTopic, message) }
 
-// UnknownMessage: no message of that id that the caller may read.
+// UnknownMessage reports that there is no message of that id that the caller
+// may read.
 func UnknownMessage(message string) *Error { return newError(CodeUnknownMessage, message) }
 
-// UnknownHandle: an unknown, expired or denied device-flow handle.
+// UnknownHandle reports an unknown, expired or denied device-flow handle.
 func UnknownHandle(message string) *Error { return newError(CodeUnknownHandle, message) }
 
-// MethodNotAllowed: the wrong HTTP method.
+// MethodNotAllowed reports the wrong HTTP method.
 func MethodNotAllowed(message string) *Error { return newError(CodeMethodNotAllowed, message) }
 
-// IDConflict: the message id exists with different content.
+// IDConflict reports that the message id exists with different content.
 func IDConflict(message string) *Error { return newError(CodeIDConflict, message) }
 
-// SessionExists: create_only was set and the session exists.
+// SessionExists reports that create_only was set and the session exists.
 func SessionExists(message string) *Error { return newError(CodeSessionExists, message) }
 
-// TooLarge: a payload or a request body over its limit.
+// TooLarge reports a payload or a request body over its limit.
 func TooLarge(message string) *Error { return newError(CodeTooLarge, message) }
 
-// UnsupportedMediaType: a POST without Content-Type application/json.
+// UnsupportedMediaType reports a POST without Content-Type application/json.
 func UnsupportedMediaType(message string) *Error {
 	return newError(CodeUnsupportedMediaType, message)
 }
 
-// RateLimited: a send or device-start limit was hit. retryAfterSeconds is
-// raised to 1 when it is lower, so the reply always tells the caller to wait.
+// RateLimited reports that a send or device-start limit was hit.
+// retryAfterSeconds is raised to 1 when it is lower, so the reply always tells
+// the caller to wait.
 func RateLimited(message string, retryAfterSeconds int) *Error {
 	e := newError(CodeRateLimited, message)
 	e.RetryAfterSeconds = max(retryAfterSeconds, 1)
 	return e
 }
 
-// Internal: the broker failed.
+// Internal reports that the broker failed.
 func Internal(message string) *Error { return newError(CodeInternal, message) }

@@ -1,3 +1,6 @@
+// Package adapter holds what every adapter mode shares: the consumer-side
+// dedupe cache (dedupe.go) and the --adapter mode registry (mode.go). The
+// modes themselves are layered on top of these.
 package adapter
 
 import (

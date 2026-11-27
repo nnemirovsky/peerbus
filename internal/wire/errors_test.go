@@ -136,7 +136,7 @@ func TestErrorReplyDecodes(t *testing.T) {
 }
 
 func TestErrorIsAnError(t *testing.T) {
-	var err error = fmt.Errorf("send: %w", SenderMismatch("from is bob/desktop"))
+	err := fmt.Errorf("send: %w", SenderMismatch("from is bob/desktop"))
 	var apiErr *Error
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("errors.As did not find the *Error in %v", err)

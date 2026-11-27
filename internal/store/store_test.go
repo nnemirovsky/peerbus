@@ -168,6 +168,18 @@ func nonAuditCalls(s *Store) map[string]func() error {
 		"Ack": func() error {
 			return s.Ack("alice", "laptop", topicRef("notes"), 1)
 		},
+		"PruneMessages": func() error {
+			_, err := s.PruneMessages(testEpoch)
+			return err
+		},
+		"PruneTopics": func() error {
+			_, err := s.PruneTopics(testEpoch)
+			return err
+		},
+		"PruneSessions": func() error {
+			_, err := s.PruneSessions(testEpoch)
+			return err
+		},
 	}
 }
 
