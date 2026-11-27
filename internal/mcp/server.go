@@ -52,6 +52,21 @@ const (
 	errInternal       = -32603
 )
 
+// jsonrpcVersion is the "jsonrpc" member of every message.
+const jsonrpcVersion = "2.0"
+
+// The methods of a host this server knows.
+const (
+	methodInitialize  = "initialize"
+	methodInitialized = "notifications/initialized"
+	// methodInitializedBare is how some hosts spell the notification.
+	methodInitializedBare = "initialized"
+	methodCancelled       = "notifications/cancelled"
+	methodPing            = "ping"
+	methodToolsList       = "tools/list"
+	methodToolsCall       = "tools/call"
+)
+
 // protocolVersion is the MCP protocol version this server answers when the
 // client asks for a revision it does not support, or for none.
 const protocolVersion = "2025-06-18"
@@ -60,7 +75,7 @@ const protocolVersion = "2025-06-18"
 // for one of them gets it echoed; anything else is answered with
 // protocolVersion, so an unknown revision is never echoed back as if it were
 // understood.
-var supportedVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+var supportedVersions = []string{protocolVersion, "2025-03-26", "2024-11-05"}
 
 // negotiateVersion picks the protocolVersion of the initialize result.
 func negotiateVersion(requested string) string {
@@ -94,11 +109,11 @@ type rpcResponse struct {
 }
 
 func resultOf(id json.RawMessage, result any) *rpcResponse {
-	return &rpcResponse{JSONRPC: "2.0", ID: id, Result: result}
+	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Result: result}
 }
 
 func errorOf(id json.RawMessage, code int, msg string, data any) *rpcResponse {
-	return &rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}}
+	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}}
 }
 
 // rpcNotification is a server -> client JSON-RPC notification (no id, no
@@ -212,7 +227,7 @@ func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Serv
 // caller can tell a push that reached the host's pipe from one that did not:
 // the cc adapter acknowledges a message only after its push succeeded.
 func (s *Server) Notify(method string, params any) error {
-	b, err := framing.JSON(rpcNotification{JSONRPC: "2.0", Method: method, Params: params})
+	b, err := framing.JSON(rpcNotification{JSONRPC: jsonrpcVersion, Method: method, Params: params})
 	if err != nil {
 		return fmt.Errorf("mcp: encode %s notification: %w", method, err)
 	}
@@ -386,9 +401,9 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 		return
 	}
 	switch {
-	case req.Method == "notifications/cancelled":
+	case req.Method == methodCancelled:
 		s.cancelCall(req.Params)
-	case req.Method == "tools/call" && len(req.ID) > 0:
+	case req.Method == methodToolsCall && len(req.ID) > 0:
 		s.startCall(ctx, req.ID, func(ctx context.Context) any {
 			return s.handle(ctx, req)
 		})
@@ -492,7 +507,7 @@ func (s *Server) cancelCall(params json.RawMessage) {
 // handle answers one request. It returns nil for a notification, which gets
 // no reply whatever its method.
 func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
-	if req.Method == "notifications/initialized" || req.Method == "initialized" {
+	if req.Method == methodInitialized || req.Method == methodInitializedBare {
 		s.signalInitialized()
 		return nil
 	}
@@ -500,13 +515,13 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
 		return nil
 	}
 	switch req.Method {
-	case "initialize":
+	case methodInitialize:
 		return s.handleInitialize(req)
-	case "ping":
+	case methodPing:
 		return resultOf(req.ID, struct{}{})
-	case "tools/list":
-		return resultOf(req.ID, toolsListResult(s.drainer != nil))
-	case "tools/call":
+	case methodToolsList:
+		return resultOf(req.ID, s.toolsList())
+	case methodToolsCall:
 		return s.handleToolsCall(ctx, req)
 	default:
 		return errorOf(req.ID, errMethodNotFound, "method not found", req.Method)
@@ -576,7 +591,7 @@ func (s *Server) reply(v any) {
 	if err != nil {
 		// A marshal failure on our own reply is an internal bug; emit a
 		// minimal hand-built error so the host is not left waiting.
-		b = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":` +
+		b = []byte(`{"jsonrpc":"` + jsonrpcVersion + `","id":null,"error":{"code":` +
 			strconv.Itoa(errInternal) + `,"message":"internal marshal error"}}`)
 	}
 	_ = s.writeLine(b)
