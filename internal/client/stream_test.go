@@ -437,6 +437,54 @@ func TestStreamPingsHoldTheWatchdog(t *testing.T) {
 	}
 }
 
+// TestStreamALineInPartsHoldsTheWatchdog: the line of a large record crosses
+// a slow connection in parts and takes twice as long as the stream may be
+// silent. Every part is a sign of life. The broker sends no ping while it
+// writes one event, so a watchdog that waits for the end of the line cuts the
+// stream in the middle of the record, and cuts it again on every attach,
+// because the record that was not acked comes first again.
+func TestStreamALineInPartsHoldsTheWatchdog(t *testing.T) {
+	const (
+		idle  = 400 * time.Millisecond
+		parts = 40
+		part  = 8 << 10
+	)
+	raw, err := json.Marshal(wire.Message{
+		ID:  "large-1",
+		Log: wire.LogRef{Kind: wire.KindTopic, Name: "t"},
+		Seq: 1, Payload: strings.Repeat("x", parts*part),
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	event := "event: message\ndata: " + string(raw) + "\n\n"
+	srv := streamServer(t, 1<<20, func(w http.ResponseWriter, r *http.Request) {
+		for len(event) > 0 {
+			n := min(part, len(event))
+			emit(t, w, event[:n])
+			event = event[n:]
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * idle / parts):
+			}
+		}
+	})
+	c := &client.Client{BaseURL: srv.URL, Token: secretToken, StreamIdle: idle}
+	s := openStream(t, c)
+	start := time.Now()
+	ev, err := s.Next()
+	if err != nil {
+		t.Fatalf("Next after %s: %v", time.Since(start).Round(time.Millisecond), err)
+	}
+	if m, ok := ev.(client.Message); !ok || len(m.Payload) != parts*part {
+		t.Errorf("event = %T, want the message with its payload of %d bytes", ev, parts*part)
+	}
+	if took := time.Since(start); took < idle {
+		t.Errorf("the line arrived in %s, inside the idle limit (%s): the test shows nothing", took, idle)
+	}
+}
+
 func TestStreamClose(t *testing.T) {
 	srv := streamServer(t, 4096, func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	s := openStream(t, client.New(srv.URL, secretToken))

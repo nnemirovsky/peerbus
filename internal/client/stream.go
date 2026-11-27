@@ -241,7 +241,8 @@ func (s *EventStream) Close() error {
 // One event is bounded like one line: when the data lines of an event that
 // has not ended yet pass the limit together, Next returns ErrLineTooLong. A
 // stream of data lines without the blank line that ends an event therefore
-// cannot grow in memory, although every line of it restarts the watchdog.
+// cannot grow in memory, although everything that arrives of it restarts the
+// watchdog.
 func (s *EventStream) Next() (Event, error) {
 	var (
 		name    string
@@ -254,7 +255,6 @@ func (s *EventStream) Next() (Event, error) {
 		if err != nil {
 			return nil, s.endError(err, pending)
 		}
-		s.touch()
 		if line == "" {
 			if !pending {
 				continue
@@ -313,6 +313,12 @@ func (s *EventStream) endError(err error, midEvent bool) error {
 
 // readLine reads one line without its terminator, refusing one longer than
 // the limit before it is held in memory.
+//
+// Every part of a line that arrives restarts the watchdog, not only its end:
+// the line of a large record takes longer over a slow connection than the
+// stream may be silent, the broker sends no ping while it writes one event,
+// and a stream that is cut for that is cut at the same record on every
+// attach. The size limit bounds what a line that never ends can cost.
 func (s *EventStream) readLine() (string, error) {
 	var line []byte
 	for {
@@ -320,6 +326,7 @@ func (s *EventStream) readLine() (string, error) {
 		if err != nil {
 			return "", err
 		}
+		s.touch()
 		if len(line)+len(part) > s.maxLine {
 			return "", ErrLineTooLong
 		}
