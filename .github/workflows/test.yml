@@ -41,7 +41,9 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - run: go vet ./...
+      # With the e2e tag vet also sees the files of the end-to-end suite,
+      # which are otherwise compiled only by its own job.
+      - run: go vet -tags e2e ./...
 
       - name: Run tests with coverage
         if: matrix.os == 'ubuntu-latest'
@@ -60,15 +62,14 @@ jobs:
             exit 1
           fi
           echo "Total coverage: ${total}%"
-          # Floor is 60, not 70: peerbus is pure-Go with no cgo, and the
-          # adapter/mcp stdio paths (process lifecycle, push-wake, MCP
-          # framing) are exercised mostly by the integration suite and the
-          # manual interactive-Claude e2e, which a unit coverage profile
-          # cannot reach. They pull the total down from the broker/store
-          # core (which is well-covered). 60 is the stable floor below which
-          # something genuinely regressed; current total is ~67%.
-          if awk "BEGIN{exit !($total < 60)}"; then
-            echo "Coverage ${total}% is below 60% threshold"
+          # The total of the unit and integration suites is about 93%: the
+          # adapters and the MCP server are driven in-process over pipes
+          # against a real broker, so nothing of size is left to manual
+          # checks. The floor is 85: a pull request that takes the total
+          # below it has removed tests or added a good deal of code without
+          # any. The real-binary suite (the e2e job) adds no coverage here.
+          if awk "BEGIN{exit !($total < 85)}"; then
+            echo "Coverage ${total}% is below 85% threshold"
             exit 1
           fi
 
@@ -91,3 +92,34 @@ jobs:
 
       - name: Run the end-to-end suite
         run: make e2e
+
+  release-config:
+    # What a release uses and nothing else runs before a tag: the goreleaser
+    # configuration, the Dockerfile and the deployment examples. A mistake in
+    # one of them would otherwise show up only when a release is cut.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Check the goreleaser configuration
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: latest
+          args: check
+
+      - name: Validate the deployment examples
+        run: make deploy-validate
+
+      - name: Build the image and check the version it reports
+        run: |
+          docker build --build-arg VERSION=0.0.0-ci -t peerbus:ci .
+          reported=$(docker run --rm peerbus:ci --version)
+          echo "$reported"
+          if [ "$reported" != "peerbus 0.0.0-ci" ]; then
+            echo "the image does not report the version it was built with"
+            exit 1
+          fi

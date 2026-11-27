@@ -69,7 +69,7 @@ Three layers, all on CI:
 
 The project has no UI, so there are no browser tests. What cannot run in CI (a real Claude Code session, a real GitHub OAuth app) is listed under Post-Completion.
 
-Coverage floor in CI stays at 60% total; do not lower it.
+Coverage floor in CI is 85% total (raised from 60% in the end-of-plan review; the measured total is about 93%); do not lower it.
 
 ## Progress Tracking
 

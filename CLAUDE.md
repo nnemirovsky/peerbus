@@ -73,15 +73,20 @@ make test             # go test ./... -race -count=1
 make e2e              # go test -tags e2e -race -count=1 -timeout 300s ./e2e/...
 make cross            # build and vet linux/darwin/windows x amd64/arm64, no cgo
 make lint             # golangci-lint if present, else gofmt -l + go vet
-make deploy-validate  # docker compose config -q (skips and succeeds without docker)
+make deploy-validate  # the s6 run script against a stand-in, and docker compose
+                      # config -q (the latter skips and succeeds without docker)
 gofumpt -l .          # prints nothing when formatted
 ```
 
 CI (`.github/workflows/test.yml`) runs the unit suite as a matrix on ubuntu,
-macos and windows (coverage floor 60% and upload on ubuntu only), a
-`cross-build` job, and an `e2e` job on ubuntu. `lint.yml` runs golangci-lint
-(`.golangci.yml`) and a gofumpt check. The `go` directive in
-`go.mod` is the Go version CI uses. `modernc.org/sqlite` is pure Go: **no cgo**.
+macos and windows (coverage floor 85% and upload on ubuntu only; the total is
+about 93%), a `cross-build` job, an `e2e` job on ubuntu, and a
+`release-config` job (`goreleaser check`, `make deploy-validate`, a build of
+the image). `lint.yml` runs golangci-lint (`.golangci.yml`) and a gofumpt
+check. The `e2e` build tag is set for vet (`go vet -tags e2e ./...`, in
+`make cross` too) and for golangci-lint (`run.build-tags`), so the e2e files
+are checked like the rest. The `go` directive in `go.mod` is the Go version CI
+uses. `modernc.org/sqlite` is pure Go: **no cgo**.
 The binary ships for linux, darwin and windows (amd64, arm64): write portable
 code (`filepath`, `os.UserConfigDir`, `os.Interrupt` with `syscall.SIGTERM`,
 no unix-only syscalls). A test that needs POSIX modes or signals skips on
