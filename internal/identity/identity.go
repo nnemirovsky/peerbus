@@ -2,9 +2,10 @@
 // them.
 //
 // A broker runs exactly one Provider. The static provider (static.go) admits
-// the logins of a fixed login:token list. A provider that signs users in
-// through a device flow also implements DeviceFlow. Policy (policy.go) is the
-// allow and deny rule such a provider applies at login and on every request.
+// the logins of a fixed login:token list. The GitHub provider (github.go)
+// signs users in through GitHub's OAuth device flow; a provider that does so
+// also implements DeviceFlow. Policy (policy.go) is the allow and deny rule
+// such a provider applies at login and on every request.
 //
 // The package holds no storage: the broker keeps identities and token hashes
 // in its store and asks the provider whether an identity is still welcome.
