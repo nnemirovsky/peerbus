@@ -256,7 +256,16 @@ $ peerbus pull --json --no-ack
 `message get ID` looks a message up by id (topic and broadcast messages: any
 logged-in identity; direct messages: the sender's and the recipient's owner).
 Since there is no receiving session in a lookup, the direct-recipient check of
-the tier rules does not apply to it.
+the tier rules does not apply to it. Every other rule does:
+
+- Without `--json` it prints the framed message, and refuses an `invalid`
+  record with exit 1.
+- `--json` prints the same object as `pull --json`: the record with `tier`,
+  `tier_note` and `text`. It is the one way to look at an `invalid` record
+  (a signature that fails, a record that contradicts itself): the object then
+  says `"tier":"invalid"`, `tier_note` holds the reason, `text` is empty and a
+  warning goes to stderr. The exit code is 0, so a script must read `tier`
+  before it uses the payload.
 
 Control characters never reach the terminal from a body: see "What an agent
 sees" in the README.

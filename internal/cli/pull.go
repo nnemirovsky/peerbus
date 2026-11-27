@@ -12,8 +12,9 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// pullRecord is the --json form of one message: the record plus how the
-// receiver classified it and the framed text.
+// pullRecord is the --json form of one message, of `pull` and of `message
+// get`: the record plus how the receiver classified it and the framed text.
+// Text is empty for an invalid record, which only `message get` prints.
 type pullRecord struct {
 	wire.Message
 	Tier     trust.Tier `json:"tier"`

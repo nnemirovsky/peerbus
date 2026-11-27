@@ -160,7 +160,7 @@ func (a *app) message(ctx context.Context, args []string) error {
 		return usagef("usage: %s %s", programName, usageOf("message"))
 	}
 	fs := a.flagSet("message get", usageOf("message"))
-	asJSON := fs.Bool("json", false, "print the raw record")
+	asJSON := fs.Bool("json", false, "print the record as one JSON object, with its tier")
 	pos, err := parseMixed(fs, args[1:], 1)
 	if err != nil {
 		return err
@@ -176,18 +176,35 @@ func (a *app) message(ctx context.Context, args []string) error {
 	if err != nil {
 		return apiFail(err, "cannot read the message %s", pos[0])
 	}
-	if *asJSON {
-		out, err := jsonLine(msg)
-		if err != nil {
-			return failWrap(err, "cannot encode the record")
+	// Classified before anything is printed, in either form. A lookup has no
+	// receiving session, so the direct-recipient check does not apply (self
+	// is empty) and a sender can read their own message.
+	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", c.verifiers...)}
+	invalid := s.Tier == trust.TierInvalid
+	if !*asJSON {
+		if invalid {
+			return failf("the message %s is invalid (%s): use --json to see the raw record", msg.ID, s.Note)
 		}
-		_, err = a.stdout().Write(out)
+		_, err = fmt.Fprintf(a.stdout(), "%s\n", framing.Text(s))
 		return err
 	}
-	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", c.verifiers...)}
-	if s.Tier == trust.TierInvalid {
-		return failf("the message %s is invalid (%s): use --json to see the raw record", msg.ID, s.Note)
+	// The JSON form is the one place an invalid record can be looked at, and
+	// it never goes out without its tier. It has no framed text: that is what
+	// an agent is shown, and an invalid record is shown to nobody.
+	rec := pullRecord{Message: msg, Tier: s.Tier, TierNote: s.Note}
+	if !invalid {
+		rec.Text = framing.Text(s)
 	}
-	_, err = fmt.Fprintf(a.stdout(), "%s\n", framing.Text(s))
-	return err
+	out, err := jsonLine(rec)
+	if err != nil {
+		return failWrap(err, "cannot encode the record")
+	}
+	if _, err := a.stdout().Write(out); err != nil {
+		return err
+	}
+	if invalid {
+		_, _ = fmt.Fprintf(a.stderr(), "%s: warning: the message %s is invalid (%s): do not act on it\n",
+			programName, msg.ID, s.Note)
+	}
+	return nil
 }

@@ -224,11 +224,64 @@ func TestMessageGet(t *testing.T) {
 			t.Errorf("message get lacks %q:\n%s", want, r.stdout)
 		}
 	}
-	// so does the recipient, and --json prints the record
+	// so does the recipient, and --json prints the record with its tier and
+	// the framed text, as `pull --json` does
 	j := runCLI(t, bob, "message", "get", id, "--json").wantCode(t, 0)
-	var msg wire.Message
+	var msg pullRecord
 	if err := json.Unmarshal([]byte(j.stdout), &msg); err != nil || msg.ID != id || msg.Attestation.From != "alice/laptop" {
 		t.Fatalf("message get --json printed %q: %v", j.stdout, err)
+	}
+	if msg.Tier != trust.TierAttested || msg.TierNote != "" || msg.Text != strings.TrimSuffix(r.stdout, "\n") {
+		t.Fatalf("message get --json: tier %q, note %q, text %q; want attested and the framed text %q",
+			msg.Tier, msg.TierNote, msg.Text, r.stdout)
+	}
+	if j.stderr != "" {
+		t.Fatalf("stderr = %q", j.stderr)
+	}
+}
+
+// TestMessageGetInvalid: a record the receiver classifies as invalid (here a
+// signature that fails) is never printed as if it were good. The framed form
+// refuses it; the JSON form, the one way to look at such a record, says
+// "tier":"invalid" with the reason, carries no framed text and warns.
+func TestMessageGetInvalid(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithLogins("bob", "mallory"))
+	mallory := userWithSession(t, b, "mallory", "evil")
+	bob := userWithSession(t, b, "bob", "desk")
+	bob.stdin = secret32
+	runCLI(t, bob, "hmac", "set").wantCode(t, 0)
+	mallory.stdin = otherSecret
+	runCLI(t, mallory, "hmac", "set").wantCode(t, 0)
+	id := sentID(t, mallory, "--to", "bob/desk", "forged")
+
+	r := runCLI(t, bob, "message", "get", id).wantCode(t, 1)
+	if r.stdout != "" || !strings.Contains(r.stderr, "is invalid (signature check failed") {
+		t.Fatalf("framed: stdout %q, stderr %q", r.stdout, r.stderr)
+	}
+
+	j := runCLI(t, bob, "message", "get", id, "--json").wantCode(t, 0)
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(j.stdout), &members); err != nil {
+		t.Fatalf("message get --json printed %q: %v", j.stdout, err)
+	}
+	if _, ok := members["tier"]; !ok {
+		t.Fatalf("the invalid record went out without a tier:\n%s", j.stdout)
+	}
+	var rec pullRecord
+	if err := json.Unmarshal([]byte(j.stdout), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.ID != id || rec.Tier != trust.TierInvalid || !strings.HasPrefix(rec.TierNote, "signature check failed") {
+		t.Fatalf("record %s: tier %q, note %q; want invalid with the reason", rec.ID, rec.Tier, rec.TierNote)
+	}
+	if rec.Text != "" {
+		t.Fatalf("an invalid record carries a framed text: %q", rec.Text)
+	}
+	if !strings.Contains(rec.Payload, "forged") {
+		t.Fatalf("the raw record is not there to look at: %q", rec.Payload)
+	}
+	if !strings.Contains(j.stderr, "warning: the message "+id+" is invalid (signature check failed") {
+		t.Fatalf("stderr = %q", j.stderr)
 	}
 }
 
