@@ -540,6 +540,51 @@ func TestFollowerSilentStream(t *testing.T) {
 	}
 }
 
+// TestFollowerAttachWithoutAnAnswer: the first attach request is accepted and
+// never answered. The follower gives up on it after the idle limit and
+// attaches again, instead of waiting for ever.
+func TestFollowerAttachWithoutAnAnswer(t *testing.T) {
+	msg := record(t, strings.Repeat("a", 32), 1, "bob/desk", wire.KindTopic, topicName, nil)
+	msg.Payload = payloadFor(t, msg.ID, "bob/desk", wire.KindTopic, topicName, `"after the dead attach"`)
+
+	var attaches atomic.Int32
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc(wire.PathInfo, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.InfoReply{ProtocolVersion: wire.ProtocolVersion})
+	})
+	mux.HandleFunc(wire.PathAck, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"acked":1}`))
+	})
+	mux.HandleFunc(wire.PathStream, func(w http.ResponseWriter, r *http.Request) {
+		if attaches.Add(1) == 1 {
+			select { // hold the request without writing anything
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		emit(t, w, "event: hello\ndata: {\"session\":\"alice/laptop\",\"protocol_version\":\"v2\",\"keepalive_seconds\":20}\n\n"+
+			"event: message\ndata: "+mustJSON(t, msg)+"\n\nevent: caught-up\ndata: {}\n\n")
+		<-r.Context().Done()
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	c := client.New(srv.URL, "t")
+	c.StreamIdle = 150 * time.Millisecond
+	h := newHarness(t, c, nil)
+	h.start()
+	h.expect("after the dead attach")
+	if n := attaches.Load(); n != 2 {
+		t.Errorf("attached %d times, want 2", n)
+	}
+}
+
 // TestFollowerErrorEvents follows the rules for an error event: a transient
 // one reconnects, forbidden stops.
 func TestFollowerErrorEvents(t *testing.T) {

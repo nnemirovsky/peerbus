@@ -30,8 +30,9 @@ const (
 
 var (
 	// ErrStreamIdle is what Next returns when neither an event nor a ping
-	// arrived for three keep-alive intervals. The stream is dead; attach
-	// again.
+	// arrived for three keep-alive intervals, and what Stream returns when
+	// the broker did not answer the attach request within the limit of a
+	// stream that has not said hello. The stream is dead; attach again.
 	ErrStreamIdle = errors.New("client: the event stream went silent")
 	// ErrStreamClosed is what Next returns after Close.
 	ErrStreamClosed = errors.New("client: the event stream is closed")
@@ -95,6 +96,11 @@ type EventStream struct {
 // exist (call SessionEnsure first). The stream has no overall timeout: it
 // lives until ctx ends, Close is called or the broker ends it.
 //
+// The idle watchdog runs from the moment the request is sent, not from the
+// first byte of the reply: a broker or a proxy that accepts the request and
+// never answers it is as dead as one that goes silent later, and Stream then
+// returns ErrStreamIdle after the limit of a stream without a hello.
+//
 // The line limit of the reader comes from the broker's info, so Stream makes
 // one Info call first.
 func (c *Client) Stream(ctx context.Context, session string) (*EventStream, error) {
@@ -119,12 +125,21 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	// The watchdog is armed before the request goes out, so that it also
+	// covers the wait for the reply.
+	s := &EventStream{cancel: cancel, override: c.StreamIdle}
+	s.setIdle(0)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
+		s.watch.Stop()
 		cancel()
+		if s.idle.Load() {
+			return nil, fmt.Errorf("client: GET %s got no answer: %w", wire.PathStream, ErrStreamIdle)
+		}
 		return nil, c.transportError("GET "+wire.PathStream, err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		s.watch.Stop()
 		defer cancel()
 		defer func() { _ = resp.Body.Close() }()
 		return nil, c.replyError(resp)
@@ -134,14 +149,10 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 	if limit <= 0 {
 		limit = wire.MaxMessageBytesDefault
 	}
-	s := &EventStream{
-		body:     resp.Body,
-		reader:   bufio.NewReaderSize(resp.Body, readerBufferBytes),
-		cancel:   cancel,
-		maxLine:  wire.BodyLimit(limit),
-		override: c.StreamIdle,
-	}
-	s.setIdle(0)
+	s.body = resp.Body
+	s.reader = bufio.NewReaderSize(resp.Body, readerBufferBytes)
+	s.maxLine = wire.BodyLimit(limit)
+	s.touch() // the reply arrived
 	return s, nil
 }
 

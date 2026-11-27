@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -274,6 +275,48 @@ func TestStreamIdle(t *testing.T) {
 	}
 	if _, err := s.Next(); !errors.Is(err, client.ErrStreamIdle) {
 		t.Errorf("err = %v, want ErrStreamIdle", err)
+	}
+}
+
+// TestStreamAttachWithoutAnAnswer: a server that accepts the stream request
+// and never answers it, not even with the status line, is detected by the
+// same watchdog, so Stream does not block for ever.
+func TestStreamAttachWithoutAnAnswer(t *testing.T) {
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc(wire.PathInfo, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.InfoReply{ProtocolVersion: wire.ProtocolVersion})
+	})
+	mux.HandleFunc(wire.PathStream, func(_ http.ResponseWriter, r *http.Request) {
+		select { // hold the request without writing anything
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	c := &client.Client{BaseURL: srv.URL, Token: secretToken, StreamIdle: 150 * time.Millisecond, CallTimeout: 150 * time.Millisecond}
+	errc := make(chan error, 1)
+	go func() {
+		s, err := c.Stream(context.Background(), "laptop")
+		if err == nil {
+			_ = s.Close()
+		}
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, client.ErrStreamIdle) {
+			t.Fatalf("Stream = %v, want ErrStreamIdle", err)
+		}
+		if strings.Contains(err.Error(), secretToken) {
+			t.Fatalf("the error holds the token: %v", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Stream is still waiting for a server that never answers")
 	}
 }
 
