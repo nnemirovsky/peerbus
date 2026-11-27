@@ -1,0 +1,462 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+)
+
+// Static is the provider and the via of an identity, and the label of a
+// token, that come from the static-token configuration. SyncStaticTokens owns
+// those rows; RevokeTokensFor leaves such tokens alone.
+const Static = "static"
+
+// revokedRetention is how long a revoked token row is kept before
+// PruneTokens deletes it.
+const revokedRetention = 24 * time.Hour
+
+// ErrUnknownIdentity is returned when no identity row exists for a login.
+var ErrUnknownIdentity = errors.New("store: unknown identity")
+
+// ErrUnknownToken is returned when no token row exists for a hash.
+var ErrUnknownToken = errors.New("store: unknown token")
+
+// Identity is one authenticated identity. Login is the key and is stored as
+// given: the caller lowercases a login once, where it enters the system.
+type Identity struct {
+	Login string
+	// Provider is the identity provider that admitted the login.
+	Provider string
+	// Subject is the login's stable id at the provider. A login that comes
+	// back with another subject belongs to someone else.
+	Subject string
+	// Via records how the login was admitted: "static", "user" or
+	// "org:<name>".
+	Via string
+	// FirstSeen is when the row was created and never changes afterwards.
+	FirstSeen time.Time
+	// LastLogin is the time of the latest UpsertIdentity.
+	LastLogin time.Time
+	// CheckedAt is when the admission was last confirmed.
+	CheckedAt time.Time
+}
+
+// Token is one login token row. The store never sees a token itself, only
+// its hash.
+type Token struct {
+	Hash  string
+	Login string
+	// Label says where the token comes from. Static marks a token from the
+	// static-token configuration.
+	Label   string
+	Created time.Time
+	// Expires is the zero time for a token that never expires.
+	Expires time.Time
+	// RevokedAt is the zero time for a token that is not revoked.
+	RevokedAt time.Time
+}
+
+// Revoked reports whether the token has been revoked.
+func (t Token) Revoked() bool { return !t.RevokedAt.IsZero() }
+
+// Expired reports whether the token's lifetime has ended at now.
+func (t Token) Expired(now time.Time) bool {
+	return !t.Expires.IsZero() && !now.Before(t.Expires)
+}
+
+// Usable reports whether the token still authenticates at now: it is neither
+// revoked nor expired.
+func (t Token) Usable(now time.Time) bool { return !t.Revoked() && !t.Expired(now) }
+
+// scanner is the part of *sql.Row and *sql.Rows the scan helpers need.
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+const identityColumns = `login, provider, subject, via, first_seen, last_login, checked_at`
+
+func scanIdentity(row scanner) (Identity, error) {
+	var id Identity
+	var firstSeen, lastLogin, checkedAt int64
+	if err := row.Scan(&id.Login, &id.Provider, &id.Subject, &id.Via, &firstSeen, &lastLogin, &checkedAt); err != nil {
+		return Identity{}, err
+	}
+	id.FirstSeen = fromNanos(firstSeen)
+	id.LastLogin = fromNanos(lastLogin)
+	id.CheckedAt = fromNanos(checkedAt)
+	return id, nil
+}
+
+const tokenColumns = `hash, login, label, created, expires, revoked`
+
+func scanToken(row scanner) (Token, error) {
+	var t Token
+	var created, expires, revoked int64
+	if err := row.Scan(&t.Hash, &t.Login, &t.Label, &created, &expires, &revoked); err != nil {
+		return Token{}, err
+	}
+	t.Created = fromNanos(created)
+	t.Expires = fromNanos(expires)
+	t.RevokedAt = fromNanos(revoked)
+	return t, nil
+}
+
+// UpsertIdentity records a login. A new row gets the store's current time as
+// FirstSeen, LastLogin and CheckedAt. An existing row keeps its FirstSeen and
+// takes the given provider, subject and via with a fresh LastLogin and
+// CheckedAt. The time fields of the argument are ignored. It returns the row
+// as stored.
+func (s *Store) UpsertIdentity(id Identity) (Identity, error) {
+	if err := s.ready(); err != nil {
+		return Identity{}, err
+	}
+	if id.Login == "" || id.Provider == "" {
+		return Identity{}, fmt.Errorf("upsert identity: login and provider are required")
+	}
+	now := toNanos(s.now())
+	stored, err := scanIdentity(s.db.QueryRow(`
+		INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(login) DO UPDATE SET
+			provider = excluded.provider, subject = excluded.subject, via = excluded.via,
+			last_login = excluded.last_login, checked_at = excluded.checked_at
+		RETURNING `+identityColumns,
+		id.Login, id.Provider, id.Subject, id.Via, now, now, now))
+	if err != nil {
+		return Identity{}, fmt.Errorf("upsert identity: %w", err)
+	}
+	return stored, nil
+}
+
+// GetIdentity returns the identity row of login, or ErrUnknownIdentity.
+func (s *Store) GetIdentity(login string) (Identity, error) {
+	if err := s.ready(); err != nil {
+		return Identity{}, err
+	}
+	id, err := scanIdentity(s.db.QueryRow(
+		`SELECT `+identityColumns+` FROM identities WHERE login = ?`, login))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Identity{}, ErrUnknownIdentity
+	}
+	if err != nil {
+		return Identity{}, fmt.Errorf("get identity: %w", err)
+	}
+	return id, nil
+}
+
+// ListIdentities returns the identities admitted by provider, ordered by
+// login.
+func (s *Store) ListIdentities(provider string) ([]Identity, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT `+identityColumns+` FROM identities WHERE provider = ? ORDER BY login ASC`, provider)
+	if err != nil {
+		return nil, fmt.Errorf("list identities: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Identity
+	for rows.Next() {
+		id, err := scanIdentity(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list identities: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list identities: %w", err)
+	}
+	return out, nil
+}
+
+// SetIdentityChecked records that the admission of login was confirmed at
+// the given time, through via (which may differ from the stored one, for
+// example after a move to another allowed org). ErrUnknownIdentity when the
+// login has no row.
+func (s *Store) SetIdentityChecked(login, via string, at time.Time) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE identities SET via = ?, checked_at = ? WHERE login = ?`,
+		via, toNanos(at), login)
+	if err != nil {
+		return fmt.Errorf("set identity checked: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("set identity checked: %w", err)
+	}
+	if n == 0 {
+		return ErrUnknownIdentity
+	}
+	return nil
+}
+
+// CreateToken stores a token hash for a login that has an identity row
+// (ErrUnknownIdentity otherwise). Created is the store's current time; the
+// Created and RevokedAt fields of the argument are ignored. A hash that is
+// already stored is an error. It returns the row as stored.
+func (s *Store) CreateToken(t Token) (Token, error) {
+	if err := s.ready(); err != nil {
+		return Token{}, err
+	}
+	if t.Hash == "" || t.Login == "" {
+		return Token{}, fmt.Errorf("create token: hash and login are required")
+	}
+	var stored Token
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM identities WHERE login = ?`, t.Login).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownIdentity
+		}
+		if err != nil {
+			return err
+		}
+		stored, err = scanToken(tx.QueryRow(`
+			INSERT INTO tokens (hash, login, label, created, expires, revoked)
+			VALUES (?, ?, ?, ?, ?, 0)
+			RETURNING `+tokenColumns,
+			t.Hash, t.Login, t.Label, toNanos(s.now()), toNanos(t.Expires)))
+		return err
+	})
+	if err != nil {
+		return Token{}, fmt.Errorf("create token: %w", err)
+	}
+	return stored, nil
+}
+
+// LookupToken returns the token row for hash, or ErrUnknownToken. A revoked
+// or expired token is returned as it is: the caller decides with
+// Token.Usable.
+func (s *Store) LookupToken(hash string) (Token, error) {
+	if err := s.ready(); err != nil {
+		return Token{}, err
+	}
+	t, err := scanToken(s.db.QueryRow(`SELECT `+tokenColumns+` FROM tokens WHERE hash = ?`, hash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Token{}, ErrUnknownToken
+	}
+	if err != nil {
+		return Token{}, fmt.Errorf("lookup token: %w", err)
+	}
+	return t, nil
+}
+
+// RevokeToken revokes the token with the given hash, whatever its label.
+// Revoking a token that is already revoked keeps the first revocation time.
+// ErrUnknownToken when the hash has no row.
+func (s *Store) RevokeToken(hash string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`
+		UPDATE tokens SET revoked = CASE WHEN revoked = 0 THEN ? ELSE revoked END
+		WHERE hash = ?`, toNanos(s.now()), hash)
+	if err != nil {
+		return fmt.Errorf("revoke token: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("revoke token: %w", err)
+	}
+	if n == 0 {
+		return ErrUnknownToken
+	}
+	return nil
+}
+
+// RevokeTokensFor revokes every token of login that is not revoked yet,
+// except the ones labelled Static: those follow the static-token
+// configuration. It reports how many tokens it revoked and how many static
+// ones it skipped.
+func (s *Store) RevokeTokensFor(login string) (revoked, skippedStatic int, err error) {
+	if err := s.ready(); err != nil {
+		return 0, 0, err
+	}
+	err = withTx(s.db, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`
+			UPDATE tokens SET revoked = ?
+			WHERE login = ? AND revoked = 0 AND label <> ?`, toNanos(s.now()), login, Static)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		revoked = int(n)
+		return tx.QueryRow(`SELECT COUNT(*) FROM tokens WHERE login = ? AND label = ?`,
+			login, Static).Scan(&skippedStatic)
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("revoke tokens for %q: %w", login, err)
+	}
+	return revoked, skippedStatic, nil
+}
+
+// ListTokens returns every token row of login, revoked and expired ones
+// included, oldest first.
+func (s *Store) ListTokens(login string) ([]Token, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT `+tokenColumns+` FROM tokens WHERE login = ? ORDER BY created ASC, hash ASC`, login)
+	if err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Token
+	for rows.Next() {
+		t, err := scanToken(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list tokens: %w", err)
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list tokens: %w", err)
+	}
+	return out, nil
+}
+
+// PruneTokens deletes the tokens that expired at or before now and the ones
+// revoked more than 24 hours before now. It returns the number of rows
+// deleted.
+func (s *Store) PruneTokens(now time.Time) (int, error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	res, err := s.db.Exec(`
+		DELETE FROM tokens
+		WHERE (expires <> 0 AND expires <= ?) OR (revoked <> 0 AND revoked < ?)`,
+		toNanos(now), toNanos(now.Add(-revokedRetention)))
+	if err != nil {
+		return 0, fmt.Errorf("prune tokens: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune tokens: %w", err)
+	}
+	return int(n), nil
+}
+
+// SyncStaticTokens makes the static rows match the configuration, given as a
+// map from login to token hash. The configuration is authoritative, and the
+// whole sync is one transaction:
+//
+//   - every configured login gets an identity row with provider, subject and
+//     via set for the static provider (subject = the login), so a fresh
+//     database authenticates;
+//   - a configured hash that is missing is inserted with the label Static,
+//     and one that is present becomes a live static token of its configured
+//     login again (revoked is cleared);
+//   - a token labelled Static whose hash is not configured is deleted.
+//
+// A configured login whose identity row came from another provider changes
+// hands here, so the tokens that provider issued to it are deleted as well.
+func (s *Store) SyncStaticTokens(tokens map[string]string) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	logins := make([]string, 0, len(tokens))
+	owner := make(map[string]string, len(tokens))
+	for login, hash := range tokens {
+		if login == "" || hash == "" {
+			return fmt.Errorf("sync static tokens: empty login or token hash")
+		}
+		logins = append(logins, login)
+	}
+	sort.Strings(logins)
+	for _, login := range logins {
+		hash := tokens[login]
+		if other, dup := owner[hash]; dup {
+			return fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
+		}
+		owner[hash] = login
+	}
+
+	now := toNanos(s.now())
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		for _, login := range logins {
+			if err := syncStaticLogin(tx, login, tokens[login], now); err != nil {
+				return err
+			}
+		}
+		return deleteUnconfiguredStatic(tx, owner)
+	})
+	if err != nil {
+		return fmt.Errorf("sync static tokens: %w", err)
+	}
+	return nil
+}
+
+// syncStaticLogin writes the identity row and the token row of one configured
+// login.
+func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) error {
+	var provider string
+	err := tx.QueryRow(`SELECT provider FROM identities WHERE login = ?`, login).Scan(&provider)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return err
+	case provider != Static:
+		if _, err := tx.Exec(`DELETE FROM tokens WHERE login = ? AND label <> ?`, login, Static); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(login) DO UPDATE SET
+			provider = excluded.provider, subject = excluded.subject, via = excluded.via,
+			checked_at = excluded.checked_at`,
+		login, Static, login, Static, now, now, now); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+		INSERT INTO tokens (hash, login, label, created, expires, revoked)
+		VALUES (?, ?, ?, ?, 0, 0)
+		ON CONFLICT(hash) DO UPDATE SET
+			login = excluded.login, label = excluded.label, expires = 0, revoked = 0`,
+		hash, login, Static, now)
+	return err
+}
+
+// deleteUnconfiguredStatic deletes the static tokens whose hash is not a key
+// of configured.
+func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
+	rows, err := tx.Query(`SELECT hash FROM tokens WHERE label = ?`, Static)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if _, ok := configured[hash]; !ok {
+			stale = append(stale, hash)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, hash := range stale {
+		if _, err := tx.Exec(`DELETE FROM tokens WHERE hash = ?`, hash); err != nil {
+			return err
+		}
+	}
+	return nil
+}

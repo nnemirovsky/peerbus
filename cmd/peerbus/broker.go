@@ -32,7 +32,8 @@ func brokerServe(_ []string, _, stderr io.Writer) int {
 // brokerAuditVerify implements the `audit verify` subcommand. The first
 // positional arg must be the literal verb "verify"; the --db flag is
 // accepted EITHER before or after the verb so callers may pass either
-// `audit verify --db PATH` or `--db PATH audit verify`.
+// `audit verify --db PATH` or `audit --db PATH verify`. The database is
+// only read: a path that holds no database is an error, never a new file.
 //
 // Exit codes: 0 chain intact, 1 a break was found, 2 usage/operational
 // error.
@@ -48,11 +49,22 @@ func brokerAuditVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 || rest[0] != "verify" {
-		_, _ = fmt.Fprintln(stderr, "usage: peerbus audit verify [--db PATH]")
+		fs.Usage()
+		return 2
+	}
+	// The flag package stops at the first positional argument, so the flags
+	// written after the verb need a second pass.
+	if err := fs.Parse(rest[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
 		return 2
 	}
 
-	st, err := store.Open(*dbPath)
+	// OpenAudit reads a database of any schema version and changes nothing: it
+	// neither creates a missing file nor migrates a v1 one.
+	st, err := store.OpenAudit(*dbPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: open store %q: %v\n", *dbPath, err)
 		return 2
