@@ -1,0 +1,352 @@
+// Package client is the typed client of the broker API: one method per
+// operation of internal/wire, and the reader of the event stream.
+//
+// Every request-response call runs under a timeout that comes from its
+// context, never from http.Client.Timeout, so one http.Client can carry both
+// the short calls and a stream that stays open for hours.
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+const (
+	// DefaultCallTimeout is how long a request-response call may take when
+	// Client.CallTimeout is not set.
+	DefaultCallTimeout = 30 * time.Second
+	// maxReplyBytes bounds the reply of a call. A page of records is at
+	// most 1 MiB of payload bytes, and escaping can grow that several
+	// times; this is generous without letting a broken server fill the
+	// memory.
+	maxReplyBytes = 64 << 20
+	// maxErrorBytes bounds how much of a failed reply is read.
+	maxErrorBytes = 64 << 10
+)
+
+// Client talks to one broker. The zero value of CallTimeout and HTTP are
+// fine: a call takes at most DefaultCallTimeout and the client uses a plain
+// http.Client with the default transport.
+//
+// A Client that builds its own http.Transport keeps its IdleConnTimeout at
+// or below Go's default of 90 s: the broker closes a connection that was idle
+// for 2 minutes, and the client must be the one that closes first.
+type Client struct {
+	// BaseURL is the broker's address, "http://host:port" or
+	// "https://host". A path prefix is kept.
+	BaseURL string
+	// Token is the bearer token of the login. It is empty for the calls
+	// that need none (Info, DeviceStart, DevicePoll).
+	Token string
+	// HTTP is the HTTP client. Nil means a client with the default
+	// transport. It must have no Timeout, or it would cut a stream off.
+	HTTP *http.Client
+	// CallTimeout bounds one request-response call. Zero means
+	// DefaultCallTimeout. It does not apply to a stream.
+	CallTimeout time.Duration
+	// StreamIdle overrides the idle watchdog of a stream, which otherwise
+	// is three keep-alive intervals and 60 s before the hello event. It
+	// exists for tests.
+	StreamIdle time.Duration
+}
+
+// New returns a Client for the broker at baseURL with the given token.
+func New(baseURL, token string) *Client {
+	return &Client{BaseURL: baseURL, Token: token}
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+func (c *Client) callTimeout() time.Duration {
+	if c.CallTimeout > 0 {
+		return c.CallTimeout
+	}
+	return DefaultCallTimeout
+}
+
+// endpoint returns the full URL of an API path, or an error for a BaseURL
+// that is not an http or https address.
+func (c *Client) endpoint(path string) (string, error) {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return "", errors.New("client: the broker address is not a URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("client: the broker address %q must start with http:// or https://", c.BaseURL)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("client: the broker address %q has no host", c.BaseURL)
+	}
+	u.RawQuery, u.Fragment = "", ""
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	return u.String(), nil
+}
+
+// redact removes the token from a message, so that an error string never
+// carries it, whatever a server or a transport echoes back.
+func (c *Client) redact(s string) string {
+	if c.Token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, c.Token, "[token]")
+}
+
+// transportError wraps a failure to reach the broker. Its text is scrubbed
+// of the token; the cause stays reachable through errors.Is and errors.As
+// for the context errors.
+type transportError struct {
+	msg   string
+	cause error
+}
+
+func (e *transportError) Error() string { return e.msg }
+
+func (e *transportError) Unwrap() error { return e.cause }
+
+func (c *Client) transportError(op string, err error) error {
+	var cause error
+	if errors.Is(err, context.Canceled) {
+		cause = context.Canceled
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		cause = context.DeadlineExceeded
+	}
+	return &transportError{msg: c.redact(fmt.Sprintf("client: %s: %v", op, err)), cause: cause}
+}
+
+// call posts req as JSON to path and decodes the reply into out, which may
+// be nil for a reply that carries nothing.
+func (c *Client) call(ctx context.Context, path string, req, out any) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("client: encode the request: %w", err)
+	}
+	return c.do(ctx, http.MethodPost, path, body, out)
+}
+
+// do runs one request under the call timeout and decodes the reply.
+func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+	target, err := c.endpoint(path)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.callTimeout())
+	defer cancel()
+
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return fmt.Errorf("client: build the request: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return c.transportError(method+" "+path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return c.replyError(resp)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes+1))
+	if err != nil {
+		return c.transportError("read the reply of "+path, err)
+	}
+	if len(data) > maxReplyBytes {
+		return &wire.Error{Status: resp.StatusCode, Code: wire.CodeInternal, Message: "the reply is too large"}
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return &wire.Error{
+			Status:  resp.StatusCode,
+			Code:    wire.CodeInternal,
+			Message: c.redact(fmt.Sprintf("the reply of %s is not the expected JSON: %v", path, err)),
+		}
+	}
+	return nil
+}
+
+// replyError turns a non-2xx reply into a *wire.Error: the broker's own
+// error when the body is one, and an internal error that carries the status
+// for anything else (an HTML page from a proxy, an empty body).
+func (c *Client) replyError(resp *http.Response) error {
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
+	var reply wire.ErrorReply
+	if isJSON(resp.Header.Get("Content-Type")) && json.Unmarshal(data, &reply) == nil && reply.Error != nil && reply.Error.Code != "" {
+		e := *reply.Error
+		e.Status = resp.StatusCode
+		e.Message = c.redact(e.Message)
+		return &e
+	}
+	kind := "no content type"
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		kind = ct
+	}
+	return &wire.Error{
+		Status:  resp.StatusCode,
+		Code:    wire.CodeInternal,
+		Message: fmt.Sprintf("unexpected reply from the broker: HTTP %d (%s)", resp.StatusCode, kind),
+	}
+}
+
+func isJSON(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json"))
+}
+
+// Info reads GET /v2/info. It needs no token.
+func (c *Client) Info(ctx context.Context) (wire.InfoReply, error) {
+	var reply wire.InfoReply
+	err := c.do(ctx, http.MethodGet, wire.PathInfo, nil, &reply)
+	return reply, err
+}
+
+// DeviceStart begins a device-flow login on a broker that runs the GitHub
+// provider. It needs no token.
+func (c *Client) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error) {
+	var reply wire.DeviceStartReply
+	err := c.call(ctx, wire.PathDeviceStart, wire.Empty{}, &reply)
+	return reply, err
+}
+
+// DevicePoll asks whether the login with this handle was approved. It needs
+// no token.
+func (c *Client) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
+	var reply wire.DevicePollReply
+	err := c.call(ctx, wire.PathDevicePoll, req, &reply)
+	return reply, err
+}
+
+// WhoAmI returns the identity and token the broker sees.
+func (c *Client) WhoAmI(ctx context.Context) (wire.WhoAmIReply, error) {
+	var reply wire.WhoAmIReply
+	err := c.call(ctx, wire.PathWhoAmI, wire.Empty{}, &reply)
+	return reply, err
+}
+
+// Logout revokes the presented token.
+func (c *Client) Logout(ctx context.Context) error {
+	return c.call(ctx, wire.PathLogout, wire.Empty{}, nil)
+}
+
+// SessionEnsure creates the caller's session when it is absent and touches
+// it.
+func (c *Client) SessionEnsure(ctx context.Context, req wire.SessionEnsureRequest) (wire.SessionEnsureReply, error) {
+	var reply wire.SessionEnsureReply
+	err := c.call(ctx, wire.PathSessionEnsure, req, &reply)
+	return reply, err
+}
+
+// SessionList returns every identity's sessions.
+func (c *Client) SessionList(ctx context.Context, req wire.SessionListRequest) (wire.SessionListReply, error) {
+	var reply wire.SessionListReply
+	err := c.call(ctx, wire.PathSessionList, req, &reply)
+	return reply, err
+}
+
+// SessionDelete deletes one of the caller's sessions.
+func (c *Client) SessionDelete(ctx context.Context, req wire.SessionDeleteRequest) error {
+	return c.call(ctx, wire.PathSessionDelete, req, nil)
+}
+
+// TopicEnsure creates a topic when it is absent.
+func (c *Client) TopicEnsure(ctx context.Context, req wire.TopicRequest) (wire.TopicEnsureReply, error) {
+	var reply wire.TopicEnsureReply
+	err := c.call(ctx, wire.PathTopicEnsure, req, &reply)
+	return reply, err
+}
+
+// TopicList lists the topics, optionally under a prefix.
+func (c *Client) TopicList(ctx context.Context, req wire.TopicListRequest) (wire.TopicListReply, error) {
+	var reply wire.TopicListReply
+	err := c.call(ctx, wire.PathTopicList, req, &reply)
+	return reply, err
+}
+
+// TopicInfo describes one topic.
+func (c *Client) TopicInfo(ctx context.Context, req wire.TopicRequest) (wire.TopicInfoReply, error) {
+	var reply wire.TopicInfoReply
+	err := c.call(ctx, wire.PathTopicInfo, req, &reply)
+	return reply, err
+}
+
+// Subscribe subscribes a session to a topic, creating the topic when it is
+// absent.
+func (c *Client) Subscribe(ctx context.Context, req wire.SubscribeRequest) (wire.SubscribeReply, error) {
+	var reply wire.SubscribeReply
+	err := c.call(ctx, wire.PathSubscribe, req, &reply)
+	return reply, err
+}
+
+// Unsubscribe removes a session's subscription to a topic.
+func (c *Client) Unsubscribe(ctx context.Context, req wire.UnsubscribeRequest) error {
+	return c.call(ctx, wire.PathUnsubscribe, req, nil)
+}
+
+// Subscriptions lists the logs a session reads, with cursors and unread
+// counts.
+func (c *Client) Subscriptions(ctx context.Context, req wire.SessionRequest) (wire.SubscriptionsReply, error) {
+	var reply wire.SubscriptionsReply
+	err := c.call(ctx, wire.PathSubscriptions, req, &reply)
+	return reply, err
+}
+
+// Send posts a message.
+func (c *Client) Send(ctx context.Context, req wire.SendRequest) (wire.SendReply, error) {
+	var reply wire.SendReply
+	err := c.call(ctx, wire.PathSend, req, &reply)
+	return reply, err
+}
+
+// Pull returns one page of the session's unread records. It never advances
+// a cursor.
+//
+// A page can hold fewer records than the requested limit while More is
+// true: the broker also ends a page on a byte budget. A caller therefore
+// loops until More is false, acking or raising the After floors between
+// calls, and never stops because a page came back short.
+func (c *Client) Pull(ctx context.Context, req wire.PullRequest) (wire.PullReply, error) {
+	var reply wire.PullReply
+	err := c.call(ctx, wire.PathPull, req, &reply)
+	return reply, err
+}
+
+// Ack moves the session's cursors. Acks are cumulative per log.
+func (c *Client) Ack(ctx context.Context, req wire.AckRequest) (wire.AckReply, error) {
+	var reply wire.AckReply
+	err := c.call(ctx, wire.PathAck, req, &reply)
+	return reply, err
+}
+
+// MessageGet returns one message by id.
+func (c *Client) MessageGet(ctx context.Context, req wire.MessageGetRequest) (wire.Message, error) {
+	var reply wire.Message
+	err := c.call(ctx, wire.PathMessageGet, req, &reply)
+	return reply, err
+}

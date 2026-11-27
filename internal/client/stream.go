@@ -1,0 +1,316 @@
+package client
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+const (
+	// preHelloIdle is the idle limit of a stream before its hello event
+	// has told the keep-alive interval.
+	preHelloIdle = 60 * time.Second
+	// idleIntervals is how many keep-alive intervals of silence make a
+	// stream dead.
+	idleIntervals = 3
+	// readerBufferBytes is the size of the buffer the stream is read through.
+	readerBufferBytes = 4096
+)
+
+var (
+	// ErrStreamIdle is what Next returns when neither an event nor a ping
+	// arrived for three keep-alive intervals. The stream is dead; attach
+	// again.
+	ErrStreamIdle = errors.New("client: the event stream went silent")
+	// ErrStreamClosed is what Next returns after Close.
+	ErrStreamClosed = errors.New("client: the event stream is closed")
+	// ErrLineTooLong is what Next returns for a line over the limit that
+	// comes from the broker's maximum message size.
+	ErrLineTooLong = errors.New("client: an event stream line is over the size limit")
+	// ErrMalformedEvent is what Next returns for an event whose data is
+	// not the JSON its name promises.
+	ErrMalformedEvent = errors.New("client: malformed event")
+)
+
+// Event is one event of the stream: Hello, Message, CaughtUp, Replaced or
+// Error.
+type Event interface {
+	isEvent()
+}
+
+// Hello is the first event of a stream.
+type Hello struct{ wire.StreamHello }
+
+// Message carries one record of a log the session reads.
+type Message struct{ wire.Message }
+
+// CaughtUp ends the backlog: what follows is live.
+type CaughtUp struct{}
+
+// Replaced says another stream took the session over. The broker closes
+// this one; do not reconnect.
+type Replaced struct{}
+
+// Error says the broker will not serve this stream any longer. After
+// Unauthorized and Forbidden codes do not reconnect.
+type Error struct{ Err *wire.Error }
+
+func (Hello) isEvent()    {}
+func (Message) isEvent()  {}
+func (CaughtUp) isEvent() {}
+func (Replaced) isEvent() {}
+func (Error) isEvent()    {}
+
+// EventStream reads the SSE stream of one session. It is not safe for
+// concurrent use except for Close, which may be called from any goroutine
+// to end a Next that is waiting.
+type EventStream struct {
+	body     io.ReadCloser
+	reader   *bufio.Reader
+	cancel   context.CancelFunc
+	maxLine  int
+	override time.Duration
+
+	watch  *time.Timer
+	idle   atomic.Bool
+	closed atomic.Bool
+	// idleLimit is the silence after which watch fires; only Next sets it.
+	idleLimit time.Duration
+
+	closeOnce sync.Once
+}
+
+// Stream attaches the event stream of a session of the caller, which must
+// exist (call SessionEnsure first). The stream has no overall timeout: it
+// lives until ctx ends, Close is called or the broker ends it.
+//
+// The line limit of the reader comes from the broker's info, so Stream makes
+// one Info call first.
+func (c *Client) Stream(ctx context.Context, session string) (*EventStream, error) {
+	info, err := c.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	target, err := c.endpoint(wire.PathStream)
+	if err != nil {
+		return nil, err
+	}
+	target += "?" + url.Values{wire.StreamSessionParam: {session}}.Encode()
+
+	ctx, cancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("client: build the stream request: %w", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-store")
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		cancel()
+		return nil, c.transportError("GET "+wire.PathStream, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer cancel()
+		defer func() { _ = resp.Body.Close() }()
+		return nil, c.replyError(resp)
+	}
+
+	limit := info.Limits.MaxMessageBytes
+	if limit <= 0 {
+		limit = wire.MaxMessageBytesDefault
+	}
+	s := &EventStream{
+		body:     resp.Body,
+		reader:   bufio.NewReaderSize(resp.Body, readerBufferBytes),
+		cancel:   cancel,
+		maxLine:  wire.BodyLimit(limit),
+		override: c.StreamIdle,
+	}
+	s.setIdle(0)
+	return s, nil
+}
+
+// idleAfter returns the silence after which a stream is dead, for a hello
+// that announced keepaliveSeconds. Without a hello (zero) it is the limit of
+// a stream that has not said hello yet.
+func idleAfter(keepaliveSeconds int) time.Duration {
+	if keepaliveSeconds <= 0 {
+		return preHelloIdle
+	}
+	return time.Duration(keepaliveSeconds) * time.Second * idleIntervals
+}
+
+// setIdle arms the watchdog for the keep-alive interval of a hello, or the
+// pre-hello limit for zero. The test override wins over both.
+func (s *EventStream) setIdle(keepaliveSeconds int) {
+	limit := idleAfter(keepaliveSeconds)
+	if s.override > 0 {
+		limit = s.override
+	}
+	s.idleLimit = limit
+	s.touch()
+}
+
+// touch restarts the watchdog: something arrived.
+func (s *EventStream) touch() {
+	if s.watch == nil {
+		s.watch = time.AfterFunc(s.idleLimit, s.expire)
+		return
+	}
+	s.watch.Reset(s.idleLimit)
+}
+
+// expire is the watchdog firing: it ends the connection and marks why.
+func (s *EventStream) expire() {
+	s.idle.Store(true)
+	s.cancel()
+}
+
+// Close ends the stream and releases its connection. It is safe to call more
+// than once and from another goroutine.
+func (s *EventStream) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.cancel()
+		if s.watch != nil {
+			s.watch.Stop()
+		}
+		_ = s.body.Close()
+	})
+	return nil
+}
+
+// Next returns the next event. It blocks until one arrives. It returns
+// io.EOF when the broker ended the stream between two events,
+// io.ErrUnexpectedEOF when the stream was cut inside an event,
+// ErrStreamIdle when the stream went silent, ErrStreamClosed after Close,
+// and the context's error when the context given to Stream ended.
+// Comments (the keep-alive pings) and events with names this client does
+// not know are consumed silently.
+func (s *EventStream) Next() (Event, error) {
+	var (
+		name    string
+		data    []string
+		pending bool
+	)
+	for {
+		line, err := s.readLine()
+		if err != nil {
+			return nil, s.endError(err, pending)
+		}
+		s.touch()
+		if line == "" {
+			if !pending {
+				continue
+			}
+			ev, ok, err := s.decode(name, strings.Join(data, "\n"))
+			if err != nil {
+				return nil, err
+			}
+			name, data, pending = "", nil, false
+			if ok {
+				return ev, nil
+			}
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			name, pending = value, true
+		case "data":
+			data, pending = append(data, value), true
+		}
+	}
+}
+
+// endError maps a read failure to the error Next reports.
+func (s *EventStream) endError(err error, midEvent bool) error {
+	switch {
+	case s.closed.Load():
+		return ErrStreamClosed
+	case s.idle.Load():
+		return ErrStreamIdle
+	case errors.Is(err, ErrLineTooLong):
+		return err
+	case errors.Is(err, io.EOF):
+		if midEvent {
+			return io.ErrUnexpectedEOF
+		}
+		return io.EOF
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("client: the event stream was cancelled: %w", err)
+	default:
+		return fmt.Errorf("client: read the event stream: %w", err)
+	}
+}
+
+// readLine reads one line without its terminator, refusing one longer than
+// the limit before it is held in memory.
+func (s *EventStream) readLine() (string, error) {
+	var line []byte
+	for {
+		part, isPrefix, err := s.reader.ReadLine()
+		if err != nil {
+			return "", err
+		}
+		if len(line)+len(part) > s.maxLine {
+			return "", ErrLineTooLong
+		}
+		line = append(line, part...)
+		if !isPrefix {
+			return string(line), nil
+		}
+	}
+}
+
+// decode turns one finished event into its typed value. ok is false for an
+// event this client ignores.
+func (s *EventStream) decode(name, data string) (ev Event, ok bool, err error) {
+	switch name {
+	case wire.EventHello:
+		var h wire.StreamHello
+		if err := json.Unmarshal([]byte(data), &h); err != nil {
+			return nil, false, fmt.Errorf("%w: hello: %v", ErrMalformedEvent, err)
+		}
+		s.setIdle(h.KeepaliveSeconds)
+		return Hello{h}, true, nil
+	case wire.EventMessage:
+		var m wire.Message
+		if err := json.Unmarshal([]byte(data), &m); err != nil {
+			return nil, false, fmt.Errorf("%w: message: %v", ErrMalformedEvent, err)
+		}
+		return Message{m}, true, nil
+	case wire.EventCaughtUp:
+		return CaughtUp{}, true, nil
+	case wire.EventReplaced:
+		return Replaced{}, true, nil
+	case wire.EventError:
+		var e wire.Error
+		if err := json.Unmarshal([]byte(data), &e); err != nil || e.Code == "" {
+			return nil, false, fmt.Errorf("%w: error event", ErrMalformedEvent)
+		}
+		e.Status = wire.StatusOf(e.Code)
+		return Error{&e}, true, nil
+	default:
+		return nil, false, nil
+	}
+}
