@@ -191,10 +191,18 @@ printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" -hex
 | --- | --- |
 | `id` | the message id |
 | `log` | the log the message was appended to |
-| `seq` | its position in that log |
+| `seq` | its position in that log: 1 for the first message under a log name, then one more per message |
 | `payload` | a JSON **string** holding the sender's exact payload text |
 | `sig` | the signature object, or `null` for an unsigned message |
 | `attestation` | written by the broker, covered by no signature |
+
+**A pair of log name and `seq` names one message for good.** A log can be
+removed and come back under its name: the inbox of a session that was deleted
+(or ran out) and ensured again, a topic that retention deleted and somebody
+posts to again. The new log goes on numbering after the last `seq` the
+removed one had reached; it does not start at 1 again. So an ack or a pull
+floor that a client still holds for the removed log can never point at a
+message of the new one.
 
 `attestation`:
 
@@ -445,6 +453,17 @@ Creates the topic if it is absent.
 An explicit `from` moves the cursor, backwards included. A later `pull` or
 stream then delivers the records after the new cursor again.
 
+**A cursor that was placed below the head starts a replay**, whether by a
+new subscription to a topic that holds messages or by an explicit `from`. The
+records from the cursor to the head at that moment are to be delivered, to a
+session that may have been handed some of them before. An ack names a log and
+a `seq` and nothing else, so the ack of a delivery from before the placement
+(still on its way, or kept for later by its client) cannot be told from the
+ack of the replay by what it says. The broker tells them apart by what it has
+done: until the replay has handed a record to the session again, by `pull` or
+on the stream, an ack up to that record is **stale** and is not applied (see
+`ack`). The record comes with the replay, and its ack counts then.
+
 ### POST /v2/unsubscribe
 
 `{"session":"laptop","topic":"..."}`, reply `{}`. A later subscribe starts
@@ -528,10 +547,17 @@ A client must never take a page shorter than `limit` as the end.
 Sets each cursor to `max(cursor, seq)`. An ack is cumulative per log: it
 confirms every record up to `seq`.
 
-- `acked` is the number of entries that named a log the session reads. An
-  entry for any other log (a topic the session is not subscribed to, somebody
-  else's inbox) changes nothing, is not counted and is not an error: `acked`
-  can be lower than the number of entries sent.
+- `acked` is the number of entries that were applied. An entry for a log the
+  session does not read (a topic it is not subscribed to, somebody else's
+  inbox) changes nothing, is not counted and is not an error: `acked` can be
+  lower than the number of entries sent.
+- A **stale** entry is treated the same way: not applied, not counted, no
+  error. An entry is stale while its log is being replayed to the session
+  (see `subscribe`) and its `seq` lies beyond what the broker has handed to
+  the session, in the order of the log, since the cursor was placed. A client
+  does nothing about it: the record is delivered with the replay, and the ack
+  it sends then counts. The replay is over when the broker has handed out the
+  log up to the head it had at the placement.
 - A `seq` beyond the head of its log is `bad_request`. The entries are applied
   in the order of the request, and the ones before the refused entry stay
   applied; the ones after it are not. A client that gets `bad_request` for a
@@ -681,7 +707,13 @@ The payload text in `data:` is cut here for the page.
   its ack is confirmed.
 - **Replay after a rewind.** A `subscribe` with an explicit `from` that moves a
   cursor back makes the records after the new cursor unread again, for every
-  consumer of that session.
+  consumer of that session. An ack from before the rewind does not undo it:
+  the broker applies an ack for a replayed log only as far as it has handed
+  the replay out (a stale ack, see `ack`). A cursor therefore never passes a
+  record that was not handed to its session since the cursor was placed.
+- **A log name never numbers again.** A log that is removed and created again
+  under its name continues after the last `seq` of the removed one (section
+  5), so `(log, seq)` is a stable name of one message.
 - **Total order per log** (`seq`). No order across logs.
 - **Topics replay.** A new subscription reads a topic from the start by
   default.
@@ -789,6 +821,13 @@ minutes, so that it closes an idle connection before the broker does.
   early on the byte budget or on the record limit. The fixed limits above
   (time for a body and a reply, the idle timeout, the 4096-byte body of the
   unauthenticated calls, the byte budget of a page) are not configurable.
+- **A stale ack is told by what the broker delivered, not by what it says.**
+  An ack from before a rewind is not applied until the replay has handed its
+  record to the session again. From then on the broker cannot tell it from
+  the ack of the replay: one that arrives while the replayed record is on its
+  way to the client counts. A client that dies at that moment finds those
+  records acked when it attaches again. They were consumed once, before the
+  rewind; a record that was never handed out is never acked this way.
 - **The device-start limit is global.** Anyone who can reach the broker can use
   up the 30 starts per minute and block logins for that minute.
 - **An operator `token revoke` is not in the audit log.** The command runs in

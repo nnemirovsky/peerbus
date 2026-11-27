@@ -87,9 +87,11 @@ func touchSession(q queryer, key SessionKey, now int64) (Session, error) {
 //
 // Creating a session is one transaction that also creates what every session
 // reads: its inbox log (kind direct, named after the peer) with a
-// subscription at cursor 0, and a subscription to the broadcast log at that
-// log's current head, so a new session sees no earlier broadcast. The
-// broadcast log itself is created here when it is absent.
+// subscription at the head of that log, and a subscription to the broadcast
+// log at that log's current head, so a new session sees no earlier
+// broadcast. The broadcast log itself is created here when it is absent. The
+// inbox of a session name that was used before goes on numbering where the
+// removed inbox stopped (see insertLog); it holds no message yet either way.
 //
 // An existing session is touched (LastSeen becomes the current time), unless
 // createOnly is set: then it is left alone and the call fails with
@@ -145,7 +147,7 @@ func createSession(tx *sql.Tx, key SessionKey, now int64) (Session, error) {
 	if err != nil {
 		return Session{}, fmt.Errorf("create the inbox: %w", err)
 	}
-	if err := insertSubscription(tx, key, inbox.ID, 0, now); err != nil {
+	if err := insertSubscription(tx, key, inbox.ID, inbox.Head, now); err != nil {
 		return Session{}, err
 	}
 	broadcast, _, err := resolveLog(tx, broadcastRef, false, "", now)
@@ -245,12 +247,18 @@ func deleteSessionsOf(tx *sql.Tx, login string) ([]SessionKey, error) {
 	return keys, nil
 }
 
-// deleteSession removes the session of key, its subscriptions, its inbox log
-// and the messages in that inbox. Deleting a session that does not exist
-// changes nothing.
+// deleteSession removes the session of key, its subscriptions with the
+// replays that are under way, its inbox log and the messages in that inbox.
+// The inbox leaves the seq it had reached behind (retireLog). Deleting a
+// session that does not exist changes nothing.
 func deleteSession(tx *sql.Tx, key SessionKey) error {
-	if _, err := tx.Exec(`DELETE FROM subscriptions WHERE login = ? AND session = ?`, key.Login, key.Name); err != nil {
-		return err
+	for _, stmt := range []string{
+		`DELETE FROM subscriptions WHERE login = ? AND session = ?`,
+		`DELETE FROM replays WHERE login = ? AND session = ?`,
+	} {
+		if _, err := tx.Exec(stmt, key.Login, key.Name); err != nil {
+			return err
+		}
 	}
 	inbox, err := lookupLog(tx, wire.LogRef{Kind: wire.KindDirect, Name: key.Peer()})
 	switch {
@@ -258,9 +266,13 @@ func deleteSession(tx *sql.Tx, key SessionKey) error {
 	case err != nil:
 		return err
 	default:
+		if err := retireLog(tx, inbox); err != nil {
+			return err
+		}
 		for _, stmt := range []string{
 			`DELETE FROM messages WHERE log_id = ?`,
 			`DELETE FROM subscriptions WHERE log_id = ?`,
+			`DELETE FROM replays WHERE log_id = ?`,
 			`DELETE FROM logs WHERE id = ?`,
 		} {
 			if _, err := tx.Exec(stmt, inbox.ID); err != nil {

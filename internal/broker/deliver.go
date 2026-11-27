@@ -44,6 +44,36 @@ func (s *Service) delivered(id, to, via string) {
 	s.auditEvent(deliverEvent{ID: id, To: to, Via: via})
 }
 
+// handing tells the store that rows are about to be handed to the session
+// of key, for the rows of the logs in replaying: the logs that are being
+// replayed to the session (store.Replays). rows is one row, or a page in the
+// order Unread returned it. Both ways out of the broker call it before a
+// record leaves: a pull for its page, an event stream for every event.
+//
+// A log is replayed to a session after its cursor was placed below the head
+// (a new subscription, a subscribe with a position). Until the replay has
+// been handed out, an ack counts only as far as it has come: the ack of a
+// delivery from before the placement, which a client may still be sending or
+// keeping for later, must not move the cursor past what the placement asked
+// for again. For a session that is replayed nothing, which is nearly every
+// session nearly all the time, this is one look at an empty map per row.
+func (s *Service) handing(key store.SessionKey, replaying map[int64]bool, rows ...store.MessageRow) error {
+	// A page holds the rows of one log next to each other, in order.
+	for len(rows) > 0 {
+		logID, n := rows[0].LogID, 1
+		for n < len(rows) && rows[n].LogID == logID {
+			n++
+		}
+		if replaying[logID] {
+			if err := s.store.Handed(key, logID, rows[0].Seq, rows[n-1].Seq); err != nil {
+				return err
+			}
+		}
+		rows = rows[n:]
+	}
+	return nil
+}
+
 // Pull returns records the caller's session called req.Session has not
 // acked: up to req.Limit of them (100 when it is 0, at most 500), across
 // every log the session reads, ordered by log and then by seq. The session's
@@ -93,6 +123,15 @@ func (s *Service) Pull(caller Caller, req wire.PullRequest) (wire.PullReply, err
 	if err != nil {
 		return wire.PullReply{}, fmt.Errorf("pull: %w", err)
 	}
+	var replaying map[int64]bool
+	if len(rows) > 0 {
+		if replaying, err = s.store.Replays(key); err != nil {
+			return wire.PullReply{}, fmt.Errorf("pull: %w", err)
+		}
+	}
+	if err := s.handing(key, replaying, rows...); err != nil {
+		return wire.PullReply{}, fmt.Errorf("pull: %w", err)
+	}
 	peer := key.Peer()
 	reply := wire.PullReply{Messages: make([]wire.Message, 0, len(rows)), More: more}
 	for _, row := range rows {
@@ -132,10 +171,13 @@ func (s *Service) floors(after []wire.PullFloor) (map[int64]int64, error) {
 // Acks are cumulative per log, so an entry covers every record of the log up
 // to its seq, and a cursor never moves backwards.
 //
-// The reply counts the entries that named a log the session reads. An entry
-// for any other log changes nothing and is not counted: an ack never creates
-// a subscription. A seq beyond the head of its log is "bad_request"; the
-// entries before it in the request stay applied.
+// The reply counts the entries that were applied. An entry for a log the
+// session does not read changes nothing and is not counted: an ack never
+// creates a subscription. Neither does a stale entry: one for a record of a
+// log that is being replayed to the session (see handing) which the replay
+// has not handed to it yet. The record comes again, and its ack counts then.
+// A seq beyond the head of its log is "bad_request"; the entries before it in
+// the request stay applied.
 func (s *Service) Ack(caller Caller, req wire.AckRequest) (wire.AckReply, error) {
 	for _, entry := range req.Acks {
 		if err := checkLogRef(entry.Log); err != nil {

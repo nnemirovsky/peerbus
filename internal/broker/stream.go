@@ -510,7 +510,7 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 			}
 		default:
 		}
-		rows, more, err := d.readUnread()
+		rows, more, replaying, err := d.readUnread()
 		if err != nil {
 			return fmt.Errorf("stream: %w", err)
 		}
@@ -522,6 +522,11 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 			case <-d.st.done:
 				return errStreamEnded
 			default:
+			}
+			// Marked before it is written, so the ack of the client finds the
+			// mark however fast it comes.
+			if err := d.s.handing(key, replaying, row); err != nil {
+				return fmt.Errorf("stream: %w", err)
 			}
 			if err := d.out.event(wire.EventMessage, record(row)); err != nil {
 				return err
@@ -536,10 +541,11 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 }
 
 // readUnread applies the resets that arrived and reads one page of the
-// records the session has not acked and this stream has not written. It runs
-// under the placement lock of the session, so a cursor is never placed halfway
-// through it.
-func (d *delivery) readUnread() ([]store.MessageRow, bool, error) {
+// records the session has not acked and this stream has not written, and the
+// logs of the session that are being replayed (see Service.handing). It runs
+// under the placement lock of the session, so a cursor is never placed
+// halfway through it: the page and the replays belong to one placement.
+func (d *delivery) readUnread() (rows []store.MessageRow, more bool, replaying map[int64]bool, err error) {
 	defer d.s.hub.holdPlacement(d.st.key)()
 	for logID, cursor := range d.st.takeResets() {
 		if cursor > 0 {
@@ -548,7 +554,15 @@ func (d *delivery) readUnread() ([]store.MessageRow, bool, error) {
 			delete(d.marks, logID)
 		}
 	}
-	return d.s.store.Unread(d.st.key, streamPageSize, d.s.cfg.pageBytes, d.marks)
+	rows, more, err = d.s.store.Unread(d.st.key, streamPageSize, d.s.cfg.pageBytes, d.marks)
+	if err != nil || len(rows) == 0 {
+		return nil, false, nil, err
+	}
+	replaying, err = d.s.store.Replays(d.st.key)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	return rows, more, replaying, nil
 }
 
 // keepAlive does what is due once per keep-alive interval: it records that

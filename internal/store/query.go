@@ -53,6 +53,12 @@ func scanString(row scanner) (string, error) {
 	return v, err
 }
 
+func scanInt64(row scanner) (int64, error) {
+	var v int64
+	err := row.Scan(&v)
+	return v, err
+}
+
 // queryStrings runs a query that selects one text column and returns its
 // values.
 func queryStrings(q rowsQueryer, query string, args ...any) ([]string, error) {

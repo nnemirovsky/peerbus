@@ -155,7 +155,8 @@ func (s *Store) Subscribe(key SessionKey, ref wire.LogRef, from From, createTopi
 }
 
 // placeCursor writes the subscription of key to the log with the cursor that
-// from asks for, and returns that cursor.
+// from asks for, and returns that cursor. A cursor it places below the head
+// starts a replay: see startReplay.
 func placeCursor(tx *sql.Tx, key SessionKey, l Log, from From, now int64) (int64, error) {
 	current, subscribed, err := lookupCursor(tx, key, l.ID)
 	if err != nil {
@@ -168,12 +169,130 @@ func placeCursor(tx *sql.Tx, key SessionKey, l Log, from From, now int64) (int64
 	if err != nil {
 		return 0, err
 	}
-	if !subscribed {
-		return cursor, insertSubscription(tx, key, l.ID, cursor, now)
+	if subscribed {
+		_, err = tx.Exec(`UPDATE subscriptions SET cursor = ? WHERE login = ? AND session = ? AND log_id = ?`,
+			cursor, key.Login, key.Name, l.ID)
+	} else {
+		err = insertSubscription(tx, key, l.ID, cursor, now)
 	}
-	_, err = tx.Exec(`UPDATE subscriptions SET cursor = ? WHERE login = ? AND session = ? AND log_id = ?`,
-		cursor, key.Login, key.Name, l.ID)
-	return cursor, err
+	if err != nil {
+		return 0, err
+	}
+	return cursor, startReplay(tx, key, l, cursor)
+}
+
+// startReplay records that the cursor of key on the log was just placed at
+// cursor, by a new subscription or by a subscribe that named a position.
+//
+// Below the head that is a replay: the messages from the cursor to the head
+// are to be delivered, to a session that may have been handed some of them
+// before. An ack is a pair (log, seq) and says nothing about when its message
+// was delivered, so the ack of a delivery from before the placement, still on
+// its way or kept for later by its client, would move the cursor forward
+// again, past messages the placement asked for. The replay row is what tells
+// the two apart: it holds how far the log was handed to the session since
+// the placement (Handed), and Ack does not apply an ack beyond that. It also
+// holds the head at the placement, which is where the replay ends: once the
+// log was handed out that far, every ack that can still arrive is for a
+// message the session was handed again, and the row goes.
+//
+// A cursor at the head has nothing to replay, and an earlier ack cannot be
+// above it, so a replay that was under way ends.
+func startReplay(tx *sql.Tx, key SessionKey, l Log, cursor int64) error {
+	if cursor >= l.Head {
+		return endReplay(tx, key, l.ID)
+	}
+	_, err := tx.Exec(`
+		INSERT INTO replays (login, session, log_id, upto, handed) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(login, session, log_id) DO UPDATE SET upto = excluded.upto, handed = excluded.handed`,
+		key.Login, key.Name, l.ID, l.Head, cursor)
+	return err
+}
+
+// endReplay removes the replay of key on the log, if there is one.
+func endReplay(tx *sql.Tx, key SessionKey, logID int64) error {
+	_, err := tx.Exec(`DELETE FROM replays WHERE login = ? AND session = ? AND log_id = ?`,
+		key.Login, key.Name, logID)
+	return err
+}
+
+// lookupReplay reads the replay of key on the log. ok is false when none is
+// under way.
+func lookupReplay(q queryer, key SessionKey, logID int64) (upto, handed int64, ok bool, err error) {
+	err = q.QueryRow(`SELECT upto, handed FROM replays WHERE login = ? AND session = ? AND log_id = ?`,
+		key.Login, key.Name, logID).Scan(&upto, &handed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, nil
+	}
+	return upto, handed, err == nil, err
+}
+
+// Replays returns the ids of the logs the session of key is being replayed
+// (see startReplay). Whoever hands a message of one of them to the session
+// calls Handed first. The set is empty for nearly every session nearly all
+// the time, and reading it writes nothing.
+func (s *Store) Replays(key SessionKey) (map[int64]bool, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	ids, err := queryAll(s.db, scanInt64,
+		`SELECT log_id FROM replays WHERE login = ? AND session = ?`, key.Login, key.Name)
+	if err != nil {
+		return nil, fmt.Errorf("replays: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	set := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set, nil
+}
+
+// Handed records that the messages first to last of the log are being handed
+// to the session of key, while the log is replayed to it (see startReplay):
+// from now on an ack up to last counts. The range is a run of the log as
+// Unread returns it, everything of the log the session reads between the two
+// ends, and it is reported before it goes out, in the order of the log.
+// Without a replay of the log Handed does nothing.
+//
+// The mark only moves over a gap that holds nothing the session would be
+// handed. A run that was read before the cursor was placed and reaches Handed
+// afterwards lies beyond the start of the replay; it does not move the mark,
+// and its ack is not applied until the replay has come that far. Once the
+// mark reaches the head the replay started under, the replay is over and its
+// row goes.
+func (s *Store) Handed(key SessionKey, logID, first, last int64) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if first > last {
+		return fmt.Errorf("handed: the range %d to %d is empty", first, last)
+	}
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		upto, handed, ok, err := lookupReplay(tx, key, logID)
+		if err != nil || !ok || last <= handed {
+			return err
+		}
+		var gap bool
+		err = tx.QueryRow(`
+			SELECT EXISTS (SELECT 1 FROM messages WHERE log_id = ? AND seq > ? AND seq < ? AND sender <> ?)`,
+			logID, handed, first, key.Peer()).Scan(&gap)
+		if err != nil || gap {
+			return err
+		}
+		if last >= upto {
+			return endReplay(tx, key, logID)
+		}
+		_, err = tx.Exec(`UPDATE replays SET handed = ? WHERE login = ? AND session = ? AND log_id = ?`,
+			last, key.Login, key.Name, logID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("handed: %w", err)
+	}
+	return nil
 }
 
 // cursor resolves the position f names in the log to a cursor value. For
@@ -208,11 +327,20 @@ func (s *Store) Unsubscribe(key SessionKey, ref wire.LogRef) error {
 	if ref.Kind != wire.KindTopic {
 		return ErrBuiltinSubscription
 	}
-	_, err := s.db.Exec(`
-		DELETE FROM subscriptions
-		WHERE login = ? AND session = ?
-		  AND log_id IN (SELECT id FROM logs WHERE kind = ? AND name = ?)`,
-		key.Login, key.Name, string(ref.Kind), ref.Name)
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		// The replay that is under way goes with the cursor.
+		for _, table := range []string{"subscriptions", "replays"} {
+			_, err := tx.Exec(`
+				DELETE FROM `+table+`
+				WHERE login = ? AND session = ?
+				  AND log_id IN (SELECT id FROM logs WHERE kind = ? AND name = ?)`,
+				key.Login, key.Name, string(ref.Kind), ref.Name)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("unsubscribe: %w", err)
 	}
@@ -410,8 +538,14 @@ func unreadFloors(tx *sql.Tx, key SessionKey, after map[int64]int64) ([]unreadFl
 // cursor never moves backwards. A seq that is negative or beyond the head of
 // the log is ErrBadSeq.
 //
-// applied reports that the session reads the log, so the ack counted. Acking
-// a log the session does not subscribe to is a no-op with applied unset.
+// applied reports that the ack counted. It did not, and nothing changed,
+// when the session does not subscribe to the log, and when the ack is stale:
+// the log is being replayed to the session (see startReplay) and seq lies
+// beyond what was handed to it since the cursor was placed. Such an ack is
+// one for a delivery from before the placement, or for a message that was
+// handed out ahead of the replay (a pull with a floor from before); applied,
+// it would cover messages the replay has not delivered. What it names comes
+// with the replay, and its ack counts then.
 func (s *Store) Ack(key SessionKey, ref wire.LogRef, seq int64) (applied bool, err error) {
 	if err := s.ready(); err != nil {
 		return false, err
@@ -431,6 +565,13 @@ func (s *Store) Ack(key SessionKey, ref wire.LogRef, seq int64) (applied bool, e
 		}
 		if seq < 0 || seq > head {
 			return ErrBadSeq
+		}
+		_, handed, replaying, err := lookupReplay(tx, key, logID)
+		if err != nil {
+			return err
+		}
+		if replaying && seq > handed {
+			return nil
 		}
 		applied = true
 		_, err = tx.Exec(`

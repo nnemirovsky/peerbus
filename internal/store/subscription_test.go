@@ -26,14 +26,50 @@ func postN(t *testing.T, s *Store, sender, topic string, n int) {
 	}
 }
 
+// mustHand hands the session everything it has unread, the way a pull or a
+// stream does before the session can ack any of it: for a log that is being
+// replayed to the session, an ack counts only up to what was handed.
+func mustHand(t *testing.T, s *Store, login, session string) {
+	t.Helper()
+	key := SessionKey{login, session}
+	replaying, err := s.Replays(key)
+	if err != nil {
+		t.Fatalf("Replays(%s/%s): %v", login, session, err)
+	}
+	if len(replaying) == 0 {
+		return
+	}
+	floors := make(map[int64]int64)
+	for {
+		rows, more, err := s.Unread(key, 500, 1<<20, floors)
+		if err != nil {
+			t.Fatalf("Unread(%s/%s): %v", login, session, err)
+		}
+		for _, row := range rows {
+			floors[row.LogID] = row.Seq
+			if !replaying[row.LogID] {
+				continue
+			}
+			if err := s.Handed(key, row.LogID, row.Seq, row.Seq); err != nil {
+				t.Fatalf("Handed(%s/%s, %s %q, %d): %v", login, session, row.Log.Kind, row.Log.Name, row.Seq, err)
+			}
+		}
+		if !more {
+			return
+		}
+	}
+}
+
+// mustAck acks as a consumer that was handed everything unread (mustHand).
 func mustAck(t *testing.T, s *Store, login, session string, ref wire.LogRef, seq int64) {
 	t.Helper()
+	mustHand(t, s, login, session)
 	applied, err := s.Ack(SessionKey{login, session}, ref, seq)
 	if err != nil {
 		t.Fatalf("Ack(%s/%s, %s %q, %d): %v", login, session, ref.Kind, ref.Name, seq, err)
 	}
 	if !applied {
-		t.Fatalf("Ack(%s/%s, %s %q, %d) was not applied: the session does not read the log",
+		t.Fatalf("Ack(%s/%s, %s %q, %d) was not applied: the session does not read the log, or the ack is stale",
 			login, session, ref.Kind, ref.Name, seq)
 	}
 }

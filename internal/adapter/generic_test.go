@@ -748,3 +748,69 @@ func TestGeneric_RemovedSessionIsMadeAgain(t *testing.T) {
 		}
 	})
 }
+
+// TestGeneric_AckOfARemovedInboxSparesTheNewOne: the adapter holds the ack of
+// a direct message, its session is removed and another tool call makes it
+// again, and a new direct message arrives. The ack of the old batch goes out
+// with the next drain and names the inbox and a seq. It must not reach the
+// message of the new inbox, which the host has not seen.
+func TestGeneric_AckOfARemovedInboxSparesTheNewOne(t *testing.T) {
+	b := brokertest.New(t)
+	bob := startGeneric(t, b, "bob", "work")
+	// A call waits for the connection, so the session exists from here on.
+	if got := bob.drain(); len(got) != 0 {
+		t.Fatalf("first drain = %+v, want nothing", got)
+	}
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", "to the first session", nil)
+	if got := bob.drain(); len(got) != 1 || !strings.Contains(got[0].Text, "| to the first session") {
+		t.Fatalf("drain = %+v, want the first direct message", got)
+	}
+
+	c := client.New(b.URL(), b.Token("bob"))
+	if err := c.SessionDelete(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	// Any call that names the session makes it again.
+	bob.MustCall("bus_publish", map[string]any{"topic": "t1", "body": "x"})
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", "to the second session", nil)
+
+	got := bob.drain()
+	if len(got) != 1 || !strings.Contains(got[0].Text, "| to the second session") {
+		t.Fatalf("drain on the new session = %+v, want the direct message that arrived there", got)
+	}
+	bob.drain()
+	if n := b.Unread("bob", "work"); n != 0 {
+		t.Fatalf("%d record(s) unread after the ack of the new message, want none", n)
+	}
+}
+
+// TestGeneric_RewindByAnotherProcessIsReplayed: another process of the same
+// session moves a cursor back (peerbus subscribe TOPIC --from start) while
+// the adapter holds the ack of its last batch. That ack goes out with the
+// next drain; the broker does not apply it, because it is one for a delivery
+// from before the rewind, and the drain returns the topic again.
+func TestGeneric_RewindByAnotherProcessIsReplayed(t *testing.T) {
+	b := brokertest.New(t)
+	bob := startGeneric(t, b, "bob", "work")
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	postN(t, b, "t1", 3)
+	if got := bob.drain(); len(got) != 3 {
+		t.Fatalf("drain = %d messages, want 3", len(got))
+	}
+
+	c := client.New(b.URL(), b.Token("bob"))
+	if _, err := c.Subscribe(context.Background(), wire.SubscribeRequest{Session: "work", Topic: "t1", From: wire.FromStart}); err != nil {
+		t.Fatal(err)
+	}
+
+	again := bob.drain()
+	if len(again) != 3 || !strings.Contains(again[0].Text, "| message 001") {
+		t.Fatalf("drain after the rewind = %+v, want the three messages again", again)
+	}
+	if got := bob.drain(); len(got) != 0 {
+		t.Fatalf("the drain after the replay = %+v, want nothing", got)
+	}
+	if cur := b.Cursor("bob", "work", topicLog("t1")); cur != 3 {
+		t.Fatalf("cursor = %d, want 3: the ack of the replay counts", cur)
+	}
+}

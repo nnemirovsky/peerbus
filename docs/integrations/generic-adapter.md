@@ -163,9 +163,16 @@ acked.
 
 While the adapter runs it keeps the ids of the batches it could not ack yet,
 so a repeat that follows a failed ack is not returned twice. An ack the broker
-will never take (the session was removed, or a log was removed and made again
-and is shorter than the ack) is dropped with a line on stderr, so it cannot
-block later calls.
+will never take (the session was removed, or the broker says a log is shorter
+than the ack) is dropped with a line on stderr, so it cannot block later
+calls.
+
+An ack names a log and a `seq`, and the adapter can hold one for a while. Two
+things can happen to its log in between, and neither loses a message. When
+the session is removed and the next tool call makes it again, the new inbox
+goes on numbering after the old one, so the old ack points below everything
+that arrives there. When a cursor is moved back by somebody else, the broker
+does not apply the old ack until it has delivered the replay.
 
 Before `bus_subscribe` with an explicit `from`, and before `bus_unsubscribe`,
 the adapter sends the pending ack first, exactly as the next drain would. An
@@ -174,12 +181,11 @@ late ack would undo a rewind. If that ack fails, the tool call fails and
 nothing is changed on the broker. Afterwards the next drain returns the whole
 replay.
 
-**Limit.** A rewind made by another process on a session that a generic
-adapter drains (for example `peerbus subscribe TOPIC --from start` next to
-it) is undone, up to the last record of the batch the adapter returned and has
-not acked, when the next drain sends that ack. Rewind such a session through
-the adapter's own `bus_subscribe`. `peerbus pull --follow` and the `cc`
-adapter have no deferred ack and no such limit.
+A rewind made by another process on a session that a generic adapter drains
+(for example `peerbus subscribe TOPIC --from start` next to it) is replayed
+as well. The ack of the last batch goes out with the next drain, the broker
+does not apply it because it is one for a delivery from before the rewind,
+and that drain returns the replay.
 
 ## Trust
 

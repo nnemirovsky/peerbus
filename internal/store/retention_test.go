@@ -201,6 +201,7 @@ func TestPruneTopics(t *testing.T) {
 		t.Fatalf("EnsureTopic: %v", err)
 	}
 
+	drained := mustLog(t, s, topicRef("drained"))
 	if n := mustPruneMessages(t, s, messageCutoff); n != 3 {
 		t.Fatalf("PruneMessages deleted %d messages, want 3", n)
 	}
@@ -268,13 +269,15 @@ func TestPruneTopics(t *testing.T) {
 		t.Fatalf("PruneTopics with the zero time = %v, want nothing", deleted)
 	}
 
-	// A deleted topic can come back and starts from nothing.
+	// A deleted topic can come back. It is a new log that holds nothing, and
+	// it goes on numbering where the deleted one stopped: see
+	// TestRecreatedLogContinuesItsNumbering.
 	again, created, err := s.EnsureTopic("drained", "bob/desk")
 	if err != nil || !created {
 		t.Fatalf("EnsureTopic after the prune = (created=%v, %v), want a new topic", created, err)
 	}
-	if again.Head != 0 || again.CreatedBy != "bob/desk" {
-		t.Fatalf("re-created topic = %+v, want head 0 created by bob/desk", again)
+	if again.ID == drained.ID || again.Head != drained.Head || again.CreatedBy != "bob/desk" {
+		t.Fatalf("re-created topic = %+v, want a new log at head %d created by bob/desk", again, drained.Head)
 	}
 }
 

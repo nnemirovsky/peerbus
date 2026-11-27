@@ -414,11 +414,14 @@ func TestSessionDelete(t *testing.T) {
 		}
 	}
 
-	// A session created under the name again starts from nothing.
+	// A session created under the name again has nothing to read and no
+	// topic. Its inbox goes on numbering where the deleted one stopped, so a
+	// position in the old inbox is none in the new one.
 	if again := tb.ensureSession(t, "alice", "laptop"); !again.Created {
 		t.Errorf("ensure after delete = %+v, want a new session", again)
 	}
-	wantFresh := []wire.Subscription{{Log: inboxLog("alice/laptop")}, {Log: broadcastLog}}
+	stopped := int64(len(direct))
+	wantFresh := []wire.Subscription{{Log: inboxLog("alice/laptop"), Cursor: stopped, Head: stopped}, {Log: broadcastLog}}
 	if subs := tb.subscriptions(t, "alice", "laptop"); !sameSubscriptions(subs, wantFresh) {
 		t.Errorf("subscriptions of the new session = %+v, want %+v", subs, wantFresh)
 	}

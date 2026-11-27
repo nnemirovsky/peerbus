@@ -379,12 +379,14 @@ func TestDeleteSession(t *testing.T) {
 		t.Fatalf("append to the inbox of a deleted session: got %v, want ErrUnknownLog", err)
 	}
 
-	// The name can be taken again and starts from nothing.
+	// The name can be taken again. The session starts with nothing to read;
+	// its inbox goes on numbering where the deleted one stopped: see
+	// TestRecreatedLogContinuesItsNumbering.
 	if _, created, err := s.EnsureSession(SessionKey{"alice", "laptop"}, true); err != nil || !created {
 		t.Fatalf("EnsureSession after delete = (%v, %v), want a created session", created, err)
 	}
-	if inbox := mustLog(t, s, inboxRef("alice/laptop")); inbox.Head != 0 {
-		t.Fatalf("inbox of the re-created session = %+v, want an empty one", inbox)
+	if ids, more := mustUnread(t, s, "alice", "laptop", 10, nil); len(ids) != 0 || more {
+		t.Fatalf("unread of the re-created session = (%v, %v), want nothing", ids, more)
 	}
 	if _, ok := subscriptionTo(t, s, "alice", "laptop", topicRef("notes")); ok {
 		t.Fatal("the re-created session inherited the topic subscription")

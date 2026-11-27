@@ -156,6 +156,15 @@ credentials file.
 - **Ack by `(log, seq)`, dedupe by message id, never ack past an unconsumed
   record.** Acks are cumulative per log (`max(cursor, seq)`). A consumer that
   fails on a record stops and re-reads from its cursor.
+- **A cursor never passes a record that was not handed to its session since
+  the cursor was placed.** Two rules in the store keep an ack from an earlier
+  state from doing that. A log name never numbers again: a removed log leaves
+  its head in `retired_logs`, and `insertLog` starts a log of that name from
+  it, so `(log, seq)` names one message for good. And a cursor placed below
+  the head starts a replay (`replays`): `store.Ack` does not apply an ack
+  beyond what was handed out since (`Service.handing`, `store.Handed`). Code
+  that hands records to a session (a new delivery path) calls `handing`
+  before they leave; code that removes a log calls `retireLog`.
 - **The seen-id cache holds an id only while its ack is outstanding.** When the
   ack is confirmed the id is forgotten (`Receiver.Forget`), so a rewind
   (`subscribe` with `from`) is surfaced again. At `caught-up` the follower
@@ -246,6 +255,10 @@ credentials file.
   places a cursor (`subscribe`, `unsubscribe`) holds `hub.holdPlacement` from
   before the store write until `subscriptionChanged` has told the stream, or
   the stream resends records that were already acked.
+- **A table that joins schema version 2 goes into `schema_added.sql`**, as
+  `CREATE TABLE IF NOT EXISTS`, and starts empty: `store.Open` runs that file
+  on every database at version 2. A change to an existing table is a
+  migration and needs a schema version.
 - **Test knobs are unexported or injected, never environment variables.**
   `broker.Config` timing fields, `client.Client.CallTimeout` and
   `StreamIdle`, `cli.Env.Clock` and `cli.Env.Sleep`. A test never waits on real

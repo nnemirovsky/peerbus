@@ -31,8 +31,9 @@ type Log struct {
 	CreatedBy string
 	// LastActivity is the time of the latest post or subscribe.
 	LastActivity time.Time
-	// Head is the seq of the newest message ever appended, 0 for a log that
-	// never had one.
+	// Head is the seq of the newest message ever appended under the name of
+	// the log, 0 when there never was one. A log that was removed and created
+	// again goes on from the head it had: see insertLog.
 	Head int64
 }
 
@@ -83,12 +84,41 @@ func lookupLog(q queryer, ref wire.LogRef) (Log, error) {
 }
 
 // insertLog creates the log named by ref.
+//
+// Its numbering goes on where a log of that name stopped: when one was
+// removed before (an inbox with its session, a topic by retention), the new
+// log starts from the head the removed one had, and its first message gets
+// the seq after it. A pair (log name, seq) therefore names one message for
+// as long as the store exists. Acks and pull floors are such pairs, and a
+// client can hold one across the removal: the ack of a batch it was handed
+// from the old log would otherwise move the cursor on the new log past
+// messages that were never read.
 func insertLog(tx *sql.Tx, ref wire.LogRef, by string, now int64) (Log, error) {
+	var head int64
+	err := tx.QueryRow(`DELETE FROM retired_logs WHERE kind = ? AND name = ? RETURNING head`,
+		string(ref.Kind), ref.Name).Scan(&head)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Log{}, err
+	}
 	return scanLog(tx.QueryRow(`
 		INSERT INTO logs (kind, name, created, created_by, last_activity, head)
-		VALUES (?, ?, ?, ?, ?, 0)
+		VALUES (?, ?, ?, ?, ?, ?)
 		RETURNING `+logColumns,
-		string(ref.Kind), ref.Name, now, by, now))
+		string(ref.Kind), ref.Name, now, by, now, head))
+}
+
+// retireLog remembers the head of a log that is being removed, for a log
+// that is created under its name later (see insertLog). A log that never
+// held a message has nothing to remember.
+func retireLog(tx *sql.Tx, l Log) error {
+	if l.Head == 0 {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO retired_logs (kind, name, head) VALUES (?, ?, ?)
+		ON CONFLICT(kind, name) DO UPDATE SET head = max(head, excluded.head)`,
+		string(l.Kind), l.Name, l.Head)
+	return err
 }
 
 // resolveLog returns the log named by ref inside the caller's transaction.

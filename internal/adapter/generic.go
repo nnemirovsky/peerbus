@@ -87,9 +87,16 @@ func (b *genericBus) settle(log *wire.LogRef) {
 // An ack the broker will never take is given up, or it would stay pending for
 // ever and block every later subscribe with from and every unsubscribe: the
 // session is gone and its cursors with it (unknown_session), or one entry
-// points beyond the head of its log (bad_request), which is what is left of
-// an ack for a log that was removed and made again. In the second case the
-// other entries are still good, so they are sent one by one.
+// points beyond the head of its log (bad_request). The broker never makes a
+// log shorter (a log that is removed and made again goes on numbering), so
+// the second is the answer of a broker whose database was put back to an
+// earlier state. The other entries are still good then, so they are sent one
+// by one.
+//
+// An ack the broker takes and does not apply is no failure: the entry was
+// for a log the session does not read any more, or it is stale because the
+// cursor was moved back since (the records come again, and the seen-id cache
+// must let them through). Either way nothing is pending afterwards.
 func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 	if len(b.pendingAcks) == 0 {
 		b.settle(nil)
@@ -197,10 +204,12 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 }
 
 // Subscribe subscribes the session to a topic. An explicit from moves the
-// cursor, so the pending batch is flushed first: an ack sets a cursor to
-// max(cursor, seq), and one that went out after a rewind would move the
-// cursor forward again and undo it. The host came back, so the batch counts
-// as consumed. When the flush fails the call fails and the broker is not
+// cursor, so the pending batch is flushed first: the host came back, so the
+// batch counts as consumed, and its ack is one for the cursor as it was. An
+// ack sets a cursor to max(cursor, seq); the broker does not let one from
+// before a rewind undo the rewind (it does not apply a stale ack), and the
+// adapter does not lean on that: it sends what it holds while it still means
+// what it says. When the flush fails the call fails and the broker is not
 // asked to subscribe.
 func (b *genericBus) Subscribe(ctx context.Context, topic, from string) error {
 	if from != "" {

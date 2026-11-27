@@ -3,7 +3,8 @@
 -- Applied once: by Open to a fresh database, and by Migrate after it has
 -- dropped the v1 queue tables. See migrations.go. The v2 tables are created
 -- without IF NOT EXISTS on purpose, so a database that already holds a table
--- of the same name is refused instead of being taken over.
+-- of the same name is refused instead of being taken over. The tables that
+-- joined version 2 later are in schema_added.sql.
 --
 -- Times are unix nanoseconds. A zero time means "not set".
 
@@ -44,8 +45,10 @@ CREATE TABLE sessions (
 
 -- Every message is appended to exactly one log: a topic log, the inbox of a
 -- session (kind "direct", name = the recipient peer name) or the built-in
--- broadcast log "*". head is the seq of the newest message ever appended.
--- last_activity is set by a post and by a subscribe.
+-- broadcast log "*". head is the seq of the newest message ever appended
+-- under the name of the log: a log created under a name that was used before
+-- starts from the head the removed one had (retired_logs). last_activity is
+-- set by a post and by a subscribe.
 CREATE TABLE logs (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     kind          TEXT NOT NULL,
@@ -58,7 +61,8 @@ CREATE TABLE logs (
 );
 
 -- Messages. payload is the sender's exact payload text, stored verbatim and
--- never re-encoded. seq starts at 1 and increases by 1 per log. sender is the
+-- never re-encoded. seq is head + 1 of the log at the append: it starts at 1
+-- for a name that is new and increases by 1 per message. sender is the
 -- authenticated peer name. sig_alg and sig_value are empty for an unsigned
 -- message.
 CREATE TABLE messages (

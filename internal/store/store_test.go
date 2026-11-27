@@ -171,6 +171,13 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			_, err := s.Ack(SessionKey{"alice", "laptop"}, topicRef("notes"), 1)
 			return err
 		},
+		"Replays": func() error {
+			_, err := s.Replays(SessionKey{"alice", "laptop"})
+			return err
+		},
+		"Handed": func() error {
+			return s.Handed(SessionKey{"alice", "laptop"}, 1, 1, 1)
+		},
 		"PruneMessages": func() error {
 			_, err := s.PruneMessages(testEpoch)
 			return err
@@ -299,7 +306,9 @@ func TestClosedStore(t *testing.T) {
 // error from every method, and never as one of the sentinels.
 func TestDatabaseErrors(t *testing.T) {
 	s := openTemp(t)
-	for _, table := range []string{"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit"} {
+	for _, table := range []string{
+		"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit", "replays", "retired_logs",
+	} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}

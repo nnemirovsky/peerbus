@@ -37,7 +37,8 @@ func (s *Store) PruneMessages(olderThan time.Time) (int, error) {
 // post or subscribe was before inactiveSince.
 //
 // A topic that an existing session still subscribes to is therefore never
-// deleted, however long it stays silent. Inboxes and the broadcast log are
+// deleted, however long it stays silent. A deleted topic leaves the seq it
+// had reached behind: a topic created under its name later goes on from it. Inboxes and the broadcast log are
 // not topics and are left alone: an inbox goes with its session, and the
 // broadcast log is never deleted.
 func (s *Store) PruneTopics(inactiveSince time.Time) ([]string, error) {
@@ -46,14 +47,24 @@ func (s *Store) PruneTopics(inactiveSince time.Time) ([]string, error) {
 	}
 	var names []string
 	err := withTx(s.db, func(tx *sql.Tx) error {
-		var err error
-		names, err = queryStrings(tx, `
+		topics, err := queryAll(tx, scanLog, `
 			DELETE FROM logs
 			WHERE kind = ? AND last_activity < ?
 			  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.log_id = logs.id)
 			  AND NOT EXISTS (SELECT 1 FROM subscriptions sub WHERE sub.log_id = logs.id)
-			RETURNING name`, string(wire.KindTopic), toNanos(inactiveSince))
-		return err
+			RETURNING `+logColumns, string(wire.KindTopic), toNanos(inactiveSince))
+		if err != nil {
+			return err
+		}
+		for _, topic := range topics {
+			// A topic of this name that is created later goes on numbering
+			// from here.
+			if err := retireLog(tx, topic); err != nil {
+				return err
+			}
+			names = append(names, topic.Name)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("prune topics: %w", err)

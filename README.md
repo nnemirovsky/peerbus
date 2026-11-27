@@ -287,9 +287,14 @@ ones are waiting. Guides: [`docs/integrations/generic-adapter.md`](docs/integrat
   new session continues a dead one with `--from session:OLD` (same owner).
 - **A rewind is surfaced again.** `subscribe --from start` on a topic you
   already read makes it unread again, and it is shown again, also when another
-  process of the same session asked for it. The one exception is the `generic`
-  adapter: a rewind made by another process is undone for its last unacked
-  batch (see [its guide](docs/integrations/generic-adapter.md#bus_drain)).
+  process of the same session asked for it. An ack that was sent before the
+  rewind, or that a `generic` adapter still holds for its last batch, does not
+  undo it: the broker applies an ack for a replayed log only as far as it has
+  delivered the replay.
+- **A log name never numbers again.** The inbox of a session that was removed
+  and made again, and a topic that retention deleted and somebody posts to
+  again, continue after the last `seq` they had. An ack for the removed log
+  cannot reach a message of the new one.
 - **Order.** Total inside a log, none across logs.
 - **Broadcast has no backfill.** A session reads the broadcast log from the
   head at the moment it was created.

@@ -36,11 +36,23 @@ func (tb *testBroker) unsubscribe(t *testing.T, login, session, topic string) re
 		wire.UnsubscribeRequest{Session: session, Topic: topic})
 }
 
-// ack moves the cursor of a session straight through the store.
+// ack moves the cursor of a session straight through the store, as a
+// consumer that was handed the log up to seq: for a log that is being
+// replayed to the session an ack counts only that far.
 func (tb *testBroker) ack(t *testing.T, login, session string, ref wire.LogRef, seq int64) {
 	t.Helper()
-	if _, err := tb.store.Ack(store.SessionKey{Login: login, Name: session}, ref, seq); err != nil {
+	key := store.SessionKey{Login: login, Name: session}
+	if l, err := tb.store.GetLog(ref); err == nil && seq > 0 {
+		if err := tb.store.Handed(key, l.ID, 1, seq); err != nil {
+			t.Fatalf("Handed(%s/%s, %s %q, 1 to %d): %v", login, session, ref.Kind, ref.Name, seq, err)
+		}
+	}
+	applied, err := tb.store.Ack(key, ref, seq)
+	if err != nil {
 		t.Fatalf("Ack(%s/%s, %s %q, %d): %v", login, session, ref.Kind, ref.Name, seq, err)
+	}
+	if !applied {
+		t.Fatalf("Ack(%s/%s, %s %q, %d) was not applied", login, session, ref.Kind, ref.Name, seq)
 	}
 }
 

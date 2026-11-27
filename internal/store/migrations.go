@@ -25,10 +25,17 @@ var ErrNeedsMigration = errors.New("store: v1 database, migration needed")
 // newer build (user_version above SchemaVersion).
 var ErrNewerSchema = errors.New("store: database schema is newer than this build")
 
-// schemaSQL is the full v2 DDL. See schema.sql.
+// schemaSQL is the v2 DDL a database is created with. See schema.sql.
 //
 //go:embed schema.sql
 var schemaSQL string
+
+// addedSQL holds the tables that joined version 2 after databases of that
+// version existed. It runs on every database at version 2 and creates only
+// what is missing. See schema_added.sql.
+//
+//go:embed schema_added.sql
+var addedSQL string
 
 // MigrationResult reports what Migrate found and did.
 type MigrationResult struct {
@@ -154,6 +161,9 @@ func createSchema(tx *sql.Tx) error {
 	if _, err := tx.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
+	if _, err := tx.Exec(addedSQL); err != nil {
+		return fmt.Errorf("apply the added tables: %w", err)
+	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
@@ -178,7 +188,8 @@ func Open(path string, opts ...Option) (*Store, error) {
 }
 
 // ensureSchema creates the v2 schema in a fresh database and refuses every
-// database that is not at SchemaVersion.
+// database that is not at SchemaVersion. A database that is at SchemaVersion
+// gets the tables it does not have yet (addedSQL).
 func ensureSchema(db *sql.DB) error {
 	state, err := readState(db)
 	if err != nil {
@@ -186,7 +197,7 @@ func ensureSchema(db *sql.DB) error {
 	}
 	switch state {
 	case stateCurrent:
-		return nil
+		return addTables(db)
 	case stateV1:
 		return ErrNeedsMigration
 	}
@@ -199,12 +210,22 @@ func ensureSchema(db *sql.DB) error {
 		}
 		switch state {
 		case stateCurrent:
-			return nil
+			return addTables(tx)
 		case stateV1:
 			return ErrNeedsMigration
 		}
 		return createSchema(tx)
 	})
+}
+
+// addTables creates the tables of addedSQL that the database does not have.
+// It writes nothing when all of them are there, so opening a database next to
+// a running broker (peerbus token list) does not wait for the write lock.
+func addTables(q execer) error {
+	if _, err := q.Exec(addedSQL); err != nil {
+		return fmt.Errorf("apply the added tables: %w", err)
+	}
+	return nil
 }
 
 // OpenAudit opens an existing database of any schema version for the Audit*
