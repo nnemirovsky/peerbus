@@ -3,6 +3,8 @@ package hmac
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -10,12 +12,27 @@ import (
 // secret is a fixed test key of exactly MinSecretLen bytes.
 var secret = []byte("0123456789abcdef0123456789abcdef")
 
-// referencePayload is the example payload of the protocol description.
+// referencePayload is the example payload of the protocol description
+// (docs/wire-protocol.md, section 3).
 const referencePayload = `{"protocol_version":"v2","id":"7f3c9a1e52b84d06a1c2e3f405162738","from":"alice/laptop","to":"conflict/widgets/12+15","kind":"topic","ts":"2026-11-27T10:00:00Z","source":"peer-bus","body":{"text":"taking the parser change, rebasing after yours"}}`
 
 // referenceMAC is HMAC-SHA256(secret, referencePayload), computed outside
 // this package (openssl dgst -sha256 -hmac).
 const referenceMAC = "39c230f88f63187a117bd3d138dca8d4a865eaa9b9aeacf2d3da8779b4f118e8"
+
+// The test vectors docs/wire-protocol.md prints in section 4, which an
+// implementer in another language checks against. They were computed with
+// openssl, outside this package; a change here is a change of the protocol
+// description.
+var specSecret = []byte(strings.Repeat("0123456789abcdef", 2) + "0123456789")
+
+const (
+	// specDirectPayload is the payload inside the message record of
+	// section 5 and of the send example of section 8.
+	specDirectPayload = `{"protocol_version":"v2","id":"7f3c9a1e52b84d06a1c2e3f405162738","from":"alice/laptop","to":"bob/ci","kind":"direct","ts":"2026-11-27T10:00:00Z","source":"peer-bus","body":{"text":"hello bob"}}`
+	specTopicMAC      = "55cf5ffe90e33f9b32d2176a483d68e2ddbcfc40ef6a8f187771d9f2a1e83567"
+	specDirectMAC     = "be47149c39be44399dcdf0dd5c546397c8ed3610ce0e56485ca03f3130644bcb"
+)
 
 // TestSignKnownAnswer pins Sign to published vectors, so the bytes a peer in
 // another language has to produce are fixed by the tests and not only by the
@@ -35,6 +52,8 @@ func TestSignKnownAnswer(t *testing.T) {
 			"9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
 		},
 		{"reference payload", secret, referencePayload, referenceMAC},
+		{"the specification: the topic payload of section 3", specSecret, referencePayload, specTopicMAC},
+		{"the specification: the direct payload of section 5", specSecret, specDirectPayload, specDirectMAC},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,5 +181,28 @@ func TestSignDoesNotMutateInputs(t *testing.T) {
 	}
 	if string(payload) != referencePayload {
 		t.Fatal("the payload was modified")
+	}
+}
+
+// TestSpecificationPrintsTheVectors: the payloads and digests pinned above
+// are the ones the protocol description shows, so the document and the
+// implementation cannot drift apart unnoticed.
+func TestSpecificationPrintsTheVectors(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "wire-protocol.md"))
+	if err != nil {
+		t.Fatalf("read the protocol description: %v", err)
+	}
+	text := string(doc)
+	escaped := strings.ReplaceAll(specDirectPayload, `"`, `\"`) // as it sits inside a record
+	for what, want := range map[string]string{
+		"the secret":                       string(specSecret),
+		"the topic payload":                referencePayload,
+		"the direct payload, in a record":  escaped,
+		"the digest of the topic payload":  specTopicMAC,
+		"the digest of the direct payload": specDirectMAC,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("docs/wire-protocol.md does not print %s: %s", what, want)
+		}
 	}
 }

@@ -141,8 +141,17 @@ signature is checked against those bytes.
 - The broker never holds the secret, so it cannot check an HMAC. It stores
   the signature and records `sig_check: "unverified"`.
 
-Example, for the payload of section 3 with the secret
-`0123456789abcdef0123456789abcdef0123456789`:
+Test vectors. Both use the secret
+`0123456789abcdef0123456789abcdef0123456789` (42 bytes) and are pinned by
+the tests of the reference implementation (`internal/hmac`):
+
+| Payload | `value` |
+| --- | --- |
+| the topic payload of section 3 | `55cf5ffe90e33f9b32d2176a483d68e2ddbcfc40ef6a8f187771d9f2a1e83567` |
+| the direct payload inside the record of section 5 (also the send example of section 8) | `be47149c39be44399dcdf0dd5c546397c8ed3610ce0e56485ca03f3130644bcb` |
+
+To check an implementation, sign the payload text exactly as printed, with no
+trailing newline:
 
 ```sh
 printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" -hex
