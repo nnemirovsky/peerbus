@@ -1,0 +1,125 @@
+// Package broker is the peerbus broker: one transport-independent Service
+// with a method per operation of the API, and the HTTP layer in front of it.
+//
+// The broker is a managed, long-lived process. It owns the store, the one
+// identity provider and the single audit writer. A Service method takes an
+// authenticated Caller and a typed request from internal/wire; the HTTP
+// layer (http.go) only decodes, authenticates, calls and encodes, so every
+// transport that is added later runs the same code.
+package broker
+
+import (
+	"errors"
+	"log/slog"
+	"math"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/audit"
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// Service is the broker API. It has one method per operation; each takes
+// typed values and knows nothing about HTTP.
+//
+// A method that fails returns a *wire.Error when the caller can do something
+// about it (the code says what). Any other error is a failure of the broker
+// itself: a transport logs it and answers with the code "internal".
+//
+// A Service is safe for concurrent use.
+type Service struct {
+	store    *store.Store
+	provider identity.Provider
+	// audit is the single audit writer of the broker. The hash chain is only
+	// well defined under one writer, so nothing else appends audit rows. A
+	// nil appender switches the audit log off.
+	audit *audit.Appender
+	cfg   Config
+	now   func() time.Time
+	log   *slog.Logger
+
+	// deviceStarts limits how many device-flow logins are started, over all
+	// callers.
+	deviceStarts *bucket
+}
+
+// Option configures a Service at NewService.
+type Option func(*Service)
+
+// WithClock replaces the clock of the service. Tests inject one to control
+// token lifetimes and rate limits. The store has its own clock option.
+func WithClock(now func() time.Time) Option {
+	return func(s *Service) { s.now = now }
+}
+
+// WithLogger sets where the service writes its log lines. Without it nothing
+// is logged. No log line holds a token.
+func WithLogger(log *slog.Logger) Option {
+	return func(s *Service) { s.log = log }
+}
+
+// NewService returns the broker API over st, with provider as the one
+// identity provider. appender is the single audit writer of this broker; nil
+// switches the audit log off. Fields of cfg that are not set take their
+// defaults.
+func NewService(cfg Config, st *store.Store, provider identity.Provider, appender *audit.Appender, opts ...Option) (*Service, error) {
+	if st == nil {
+		return nil, errors.New("broker: a store is required")
+	}
+	if provider == nil {
+		return nil, errors.New("broker: an identity provider is required")
+	}
+	cfg = cfg.withDefaults()
+	if err := cfg.checkLimits(); err != nil {
+		return nil, err
+	}
+	s := &Service{
+		store:    st,
+		provider: provider,
+		audit:    appender,
+		cfg:      cfg,
+		now:      time.Now,
+		log:      slog.New(slog.DiscardHandler),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	return s, nil
+}
+
+// Caller is an authenticated caller of the API: the result of Authenticate.
+type Caller struct {
+	// Login is the lowercase login of the caller's identity.
+	Login string
+	// TokenHash is the hash of the token the caller presented.
+	TokenHash string
+}
+
+// Info describes the broker to a client that has no token yet.
+func (s *Service) Info() wire.InfoReply {
+	_, deviceFlow := s.provider.(identity.DeviceFlow)
+	return wire.InfoReply{
+		ProtocolVersion: wire.ProtocolVersion,
+		BrokerVersion:   version.Version,
+		Auth: wire.InfoAuth{
+			Provider:   s.provider.Name(),
+			DeviceFlow: deviceFlow,
+		},
+		Limits: wire.InfoLimits{
+			MaxMessageBytes:   s.cfg.MaxMessageBytes,
+			RateLimit:         s.cfg.rateLimit(),
+			RateWindowSeconds: int64(s.cfg.RateWindow / time.Second),
+		},
+		RetentionSeconds:  int64(s.cfg.Retention / time.Second),
+		SessionTTLSeconds: int64(s.cfg.SessionTTL / time.Second),
+		KeepaliveSeconds:  ceilSeconds(s.cfg.keepAlive),
+	}
+}
+
+// ceilSeconds returns d in whole seconds, rounded up.
+func ceilSeconds(d time.Duration) int {
+	return int(math.Ceil(d.Seconds()))
+}

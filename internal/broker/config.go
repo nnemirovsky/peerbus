@@ -1,0 +1,351 @@
+package broker
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// The environment variables of the broker. A variable that is set and not
+// empty overrides the matching Config field.
+const (
+	EnvListen             = "PEERBUS_LISTEN"
+	EnvDB                 = "PEERBUS_DB"
+	EnvStaticTokens       = "PEERBUS_STATIC_TOKENS"
+	EnvGitHubClientID     = "PEERBUS_GITHUB_CLIENT_ID"
+	EnvGitHubAllowedOrgs  = "PEERBUS_GITHUB_ALLOWED_ORGS"
+	EnvGitHubAllowedUsers = "PEERBUS_GITHUB_ALLOWED_USERS"
+	EnvGitHubDeniedUsers  = "PEERBUS_GITHUB_DENIED_USERS"
+	EnvGitHubOrgToken     = "PEERBUS_GITHUB_ORG_TOKEN"
+	EnvGitHubRecheck      = "PEERBUS_GITHUB_RECHECK"
+	EnvGitHubURL          = "PEERBUS_GITHUB_URL"
+	EnvGitHubAPIURL       = "PEERBUS_GITHUB_API_URL"
+	EnvTokenTTL           = "PEERBUS_TOKEN_TTL"
+	EnvRetention          = "PEERBUS_RETENTION"
+	EnvSessionTTL         = "PEERBUS_SESSION_TTL"
+	EnvRateLimit          = "PEERBUS_RATE_LIMIT"
+	EnvRateWindow         = "PEERBUS_RATE_WINDOW"
+	EnvMaxMessageBytes    = "PEERBUS_MAX_MESSAGE_BYTES"
+)
+
+// EnvLegacyTokens is the v1 name of the static-token list. A broker that
+// finds it set refuses to start and names EnvStaticTokens, because the v2
+// list has another format (login:token) and silently ignoring the old one
+// would start a broker nobody can log in to.
+const EnvLegacyTokens = "PEERBUS_TOKENS"
+
+// The defaults of the configuration.
+const (
+	// DefaultListenAddr binds to loopback: an operator who wants the broker
+	// reachable from other hosts sets PEERBUS_LISTEN explicitly.
+	DefaultListenAddr    = "127.0.0.1:47821"
+	DefaultDBPath        = "peerbus.db"
+	DefaultGitHubRecheck = time.Hour
+	DefaultRetention     = 720 * time.Hour
+	DefaultSessionTTL    = 720 * time.Hour
+	DefaultRateLimit     = 30
+	DefaultRateWindow    = 10 * time.Minute
+)
+
+// MaxMessageBytesLimit is the largest payload limit a broker accepts in its
+// configuration. It keeps wire.BodyLimit, six times the payload limit, far
+// from the range of an int.
+const MaxMessageBytesLimit = 64 << 20
+
+const (
+	// defaultKeepAlive is the time between two keep-alive pings on an event
+	// stream.
+	defaultKeepAlive = 20 * time.Second
+	// defaultSweepInterval is the time between two retention sweeps.
+	defaultSweepInterval = 10 * time.Minute
+)
+
+// Config is the configuration of a broker.
+//
+// Precedence is "env overrides struct": LoadConfig starts from a base Config
+// and replaces a field with its PEERBUS_* variable when that variable is set
+// and not empty. A field left at its zero value takes the default, so the
+// zero Config is a valid base.
+type Config struct {
+	// ListenAddr is the address the HTTP server binds (host:port).
+	ListenAddr string
+	// DBPath is the path of the SQLite database.
+	DBPath string
+
+	// StaticTokens is the static-token list, "login:token,…". Setting it
+	// selects the static provider. It holds secrets: never log it.
+	StaticTokens string
+
+	// GitHubClientID is the client id of the OAuth app. Setting it selects
+	// the GitHub provider.
+	GitHubClientID string
+	// GitHubAllowedOrgs, GitHubAllowedUsers and GitHubDeniedUsers are the
+	// access policy of the GitHub provider.
+	GitHubAllowedOrgs  []string
+	GitHubAllowedUsers []string
+	GitHubDeniedUsers  []string
+	// GitHubOrgToken is the token of the scheduled membership re-check;
+	// without it there is no re-check. It is a secret: never log it.
+	GitHubOrgToken string
+	// GitHubRecheck is the time between two membership re-checks.
+	GitHubRecheck time.Duration
+	// GitHubURL and GitHubAPIURL are the addresses of GitHub's web routes and
+	// of its API. Empty means github.com.
+	GitHubURL    string
+	GitHubAPIURL string
+
+	// TokenTTL is the lifetime of a login token the broker issues. Zero means
+	// that such a token never expires.
+	TokenTTL time.Duration
+	// Retention is the age at which a message is pruned, and the time of
+	// inactivity after which an empty topic without subscribers is deleted.
+	Retention time.Duration
+	// SessionTTL is the time of inactivity after which a session is deleted.
+	SessionTTL time.Duration
+	// RateLimit is the number of sends per session per log in one RateWindow.
+	// Zero means DefaultRateLimit, because zero is "not set" in this struct;
+	// a negative value switches the limit off. PEERBUS_RATE_LIMIT=0 switches
+	// it off as well.
+	RateLimit int
+	// RateWindow is the window of RateLimit.
+	RateWindow time.Duration
+	// MaxMessageBytes is the limit on the size of a payload.
+	MaxMessageBytes int
+
+	// keepAlive and sweepInterval are knobs for tests: the time between two
+	// keep-alive pings on an event stream and between two retention sweeps.
+	keepAlive     time.Duration
+	sweepInterval time.Duration
+}
+
+// LoadConfig returns the effective configuration: base, overridden by every
+// PEERBUS_* variable that is set and not empty, with the defaults filled in.
+//
+// It fails on a value that cannot be used, and on a configuration that does
+// not select exactly one identity provider. No error repeats a token.
+func LoadConfig(base Config) (Config, error) {
+	if os.Getenv(EnvLegacyTokens) != "" {
+		return Config{}, fmt.Errorf("broker config: %s is the v1 token list and is no longer read: "+
+			"set %s to a list of login:token entries instead", EnvLegacyTokens, EnvStaticTokens)
+	}
+	cfg := base
+
+	for _, v := range []struct {
+		env string
+		dst *string
+	}{
+		{EnvListen, &cfg.ListenAddr},
+		{EnvDB, &cfg.DBPath},
+		{EnvStaticTokens, &cfg.StaticTokens},
+		{EnvGitHubClientID, &cfg.GitHubClientID},
+		{EnvGitHubOrgToken, &cfg.GitHubOrgToken},
+		{EnvGitHubURL, &cfg.GitHubURL},
+		{EnvGitHubAPIURL, &cfg.GitHubAPIURL},
+	} {
+		if s := os.Getenv(v.env); s != "" {
+			*v.dst = s
+		}
+	}
+
+	for _, v := range []struct {
+		env string
+		dst *[]string
+	}{
+		{EnvGitHubAllowedOrgs, &cfg.GitHubAllowedOrgs},
+		{EnvGitHubAllowedUsers, &cfg.GitHubAllowedUsers},
+		{EnvGitHubDeniedUsers, &cfg.GitHubDeniedUsers},
+	} {
+		if s := os.Getenv(v.env); s != "" {
+			*v.dst = splitList(s)
+		}
+	}
+
+	for _, v := range []struct {
+		env string
+		dst *time.Duration
+	}{
+		{EnvGitHubRecheck, &cfg.GitHubRecheck},
+		{EnvTokenTTL, &cfg.TokenTTL},
+		{EnvRetention, &cfg.Retention},
+		{EnvSessionTTL, &cfg.SessionTTL},
+		{EnvRateWindow, &cfg.RateWindow},
+	} {
+		s := os.Getenv(v.env)
+		if s == "" {
+			continue
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return Config{}, fmt.Errorf("broker config: %s: %w", v.env, err)
+		}
+		switch {
+		case d < 0 && v.env == EnvTokenTTL:
+			return Config{}, fmt.Errorf("broker config: %s: the duration must not be negative", v.env)
+		case d <= 0 && v.env != EnvTokenTTL:
+			return Config{}, fmt.Errorf("broker config: %s: the duration must be positive", v.env)
+		}
+		*v.dst = d
+	}
+
+	if s := os.Getenv(EnvRateLimit); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return Config{}, fmt.Errorf("broker config: %s: want a whole number, 0 or more", EnvRateLimit)
+		}
+		if n == 0 {
+			n = -1 // zero is "not set" in the struct
+		}
+		cfg.RateLimit = n
+	}
+	if s := os.Getenv(EnvMaxMessageBytes); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return Config{}, fmt.Errorf("broker config: %s: want a whole number above 0", EnvMaxMessageBytes)
+		}
+		cfg.MaxMessageBytes = n
+	}
+
+	cfg = cfg.withDefaults()
+	if err := cfg.checkLimits(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.checkProvider(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// splitList splits a comma-separated list, trims the entries and drops the
+// empty ones.
+func splitList(s string) []string {
+	var out []string
+	for _, entry := range strings.Split(s, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// withDefaults returns c with every field that is not set at its default.
+func (c Config) withDefaults() Config {
+	if c.ListenAddr == "" {
+		c.ListenAddr = DefaultListenAddr
+	}
+	if c.DBPath == "" {
+		c.DBPath = DefaultDBPath
+	}
+	if c.GitHubRecheck == 0 {
+		c.GitHubRecheck = DefaultGitHubRecheck
+	}
+	if c.Retention == 0 {
+		c.Retention = DefaultRetention
+	}
+	if c.SessionTTL == 0 {
+		c.SessionTTL = DefaultSessionTTL
+	}
+	if c.RateLimit == 0 {
+		c.RateLimit = DefaultRateLimit
+	}
+	if c.RateWindow == 0 {
+		c.RateWindow = DefaultRateWindow
+	}
+	if c.MaxMessageBytes == 0 {
+		c.MaxMessageBytes = wire.MaxMessageBytesDefault
+	}
+	if c.keepAlive == 0 {
+		c.keepAlive = defaultKeepAlive
+	}
+	if c.sweepInterval == 0 {
+		c.sweepInterval = defaultSweepInterval
+	}
+	return c
+}
+
+// checkLimits refuses the durations and sizes a broker cannot run with. It
+// expects the defaults to be filled in.
+func (c Config) checkLimits() error {
+	if c.TokenTTL < 0 {
+		return errors.New("broker config: the token lifetime is negative")
+	}
+	for _, v := range []struct {
+		what string
+		d    time.Duration
+	}{
+		{"the membership re-check interval", c.GitHubRecheck},
+		{"the retention", c.Retention},
+		{"the session lifetime", c.SessionTTL},
+		{"the rate window", c.RateWindow},
+		{"the keep-alive interval", c.keepAlive},
+		{"the sweep interval", c.sweepInterval},
+	} {
+		if v.d <= 0 {
+			return fmt.Errorf("broker config: %s must be positive", v.what)
+		}
+	}
+	if c.MaxMessageBytes <= 0 || c.MaxMessageBytes > MaxMessageBytesLimit {
+		return fmt.Errorf("broker config: the message size limit must be between 1 and %d bytes", MaxMessageBytesLimit)
+	}
+	return nil
+}
+
+// checkProvider refuses a configuration that does not select exactly one
+// identity provider, or whose provider cannot work.
+func (c Config) checkProvider() error {
+	name, err := c.Provider()
+	if err != nil {
+		return err
+	}
+	if name == identity.ProviderStatic {
+		// The error of ParseStaticTokens names an entry by its position and
+		// never repeats a part of it.
+		if _, err := identity.ParseStaticTokens(c.StaticTokens); err != nil {
+			return fmt.Errorf("broker config: %s: %w", EnvStaticTokens, err)
+		}
+		return nil
+	}
+	if err := c.Policy().Validate(); err != nil {
+		return fmt.Errorf("broker config: the github access lists (%s, %s, %s): %w",
+			EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers, err)
+	}
+	return nil
+}
+
+// Provider returns the name of the identity provider the configuration
+// selects: identity.ProviderStatic when the static-token list is set,
+// identity.ProviderGitHub when the GitHub client id is set. Both or neither
+// is an error.
+func (c Config) Provider() (string, error) {
+	static, github := c.StaticTokens != "", c.GitHubClientID != ""
+	switch {
+	case static && github:
+		return "", fmt.Errorf("broker config: both %s and %s are set: a broker runs exactly one identity provider",
+			EnvStaticTokens, EnvGitHubClientID)
+	case static:
+		return identity.ProviderStatic, nil
+	case github:
+		return identity.ProviderGitHub, nil
+	default:
+		return "", fmt.Errorf("broker config: no identity provider: set %s (a list of login:token entries) "+
+			"or %s (the client id of a GitHub OAuth app)", EnvStaticTokens, EnvGitHubClientID)
+	}
+}
+
+// Policy returns the access policy of the GitHub provider.
+func (c Config) Policy() identity.Policy {
+	return identity.Policy{
+		AllowedOrgs:  c.GitHubAllowedOrgs,
+		AllowedUsers: c.GitHubAllowedUsers,
+		DeniedUsers:  c.GitHubDeniedUsers,
+	}
+}
+
+// rateLimit returns the send limit as the API reports it: 0 when the limit
+// is switched off.
+func (c Config) rateLimit() int { return max(c.RateLimit, 0) }

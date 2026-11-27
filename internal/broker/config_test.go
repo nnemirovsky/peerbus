@@ -1,0 +1,362 @@
+package broker
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// configStaticTokens is a valid static-token list for the configuration
+// tests.
+const configStaticTokens = "alice:alice-static-token-0123456789abcdef,Bob:bob-static-token-0123456789abcdefgh"
+
+// allEnv lists every variable LoadConfig reads.
+var allEnv = []string{
+	EnvLegacyTokens,
+	EnvListen, EnvDB, EnvStaticTokens,
+	EnvGitHubClientID, EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers,
+	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL,
+	EnvTokenTTL, EnvRetention, EnvSessionTTL, EnvRateLimit, EnvRateWindow, EnvMaxMessageBytes,
+}
+
+// setEnv clears every variable LoadConfig reads, so the environment of the
+// test run cannot leak in, and then sets the given ones.
+func setEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for _, name := range allEnv {
+		t.Setenv(name, "")
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+}
+
+func TestLoadConfig_Defaults(t *testing.T) {
+	setEnv(t, map[string]string{EnvStaticTokens: configStaticTokens})
+	cfg, err := LoadConfig(Config{})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	want := Config{
+		ListenAddr:      "127.0.0.1:47821",
+		DBPath:          "peerbus.db",
+		StaticTokens:    configStaticTokens,
+		GitHubRecheck:   time.Hour,
+		TokenTTL:        0,
+		Retention:       720 * time.Hour,
+		SessionTTL:      720 * time.Hour,
+		RateLimit:       30,
+		RateWindow:      10 * time.Minute,
+		MaxMessageBytes: 262144,
+		keepAlive:       20 * time.Second,
+		sweepInterval:   10 * time.Minute,
+	}
+	if !reflect.DeepEqual(cfg, want) {
+		t.Errorf("LoadConfig(Config{}) =\n%+v\nwant\n%+v", cfg, want)
+	}
+	if cfg.MaxMessageBytes != wire.MaxMessageBytesDefault {
+		t.Errorf("MaxMessageBytes = %d, want wire.MaxMessageBytesDefault", cfg.MaxMessageBytes)
+	}
+	if name, err := cfg.Provider(); err != nil || name != identity.ProviderStatic {
+		t.Errorf("Provider() = %q, %v, want static", name, err)
+	}
+
+	// A loaded configuration loads to itself.
+	again, err := LoadConfig(cfg)
+	if err != nil || !reflect.DeepEqual(again, cfg) {
+		t.Errorf("LoadConfig(loaded) = %+v, %v, want the same configuration", again, err)
+	}
+}
+
+func TestLoadConfig_Overrides(t *testing.T) {
+	github := map[string]string{EnvGitHubClientID: "Iv1.client", EnvGitHubAllowedUsers: "alice"}
+	static := map[string]string{EnvStaticTokens: configStaticTokens}
+
+	tests := []struct {
+		name  string
+		base  map[string]string
+		env   string
+		value string
+		get   func(Config) any
+		want  any
+	}{
+		{"listen", static, EnvListen, "0.0.0.0:9000", func(c Config) any { return c.ListenAddr }, "0.0.0.0:9000"},
+		{"db", static, EnvDB, "/var/lib/peerbus/bus.db", func(c Config) any { return c.DBPath }, "/var/lib/peerbus/bus.db"},
+		{"static tokens", nil, EnvStaticTokens, configStaticTokens, func(c Config) any { return c.StaticTokens }, configStaticTokens},
+		{
+			"github client id",
+			map[string]string{EnvGitHubAllowedOrgs: "example-org"},
+			EnvGitHubClientID, "Iv1.other",
+			func(c Config) any { return c.GitHubClientID }, "Iv1.other",
+		},
+		{
+			"github allowed orgs", github, EnvGitHubAllowedOrgs, " example-org , Other-Org,, ",
+			func(c Config) any { return c.GitHubAllowedOrgs },
+			[]string{"example-org", "Other-Org"},
+		},
+		{
+			"github allowed users", github, EnvGitHubAllowedUsers, "alice,bob",
+			func(c Config) any { return c.GitHubAllowedUsers },
+			[]string{"alice", "bob"},
+		},
+		{
+			"github denied users", github, EnvGitHubDeniedUsers, "mallory",
+			func(c Config) any { return c.GitHubDeniedUsers },
+			[]string{"mallory"},
+		},
+		{"github org token", github, EnvGitHubOrgToken, "ghp_org-token", func(c Config) any { return c.GitHubOrgToken }, "ghp_org-token"},
+		{"github recheck", github, EnvGitHubRecheck, "15m", func(c Config) any { return c.GitHubRecheck }, 15 * time.Minute},
+		{"github url", github, EnvGitHubURL, "https://github.example", func(c Config) any { return c.GitHubURL }, "https://github.example"},
+		{
+			"github api url", github, EnvGitHubAPIURL, "https://github.example/api/v3",
+			func(c Config) any { return c.GitHubAPIURL }, "https://github.example/api/v3",
+		},
+		{"token ttl", static, EnvTokenTTL, "36h", func(c Config) any { return c.TokenTTL }, 36 * time.Hour},
+		{"token ttl zero", static, EnvTokenTTL, "0", func(c Config) any { return c.TokenTTL }, time.Duration(0)},
+		{"retention", static, EnvRetention, "48h", func(c Config) any { return c.Retention }, 48 * time.Hour},
+		{"session ttl", static, EnvSessionTTL, "90m", func(c Config) any { return c.SessionTTL }, 90 * time.Minute},
+		{"rate limit", static, EnvRateLimit, "5", func(c Config) any { return c.RateLimit }, 5},
+		{"rate limit off", static, EnvRateLimit, "0", func(c Config) any { return c.rateLimit() }, 0},
+		{"rate window", static, EnvRateWindow, "30s", func(c Config) any { return c.RateWindow }, 30 * time.Second},
+		{"max message bytes", static, EnvMaxMessageBytes, "4096", func(c Config) any { return c.MaxMessageBytes }, 4096},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, tc.base)
+			t.Setenv(tc.env, tc.value)
+			cfg, err := LoadConfig(Config{})
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if got := tc.get(cfg); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s=%q gave %#v, want %#v", tc.env, tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_EnvOverridesStruct(t *testing.T) {
+	base := Config{
+		ListenAddr:         "127.0.0.1:1",
+		DBPath:             "base.db",
+		GitHubClientID:     "Iv1.base",
+		GitHubAllowedUsers: []string{"alice"},
+		GitHubDeniedUsers:  []string{"mallory"},
+		TokenTTL:           time.Hour,
+		Retention:          2 * time.Hour,
+		RateLimit:          7,
+		MaxMessageBytes:    2048,
+		keepAlive:          50 * time.Millisecond,
+	}
+
+	t.Run("the struct stands where the environment is silent", func(t *testing.T) {
+		setEnv(t, nil)
+		cfg, err := LoadConfig(base)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		want := base
+		want.GitHubRecheck = DefaultGitHubRecheck
+		want.SessionTTL = DefaultSessionTTL
+		want.RateWindow = DefaultRateWindow
+		want.sweepInterval = defaultSweepInterval
+		if !reflect.DeepEqual(cfg, want) {
+			t.Errorf("LoadConfig(base) =\n%+v\nwant\n%+v", cfg, want)
+		}
+		if name, err := cfg.Provider(); err != nil || name != identity.ProviderGitHub {
+			t.Errorf("Provider() = %q, %v, want github", name, err)
+		}
+		wantPolicy := identity.Policy{AllowedUsers: []string{"alice"}, DeniedUsers: []string{"mallory"}}
+		if got := cfg.Policy(); !reflect.DeepEqual(got, wantPolicy) {
+			t.Errorf("Policy() = %+v, want %+v", got, wantPolicy)
+		}
+	})
+
+	t.Run("a set variable wins", func(t *testing.T) {
+		setEnv(t, map[string]string{
+			EnvDB:                 "env.db",
+			EnvGitHubAllowedUsers: "bob",
+			EnvTokenTTL:           "0",
+			EnvRateLimit:          "0",
+		})
+		cfg, err := LoadConfig(base)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.DBPath != "env.db" || !reflect.DeepEqual(cfg.GitHubAllowedUsers, []string{"bob"}) {
+			t.Errorf("DBPath = %q, AllowedUsers = %v, want the values of the environment", cfg.DBPath, cfg.GitHubAllowedUsers)
+		}
+		if cfg.TokenTTL != 0 {
+			t.Errorf("TokenTTL = %v, want 0 from the environment", cfg.TokenTTL)
+		}
+		if cfg.rateLimit() != 0 || cfg.RateLimit >= 0 {
+			t.Errorf("RateLimit = %d, want the limit switched off", cfg.RateLimit)
+		}
+		if cfg.ListenAddr != base.ListenAddr || cfg.Retention != base.Retention {
+			t.Errorf("ListenAddr = %q, Retention = %v, want the values of the struct", cfg.ListenAddr, cfg.Retention)
+		}
+	})
+}
+
+func TestLoadConfig_Errors(t *testing.T) {
+	const shortToken = "short-token-123"
+	static := EnvStaticTokens
+	tests := []struct {
+		name string
+		env  map[string]string
+		base Config
+		want []string // parts of the error message
+		not  []string // what the message must not hold
+	}{
+		{
+			name: "no provider",
+			want: []string{"no identity provider", EnvStaticTokens, EnvGitHubClientID},
+		},
+		{
+			name: "both providers",
+			env:  map[string]string{static: configStaticTokens, EnvGitHubClientID: "Iv1.client", EnvGitHubAllowedUsers: "alice"},
+			want: []string{EnvStaticTokens, EnvGitHubClientID, "exactly one"},
+		},
+		{
+			name: "both providers, one from the struct",
+			env:  map[string]string{static: configStaticTokens},
+			base: Config{GitHubClientID: "Iv1.client", GitHubAllowedUsers: []string{"alice"}},
+			want: []string{"exactly one"},
+		},
+		{
+			name: "legacy token list",
+			env:  map[string]string{EnvLegacyTokens: "legacy-secret-1,legacy-secret-2"},
+			want: []string{EnvLegacyTokens, EnvStaticTokens, "login:token"},
+			not:  []string{"legacy-secret"},
+		},
+		{
+			name: "legacy token list next to the new one",
+			env:  map[string]string{EnvLegacyTokens: "t1,t2", static: configStaticTokens},
+			want: []string{EnvLegacyTokens, EnvStaticTokens},
+		},
+		{
+			name: "short static token",
+			env:  map[string]string{static: "alice:" + shortToken},
+			want: []string{EnvStaticTokens, "shorter than 32"},
+			not:  []string{shortToken},
+		},
+		{
+			name: "static entry without a login",
+			env:  map[string]string{static: "alice-static-token-0123456789abcdef"},
+			want: []string{EnvStaticTokens, "login:token"},
+			not:  []string{"alice-static-token"},
+		},
+		{
+			name: "github without an allowlist",
+			env:  map[string]string{EnvGitHubClientID: "Iv1.client"},
+			want: []string{EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, "allows nobody"},
+		},
+		{
+			name: "github with only a deny list",
+			env:  map[string]string{EnvGitHubClientID: "Iv1.client", EnvGitHubDeniedUsers: "mallory"},
+			want: []string{"allows nobody"},
+		},
+		{
+			name: "github with a name no login can have",
+			env:  map[string]string{EnvGitHubClientID: "Iv1.client", EnvGitHubAllowedUsers: "alice,bad name"},
+			want: []string{EnvGitHubAllowedUsers},
+		},
+		{
+			name: "allowlist without a client id",
+			env:  map[string]string{EnvGitHubAllowedOrgs: "example-org"},
+			want: []string{"no identity provider"},
+		},
+		{name: "token ttl not a duration", env: map[string]string{static: configStaticTokens, EnvTokenTTL: "soon"}, want: []string{EnvTokenTTL}},
+		{name: "token ttl without a unit", env: map[string]string{static: configStaticTokens, EnvTokenTTL: "30"}, want: []string{EnvTokenTTL}},
+		{name: "token ttl negative", env: map[string]string{static: configStaticTokens, EnvTokenTTL: "-1h"}, want: []string{EnvTokenTTL, "negative"}},
+		{name: "retention not a duration", env: map[string]string{static: configStaticTokens, EnvRetention: "30d"}, want: []string{EnvRetention}},
+		{name: "retention zero", env: map[string]string{static: configStaticTokens, EnvRetention: "0"}, want: []string{EnvRetention, "positive"}},
+		{name: "retention negative", env: map[string]string{static: configStaticTokens, EnvRetention: "-720h"}, want: []string{EnvRetention, "positive"}},
+		{name: "session ttl not a duration", env: map[string]string{static: configStaticTokens, EnvSessionTTL: "x"}, want: []string{EnvSessionTTL}},
+		{name: "session ttl zero", env: map[string]string{static: configStaticTokens, EnvSessionTTL: "0s"}, want: []string{EnvSessionTTL, "positive"}},
+		{name: "rate window not a duration", env: map[string]string{static: configStaticTokens, EnvRateWindow: "ten"}, want: []string{EnvRateWindow}},
+		{name: "rate window zero", env: map[string]string{static: configStaticTokens, EnvRateWindow: "0"}, want: []string{EnvRateWindow, "positive"}},
+		{name: "recheck not a duration", env: map[string]string{static: configStaticTokens, EnvGitHubRecheck: "hourly"}, want: []string{EnvGitHubRecheck}},
+		{name: "recheck zero", env: map[string]string{static: configStaticTokens, EnvGitHubRecheck: "0"}, want: []string{EnvGitHubRecheck, "positive"}},
+		{name: "rate limit not a number", env: map[string]string{static: configStaticTokens, EnvRateLimit: "many"}, want: []string{EnvRateLimit}},
+		{name: "rate limit negative", env: map[string]string{static: configStaticTokens, EnvRateLimit: "-1"}, want: []string{EnvRateLimit}},
+		{name: "max message bytes not a number", env: map[string]string{static: configStaticTokens, EnvMaxMessageBytes: "1MB"}, want: []string{EnvMaxMessageBytes}},
+		{name: "max message bytes zero", env: map[string]string{static: configStaticTokens, EnvMaxMessageBytes: "0"}, want: []string{EnvMaxMessageBytes}},
+		{name: "max message bytes too large", env: map[string]string{static: configStaticTokens, EnvMaxMessageBytes: "67108865"}, want: []string{"message size limit"}},
+		{
+			name: "negative duration in the struct",
+			env:  map[string]string{static: configStaticTokens},
+			base: Config{Retention: -time.Hour},
+			want: []string{"retention", "positive"},
+		},
+		{
+			name: "negative token lifetime in the struct",
+			env:  map[string]string{static: configStaticTokens},
+			base: Config{TokenTTL: -time.Hour},
+			want: []string{"token lifetime", "negative"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, tc.env)
+			cfg, err := LoadConfig(tc.base)
+			if err == nil {
+				t.Fatalf("LoadConfig = %+v, want an error", cfg)
+			}
+			if !reflect.DeepEqual(cfg, Config{}) {
+				t.Errorf("a failed LoadConfig returned a configuration: %+v", cfg)
+			}
+			if !strings.HasPrefix(err.Error(), "broker config: ") {
+				t.Errorf("error %q does not start with \"broker config: \"", err)
+			}
+			for _, part := range tc.want {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q does not mention %q", err, part)
+				}
+			}
+			for _, part := range tc.not {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("error %q repeats %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfig_LargestMessageSize(t *testing.T) {
+	setEnv(t, map[string]string{EnvStaticTokens: configStaticTokens, EnvMaxMessageBytes: "67108864"})
+	cfg, err := LoadConfig(Config{})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.MaxMessageBytes != MaxMessageBytesLimit {
+		t.Errorf("MaxMessageBytes = %d, want %d", cfg.MaxMessageBytes, MaxMessageBytesLimit)
+	}
+	if limit := wire.BodyLimit(cfg.MaxMessageBytes); limit <= cfg.MaxMessageBytes {
+		t.Errorf("BodyLimit = %d: it overflowed", limit)
+	}
+}
+
+func TestConfig_RateLimitInStruct(t *testing.T) {
+	tests := []struct {
+		name      string
+		rateLimit int
+		want      int // as the API reports it
+	}{
+		{"zero is not set", 0, DefaultRateLimit},
+		{"a positive value stands", 3, 3},
+		{"a negative value switches the limit off", -1, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{RateLimit: tc.rateLimit}.withDefaults()
+			if got := cfg.rateLimit(); got != tc.want {
+				t.Errorf("rateLimit() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

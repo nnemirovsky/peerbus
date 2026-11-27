@@ -1,0 +1,110 @@
+package broker
+
+import (
+	"encoding/json"
+
+	"github.com/nnemirovsky/peerbus/internal/store"
+)
+
+// The kinds of audit event.
+const (
+	auditLogin         = "login"
+	auditTokenRevoke   = "token_revoke"
+	auditSessionDelete = "session_delete"
+)
+
+// The reasons of a token_revoke and of a session_delete event.
+const (
+	// reasonLogout: the holder of a token logged out.
+	reasonLogout = "logout"
+	// reasonSubjectChanged: the login came back with another subject, so it
+	// belongs to somebody else now.
+	reasonSubjectChanged = "subject_changed"
+	// reasonProviderChanged: the login was admitted again under another
+	// identity provider.
+	reasonProviderChanged = "provider_changed"
+)
+
+// The fields of each kind of audit event. An event is hashed into the audit
+// chain as the bytes written here, so the order of the members is fixed: it
+// is the order of the struct fields.
+
+// loginEvent records that a login was admitted and got a token.
+type loginEvent struct {
+	Login    string `json:"login"`
+	Provider string `json:"provider"`
+	Via      string `json:"via"`
+}
+
+// tokenRevokeEvent records that tokens of a login stopped working.
+type tokenRevokeEvent struct {
+	Login  string `json:"login"`
+	Reason string `json:"reason"`
+}
+
+// sessionDeleteEvent records that a session was deleted. Session is its peer
+// name.
+type sessionDeleteEvent struct {
+	Session string `json:"session"`
+	Reason  string `json:"reason"`
+}
+
+// auditEvent appends one event to the audit log through the broker's single
+// appender. The event is a compact JSON object: the member "event" with the
+// kind, then the members of fields, a struct, in the order it declares them.
+//
+// A nil appender is a no-op. A failed append is logged and does not fail the
+// operation: the store write it describes is already committed, in a
+// transaction of its own.
+func (s *Service) auditEvent(kind string, fields any) {
+	if s.audit == nil {
+		return
+	}
+	event, err := encodeAuditEvent(kind, fields)
+	if err != nil {
+		s.log.Warn("audit event not encoded", "event", kind, "err", err)
+		return
+	}
+	if _, err := s.audit.Append(event); err != nil {
+		s.log.Warn("audit append failed", "event", kind, "err", err)
+	}
+}
+
+// encodeAuditEvent returns the bytes of an audit event: {"event":kind}
+// followed by the members of fields.
+func encodeAuditEvent(kind string, fields any) ([]byte, error) {
+	head, err := json.Marshal(struct {
+		Event string `json:"event"`
+	}{kind})
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) <= len(`{}`) || body[0] != '{' {
+		return head, nil
+	}
+	event := make([]byte, 0, len(head)+len(body))
+	event = append(event, head[:len(head)-1]...)
+	event = append(event, ',')
+	event = append(event, body[1:]...)
+	return event, nil
+}
+
+// auditHandover records what a login lost when it changed hands: one
+// token_revoke for the login and one session_delete per deleted session.
+// provider is the provider of the new holder. It returns the reason it
+// recorded.
+func (s *Service) auditHandover(h store.Handover, provider string) string {
+	reason := reasonSubjectChanged
+	if h.Previous.Provider != provider {
+		reason = reasonProviderChanged
+	}
+	s.auditEvent(auditTokenRevoke, tokenRevokeEvent{Login: h.Previous.Login, Reason: reason})
+	for _, session := range h.Sessions {
+		s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: session.Peer(), Reason: reason})
+	}
+	return reason
+}
