@@ -150,7 +150,7 @@ func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.T
 		return failWrap(err, "cannot save the pending login")
 	}
 	if asJSON {
-		out, err := json.Marshal(struct {
+		out, err := jsonLine(struct {
 			VerificationURI string    `json:"verification_uri"`
 			UserCode        string    `json:"user_code"`
 			ExpiresAt       time.Time `json:"expires_at"`
@@ -159,7 +159,7 @@ func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.T
 		if err != nil {
 			return failWrap(err, "cannot encode the reply")
 		}
-		_, err = fmt.Fprintf(a.stdout(), "%s\n", out)
+		_, err = a.stdout().Write(out)
 		return err
 	}
 	_, err := fmt.Fprintf(a.stdout(),

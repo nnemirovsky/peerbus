@@ -186,11 +186,11 @@ func (a *app) message(ctx context.Context, args []string) error {
 		return apiFail(err, "cannot read the message %s", pos[0])
 	}
 	if *asJSON {
-		out, err := json.Marshal(msg)
+		out, err := jsonLine(msg)
 		if err != nil {
 			return failWrap(err, "cannot encode the record")
 		}
-		_, err = fmt.Fprintf(a.stdout(), "%s\n", out)
+		_, err = a.stdout().Write(out)
 		return err
 	}
 	verifiers, err := c.verifiers()

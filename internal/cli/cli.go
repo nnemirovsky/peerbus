@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -412,6 +414,38 @@ func (c *conn) login(ctx context.Context) (string, error) {
 		return "", apiFail(err, "cannot tell who you are")
 	}
 	return who.Login, nil
+}
+
+// jsonLine encodes v as one line of JSON that is safe to print: besides what
+// encoding/json escapes on its own (the C0 controls, U+2028 and U+2029), DEL
+// and the C1 controls are written as \u00XX escapes. A string taken from a
+// peer (a payload, a body) can hold them, and printed raw they would reach a
+// terminal as control characters, or, for NEL, cut the line in two for a
+// consumer that splits by Unicode rules. The decoded value is unchanged.
+func jsonLine(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	if bytes.IndexByte(raw, 0x7f) < 0 && bytes.IndexByte(raw, 0xc2) < 0 {
+		return append(raw, '\n'), nil
+	}
+	out := make([]byte, 0, len(raw)+16)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == 0x7f:
+			out = append(out, `\u007f`...)
+		case c == 0xc2 && i+1 < len(raw) && raw[i+1] >= 0x80 && raw[i+1] <= 0x9f:
+			// U+0080..U+009F is encoded as C2 80..C2 9F: the second byte
+			// is the code point.
+			out = fmt.Appendf(out, `\u%04x`, raw[i+1])
+			i++
+		default:
+			out = append(out, c)
+		}
+	}
+	return append(out, '\n'), nil
 }
 
 // readSecret reads a single-line secret from stdin: at most limit bytes,

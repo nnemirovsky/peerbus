@@ -10,6 +10,7 @@ package framing
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -100,21 +101,67 @@ func BodyText(body json.RawMessage) string {
 	return string(body)
 }
 
-var lineBreaks = strings.NewReplacer(
-	"\r\n", "\n",
-	"\r", "\n",
-	"\u0085", "\n",
-	" ", "\n",
-	" ", "\n",
-)
+// Replacement stands in for a control character that was removed from a body.
+const Replacement = '\uFFFD'
 
-// BodyLines normalises every line break in text to "\n" and prefixes every
+// isLineBreak reports whether r ends a line for some consumer of the text:
+// LF and CR, and the further boundaries of Unicode line splitting (the ones
+// Python's str.splitlines honours) VT, FF, FS, GS, RS, NEL, LS and PS.
+func isLineBreak(r rune) bool {
+	switch r {
+	case '\n', '\r', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
+		return true
+	}
+	return false
+}
+
+// isControl reports whether r is a C0 or C1 control character or DEL. A
+// terminal acts on these (ESC, CSI, OSC, BS, ...) instead of showing them.
+func isControl(r rune) bool {
+	return r < 0x20 || (r >= 0x7f && r <= 0x9f)
+}
+
+// plainBody makes a body safe to show: every line break becomes "\n" (CR LF
+// counts as one), a tab stays, and every other control character becomes
+// Replacement, as does a byte that is not valid UTF-8.
+func plainBody(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		switch {
+		case r == '\r':
+			if i < len(text) && text[i] == '\n' {
+				i++
+			}
+			b.WriteByte('\n')
+		case isLineBreak(r):
+			b.WriteByte('\n')
+		case r == '\t':
+			b.WriteByte('\t')
+		case isControl(r):
+			b.WriteRune(Replacement)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// BodyLines normalises every line break in text to "\n", replaces every
+// other control character except the tab with Replacement, and prefixes every
 // line with "| ". An empty text is the single line "|".
+//
+// The result holds no control character but the tab and the "\n" in front of
+// each prefix, so no escape sequence reaches a terminal, and nothing else that
+// a consumer splitting by Unicode rules takes for a line boundary. A body can
+// therefore neither erase its prefix nor start a line of its own.
 func BodyLines(text string) string {
 	if text == "" {
 		return strings.TrimRight(BodyPrefix, " ")
 	}
-	lines := strings.Split(lineBreaks.Replace(text), "\n")
+	lines := strings.Split(plainBody(text), "\n")
 	for i, line := range lines {
 		if line == "" {
 			lines[i] = strings.TrimRight(BodyPrefix, " ")
@@ -171,8 +218,7 @@ func ChannelMeta(s trust.Surfaced) map[string]string {
 // parsed payload never contain one; this guards a hand-built Surfaced.
 func field(v string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case r < 0x20, r == 0x7f, r == 0x85, r == 0x2028, r == 0x2029:
+		if isLineBreak(r) || isControl(r) {
 			return ' '
 		}
 		return r

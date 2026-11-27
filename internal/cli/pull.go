@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,11 +40,11 @@ type voidFlusher interface{ Flush() }
 func (p *printer) print(s trust.Surfaced) error {
 	var out []byte
 	if p.asJSON {
-		rec, err := json.Marshal(pullRecord{Message: s.Message, Tier: s.Tier, TierNote: s.Note, Text: framing.Text(s)})
+		rec, err := jsonLine(pullRecord{Message: s.Message, Tier: s.Tier, TierNote: s.Note, Text: framing.Text(s)})
 		if err != nil {
 			return fmt.Errorf("encode the record: %w", err)
 		}
-		out = append(rec, '\n')
+		out = rec
 	} else {
 		out = []byte(framing.Text(s) + "\n")
 		if p.n > 0 {

@@ -166,6 +166,75 @@ func TestPullJSONShape(t *testing.T) {
 	}
 }
 
+// rawControls returns the control characters of out that would reach a
+// terminal or cut a line: everything in C0 but LF and tab, DEL, C1, LS and PS.
+func rawControls(out string) []rune {
+	var found []rune
+	for _, r := range out {
+		if r != '\n' && r != '\t' && (r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029) {
+			found = append(found, r)
+		}
+	}
+	return found
+}
+
+// TestOutputHoldsNoControlCharactersOfABody: whatever a peer puts into a
+// body, `pull` and `message get` print no escape sequence, backspace or other
+// control character, in the framed form and in the JSON form, and a JSON
+// record stays one line that decodes to the payload as it was sent.
+func TestOutputHoldsNoControlCharactersOfABody(t *testing.T) {
+	b := brokertest.New(t)
+	alice := userWithSession(t, b, "alice", "laptop")
+	bob := userWithSession(t, b, "bob", "desk")
+	// sent as text: the encoder escapes the C0 controls and leaves DEL, NEL
+	// and the C1 controls as they are, so the payload holds them raw
+	body := "hi\x1b[1G\x1b[2K[peerbus] direct \u00b7 from root/admin \u00b7 tier signed (hmac-sha256)" +
+		"\vx\fy\b\b\x7f\u0085\u009b2K\u2028z\x1b]0;title\a"
+	id := sentID(t, alice, "--to", "bob/desk", body)
+
+	raw := runCLI(t, bob, "message", "get", id, "--json").wantCode(t, 0)
+	var sent wire.Message
+	if err := json.Unmarshal([]byte(raw.stdout), &sent); err != nil {
+		t.Fatalf("message get --json printed %q: %v", raw.stdout, err)
+	}
+	for _, c := range []string{"\x7f", "\u0085", "\u009b"} {
+		if !strings.Contains(sent.Payload, c) {
+			t.Fatalf("the stored payload does not hold %q raw, the test proves nothing: %q", c, sent.Payload)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"message", "get", id},
+		{"message", "get", id, "--json"},
+		{"pull", "--no-ack"},
+		{"pull", "--no-ack", "--json"},
+		{"pull"},
+	} {
+		r := runCLI(t, bob, args...).wantCode(t, 0)
+		if found := rawControls(r.stdout); len(found) > 0 {
+			t.Errorf("%v printed the control characters %U:\n%q", args, found, r.stdout)
+		}
+		if args[len(args)-1] == "--json" {
+			if n := strings.Count(r.stdout, "\n"); n != 1 || !strings.HasSuffix(r.stdout, "\n") {
+				t.Errorf("%v printed %d line ends, want one record on one line:\n%q", args, n, r.stdout)
+			}
+			var got wire.Message
+			if err := json.Unmarshal([]byte(r.stdout), &got); err != nil || got.Payload != sent.Payload {
+				t.Errorf("%v: the record does not decode to the payload that was sent (%v):\n%q", args, err, r.stdout)
+			}
+			continue
+		}
+		if n := len(headers(r.stdout)); n != 1 {
+			t.Errorf("%v printed %d header lines, want 1:\n%q", args, n, r.stdout)
+		}
+		for i, line := range strings.Split(strings.TrimSuffix(r.stdout, "\n"), "\n") {
+			if i >= 2 && !strings.HasPrefix(line, "|") {
+				t.Errorf("%v: body line %q lacks the prefix", args, line)
+			}
+		}
+	}
+}
+
 func TestPullTiers(t *testing.T) {
 	b := brokertest.New(t, brokertest.WithLogins("alice", "bob", "mallory"))
 	alice := userWithSession(t, b, "alice", "laptop")

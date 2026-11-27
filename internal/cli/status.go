@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -92,11 +91,11 @@ func (a *app) status(ctx context.Context, args []string) error {
 	a.statusSession(ctx, &rep, r, c)
 
 	if *asJSON {
-		out, err := json.Marshal(rep)
+		out, err := jsonLine(rep)
 		if err != nil {
 			return failWrap(err, "cannot encode the report")
 		}
-		_, err = fmt.Fprintf(a.stdout(), "%s\n", out)
+		_, err = a.stdout().Write(out)
 		return err
 	}
 	a.printStatus(rep)
