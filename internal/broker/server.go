@@ -14,6 +14,11 @@ const (
 	// readHeaderTimeout is how long a client may take to send the header of
 	// a request.
 	readHeaderTimeout = 10 * time.Second
+	// idleTimeout is how long a connection may stay open between two
+	// requests. It is longer than the 90 seconds after which the HTTP client
+	// of Go drops an idle connection, so the client closes first and no
+	// request runs into a connection the broker is closing.
+	idleTimeout = 2 * time.Minute
 	// shutdownGrace is how long a shutdown waits for the requests that are
 	// being served before it closes their connections.
 	shutdownGrace = 10 * time.Second
@@ -33,12 +38,16 @@ func (s *Service) ListenAndServe(ctx context.Context, addr string) error {
 // base.
 //
 // The server limits the time a client may take over a request header and
-// has no write timeout, because an event stream is one reply that never
-// ends; a stream sets a deadline per write instead.
+// the time a connection may sit idle between two requests. It has no read
+// and no write timeout for a whole request, because an event stream is one
+// reply that never ends: the handlers set a deadline per request body, per
+// reply and per write to a stream instead (readBody, writeJSON,
+// eventWriter).
 func (s *Service) httpServer(base context.Context) *http.Server {
 	return &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
 		BaseContext:       func(net.Listener) context.Context { return base },
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
 	}

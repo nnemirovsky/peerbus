@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -381,6 +383,67 @@ func TestPull_ByteBudget(t *testing.T) {
 			t.Errorf("%d records, more %v; want the first 4 and more", len(got.Messages), got.More)
 		}
 	})
+}
+
+// TestPull_StalledClient: a reply is written under a deadline, so a client
+// that asks for a large reply and does not read it is cut off and the broker
+// lets go of the reply.
+func TestPull_StalledClient(t *testing.T) {
+	const (
+		records = 128
+		size    = 256 << 10
+	)
+	tb := twoPeers(t, withoutAudit(), withConfig(func(c *Config) {
+		// The deadline grows with the reply: 33 times this for 32 MiB.
+		c.writeTimeout = 10 * time.Millisecond
+		// One page, far more than the buffers between the two ends of a
+		// connection hold.
+		c.pageBytes = records * size
+	}))
+	tb.appendSized(t, inboxLog("alice/laptop"), records, size)
+
+	// The handler of the request returns when the reply is out or given up.
+	handler := tb.svc.Handler()
+	returned := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	// The client takes the header of the reply and then reads nothing.
+	req, err := http.NewRequest(http.MethodPost, srv.URL+wire.PathPull,
+		strings.NewReader(fmt.Sprintf(`{"session":"laptop","limit":%d}`, maxPullLimit)))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for name, value := range authHeader(tb.token(t, "alice")) {
+		req.Header.Set(name, value)
+	}
+	resp, err := tb.streams.Do(req)
+	if err != nil {
+		t.Fatalf("POST pull: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK || resp.ContentLength < records*size {
+		t.Fatalf("status %d with %d bytes announced, want a reply with all %d records", resp.StatusCode, resp.ContentLength, records)
+	}
+	select {
+	case <-returned:
+	case <-time.After(streamTimeout):
+		t.Fatal("the broker still holds the reply of a client that reads nothing")
+	}
+	// What the broker had written is all the client ever gets.
+	if n, err := io.Copy(io.Discard, resp.Body); err == nil || n >= resp.ContentLength {
+		t.Errorf("the client read %d of %d bytes (%v), want a reply that was cut off", n, resp.ContentLength, err)
+	}
+	if !strings.Contains(tb.log.String(), "reply not written") {
+		t.Errorf("the log does not say that the reply was given up:\n%s", tb.log.String())
+	}
+	// The broker serves the session again.
+	if got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: 1}); len(got.Messages) != 1 || !got.More {
+		t.Errorf("pull after the stalled one: %d records, more %v", len(got.Messages), got.More)
+	}
 }
 
 // TestPull_PagingWithAfter: with the floors of what it has seen a client

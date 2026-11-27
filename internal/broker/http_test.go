@@ -1,12 +1,21 @@
 package broker
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -125,29 +134,399 @@ func TestHTTP_ContentType(t *testing.T) {
 	}
 }
 
+// TestHTTP_BodyLimit: an operation that takes a token reads a body as large
+// as a message needs, and one that takes none reads a few KiB, because that
+// body is read for anybody who reaches the broker.
 func TestHTTP_BodyLimit(t *testing.T) {
 	const maxMessage = 1024
 	tb := newTestBroker(t, withGitHub(allowAlice), withConfig(func(c *Config) { c.MaxMessageBytes = maxMessage }))
-	limit := wire.BodyLimit(maxMessage)
+	tb.gh.AddUser("alice", 1001)
+	token := tb.login(t, "alice")
 
-	// body returns a poll request of exactly n bytes.
-	body := func(n int) []byte {
-		const head, tail = `{"handle":"`, `"}`
+	// body returns a request of exactly n bytes whose one member is name.
+	body := func(name string, n int) []byte {
+		head, tail := `{"`+name+`":"`, `"}`
 		return []byte(head + strings.Repeat("h", n-len(head)-len(tail)) + tail)
 	}
+	tests := []struct {
+		name   string
+		path   string
+		header map[string]string
+		member string
+		limit  int
+		// reached is the error of the operation itself: the body was read.
+		reached string
+	}{
+		{"with a token", wire.PathMessageGet, authHeader(token), "id", wire.BodyLimit(maxMessage), wire.CodeInvalidName},
+		{"device poll", wire.PathDevicePoll, jsonHeader(), "handle", openBodyLimit, wire.CodeUnknownHandle},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A body of exactly the limit is read and reaches the operation.
+			wantError(t, tb.send(t, http.MethodPost, tt.path, tt.header, body(tt.member, tt.limit)), tt.reached)
 
-	// A body of exactly the limit is read and reaches the operation.
-	wantError(t, tb.send(t, http.MethodPost, wire.PathDevicePoll, jsonHeader(), body(limit)), wire.CodeUnknownHandle)
+			r := tb.send(t, http.MethodPost, tt.path, tt.header, body(tt.member, tt.limit+1))
+			apiErr := errorOf(t, r, wire.CodeTooLarge)
+			if !strings.Contains(apiErr.Message, strconv.Itoa(tt.limit)) {
+				t.Errorf("message %q does not name the limit of %d bytes", apiErr.Message, tt.limit)
+			}
+		})
+	}
+	if limit := wire.BodyLimit(maxMessage); limit != 71680 || openBodyLimit != 4096 {
+		t.Errorf("the limits are %d and %d bytes, want 71680 and 4096", limit, openBodyLimit)
+	}
 
-	r := tb.send(t, http.MethodPost, wire.PathDevicePoll, jsonHeader(), body(limit+1))
-	apiErr := errorOf(t, r, wire.CodeTooLarge)
-	if !strings.Contains(apiErr.Message, "71680") {
-		t.Errorf("message %q does not name the limit of %d bytes", apiErr.Message, limit)
+	// Starting a login takes no input at all, so its body is as small.
+	before := len(tb.gh.Requests())
+	r := tb.send(t, http.MethodPost, wire.PathDeviceStart, jsonHeader(), []byte("{"+strings.Repeat(" ", openBodyLimit)+"}"))
+	wantError(t, r, wire.CodeTooLarge)
+	if got := len(tb.gh.Requests()); got != before {
+		t.Errorf("GitHub saw %d requests for the oversized start, want none", got-before)
 	}
 
 	// The broker keeps serving after it cut a request short.
 	if r := tb.send(t, http.MethodGet, wire.PathInfo, nil, nil); r.status != http.StatusOK {
 		t.Errorf("GET info after an oversized request = %d", r.status)
+	}
+}
+
+// stalledRequest opens a connection to the broker and sends the header of a
+// request that announces a body of 1000 bytes, and then only the first bytes
+// of that body. It returns the connection, which the test closes.
+func (tb *testBroker) stalledRequest(t *testing.T, method, path, token string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", tb.srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	head := method + " " + path + " HTTP/1.1\r\nHost: broker.example\r\n" +
+		"Content-Type: application/json\r\nContent-Length: 1000\r\n"
+	if token != "" {
+		head += "Authorization: Bearer " + token + "\r\n"
+	}
+	if _, err := conn.Write([]byte(head + "\r\n" + `{"handle":"`)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	return conn
+}
+
+// TestHTTP_StalledBody: a request body has a read deadline. A client that
+// sends the header and part of a body and then nothing is answered when the
+// deadline passes and loses its connection, on every path: where the broker
+// reads the body, and where it answers without reading it and the HTTP
+// server reads the rest before the reply goes out.
+func TestHTTP_StalledBody(t *testing.T) {
+	const readTimeout = 100 * time.Millisecond
+	tb := twoPeers(t, withKeepAlive(2*readTimeout), withConfig(func(c *Config) { c.readTimeout = readTimeout }))
+	token := tb.token(t, "alice")
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		token  string
+		status int
+		code   string
+	}{
+		{"an operation without a token", http.MethodPost, wire.PathDevicePoll, "", http.StatusBadRequest, wire.CodeBadRequest},
+		{"an operation with a token", http.MethodPost, wire.PathPull, token, http.StatusBadRequest, wire.CodeBadRequest},
+		{"a token the broker refuses", http.MethodPost, wire.PathPull, "pbt_nobody", http.StatusUnauthorized, wire.CodeUnauthorized},
+		{"no token", http.MethodPost, wire.PathSend, "", http.StatusUnauthorized, wire.CodeUnauthorized},
+		{"an unknown path", http.MethodPost, "/v2/nope", "", http.StatusNotFound, wire.CodeNotFound},
+		{"a method the path does not take", http.MethodPut, wire.PathPull, token, http.StatusMethodNotAllowed, wire.CodeMethodNotAllowed},
+		{"a stream the broker refuses", http.MethodGet, wire.PathStream, "pbt_nobody", http.StatusUnauthorized, wire.CodeUnauthorized},
+		{"info with a body", http.MethodGet, wire.PathInfo, "", http.StatusOK, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := tb.stalledRequest(t, tt.method, tt.path, tt.token)
+			// Without a read deadline in the broker the reply never comes.
+			if err := conn.SetReadDeadline(time.Now().Add(streamTimeout)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			in := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(in, nil)
+			if err != nil {
+				t.Fatalf("no reply to a request whose body stalls: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatalf("reading the reply: %v", err)
+			}
+			if resp.StatusCode != tt.status {
+				t.Fatalf("status = %d, want %d; body: %s", resp.StatusCode, tt.status, body)
+			}
+			if tt.code != "" {
+				apiErr := errorOf(t, reply{status: resp.StatusCode, header: resp.Header, body: body}, tt.code)
+				if tt.status == http.StatusBadRequest && !strings.Contains(apiErr.Message, "did not arrive in time") {
+					t.Errorf("message = %q, want it to say that the body did not arrive in time", apiErr.Message)
+				}
+			}
+			// What is left of the body cannot be told from a next request,
+			// so the broker closes the connection.
+			var netErr net.Error
+			if _, err := in.ReadByte(); err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+				t.Errorf("read after the reply = %v, want the connection closed", err)
+			}
+		})
+	}
+
+	// A stream the broker accepts leaves an announced body alone and runs on
+	// when the read deadline of its request has passed.
+	t.Run("a stream with a body", func(t *testing.T) {
+		path := wire.PathStream + "?" + wire.StreamSessionParam + "=laptop"
+		conn := tb.stalledRequest(t, http.MethodGet, path, token)
+		if err := conn.SetReadDeadline(time.Now().Add(streamTimeout)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("the stream did not start: %v", err)
+		}
+		// The connection goes first: closing the body of a stream that is
+		// still open would read the stream to its end.
+		defer func() {
+			_ = conn.Close()
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("the stream did not start: status %d", resp.StatusCode)
+		}
+		lines := bufio.NewScanner(resp.Body)
+		var events []string
+		pinged := false
+		for len(events) < 3 && lines.Scan() {
+			line := lines.Text()
+			if name, ok := strings.CutPrefix(line, "event: "); ok {
+				events = append(events, name)
+			}
+			// The first keep-alive comes two read deadlines after the
+			// request, so the deadline is over when the message is sent.
+			if line == ": "+pingComment && !pinged {
+				pinged = true
+				tb.sendDirect(t, "bob", "desk", "alice/laptop", "after the read deadline")
+			}
+		}
+		if want := []string{wire.EventHello, wire.EventCaughtUp, wire.EventMessage}; !slices.Equal(events, want) {
+			t.Errorf("events = %v (%v), want %v", events, lines.Err(), want)
+		}
+	})
+}
+
+// TestHTTP_BodyInTime: a body that arrives in time is read, and the deadline
+// it was read under is gone afterwards (the HTTP server lifts it with the
+// last byte of the body): an operation that takes longer than the deadline
+// is not cut off, and its connection serves the next request.
+func TestHTTP_BodyInTime(t *testing.T) {
+	const readTimeout = 100 * time.Millisecond
+	tb := newTestBroker(t, withConfig(func(c *Config) { c.readTimeout = readTimeout }))
+	slow := handle(tb.svc, false, func(ctx context.Context, _ Caller, _ wire.Empty) (wire.Empty, error) {
+		// Nothing but time shows that a deadline did not fire.
+		select {
+		case <-ctx.Done():
+			return wire.Empty{}, fmt.Errorf("the request was cancelled: %w", context.Cause(ctx))
+		case <-time.After(3 * readTimeout):
+			return wire.Empty{}, nil
+		}
+	})
+	var connections atomic.Int64
+	srv := httptest.NewUnstartedServer(slow)
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	for i := range 2 {
+		resp, err := tb.client.Post(srv.URL, jsonMediaType, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: status %d: %s\n%s", i, resp.StatusCode, body, tb.log.String())
+		}
+		if resp.Close {
+			t.Errorf("request %d: the broker closes the connection", i)
+		}
+	}
+	if got := connections.Load(); got != 1 {
+		t.Errorf("the two requests took %d connections, want one that is used again", got)
+	}
+}
+
+// TestHTTP_BodyReadDeadline: the deadline of a body grows with what the
+// client is to send, and a request without a body gets none: the server
+// watches its connection from the start, and a deadline that fired there
+// would cancel the request.
+func TestHTTP_BodyReadDeadline(t *testing.T) {
+	const readTimeout = 10 * time.Second
+	tb := newTestBroker(t, withConfig(func(c *Config) { c.readTimeout = readTimeout }))
+	tests := []struct {
+		name   string
+		length int64
+		limit  int
+		// want is the deadline, as a time from now; 0 means none.
+		want time.Duration
+	}{
+		{"no body", 0, 4 << 20, 0},
+		{"a small body", 100, 4 << 20, readTimeout},
+		{"a body of a MiB", 1 << 20, 4 << 20, 2 * readTimeout},
+		{"a body that announces more than the limit", 64 << 20, 4 << 20, 5 * readTimeout},
+		{"a body of unknown length", -1, 4 << 20, 5 * readTimeout},
+		{"a small limit", -1, openBodyLimit, readTimeout + readTimeout*4/1024},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			r := httptest.NewRequest(http.MethodPost, wire.PathSend, strings.NewReader(`{}`))
+			r.ContentLength = tt.length
+			before := time.Now()
+			body, err := tb.svc.readBody(w, r, tt.limit)
+			after := time.Now()
+			if err != nil || string(body) != `{}` {
+				t.Fatalf("readBody = %q, %v", body, err)
+			}
+			w.wantReadDeadline(t, before, after, tt.want)
+		})
+	}
+
+	// Every request with a body is under a deadline before its path is
+	// looked at, because a reply that leaves the body unread waits for it
+	// too. An operation that reads its body then sets its own.
+	for _, tt := range []struct {
+		name, method, path, body string
+		want                     []time.Duration
+	}{
+		{"an unknown path", http.MethodPost, "/v2/nope", `{}`, []time.Duration{readTimeout}},
+		{"info with a body", http.MethodGet, wire.PathInfo, `{}`, []time.Duration{readTimeout}},
+		{"info", http.MethodGet, wire.PathInfo, ``, nil},
+		{"an operation without a body", http.MethodPost, wire.PathDevicePoll, ``, nil},
+		{"an operation", http.MethodPost, wire.PathDevicePoll, `{}`, []time.Duration{readTimeout, readTimeout}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			r := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", jsonMediaType)
+			before := time.Now()
+			tb.svc.Handler().ServeHTTP(w, r)
+			after := time.Now()
+			if len(w.read) != len(tt.want) {
+				t.Fatalf("%d read deadlines, want %d", len(w.read), len(tt.want))
+			}
+			for i, want := range tt.want {
+				if got := w.read[i]; got.Before(before.Add(want)) || got.After(after.Add(want)) {
+					t.Errorf("deadline %d = now + %s, want now + %s", i, got.Sub(before), want)
+				}
+			}
+		})
+	}
+}
+
+// wantReadDeadline checks that the writer was given exactly one read
+// deadline, want after a moment between before and after, or none at all
+// when want is 0.
+func (w *deadlineWriter) wantReadDeadline(t *testing.T, before, after time.Time, want time.Duration) {
+	t.Helper()
+	if want == 0 {
+		if len(w.read) != 0 {
+			t.Errorf("read deadlines = %v, want none", w.read)
+		}
+		return
+	}
+	if len(w.read) != 1 {
+		t.Fatalf("read deadlines = %v, want one", w.read)
+	}
+	if got := w.read[0]; got.Before(before.Add(want)) || got.After(after.Add(want)) {
+		t.Errorf("deadline = now + %s, want now + %s", got.Sub(before), want)
+	}
+}
+
+// deadlineWriter is a response writer that records the deadlines it is
+// given, in order.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	read  []time.Time
+	write []time.Time
+	// written is how many write deadlines were set when the first byte of
+	// the body was written.
+	written int
+}
+
+func (w *deadlineWriter) SetReadDeadline(t time.Time) error {
+	w.read = append(w.read, t)
+	return nil
+}
+
+func (w *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	w.write = append(w.write, t)
+	return nil
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	if w.Body.Len() == 0 {
+		w.written = len(w.write)
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// TestWriteJSON_Deadline: a reply is written under a deadline that grows
+// with its size, so a client that does not read a reply does not hold it.
+// TestPull_StalledClient shows the deadline at work.
+func TestWriteJSON_Deadline(t *testing.T) {
+	const writeTimeout = 10 * time.Second
+	tb := newTestBroker(t, withConfig(func(c *Config) { c.writeTimeout = writeTimeout }))
+	tests := []struct {
+		name  string
+		reply any
+		want  time.Duration
+	}{
+		{"a small reply", wire.Empty{}, writeTimeout},
+		{"a reply of two MiB", strings.Repeat("x", 2<<20), 3 * writeTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			before := time.Now()
+			tb.svc.writeJSON(w, http.StatusOK, tt.reply)
+			after := time.Now()
+			if len(w.write) != 1 || w.written != 1 {
+				t.Fatalf("%d write deadlines, %d of them before the body, want one that is set before the body is written",
+					len(w.write), w.written)
+			}
+			if got := w.write[0]; got.Before(before.Add(tt.want)) || got.After(after.Add(tt.want)) {
+				t.Errorf("deadline = now + %s, want now + %s", got.Sub(before), tt.want)
+			}
+		})
+	}
+}
+
+func TestTransferTimeout(t *testing.T) {
+	const base = 30 * time.Second
+	tests := []struct {
+		size int
+		want time.Duration
+	}{
+		{0, base},
+		{1023, base},
+		{openBodyLimit, base + base*4/1024},
+		{1 << 20, 2 * base},
+		{wire.BodyLimit(wire.MaxMessageBytesDefault), base + base*1600/1024},
+		{wire.BodyLimit(MaxMessageBytesLimit), base + base*393280/1024},
+	}
+	for _, tt := range tests {
+		if got := transferTimeout(base, tt.size); got != tt.want {
+			t.Errorf("transferTimeout(%s, %d) = %s, want %s", base, tt.size, got, tt.want)
+		}
+	}
+	// The largest body a broker can be configured for has hours, not an
+	// overflowed duration.
+	if got := transferTimeout(base, wire.BodyLimit(MaxMessageBytesLimit)); got < time.Hour || got > 4*time.Hour {
+		t.Errorf("the largest body has %s", got)
 	}
 }
 

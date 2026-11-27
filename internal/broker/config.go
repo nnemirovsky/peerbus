@@ -65,8 +65,12 @@ const (
 	// defaultSweepInterval is the time between two retention sweeps.
 	defaultSweepInterval = 10 * time.Minute
 	// defaultWriteTimeout is how long one write to an event stream may take
-	// before the broker gives the client up.
+	// before the broker gives the client up, and the least time a client has
+	// to take an ordinary reply.
 	defaultWriteTimeout = 30 * time.Second
+	// defaultReadTimeout is the least time a client has to send the body of
+	// a request.
+	defaultReadTimeout = 30 * time.Second
 	// defaultPageBytes is the byte budget of one page of unread records: a
 	// pull reply, or one read of an event stream from the store. The payload
 	// limit is the largest record, so the default is a few of the largest
@@ -126,14 +130,17 @@ type Config struct {
 	// MaxMessageBytes is the limit on the size of a payload.
 	MaxMessageBytes int
 
-	// keepAlive, sweepInterval, writeTimeout and pageBytes are knobs for
-	// tests, fixed in a real broker: the time between two keep-alive pings on
-	// an event stream, the time between two retention sweeps, how long one
-	// write to an event stream may take, and the byte budget of a page of
-	// unread records.
+	// keepAlive, sweepInterval, writeTimeout, readTimeout and pageBytes are
+	// knobs for tests, fixed in a real broker: the time between two
+	// keep-alive pings on an event stream, the time between two retention
+	// sweeps, how long one write to an event stream may take (and the base of
+	// the time a client has to take a reply), the base of the time a client
+	// has to send a request body, and the byte budget of a page of unread
+	// records.
 	keepAlive     time.Duration
 	sweepInterval time.Duration
 	writeTimeout  time.Duration
+	readTimeout   time.Duration
 	pageBytes     int
 }
 
@@ -281,6 +288,9 @@ func (c Config) withDefaults() Config {
 	if c.writeTimeout == 0 {
 		c.writeTimeout = defaultWriteTimeout
 	}
+	if c.readTimeout == 0 {
+		c.readTimeout = defaultReadTimeout
+	}
 	if c.pageBytes == 0 {
 		c.pageBytes = defaultPageBytes
 	}
@@ -303,7 +313,8 @@ func (c Config) checkLimits() error {
 		{"the rate window", c.RateWindow},
 		{"the keep-alive interval", c.keepAlive},
 		{"the sweep interval", c.sweepInterval},
-		{"the write timeout of an event stream", c.writeTimeout},
+		{"the write timeout", c.writeTimeout},
+		{"the read timeout of a request body", c.readTimeout},
 	} {
 		if v.d <= 0 {
 			return fmt.Errorf("broker config: %s must be positive", v.what)

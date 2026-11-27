@@ -94,8 +94,9 @@ func (tb *testBroker) streamAt(t *testing.T, base, token, session string) *sseSt
 	return readStream(ctx, cancel, resp.Header, resp.Body)
 }
 
-// TestHTTPServer: the server bounds the time for a request header and has
-// no write timeout, which would cut every event stream.
+// TestHTTPServer: the server bounds the time for a request header and the
+// time a connection may sit idle, and has no timeout for a whole request,
+// which would cut every event stream.
 func TestHTTPServer(t *testing.T) {
 	tb := newTestBroker(t)
 	base, cancel := context.WithCancel(context.Background())
@@ -103,6 +104,11 @@ func TestHTTPServer(t *testing.T) {
 	srv := tb.svc.httpServer(base)
 	if srv.ReadHeaderTimeout != 10*time.Second {
 		t.Errorf("ReadHeaderTimeout = %s, want 10s", srv.ReadHeaderTimeout)
+	}
+	// Longer than the 90 seconds after which the HTTP client of Go drops an
+	// idle connection, so the client closes first.
+	if srv.IdleTimeout != 2*time.Minute {
+		t.Errorf("IdleTimeout = %s, want 2m: an idle connection must not be held for ever", srv.IdleTimeout)
 	}
 	if srv.WriteTimeout != 0 || srv.ReadTimeout != 0 {
 		t.Errorf("WriteTimeout = %s, ReadTimeout = %s, want none: a stream is one endless reply",
