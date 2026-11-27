@@ -4,83 +4,29 @@ package main
 // verify: 0 intact, 1 a break was found, 2 operational error.
 
 import (
-	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
-	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
-	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/store"
-	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // defaultDBPath is the store location used when --db is not given.
 const defaultDBPath = "peerbus.db"
 
-// brokerServe parses serve-subcommand flags, loads broker config from env
-// (env-overrides-struct precedence; see internal/broker.LoadConfig), and
-// runs the WebSocket broker until SIGINT/SIGTERM. Exit 0 on clean shutdown,
-// 2 on config/operational error.
-func brokerServe(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("peerbus serve", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	showVersion := fs.Bool("version", false, "print version and exit")
-	dbPath := fs.String("db", defaultDBPath, "path to the durable SQLite store")
-	fs.Usage = func() {
-		_, _ = fmt.Fprintf(stderr, "usage: peerbus serve [flags]\n\n")
-		_, _ = fmt.Fprintf(stderr, "config loaded from PEERBUS_* env (LISTEN, TOKENS, DB)\n\n")
-		_, _ = fmt.Fprintf(stderr, "flags:\n")
-		fs.PrintDefaults()
-	}
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *showVersion {
-		_, _ = fmt.Fprintln(stdout, version.String())
-		return 0
-	}
+// envHMACSecret names the end-to-end signing secret. Only clients hold it.
+const envHMACSecret = "PEERBUS_HMAC_SECRET"
 
-	cfg, err := broker.LoadConfig(broker.Config{DBPath: *dbPath})
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: %v\n", err)
-		return 2
-	}
-	if w := brokerSecretWarning(os.Getenv); w != "" {
-		_, _ = fmt.Fprintln(stderr, w)
-	}
+// notInThisBuildStep is what `serve` and `adapter` print while the v2 broker
+// and the v2 adapters are being built: the v1 runtime is gone and their
+// replacements are not wired into the binary yet.
+const notInThisBuildStep = "not available in this build step"
 
-	st, err := store.Open(cfg.DBPath)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: open store %q: %v\n", cfg.DBPath, err)
-		return 2
-	}
-	defer func() { _ = st.Close() }()
-
-	log := slog.New(slog.NewTextHandler(stderr, nil))
-	srv := broker.NewServer(
-		broker.NewAuthenticator(cfg.Tokens),
-		broker.NewRegistry(),
-		st,
-		log,
-	)
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	_, _ = fmt.Fprintf(stdout, "peerbus: serving on %s\n", cfg.ListenAddr)
-	if err := srv.ListenAndServe(ctx, cfg.ListenAddr); err != nil &&
-		!errors.Is(err, context.Canceled) {
-		_, _ = fmt.Fprintf(stderr, "peerbus: serve: %v\n", err)
-		return 2
-	}
-	_, _ = fmt.Fprintln(stdout, "peerbus: shut down cleanly")
-	return 0
+// brokerServe is a stub until the v2 broker is wired in. It exits 2.
+func brokerServe(_ []string, _, stderr io.Writer) int {
+	_, _ = fmt.Fprintf(stderr, "peerbus: serve: %s\n", notInThisBuildStep)
+	return 2
 }
 
 // brokerAuditVerify implements the `audit verify` subcommand. The first
@@ -131,9 +77,9 @@ func brokerAuditVerify(args []string, stdout, stderr io.Writer) int {
 // holds it could sign messages as any peer, which is what end-to-end HMAC is
 // meant to rule out.
 func brokerSecretWarning(getenv func(string) string) string {
-	if getenv(broker.EnvHMACSecret) == "" {
+	if getenv(envHMACSecret) == "" {
 		return ""
 	}
-	return "peerbus: warning: " + broker.EnvHMACSecret + " is set, but the broker does not use it. " +
+	return "peerbus: warning: " + envHMACSecret + " is set, but the broker does not use it. " +
 		"Remove it from the broker's environment so the broker host cannot sign messages; only the adapters need it."
 }

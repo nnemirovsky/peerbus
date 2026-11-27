@@ -98,3 +98,15 @@ func (d *Dedupe) Len() int {
 	defer d.mu.Unlock()
 	return d.ll.Len()
 }
+
+// forget removes id from the cache, so that a later delivery of it counts as
+// new again. A consumer calls it when it failed to consume a message it had
+// already marked as seen. Forgetting an absent id is a no-op.
+func (d *Dedupe) forget(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if el, ok := d.idx[id]; ok {
+		d.ll.Remove(el)
+		delete(d.idx, id)
+	}
+}

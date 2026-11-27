@@ -7,24 +7,15 @@ import (
 	"sync"
 )
 
-// --adapter mode dispatch — an ADDITIVE registry, not a switch.
+// --adapter mode dispatch: an additive registry, not a switch.
 //
-// The broker never knows the adapter mode (Solution Overview: "broker
-// never knows the mode"). Each mode is one Go binary behaviour selected by
-// --adapter=<mode>. A new mode registers itself with Register (typically
-// from an init() in its own file: internal/adapter/generic.go in Task 10,
-// internal/adapter/cc.go in Task 11) WITHOUT editing any central switch —
-// that is the "additive future modes" requirement.
-//
-// The real modes register themselves from their own init() — generic.go
-// registers "generic", cc.go registers "cc" — so this file owns ONLY the
-// registry mechanism, never a per-mode entry. Adding a mode is a new file
-// with an init(), no edit here.
+// The broker never knows the adapter mode. Each mode is one behaviour of the
+// binary, selected by --adapter=<mode>. A mode registers itself with Register
+// from an init() in its own file, so adding one never edits a central switch.
+// This file owns only the registry mechanism, never a per-mode entry.
 
-// Mode is a running adapter instance. The skeleton's contract is just
-// Run(ctx) -> error so the binary can start it and exit on its return;
-// concrete modes (Task 10/11) embed a ResumingClient and an MCP/channel
-// server behind this same interface.
+// Mode is a running adapter instance. The binary starts it with Run and exits
+// when Run returns.
 type Mode interface {
 	// Run drives the adapter until ctx is cancelled or a fatal error.
 	Run(ctx context.Context) error
@@ -32,9 +23,12 @@ type Mode interface {
 	Name() string
 }
 
-// Constructor builds a Mode from the static client config. dedupeSize
-// bounds the shared seen-id cache (non-positive => DefaultDedupeSize).
-type Constructor func(cfg ClientConfig, dedupeSize int) (Mode, error)
+// Config is what the binary hands to a mode's constructor. It is a
+// placeholder until the first v2 mode is ported and fills it in.
+type Config struct{}
+
+// Constructor builds a Mode from the adapter configuration.
+type Constructor func(Config) (Mode, error)
 
 var (
 	registryMu sync.RWMutex

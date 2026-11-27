@@ -4,14 +4,12 @@
 //
 // Subcommands:
 //
-//	serve                       start the WebSocket broker (token auth + peer
-//	                            registry + direct/broadcast routing, offline
-//	                            queue, ack/redelivery).
+//	serve                       start the broker. A stub that exits 2 until
+//	                            the v2 broker is wired in.
 //	audit verify [--db PATH]    walk the blake3 hash-chain audit log and
 //	                            report any break.
-//	adapter --adapter=<mode>    run the adapter (mode resolved through the
-//	                            additive --adapter dispatch registry; today:
-//	                            cc | generic).
+//	adapter --adapter=<mode>    run an adapter. A stub that exits 2 until the
+//	                            v2 adapter modes are wired in.
 //
 // Top-level flags:
 //
@@ -80,12 +78,10 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "usage: peerbus <command> [flags]\n\n")
 	_, _ = fmt.Fprintf(w, "commands:\n")
-	_, _ = fmt.Fprintf(w, "  serve                        start the WebSocket broker\n")
+	_, _ = fmt.Fprintf(w, "  serve                        start the broker (%s)\n", notInThisBuildStep)
 	_, _ = fmt.Fprintf(w, "  audit verify [--db PATH]     walk the blake3 audit hash-chain\n")
-	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (cc | generic)\n\n")
+	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (%s)\n\n", notInThisBuildStep)
 	_, _ = fmt.Fprintf(w, "flags:\n")
 	_, _ = fmt.Fprintf(w, "  --version                    print version and exit\n")
-	_, _ = fmt.Fprintf(w, "  -h, --help                   print this help and exit\n\n")
-	_, _ = fmt.Fprintf(w, "serve config is loaded from PEERBUS_* env (LISTEN, TOKENS, HMAC_SECRET, DB).\n")
-	_, _ = fmt.Fprintf(w, "adapter config is loaded from PEERBUS_* env (URL, NAME, TOKEN, HMAC_SECRET).\n")
+	_, _ = fmt.Fprintf(w, "  -h, --help                   print this help and exit\n")
 }

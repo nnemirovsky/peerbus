@@ -5,108 +5,50 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/nnemirovsky/peerbus/internal/adapter"
-	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/channel"
-	hmacpkg "github.com/nnemirovsky/peerbus/internal/hmac"
-	"github.com/nnemirovsky/peerbus/internal/store"
-	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// testSecret is a non-secret 32-byte fixture (same shape the broker/adapter
-// tests use).
-var testSecret = []byte(strings.Repeat("peerbus-test-", 4)[:hmacpkg.MinSecretLen])
+// ── fake OutboundBus: records what the tools ask for ──
 
-// ── in-process broker fixture (mirrors internal/mcp/server_test.go) ──
-
-type brokerFixture struct {
-	t     *testing.T
-	st    *store.Store
-	wsURL string
+type sentMessage struct {
+	to   string
+	body string
 }
 
-func newBrokerFixture(t *testing.T) *brokerFixture {
-	t.Helper()
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	srv := broker.NewServer(broker.NewAuthenticator([]string{"tok"}), broker.NewRegistry(), st, nil)
-	hs := httptest.NewServer(srv)
-	t.Cleanup(hs.Close)
-	return &brokerFixture{t: t, st: st, wsURL: "ws" + strings.TrimPrefix(hs.URL, "http")}
+type fakeBus struct {
+	mu         sync.Mutex
+	self       string
+	peers      []string
+	sent       []sentMessage
+	broadcasts []string
 }
 
-func (f *brokerFixture) cfg(name string) adapter.ClientConfig {
-	return adapter.ClientConfig{URL: f.wsURL, Token: "tok", Name: name, HMACSecret: testSecret}
+func (b *fakeBus) Send(_ context.Context, to string, body json.RawMessage) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sent = append(b.sent, sentMessage{to: to, body: string(body)})
+	return nil
 }
 
-func (f *brokerFixture) rawClient(ctx context.Context, name string) *adapter.Client {
-	f.t.Helper()
-	c := adapter.NewClient(f.cfg(name))
-	if err := c.Connect(ctx); err != nil {
-		f.t.Fatalf("connect %s: %v", name, err)
-	}
-	return c
+func (b *fakeBus) Broadcast(_ context.Context, body json.RawMessage) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.broadcasts = append(b.broadcasts, string(body))
+	return nil
 }
 
-// ── cc bus over the real resuming client (mirrors internal/adapter/cc.go's
-// ccBus — built from EXPORTED adapter APIs so the test drives the real
-// broker WS client + reconnect/resume + shared dedupe + HMAC, not a fake) ──
-
-type ccBus struct{ rc *adapter.ResumingClient }
-
-func (b *ccBus) Send(ctx context.Context, to string, body json.RawMessage) error {
-	c := b.rc.Client()
-	if c == nil {
-		return adapter.ErrNotConnected
-	}
-	return c.Send(ctx, "out-"+to+"-"+time.Now().Format("150405.000000000"), to, time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", body)
+func (b *fakeBus) Peers(context.Context) (string, []string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.self, b.peers, nil
 }
 
-func (b *ccBus) Broadcast(ctx context.Context, body json.RawMessage) error {
-	c := b.rc.Client()
-	if c == nil {
-		return adapter.ErrNotConnected
-	}
-	return c.Broadcast(ctx, "bc-"+time.Now().Format("150405.000000000"), time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", body)
-}
-
-func (b *ccBus) Peers(ctx context.Context) (string, []string, error) {
-	self := b.rc.Name()
-	c := b.rc.Client()
-	if c == nil {
-		return self, nil, adapter.ErrNotConnected
-	}
-	sink := make(chan []string, 1)
-	c.SetPeersSink(sink)
-	defer c.SetPeersSink(nil)
-	if err := c.RequestPeers(ctx); err != nil {
-		return self, nil, err
-	}
-	select {
-	case names := <-sink:
-		out := make([]string, 0, len(names))
-		for _, n := range names {
-			if n != self {
-				out = append(out, n)
-			}
-		}
-		return self, out, nil
-	case <-ctx.Done():
-		return self, nil, ctx.Err()
-	case <-time.After(5 * time.Second):
-		return self, nil, context.DeadlineExceeded
-	}
-}
-
-// ── harness: real channel.Server wired to a real broker over pipes ──
+// ── harness: real channel.Server over pipes on top of a fake bus ──
 
 type harness struct {
 	t      *testing.T
@@ -114,34 +56,25 @@ type harness struct {
 	out    *bufio.Reader
 	frames chan json.RawMessage // single reader goroutine -> here
 	srv    *channel.Server
-	stop   func()
 	nextID int
 }
 
-func newHarness(t *testing.T, f *brokerFixture, name string) *harness {
+// newHarness starts the server and completes the initialize handshake.
+func newHarness(t *testing.T, bus channel.OutboundBus) *harness {
+	t.Helper()
+	h := startHarness(t, bus)
+	h.initialize()
+	return h
+}
+
+// startHarness starts the server and leaves the handshake to the test.
+func startHarness(t *testing.T, bus channel.OutboundBus) *harness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-
-	rc := adapter.NewResumingClient(f.cfg(name), 64)
-	bus := &ccBus{rc: rc}
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	srv := channel.NewServer(bus, inR, outW)
-
-	// resume loop: each verified+deduped delivery -> claude/channel push
-	// (exactly what internal/adapter/cc.go's ccBus.handle does).
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		_ = rc.Run(ctx, func(_ context.Context, env wire.Envelope) error {
-			srv.Deliver(channel.Inbound{
-				ID: env.ID, From: env.From, Source: env.Source,
-				Kind: string(env.Kind), Body: env.Body,
-			})
-			return nil
-		})
-	}()
 
 	serveDone := make(chan struct{})
 	go func() {
@@ -153,7 +86,7 @@ func newHarness(t *testing.T, f *brokerFixture, name string) *harness {
 
 	// SINGLE stdout reader goroutine. Two ad-hoc reader goroutines on one
 	// bufio.Reader race and steal each other's frames; funnel every frame
-	// through one channel instead so readFrame/readFrameNoFail just select.
+	// through one channel instead so readFrame just selects.
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -168,26 +101,13 @@ func newHarness(t *testing.T, f *brokerFixture, name string) *harness {
 		}
 	}()
 
-	h.stop = func() {
+	t.Cleanup(func() {
 		_ = inW.Close()
 		cancel()
 		<-serveDone
-		<-loopDone
 		_ = outW.Close()
 		<-readerDone
-	}
-	t.Cleanup(h.stop)
-
-	// wait for a live broker connection so injected messages are not lost.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, _, err := bus.Peers(ctx); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	h.initialize()
+	})
 	return h
 }
 
@@ -222,19 +142,6 @@ func (h *harness) readFrame() json.RawMessage {
 	case <-time.After(5 * time.Second):
 		h.t.Fatalf("timed out waiting for a JSON-RPC frame")
 		return nil
-	}
-}
-
-// readFrameNoFail returns the next frame within d, or (nil,false) on
-// timeout. Used to assert that NO notification is emitted (the unread frame
-// stays queued in the single reader's channel, so a later readFrame still
-// sees subsequent frames in order).
-func (h *harness) readFrameNoFail(d time.Duration) (json.RawMessage, bool) {
-	select {
-	case f := <-h.frames:
-		return f, true
-	case <-time.After(d):
-		return nil, false
 	}
 }
 
@@ -306,17 +213,34 @@ type pushFrame struct {
 
 // TestInitializeAdvertisesChannelCapability: the initialize result advertises
 // experimental["claude/channel"]={} AND tools, with the cc serverInfo name.
-// (asserted inside newHarness.initialize)
+// (asserted inside harness.initialize)
 func TestInitializeAdvertisesChannelCapability(t *testing.T) {
-	f := newBrokerFixture(t)
-	_ = newHarness(t, f, "cc-init")
+	_ = newHarness(t, &fakeBus{self: "cc-init"})
+}
+
+// TestInitializedSignal: Initialized() stays open until the client sends
+// notifications/initialized and is closed after it. A push before that point
+// would be dropped by Claude Code, so the adapter waits on this channel.
+func TestInitializedSignal(t *testing.T) {
+	h := startHarness(t, &fakeBus{self: "cc-gate"})
+	_ = h.sendReq("initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	select {
+	case <-h.srv.Initialized():
+		t.Fatalf("Initialized() closed before notifications/initialized")
+	default:
+	}
+	h.notify("notifications/initialized")
+	select {
+	case <-h.srv.Initialized():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Initialized() did not close after notifications/initialized")
+	}
 }
 
 // TestToolsListNoDrain: cc advertises bus.send/broadcast/peers and NOT
 // bus.drain (it is push-driven, not host-drained).
 func TestToolsListNoDrain(t *testing.T) {
-	f := newBrokerFixture(t)
-	h := newHarness(t, f, "cc-tools")
+	h := newHarness(t, &fakeBus{self: "cc-tools"})
 	resp := h.sendReq("tools/list", nil)
 	var r struct {
 		Result struct {
@@ -342,26 +266,16 @@ func TestToolsListNoDrain(t *testing.T) {
 	}
 }
 
-// TestNotificationMapping: a broker deliver becomes exactly one
-// notifications/claude/channel push with correct content + meta
-// (from/source/msg_id); a repeat id is suppressed by the shared dedupe; a
-// forged-HMAC inbound is skipped (no notification, no crash).
+// TestNotificationMapping: one delivery becomes exactly one
+// notifications/claude/channel push with the right content and meta
+// (from/source/msg_id/kind), and a second delivery pushes again.
 func TestNotificationMapping(t *testing.T) {
-	f := newBrokerFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	h := newHarness(t, &fakeBus{self: "cc-rx"})
 
-	h := newHarness(t, f, "cc-rx")
-
-	// peer "tx" sends a direct message to the cc adapter.
-	tx := f.rawClient(ctx, "tx")
-	defer tx.Close()
-
-	body, _ := json.Marshal("hello from tx")
-	if err := tx.Send(ctx, "msg-1", "cc-rx", time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", body); err != nil {
-		t.Fatalf("tx send: %v", err)
-	}
-
+	h.srv.Deliver(channel.Inbound{
+		ID: "msg-1", From: "tx", Source: "peer-bus", Kind: "msg",
+		Body: json.RawMessage(`"hello from tx"`),
+	})
 	frame := h.readFrame()
 	var pf pushFrame
 	if err := json.Unmarshal(frame, &pf); err != nil {
@@ -373,174 +287,93 @@ func TestNotificationMapping(t *testing.T) {
 	if pf.Method != "notifications/claude/channel" {
 		t.Fatalf("method = %q, want notifications/claude/channel", pf.Method)
 	}
-	// Single-line content: `📨 <kind> from <from>: "<body>"`. Body is a JSON
-	// string ("hello from tx"), so decodeBody unwraps it to that text.
-	want := "\U0001F4E8 msg from tx: \"hello from tx\""
-	if pf.Params.Content != want {
+	// Single-line content: `📨 <kind> from <from>: "<body>"`. The body is a
+	// JSON string, so decodeBody unwraps it to that text.
+	if want := "\U0001F4E8 msg from tx: \"hello from tx\""; pf.Params.Content != want {
 		t.Fatalf("content = %q, want %q", pf.Params.Content, want)
 	}
-	if pf.Params.Meta["from"] != "tx" {
-		t.Fatalf("meta.from = %q, want tx", pf.Params.Meta["from"])
+	wantMeta := map[string]string{"from": "tx", "source": "peer-bus", "msg_id": "msg-1", "kind": "msg"}
+	if len(pf.Params.Meta) != len(wantMeta) {
+		t.Fatalf("meta = %v, want %v", pf.Params.Meta, wantMeta)
 	}
-	if pf.Params.Meta["source"] != "peer-bus" {
-		t.Fatalf("meta.source = %q, want peer-bus", pf.Params.Meta["source"])
-	}
-	if pf.Params.Meta["msg_id"] != "msg-1" {
-		t.Fatalf("meta.msg_id = %q, want msg-1", pf.Params.Meta["msg_id"])
-	}
-	if pf.Params.Meta["kind"] != "msg" {
-		t.Fatalf("meta.kind = %q, want msg", pf.Params.Meta["kind"])
+	for k, want := range wantMeta {
+		if pf.Params.Meta[k] != want {
+			t.Fatalf("meta.%s = %q, want %q", k, pf.Params.Meta[k], want)
+		}
 	}
 
-	// Re-send the SAME id: broker dedups by UNIQUE(id) so it never even
-	// reaches the adapter again -> no second push.
-	if err := tx.Send(ctx, "msg-1", "cc-rx", time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", body); err != nil {
-		t.Fatalf("tx resend: %v", err)
-	}
-	if frame, ok := h.readFrameNoFail(400 * time.Millisecond); ok {
-		t.Fatalf("duplicate id produced a second push: %s", frame)
-	}
-
-	// A NEW id still pushes (loop survived the duplicate).
-	body2, _ := json.Marshal("second")
-	if err := tx.Send(ctx, "msg-2", "cc-rx", time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", body2); err != nil {
-		t.Fatalf("tx send 2: %v", err)
-	}
+	h.srv.Deliver(channel.Inbound{
+		ID: "msg-2", From: "tx", Source: "peer-bus", Kind: "msg",
+		Body: json.RawMessage(`"second"`),
+	})
 	frame2 := h.readFrame()
 	var pf2 pushFrame
 	if err := json.Unmarshal(frame2, &pf2); err != nil {
 		t.Fatalf("push2 decode: %v (%s)", err, frame2)
 	}
-	if !strings.Contains(pf2.Params.Content, `: "second"`) ||
-		pf2.Params.Meta["msg_id"] != "msg-2" {
+	if !strings.Contains(pf2.Params.Content, `: "second"`) || pf2.Params.Meta["msg_id"] != "msg-2" {
 		t.Fatalf("unexpected second push: %s", frame2)
 	}
 }
 
-// TestForgedInboundSkipped: a message signed with the WRONG secret is
-// HMAC-rejected by the shared client and never surfaced as a push; a
-// subsequent well-signed message still pushes (loop did not crash).
-func TestForgedInboundSkipped(t *testing.T) {
-	f := newBrokerFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	h := newHarness(t, f, "cc-rx2")
-
-	// forged peer: connects with a DIFFERENT HMAC secret -> its signature
-	// fails the recipient's verify.
-	forgedCfg := f.cfg("forger")
-	forgedCfg.HMACSecret = []byte(strings.Repeat("wrong-secret-x", 3)[:hmacpkg.MinSecretLen])
-	forged := adapter.NewClient(forgedCfg)
-	if err := forged.Connect(ctx); err != nil {
-		t.Fatalf("forged connect: %v", err)
-	}
-	defer forged.Close()
-
-	fb, _ := json.Marshal("forged payload")
-	if err := forged.Send(ctx, "forged-1", "cc-rx2", time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", fb); err != nil {
-		t.Fatalf("forged send: %v", err)
-	}
-	if frame, ok := h.readFrameNoFail(500 * time.Millisecond); ok {
-		t.Fatalf("forged message produced a push (must be skipped): %s", frame)
-	}
-
-	// a legitimately-signed message still pushes.
-	tx := f.rawClient(ctx, "tx2")
-	defer tx.Close()
-	gb, _ := json.Marshal("legit")
-	if err := tx.Send(ctx, "legit-1", "cc-rx2", time.Now().UTC().Format(time.RFC3339Nano), "peer-bus", gb); err != nil {
-		t.Fatalf("legit send: %v", err)
-	}
-	frame := h.readFrame()
-	var pf pushFrame
-	if err := json.Unmarshal(frame, &pf); err != nil {
-		t.Fatalf("legit push decode: %v (%s)", err, frame)
-	}
-	if !strings.Contains(pf.Params.Content, `: "legit"`) {
-		t.Fatalf("content = %q, want body 'legit' in single-line format", pf.Params.Content)
-	}
-}
-
-// TestOutboundTools: bus.send / bus.broadcast / bus.peers hit the in-process
-// broker and the outbound message is HMAC-verifiable end-to-end (direct).
+// TestOutboundTools: bus.send / bus.broadcast / bus.peers reach the bus
+// through the shared tool plumbing and report what they did.
 func TestOutboundTools(t *testing.T) {
-	f := newBrokerFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	bus := &fakeBus{self: "cc-sender", peers: []string{"peer2"}}
+	h := newHarness(t, bus)
 
-	rx := f.rawClient(ctx, "peer2")
-	defer rx.Close()
-
-	h := newHarness(t, f, "cc-sender")
-
-	// bus.peers lists the registry as {self, peers}.
 	st, isErr, rpcErr := h.callTool("bus.peers", nil)
 	if rpcErr != nil || isErr {
 		t.Fatalf("bus.peers failed: rpcErr=%v isErr=%v", rpcErr, isErr)
 	}
-	if self, _ := st["self"].(string); self != "cc-sender" {
+	if st["self"] != "cc-sender" {
 		t.Fatalf("bus.peers self = %v, want cc-sender", st["self"])
 	}
-	peers, _ := st["peers"].([]any)
-	found := false
-	for _, p := range peers {
-		if p == "peer2" {
-			found = true
-		}
-		if p == "cc-sender" {
-			t.Fatalf("bus.peers must not include self; got %v", peers)
-		}
-	}
-	if !found {
-		t.Fatalf("bus.peers missing peer2: %v", st["peers"])
+	if peers, _ := st["peers"].([]any); len(peers) != 1 || peers[0] != "peer2" {
+		t.Fatalf("bus.peers peers = %v, want [peer2]", st["peers"])
 	}
 
-	// bus.send -> peer2 receives an HMAC-verifiable direct message.
-	_, isErr, rpcErr = h.callTool("bus.send", map[string]any{
+	st, isErr, rpcErr = h.callTool("bus.send", map[string]any{
 		"to":   "peer2",
 		"body": map[string]any{"hi": "there"},
 	})
 	if rpcErr != nil || isErr {
 		t.Fatalf("bus.send failed: rpcErr=%v isErr=%v", rpcErr, isErr)
 	}
-	del, err := rx.Recv(ctx) // Recv HMAC-verifies; an error here = bad signature
-	if err != nil {
-		t.Fatalf("peer2 recv (HMAC verify): %v", err)
-	}
-	env := del.Envelope
-	if env.From != "cc-sender" {
-		t.Fatalf("from = %q, want cc-sender", env.From)
-	}
-	var got map[string]string
-	if err := json.Unmarshal(env.Body, &got); err != nil || got["hi"] != "there" {
-		t.Fatalf("unexpected body %s (%v)", env.Body, err)
+	if st["sent"] != true || st["to"] != "peer2" {
+		t.Fatalf("bus.send result = %v, want sent=true to=peer2", st)
 	}
 
-	// bus.broadcast: a raw recipient must actually receive the broadcast,
-	// end-to-end HMAC-verifiable (the broker delivers the sender's verbatim
-	// signed envelope; per-recipient routing rides on DeliveryKey).
-	bx := f.rawClient(ctx, "bx")
-	defer bx.Close()
-	_, isErr, rpcErr = h.callTool("bus.broadcast", map[string]any{
+	st, isErr, rpcErr = h.callTool("bus.broadcast", map[string]any{
 		"body": map[string]any{"all": "hands"},
 	})
 	if rpcErr != nil || isErr {
 		t.Fatalf("bus.broadcast failed: rpcErr=%v isErr=%v", rpcErr, isErr)
 	}
-	bdel, berr := bx.Recv(ctx)
-	if berr != nil {
-		t.Fatalf("broadcast not delivered to bx / failed HMAC: %v", berr)
+	if st["broadcast"] != true {
+		t.Fatalf("bus.broadcast result = %v, want broadcast=true", st)
 	}
-	if bdel.Envelope.From != "cc-sender" || bdel.Envelope.To != "*" {
-		t.Fatalf("broadcast env = from %q to %q, want cc-sender / *", bdel.Envelope.From, bdel.Envelope.To)
+
+	bus.mu.Lock()
+	defer bus.mu.Unlock()
+	if len(bus.sent) != 1 || bus.sent[0] != (sentMessage{to: "peer2", body: `{"hi":"there"}`}) {
+		t.Fatalf("bus saw sends %v, want one to peer2 with the body", bus.sent)
 	}
-	if bdel.DeliveryKey == "" || bdel.DeliveryKey == bdel.Envelope.ID {
-		t.Fatalf("broadcast delivery_key = %q, want per-recipient key != id", bdel.DeliveryKey)
+	if len(bus.broadcasts) != 1 || bus.broadcasts[0] != `{"all":"hands"}` {
+		t.Fatalf("bus saw broadcasts %v, want one with the body", bus.broadcasts)
 	}
-	var allGot map[string]string
-	if err := json.Unmarshal(bdel.Envelope.Body, &allGot); err != nil || allGot["all"] != "hands" {
-		t.Fatalf("broadcast body = %s (%v), want {\"all\":\"hands\"}", bdel.Envelope.Body, err)
+}
+
+// TestDrainIsInert: the cc server does not advertise bus.drain, and a host
+// that calls it anyway gets an empty list.
+func TestDrainIsInert(t *testing.T) {
+	h := newHarness(t, &fakeBus{self: "cc-drain"})
+	st, isErr, rpcErr := h.callTool("bus.drain", nil)
+	if rpcErr != nil || isErr {
+		t.Fatalf("bus.drain failed: rpcErr=%v isErr=%v", rpcErr, isErr)
+	}
+	if msgs, ok := st["messages"].([]any); !ok || len(msgs) != 0 {
+		t.Fatalf("bus.drain messages = %#v, want an empty list", st["messages"])
 	}
 }
 
@@ -586,14 +419,12 @@ func TestUniqueName_EnvOverride(t *testing.T) {
 	}
 }
 
-// TestAnnounceSelf: the startup self-announcement is ONE
+// TestAnnounceSelf: the self-announcement is ONE
 // notifications/claude/channel push with the correct content + meta
-// (kind=system, self=<name>). The cc adapter fires this once per session
-// after a successful register so the consuming Claude session immediately
-// knows its identity.
+// (kind=system, self=<name>), so the consuming Claude session knows its
+// identity.
 func TestAnnounceSelf(t *testing.T) {
-	f := newBrokerFixture(t)
-	h := newHarness(t, f, "cc-announce")
+	h := newHarness(t, &fakeBus{self: "cc-announce"})
 	h.srv.AnnounceSelf("cc-announce")
 	frame := h.readFrame()
 	var pf pushFrame
@@ -615,260 +446,10 @@ func TestAnnounceSelf(t *testing.T) {
 	}
 }
 
-// ── self-announce gating: mirrors internal/adapter/cc.go wiring ──
-//
-// gatedHarness spins up the same triple as ccMode.Run — a real channel.Server
-// over pipes, a real ResumingClient against a real in-process broker, the
-// resume loop wired to forward inbound deliveries as channel pushes, AND the
-// SetOnConnect(<-srv.Initialized()) -> AnnounceSelf gate that is the subject
-// of these tests. The host side does NOT auto-send notifications/initialized
-// (unlike newHarness); each test drives the handshake explicitly so it can
-// observe what does and does not arrive before initialized.
-type gatedHarness struct {
-	t        *testing.T
-	in       *io.PipeWriter
-	out      *bufio.Reader
-	frames   chan json.RawMessage
-	srv      *channel.Server
-	rc       *adapter.ResumingClient
-	stop     func()
-	cancel   context.CancelFunc
-	loopDone <-chan struct{}
-	nextID   int
-}
-
-func newGatedHarness(t *testing.T, f *brokerFixture, name string) *gatedHarness {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-
-	rc := adapter.NewResumingClient(f.cfg(name), 64)
-	bus := &ccBus{rc: rc}
-
-	inR, inW := io.Pipe()
-	outR, outW := io.Pipe()
-	srv := channel.NewServer(bus, inR, outW)
-
-	// EXACTLY the gate cc.go installs: announce on every successful
-	// (re)register, but only after MCP notifications/initialized.
-	initialized := srv.Initialized()
-	rc.SetOnConnect(func() {
-		select {
-		case <-initialized:
-		case <-ctx.Done():
-			return
-		}
-		srv.AnnounceSelf(rc.Name())
-	})
-
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		_ = rc.Run(ctx, func(_ context.Context, env wire.Envelope) error {
-			srv.Deliver(channel.Inbound{
-				ID: env.ID, From: env.From, Source: env.Source,
-				Kind: string(env.Kind), Body: env.Body,
-			})
-			return nil
-		})
-	}()
-
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		_ = srv.Serve(ctx)
-	}()
-
-	h := &gatedHarness{
-		t: t, in: inW, out: bufio.NewReader(outR),
-		frames: make(chan json.RawMessage, 16),
-		srv:    srv, rc: rc, cancel: cancel, loopDone: loopDone,
-	}
-
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			line, err := h.out.ReadBytes('\n')
-			if len(line) > 0 {
-				h.frames <- json.RawMessage(strings.TrimRight(string(line), "\r\n"))
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	h.stop = func() {
-		_ = inW.Close()
-		cancel()
-		<-serveDone
-		<-loopDone
-		_ = outW.Close()
-		<-readerDone
-	}
-	t.Cleanup(h.stop)
-	return h
-}
-
-func (h *gatedHarness) sendReq(method string, params any) json.RawMessage {
-	h.t.Helper()
-	h.nextID++
-	req := map[string]any{"jsonrpc": "2.0", "id": h.nextID, "method": method}
-	if params != nil {
-		req["params"] = params
-	}
-	b, _ := json.Marshal(req)
-	if _, err := h.in.Write(append(b, '\n')); err != nil {
-		h.t.Fatalf("write %s: %v", method, err)
-	}
-	return h.readFrame()
-}
-
-func (h *gatedHarness) notify(method string) {
-	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
-	if _, err := h.in.Write(append(b, '\n')); err != nil {
-		h.t.Fatalf("notify %s: %v", method, err)
-	}
-}
-
-func (h *gatedHarness) readFrame() json.RawMessage {
-	h.t.Helper()
-	select {
-	case f := <-h.frames:
-		return f
-	case <-time.After(5 * time.Second):
-		h.t.Fatalf("timed out waiting for a JSON-RPC frame")
-		return nil
-	}
-}
-
-func (h *gatedHarness) readFrameNoFail(d time.Duration) (json.RawMessage, bool) {
-	select {
-	case f := <-h.frames:
-		return f, true
-	case <-time.After(d):
-		return nil, false
-	}
-}
-
-// waitForRegister waits until the resuming client has a live broker
-// connection (so the OnConnect callback is guaranteed to have fired at least
-// once). Mirrors newHarness's bus.Peers ping but works without the MCP
-// handshake having completed (peers is an outbound broker RPC, not an MCP
-// tool call here).
-func (h *gatedHarness) waitForRegister() {
-	h.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if h.rc.Client() != nil {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	h.t.Fatalf("resuming client never registered")
-}
-
-// TestAnnounceSelfGatedOnInitialized: AnnounceSelf MUST NOT fire before the
-// MCP client has sent notifications/initialized. Even after a successful
-// broker register (OnConnect has fired), no claude/channel push reaches
-// stdout until the handshake completes — Claude Code silently drops
-// server-initiated notifications received before initialized
-// (CHANNELS_SCHEMA.md §3) and we'd be writing them into the void.
-func TestAnnounceSelfGatedOnInitialized(t *testing.T) {
-	f := newBrokerFixture(t)
-	h := newGatedHarness(t, f, "cc-gated")
-	h.waitForRegister()
-
-	// Broker register is complete; OnConnect has been invoked. NO MCP
-	// handshake has happened yet. Assert nothing arrives.
-	if frame, ok := h.readFrameNoFail(400 * time.Millisecond); ok {
-		t.Fatalf("announce leaked before notifications/initialized: %s", frame)
-	}
-
-	// Now drive the handshake; the announce should land promptly.
-	resp := h.sendReq("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	if !strings.Contains(string(resp), `"protocolVersion"`) {
-		t.Fatalf("initialize response unexpected: %s", resp)
-	}
-	h.notify("notifications/initialized")
-
-	frame := h.readFrame()
-	var pf pushFrame
-	if err := json.Unmarshal(frame, &pf); err != nil {
-		t.Fatalf("announce decode: %v (%s)", err, frame)
-	}
-	if pf.Method != "notifications/claude/channel" {
-		t.Fatalf("method = %q, want notifications/claude/channel", pf.Method)
-	}
-	if pf.Params.Meta["kind"] != "system" || pf.Params.Meta["self"] != "cc-gated" {
-		t.Fatalf("meta = %v, want kind=system self=cc-gated", pf.Params.Meta)
-	}
-	if want := "\U0001F4E1 connected as cc-gated"; pf.Params.Content != want {
-		t.Fatalf("content = %q, want %q", pf.Params.Content, want)
-	}
-
-	// Exactly ONE announce per register. No spurious second push.
-	if frame, ok := h.readFrameNoFail(300 * time.Millisecond); ok {
-		t.Fatalf("second announce after single register: %s", frame)
-	}
-}
-
-// TestAnnounceSelfReannouncesOnReconnect: a broker drop + redial under the
-// same name triggers a SECOND announce. The first connect's announce already
-// fired (the session is past initialized), the resume loop reconnects on
-// drop and OnConnect runs again — the wait on initialized is a no-op the
-// second time so the banner lands immediately. Keeps the connected-as line
-// reliable across mid-session broker flaps.
-func TestAnnounceSelfReannouncesOnReconnect(t *testing.T) {
-	f := newBrokerFixture(t)
-	h := newGatedHarness(t, f, "cc-reconnect")
-	h.waitForRegister()
-
-	// Complete the handshake; consume the first announce.
-	_ = h.sendReq("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	h.notify("notifications/initialized")
-	first := h.readFrame()
-	var pf1 pushFrame
-	if err := json.Unmarshal(first, &pf1); err != nil {
-		t.Fatalf("first announce decode: %v (%s)", err, first)
-	}
-	if pf1.Params.Meta["self"] != "cc-reconnect" {
-		t.Fatalf("first announce self = %q, want cc-reconnect", pf1.Params.Meta["self"])
-	}
-
-	// Force a transport drop by closing the current Client. The resume
-	// loop redials under the same name and OnConnect fires again.
-	if c := h.rc.Client(); c != nil {
-		c.Close()
-	}
-
-	// A second announce MUST arrive after the redial succeeds.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		frame, ok := h.readFrameNoFail(200 * time.Millisecond)
-		if !ok {
-			continue
-		}
-		var pf2 pushFrame
-		if err := json.Unmarshal(frame, &pf2); err != nil {
-			t.Fatalf("decode reconnect frame: %v (%s)", err, frame)
-		}
-		// Skip any pre-existing buffered frames (none expected here).
-		if pf2.Method == "notifications/claude/channel" &&
-			pf2.Params.Meta["kind"] == "system" &&
-			pf2.Params.Meta["self"] == "cc-reconnect" {
-			return
-		}
-		t.Fatalf("unexpected frame after reconnect: %s", frame)
-	}
-	t.Fatalf("no re-announce within 3s of reconnect")
-}
-
 // TestPrettyContentDecoding exercises the three decode branches of the
-// single-line content body decoder via direct Server.Deliver calls (the
-// broker path is covered by the live-server tests above). Each branch maps
-// the opaque body JSON to the quoted body in the single-line content. Also
-// asserts the `broadcast` kind token renders correctly.
+// single-line content body decoder via direct Server.Deliver calls. Each
+// branch maps the opaque body JSON to the quoted body in the single-line
+// content. Also asserts the `broadcast` kind token renders correctly.
 func TestPrettyContentDecoding(t *testing.T) {
 	cases := []struct {
 		name string
@@ -884,8 +465,7 @@ func TestPrettyContentDecoding(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newBrokerFixture(t)
-			h := newHarness(t, f, "cc-fmt-"+tc.name)
+			h := newHarness(t, &fakeBus{self: "cc-fmt"})
 			h.srv.Deliver(channel.Inbound{
 				ID: "id-" + tc.name, From: "tx", Source: "peer-bus",
 				Kind: tc.kind, Body: json.RawMessage(tc.body),
