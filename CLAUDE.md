@@ -222,7 +222,9 @@ credentials file.
   `broker.WithPageBytes` / `brokertest.WithPageBytes`.
 - **Deadlines live in the HTTP layer.** The read deadline of a request body is
   set in `api.ServeHTTP` before the path is looked at, and the write deadline
-  in `writeJSON`; both scale with size. A handler adds none of its own.
+  in `api.writeJSON`; both scale with size. A handler adds none of its own.
+  `Service` holds no HTTP code but its three entry points (`Handler`, `Serve`,
+  `ListenAndServe`).
 - **Moving a cursor and reading the stream are ordered by one lock.** Code that
   places a cursor (`subscribe`, `unsubscribe`) holds `hub.holdPlacement` from
   before the store write until `subscriptionChanged` has told the stream, or

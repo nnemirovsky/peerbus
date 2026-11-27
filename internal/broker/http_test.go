@@ -321,7 +321,7 @@ func TestHTTP_StalledBody(t *testing.T) {
 func TestHTTP_BodyInTime(t *testing.T) {
 	const readTimeout = 100 * time.Millisecond
 	tb := newTestBroker(t, withConfig(func(c *Config) { c.readTimeout = readTimeout }))
-	slow := handle(tb.svc, false, func(ctx context.Context, _ Caller, _ wire.Empty) (wire.Empty, error) {
+	slow := handle(newAPI(tb.svc), false, func(ctx context.Context, _ Caller, _ wire.Empty) (wire.Empty, error) {
 		// Nothing but time shows that a deadline did not fire.
 		select {
 		case <-ctx.Done():
@@ -386,7 +386,7 @@ func TestHTTP_BodyReadDeadline(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, wire.PathSend, strings.NewReader(`{}`))
 			r.ContentLength = tt.length
 			before := time.Now()
-			body, err := tb.svc.readBody(w, r, tt.limit)
+			body, err := newAPI(tb.svc).readBody(w, r, tt.limit)
 			after := time.Now()
 			if err != nil || string(body) != `{}` {
 				t.Fatalf("readBody = %q, %v", body, err)
@@ -492,7 +492,7 @@ func TestWriteJSON_Deadline(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 			before := time.Now()
-			tb.svc.writeJSON(w, http.StatusOK, tt.reply)
+			newAPI(tb.svc).writeJSON(w, http.StatusOK, tt.reply)
 			after := time.Now()
 			if len(w.write) != 1 || w.written != 1 {
 				t.Fatalf("%d write deadlines, %d of them before the body, want one that is set before the body is written",
@@ -708,7 +708,7 @@ func TestWriteError_StatusFromCode(t *testing.T) {
 
 	// An error built without a constructor has no status of its own.
 	rec := httptest.NewRecorder()
-	tb.svc.writeError(rec, req, &wire.Error{Code: wire.CodeSessionExists, Message: "taken"})
+	newAPI(tb.svc).writeError(rec, req, &wire.Error{Code: wire.CodeSessionExists, Message: "taken"})
 	if rec.Code != http.StatusConflict {
 		t.Errorf("status = %d, want 409 from the code", rec.Code)
 	}
@@ -718,7 +718,7 @@ func TestWriteError_StatusFromCode(t *testing.T) {
 
 	// A message is written as it is, without HTML escaping.
 	rec = httptest.NewRecorder()
-	tb.svc.writeError(rec, req, wire.BadRequest(`<a> & "b"`))
+	newAPI(tb.svc).writeError(rec, req, wire.BadRequest(`<a> & "b"`))
 	if got := rec.Body.String(); got != `{"error":{"code":"bad_request","message":"<a> & \"b\""}}`+"\n" {
 		t.Errorf("body = %s", got)
 	}

@@ -382,27 +382,26 @@ type delivery struct {
 // for the session (event "replaced"), when the broker will not serve it any
 // longer (event "error": the token stopped working, the login is not allowed
 // any more, the session was deleted) or when the broker shuts down.
-func (s *Service) serveStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		s.writeError(w, r, wire.MethodNotAllowed("this path takes GET"))
+func (a *api) serveStream(w http.ResponseWriter, r *http.Request) {
+	s := a.s
+	if !a.allowMethod(w, r, http.MethodGet) {
 		return
 	}
 	caller, err := s.Authenticate(r.Context(), bearerToken(r))
 	if err != nil {
-		s.writeError(w, r, err)
+		a.writeError(w, r, err)
 		return
 	}
 	key, err := s.session(caller, r.URL.Query().Get(wire.StreamSessionParam))
 	if err != nil {
-		s.writeError(w, r, err)
+		a.writeError(w, r, err)
 		return
 	}
 	// The stream joins the hub before it reads anything, so a message that
 	// is appended while the backlog is written wakes it and is not missed.
 	st, ok := s.hub.attach(key)
 	if !ok {
-		s.writeError(w, r, wire.Internal("the broker is shutting down"))
+		a.writeError(w, r, wire.Internal("the broker is shutting down"))
 		return
 	}
 	defer func() {
@@ -414,9 +413,8 @@ func (s *Service) serveStream(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("Content-Type", wire.ContentTypeEventStream)
-	h.Set("Cache-Control", "no-store")
+	noStore(h)
 	h.Set("X-Accel-Buffering", "no")
-	h.Set("X-Content-Type-Options", "nosniff")
 	// The connection carries a write deadline when the stream ends, so it is
 	// not handed to another request.
 	h.Set("Connection", "close")

@@ -49,7 +49,7 @@ func transferTimeout(base time.Duration, size int) time.Duration {
 // request, however long its operation takes. For the same reason a request
 // without a body gets no deadline: the server is watching its connection
 // from the start.
-func (s *Service) limitBodyTime(w http.ResponseWriter, r *http.Request, size int) {
+func (a *api) limitBodyTime(w http.ResponseWriter, r *http.Request, size int) {
 	if r.ContentLength == 0 {
 		return
 	}
@@ -58,11 +58,13 @@ func (s *Service) limitBodyTime(w http.ResponseWriter, r *http.Request, size int
 	}
 	// A writer without deadlines (a test recorder) has no client that could
 	// stall.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(transferTimeout(s.cfg.readTimeout, size)))
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(transferTimeout(a.s.cfg.readTimeout, size)))
 }
 
-// api is the HTTP face of a Service: it maps a path to the handler of one
-// operation.
+// api is the HTTP face of a Service, and the one place of the broker that
+// knows about HTTP: it maps a path to the handler of one operation, puts the
+// body of a request and the reply under their deadlines, decodes the one and
+// encodes the other.
 type api struct {
 	s      *Service
 	routes map[string]http.Handler
@@ -75,40 +77,43 @@ type api struct {
 // is JSON, except the event stream once it has started, and every failure
 // has the body of a wire.ErrorReply. A handler that panics answers
 // "internal".
-func (s *Service) Handler() http.Handler {
+func (s *Service) Handler() http.Handler { return newAPI(s) }
+
+// newAPI returns the HTTP API of s with its routes.
+func newAPI(s *Service) *api {
 	a := &api{s: s}
 	a.routes = map[string]http.Handler{
 		wire.PathInfo: http.HandlerFunc(a.info),
-		wire.PathDeviceStart: handle(s, false,
+		wire.PathDeviceStart: handle(a, false,
 			func(ctx context.Context, _ Caller, _ wire.Empty) (wire.DeviceStartReply, error) {
 				return s.DeviceStart(ctx)
 			}),
-		wire.PathDevicePoll: handle(s, false,
+		wire.PathDevicePoll: handle(a, false,
 			func(ctx context.Context, _ Caller, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 				return s.DevicePoll(ctx, req)
 			}),
-		wire.PathWhoAmI: handle(s, true,
+		wire.PathWhoAmI: handle(a, true,
 			func(_ context.Context, caller Caller, _ wire.Empty) (wire.WhoAmIReply, error) {
 				return s.WhoAmI(caller)
 			}),
-		wire.PathLogout: handle(s, true,
+		wire.PathLogout: handle(a, true,
 			func(_ context.Context, caller Caller, _ wire.Empty) (wire.Empty, error) {
 				return wire.Empty{}, s.Logout(caller)
 			}),
-		wire.PathSessionEnsure: operation(s, s.SessionEnsure),
-		wire.PathSessionList:   operation(s, s.SessionList),
-		wire.PathSessionDelete: operation(s, s.SessionDelete),
-		wire.PathTopicEnsure:   operation(s, s.TopicEnsure),
-		wire.PathTopicList:     operation(s, s.TopicList),
-		wire.PathTopicInfo:     operation(s, s.TopicInfo),
-		wire.PathSubscribe:     operation(s, s.Subscribe),
-		wire.PathUnsubscribe:   operation(s, s.Unsubscribe),
-		wire.PathSubscriptions: operation(s, s.Subscriptions),
-		wire.PathSend:          operation(s, s.Send),
-		wire.PathPull:          operation(s, s.Pull),
-		wire.PathAck:           operation(s, s.Ack),
-		wire.PathMessageGet:    operation(s, s.MessageGet),
-		wire.PathStream:        http.HandlerFunc(s.serveStream),
+		wire.PathSessionEnsure: operation(a, s.SessionEnsure),
+		wire.PathSessionList:   operation(a, s.SessionList),
+		wire.PathSessionDelete: operation(a, s.SessionDelete),
+		wire.PathTopicEnsure:   operation(a, s.TopicEnsure),
+		wire.PathTopicList:     operation(a, s.TopicList),
+		wire.PathTopicInfo:     operation(a, s.TopicInfo),
+		wire.PathSubscribe:     operation(a, s.Subscribe),
+		wire.PathUnsubscribe:   operation(a, s.Unsubscribe),
+		wire.PathSubscriptions: operation(a, s.Subscriptions),
+		wire.PathSend:          operation(a, s.Send),
+		wire.PathPull:          operation(a, s.Pull),
+		wire.PathAck:           operation(a, s.Ack),
+		wire.PathMessageGet:    operation(a, s.MessageGet),
+		wire.PathStream:        http.HandlerFunc(a.serveStream),
 	}
 	return a
 }
@@ -116,8 +121,8 @@ func (s *Service) Handler() http.Handler {
 // operation returns the HTTP handler of an operation that needs a token,
 // takes the caller and a request and does not look at the context of the
 // HTTP request: the shape of most methods of a Service.
-func operation[Req, Resp any](s *Service, op func(Caller, Req) (Resp, error)) http.Handler {
-	return handle(s, true, func(_ context.Context, caller Caller, req Req) (Resp, error) {
+func operation[Req, Resp any](a *api, op func(Caller, Req) (Resp, error)) http.Handler {
+	return handle(a, true, func(_ context.Context, caller Caller, req Req) (Resp, error) {
 		return op(caller, req)
 	})
 }
@@ -139,25 +144,42 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(v)
 		}
 		a.s.log.Error("handler panicked", "path", r.URL.Path, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
-		a.s.writeJSON(w, http.StatusInternalServerError, wire.ErrorReply{Error: wire.Internal(internalMessage)})
+		a.writeJSON(w, http.StatusInternalServerError, wire.ErrorReply{Error: wire.Internal(internalMessage)})
 	}()
-	a.s.limitBodyTime(w, r, 0)
+	a.limitBodyTime(w, r, 0)
 	h, ok := a.routes[r.URL.Path]
 	if !ok {
-		a.s.writeError(w, r, wire.NotFound("no such path"))
+		a.writeError(w, r, wire.NotFound("no such path"))
 		return
 	}
 	h.ServeHTTP(w, r)
 }
 
+// allowMethod reports whether r has the method its path takes. When it has
+// another one, allowMethod answers "method_not_allowed" itself, with the
+// method to use in the Allow header.
+func (a *api) allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	w.Header().Set("Allow", method)
+	a.writeError(w, r, wire.MethodNotAllowed("this path takes "+method))
+	return false
+}
+
+// noStore marks a reply as one nobody may keep or reinterpret: it can hold a
+// login token or a message, and it is exactly the type it says it is.
+func noStore(h http.Header) {
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
 // info answers GET /v2/info, the one operation that takes no body.
 func (a *api) info(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		a.s.writeError(w, r, wire.MethodNotAllowed("this path takes GET"))
+	if !a.allowMethod(w, r, http.MethodGet) {
 		return
 	}
-	a.s.writeJSON(w, http.StatusOK, a.s.Info())
+	a.writeJSON(w, http.StatusOK, a.s.Info())
 }
 
 // handle returns the HTTP handler of one POST operation of the API. In this
@@ -171,41 +193,39 @@ func (a *api) info(w http.ResponseWriter, r *http.Request) {
 // (wire.BodyLimit). An operation without authentication gets the zero Caller
 // and a body of at most openBodyLimit bytes. Either way the body has to
 // arrive in time: see readBody.
-func handle[Req, Resp any](s *Service, authenticated bool, op func(context.Context, Caller, Req) (Resp, error)) http.Handler {
+func handle[Req, Resp any](a *api, authenticated bool, op func(context.Context, Caller, Req) (Resp, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			s.writeError(w, r, wire.MethodNotAllowed("this path takes POST"))
+		if !a.allowMethod(w, r, http.MethodPost) {
 			return
 		}
 		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
-			s.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
+			a.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
 			return
 		}
 		var caller Caller
 		if authenticated {
 			var err error
-			caller, err = s.Authenticate(r.Context(), bearerToken(r))
+			caller, err = a.s.Authenticate(r.Context(), bearerToken(r))
 			if err != nil {
-				s.writeError(w, r, err)
+				a.writeError(w, r, err)
 				return
 			}
 		}
 		limit := openBodyLimit
 		if authenticated {
-			limit = wire.BodyLimit(s.cfg.MaxMessageBytes)
+			limit = wire.BodyLimit(a.s.cfg.MaxMessageBytes)
 		}
 		var req Req
-		if err := s.decodeBody(w, r, limit, &req); err != nil {
-			s.writeError(w, r, err)
+		if err := a.decodeBody(w, r, limit, &req); err != nil {
+			a.writeError(w, r, err)
 			return
 		}
 		resp, err := op(r.Context(), caller, req)
 		if err != nil {
-			s.writeError(w, r, err)
+			a.writeError(w, r, err)
 			return
 		}
-		s.writeJSON(w, http.StatusOK, resp)
+		a.writeJSON(w, http.StatusOK, resp)
 	})
 }
 
@@ -223,8 +243,8 @@ func bearerToken(r *http.Request) string {
 // deadline of limitBodyTime: a client that sends part of a body and then
 // nothing is cut off when the deadline passes ("bad_request") and loses its
 // connection.
-func (s *Service) readBody(w http.ResponseWriter, r *http.Request, limit int) ([]byte, error) {
-	s.limitBodyTime(w, r, limit)
+func (a *api) readBody(w http.ResponseWriter, r *http.Request, limit int) ([]byte, error) {
+	a.limitBodyTime(w, r, limit)
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(limit)))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -243,8 +263,8 @@ func (s *Service) readBody(w http.ResponseWriter, r *http.Request, limit int) ([
 // decodeBody reads the body of r, at most limit bytes of it (see readBody),
 // as exactly one JSON object and decodes it into dst. A member dst does not
 // have is an error, and so is anything after the object.
-func (s *Service) decodeBody(w http.ResponseWriter, r *http.Request, limit int, dst any) error {
-	body, err := s.readBody(w, r, limit)
+func (a *api) decodeBody(w http.ResponseWriter, r *http.Request, limit int, dst any) error {
+	body, err := a.readBody(w, r, limit)
 	if err != nil {
 		return err
 	}
@@ -265,10 +285,10 @@ func (s *Service) decodeBody(w http.ResponseWriter, r *http.Request, limit int, 
 // writeError writes the reply of a failed operation. A *wire.Error goes out
 // as it is. Any other error is a failure of the broker: it is logged and the
 // caller learns only that the broker failed, so nothing internal leaks.
-func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) {
+func (a *api) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var apiErr *wire.Error
 	if !errors.As(err, &apiErr) {
-		s.log.Error("request failed", "path", r.URL.Path, "err", err)
+		a.s.log.Error("request failed", "path", r.URL.Path, "err", err)
 		apiErr = wire.Internal(internalMessage)
 	}
 	status := apiErr.Status
@@ -281,7 +301,7 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfterSeconds))
 	}
-	s.writeJSON(w, status, wire.ErrorReply{Error: apiErr})
+	a.writeJSON(w, status, wire.ErrorReply{Error: apiErr})
 }
 
 // writeJSON writes v as the JSON body of a reply. The reply is never cached:
@@ -293,7 +313,7 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 // reply, so a client that asks for a large reply and does not read it is cut
 // off instead of holding the reply in memory. The HTTP server lifts the
 // deadline when the request is done.
-func (s *Service) writeJSON(w http.ResponseWriter, status int, v any) {
+func (a *api) writeJSON(w http.ResponseWriter, status int, v any) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -305,14 +325,13 @@ func (s *Service) writeJSON(w http.ResponseWriter, status int, v any) {
 		buf.WriteString(`{"error":{"code":"` + wire.CodeInternal + `","message":"` + internalMessage + `"}}` + "\n")
 	}
 	w.Header().Set("Content-Type", wire.ContentTypeJSON)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	noStore(w.Header())
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	// A writer without deadlines (a test recorder) has no client that could
 	// stall.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(s.cfg.writeTimeout, buf.Len())))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, buf.Len())))
 	w.WriteHeader(status)
 	if _, err := w.Write(buf.Bytes()); err != nil {
-		s.log.Debug("reply not written", "bytes", buf.Len(), "err", err)
+		a.s.log.Debug("reply not written", "bytes", buf.Len(), "err", err)
 	}
 }

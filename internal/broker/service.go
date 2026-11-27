@@ -22,7 +22,8 @@ import (
 )
 
 // Service is the broker API. It has one method per operation; each takes
-// typed values and knows nothing about HTTP.
+// typed values and knows nothing about HTTP. What does is the api type
+// (http.go), which Handler returns and Serve runs.
 //
 // A method that fails returns a *wire.Error when the caller can do something
 // about it (the code says what). Any other error is a failure of the broker
