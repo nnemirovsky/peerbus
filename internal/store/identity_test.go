@@ -417,24 +417,22 @@ func TestLookupToken(t *testing.T) {
 		name        string
 		hash        string
 		after       time.Duration
-		wantUsable  bool
 		wantExpired bool
 		wantRevoked bool
 	}{
-		{"never expires", "forever", 10000 * time.Hour, true, false, false},
-		{"before expiry", "short", time.Hour - time.Nanosecond, true, false, false},
-		{"at expiry", "short", time.Hour, false, true, false},
-		{"after expiry", "short", 2 * time.Hour, false, true, false},
-		{"revoked", "revoked", 0, false, false, true},
+		{"never expires", "forever", 10000 * time.Hour, false, false},
+		{"before expiry", "short", time.Hour - time.Nanosecond, false, false},
+		{"at expiry", "short", time.Hour, true, false},
+		{"after expiry", "short", 2 * time.Hour, true, false},
+		{"revoked", "revoked", 0, false, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tok := mustLookup(t, s, tc.hash)
 			now := clock.Now().Add(tc.after)
-			if tok.Usable(now) != tc.wantUsable || tok.Expired(now) != tc.wantExpired || tok.Revoked() != tc.wantRevoked {
-				t.Fatalf("token %+v at +%v: usable=%v expired=%v revoked=%v, want %v %v %v",
-					tok, tc.after, tok.Usable(now), tok.Expired(now), tok.Revoked(),
-					tc.wantUsable, tc.wantExpired, tc.wantRevoked)
+			if tok.Expired(now) != tc.wantExpired || tok.Revoked() != tc.wantRevoked {
+				t.Fatalf("token %+v at +%v: expired=%v revoked=%v, want %v %v",
+					tok, tc.after, tok.Expired(now), tok.Revoked(), tc.wantExpired, tc.wantRevoked)
 			}
 		})
 	}
@@ -642,7 +640,7 @@ func TestSyncStaticTokensFreshDatabase(t *testing.T) {
 	for login, hash := range map[string]string{"alice": "hash-a", "bob": "hash-b"} {
 		tok := mustLookup(t, s, hash)
 		want := Token{Hash: hash, Login: login, Label: Static, Created: testEpoch}
-		if tok != want || !tok.Usable(testEpoch.Add(10000*time.Hour)) {
+		if tok != want || tok.Revoked() || tok.Expired(testEpoch.Add(10000*time.Hour)) {
 			t.Fatalf("token = %+v, want %+v, usable forever", tok, want)
 		}
 		id, err := s.GetIdentity(tok.Login)

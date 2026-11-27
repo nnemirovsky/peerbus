@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
@@ -390,7 +391,24 @@ func TestDeleteSession(t *testing.T) {
 	}
 }
 
-func TestDeleteSessionsFor(t *testing.T) {
+// deleteSessionsOfLogin runs deleteSessionsOf in a transaction of its own,
+// the way a hand-over runs it inside its transaction.
+func deleteSessionsOfLogin(t *testing.T, s *Store, login string) []SessionKey {
+	t.Helper()
+	var keys []SessionKey
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		var err error
+		keys, err = deleteSessionsOf(tx, login)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("deleteSessionsOf(%q): %v", login, err)
+	}
+	return keys
+}
+
+// TestDeleteSessionsOf: what a hand-over does to the sessions of a login.
+func TestDeleteSessionsOf(t *testing.T) {
 	s := openTemp(t)
 	mustSession(t, s, "alice", "laptop")
 	mustSession(t, s, "alice", "desk")
@@ -399,13 +417,10 @@ func TestDeleteSessionsFor(t *testing.T) {
 	mustAppend(t, s, "direct-0001", "bob/desk", inboxRef("alice/laptop"))
 	mustAppend(t, s, "direct-0002", "alice/desk", inboxRef("bob/desk"))
 
-	deleted, err := s.DeleteSessionsFor("alice")
-	if err != nil {
-		t.Fatalf("DeleteSessionsFor: %v", err)
-	}
+	deleted := deleteSessionsOfLogin(t, s, "alice")
 	want := []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}
 	if !slices.Equal(deleted, want) {
-		t.Fatalf("DeleteSessionsFor = %v, want %v", deleted, want)
+		t.Fatalf("deleteSessionsOf = %v, want %v", deleted, want)
 	}
 
 	left, err := s.ListSessions(time.Time{})
@@ -431,7 +446,7 @@ func TestDeleteSessionsFor(t *testing.T) {
 		t.Fatalf("topic subscribers = (%v, %v), want none", subscribers, err)
 	}
 
-	if deleted, err := s.DeleteSessionsFor("alice"); err != nil || len(deleted) != 0 {
-		t.Fatalf("DeleteSessionsFor a login without sessions = (%v, %v), want nothing", deleted, err)
+	if deleted := deleteSessionsOfLogin(t, s, "alice"); len(deleted) != 0 {
+		t.Fatalf("deleteSessionsOf a login without sessions = %v, want nothing", deleted)
 	}
 }

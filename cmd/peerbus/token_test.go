@@ -101,7 +101,7 @@ func usableTokens(t *testing.T, path, login string) []string {
 	}
 	var usable []string
 	for _, row := range rows {
-		if row.Usable(time.Now()) {
+		if !row.Revoked() && !row.Expired(time.Now()) {
 			usable = append(usable, row.Hash)
 		}
 	}

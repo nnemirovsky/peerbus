@@ -69,10 +69,6 @@ func (t Token) Expired(now time.Time) bool {
 	return !t.Expires.IsZero() && !now.Before(t.Expires)
 }
 
-// Usable reports whether the token still authenticates at now: it is neither
-// revoked nor expired.
-func (t Token) Usable(now time.Time) bool { return !t.Revoked() && !t.Expired(now) }
-
 // scanner is the part of *sql.Row and *sql.Rows the scan helpers need.
 type scanner interface {
 	Scan(dest ...any) error
@@ -297,7 +293,7 @@ func (s *Store) CreateToken(t Token) (Token, error) {
 
 // LookupToken returns the token row for hash, or ErrUnknownToken. A revoked
 // or expired token is returned as it is: the caller decides with
-// Token.Usable.
+// Token.Revoked and Token.Expired.
 func (s *Store) LookupToken(hash string) (Token, error) {
 	if err := s.ready(); err != nil {
 		return Token{}, err

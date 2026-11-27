@@ -234,27 +234,9 @@ func (s *Store) DeleteSession(login, name string) error {
 	return nil
 }
 
-// DeleteSessionsFor deletes every session of login, each with the effect of
-// DeleteSession, in one transaction. It returns the keys of the deleted
-// sessions ordered by name.
-func (s *Store) DeleteSessionsFor(login string) ([]SessionKey, error) {
-	if err := s.ready(); err != nil {
-		return nil, err
-	}
-	var keys []SessionKey
-	err := withTx(s.db, func(tx *sql.Tx) error {
-		var err error
-		keys, err = deleteSessionsOf(tx, login)
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("delete sessions for %q: %w", login, err)
-	}
-	return keys, nil
-}
-
-// deleteSessionsOf deletes every session of login inside the caller's
-// transaction and returns their keys ordered by name.
+// deleteSessionsOf deletes every session of login, each with the effect of
+// DeleteSession, inside the caller's transaction. It returns the keys of the
+// deleted sessions ordered by name.
 func deleteSessionsOf(tx *sql.Tx, login string) ([]SessionKey, error) {
 	names, err := queryStrings(tx, `SELECT name FROM sessions WHERE login = ? ORDER BY name ASC`, login)
 	if err != nil {

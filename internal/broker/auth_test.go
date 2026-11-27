@@ -332,7 +332,7 @@ func TestDeniedUser_RefusedOnExistingToken(t *testing.T) {
 	}
 	// The token row is untouched: the policy refuses, nothing was revoked.
 	row, err := denied.store.LookupToken(identity.HashToken(token))
-	if err != nil || !row.Usable(denied.clock.Now()) {
+	if err != nil || row.Revoked() || row.Expired(denied.clock.Now()) {
 		t.Errorf("token row = %+v, %v, want a usable row", row, err)
 	}
 }

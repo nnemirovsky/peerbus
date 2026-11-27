@@ -25,9 +25,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// nowNanos returns the current time as unix nanoseconds.
-func nowNanos() int64 { return time.Now().UnixNano() }
-
 // ErrClosed is returned by any operation invoked after Close.
 var ErrClosed = errors.New("store: closed")
 
@@ -40,8 +37,7 @@ var ErrAuditOnly = errors.New("store: opened for the audit log only")
 // closed flag.
 type Store struct {
 	db *sql.DB
-	// now is the clock behind every time the store writes, except the ts of
-	// an audit row.
+	// now is the clock behind every time the store writes.
 	now func() time.Time
 	// auditOnly marks a store from OpenAudit: only the Audit* methods work.
 	auditOnly bool
@@ -124,7 +120,7 @@ func fromNanos(n int64) time.Time {
 //	PrevHash : hex hash of the previous row (first row chains off blake3("")).
 //	Hash     : hex blake3(prev_hash || canonical event bytes).
 //	Event    : opaque canonical event blob, stored verbatim.
-//	TS       : unix nanos at append.
+//	TS       : unix nanos at append, by the clock of the store.
 type AuditRow struct {
 	Seq      int64
 	PrevHash string
@@ -149,7 +145,7 @@ func (s *Store) AuditAppend(r AuditRow) error {
 	_, err := s.db.Exec(`
 		INSERT INTO audit (seq, prev_hash, hash, event, ts)
 		VALUES (?, ?, ?, ?, ?)`,
-		r.Seq, r.PrevHash, r.Hash, r.Event, nowNanos())
+		r.Seq, r.PrevHash, r.Hash, r.Event, toNanos(s.now()))
 	if err != nil {
 		return fmt.Errorf("audit append: %w", err)
 	}

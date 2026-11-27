@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -120,10 +121,6 @@ func nonAuditCalls(s *Store) map[string]func() error {
 		},
 		"DeleteSession": func() error {
 			return s.DeleteSession("alice", "laptop")
-		},
-		"DeleteSessionsFor": func() error {
-			_, err := s.DeleteSessionsFor("alice")
-			return err
 		},
 		"EnsureTopic": func() error {
 			_, _, err := s.EnsureTopic("notes", "alice/laptop")
@@ -375,6 +372,29 @@ func TestAuditAppendAndRead(t *testing.T) {
 	}
 	if n, err := s.AuditCount(); err != nil || n != 2 {
 		t.Fatalf("AuditCount = (%d, %v), want (2, nil)", n, err)
+	}
+}
+
+// TestAuditAppendStampsTheStoreClock: the time of an audit row comes from the
+// clock the store was opened with, like every other time the store writes.
+func TestAuditAppendStampsTheStoreClock(t *testing.T) {
+	s, clock := openClocked(t)
+	stamps := []time.Time{testEpoch, testEpoch.Add(90 * time.Minute)}
+	for i, at := range stamps {
+		clock.Set(at)
+		row := AuditRow{Seq: int64(i), PrevHash: fmt.Sprintf("p%d", i), Hash: fmt.Sprintf("h%d", i), Event: []byte("e")}
+		if err := s.AuditAppend(row); err != nil {
+			t.Fatalf("AuditAppend #%d: %v", i, err)
+		}
+	}
+	rows, err := s.AuditRows()
+	if err != nil || len(rows) != len(stamps) {
+		t.Fatalf("AuditRows = (%d rows, %v), want %d", len(rows), err, len(stamps))
+	}
+	for i, at := range stamps {
+		if rows[i].TS != at.UnixNano() {
+			t.Errorf("row %d: ts = %d, want %d (the clock of the store)", i, rows[i].TS, at.UnixNano())
+		}
 	}
 }
 
