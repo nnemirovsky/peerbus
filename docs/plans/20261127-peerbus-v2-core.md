@@ -895,10 +895,10 @@ Commit: `test(e2e): add a real-binary end-to-end suite and run it in ci`
 - Create: `e2e/main_test.go`, `e2e/harness_test.go`, `e2e/mcphost_test.go`, `e2e/e2e_test.go`
 - Modify: `.github/workflows/test.yml`, `Makefile`
 
-- [ ] every file in `e2e/` carries `//go:build e2e`; `TestMain` builds `./cmd/peerbus` into a temp dir once
-- [ ] `harness_test.go`: start `peerbus serve` as a subprocess on a free port with a temp DB and env (static provider, or github provider pointed at an in-test `githubfake`), wait for `GET /v2/info`, stop it with SIGTERM, restart it on the same DB; run `peerbus <args>` subprocesses with an isolated `PEERBUS_CONFIG_DIR`; collect stderr on failure
-- [ ] `mcphost_test.go`: a minimal MCP stdio host that spawns `peerbus adapter --adapter=…`, performs `initialize` + `notifications/initialized`, calls tools and collects `notifications/claude/channel`
-- [ ] `e2e_test.go` scenarios, all through real processes:
+- [x] every file in `e2e/` carries `//go:build e2e`; `TestMain` builds `./cmd/peerbus` into a temp dir once
+- [x] `harness_test.go`: start `peerbus serve` as a subprocess on a free port with a temp DB and env (static provider, or github provider pointed at an in-test `githubfake`), wait for `GET /v2/info`, stop it with SIGTERM, restart it on the same DB; run `peerbus <args>` subprocesses with an isolated `PEERBUS_CONFIG_DIR`; collect stderr on failure
+- [x] `mcphost_test.go`: a minimal MCP stdio host that spawns `peerbus adapter --adapter=…`, performs `initialize` + `notifications/initialized`, calls tools and collects `notifications/claude/channel`
+- [x] `e2e_test.go` scenarios, all through real processes:
   - login: `peerbus login` against the fake GitHub (the test approves the code), `status` shows the identity, a non-member is refused, `logout` revokes the stored token (and with `PEERBUS_TOKEN` set to a second login's token, that one keeps working); static login with `--token-stdin`
   - surface combinations: CLI → `cc` adapter push, `cc` tool → CLI `pull`, generic `bus_publish` → CLI `pull --follow`, CLI → generic `bus_drain`, `cc` ↔ `cc` between two logins, for topic, direct and broadcast
   - durable replay: post to a topic, then a session created later subscribes and pulls everything; the same through a `cc` adapter that starts later
@@ -906,8 +906,8 @@ Commit: `test(e2e): add a real-binary end-to-end suite and run it in ci`
   - signatures: with a shared secret on both sides the tier is `signed`; a receiver without the secret sees `attested`; a record tampered with in the database (the test edits the SQLite file while the broker is stopped) is dropped by the CLI and by the `cc` adapter
   - operator: `peerbus token revoke` on the database makes the next call fail with 401 and ends a running `pull --follow`; `peerbus audit verify` reports an intact chain after the whole run
   - upgrade: a v1 database (from the store's `testdata/v1_schema.sql`) is left untouched by `audit verify` and `token list`, and migrated by `serve`
-- [ ] `Makefile`: `e2e` target (`go test -tags e2e -race -count=1 -timeout 300s ./e2e/...`); `.github/workflows/test.yml`: raise the unit job's `-timeout` to `300s` (the parity matrix runs under `-race`) and add a second job `e2e` running `make e2e` on `ubuntu-latest`
-- [ ] run `make e2e` locally three times - must pass before task 25
+- [x] `Makefile`: `e2e` target (`go test -tags e2e -race -count=1 -timeout 300s ./e2e/...`); `.github/workflows/test.yml`: raise the unit job's `-timeout` to `300s` (the parity matrix runs under `-race`) and add a second job `e2e` running `make e2e` on `ubuntu-latest`
+- [x] run `make e2e` locally three times - must pass before task 25
 
 ### Task 25: ➕ Release targets and cross-platform CI
 

@@ -1,0 +1,58 @@
+//go:build e2e
+
+// Package e2e drives the real peerbus binary: a broker and the clients are
+// separate processes that talk over a loopback port, as they do in a
+// deployment. Nothing here imports a broker or a client into the test
+// process to stand in for one; the in-process suites live in
+// internal/integration.
+//
+// Run it with `make e2e`. The tests need POSIX signals to stop a broker
+// the way an operator does, so they run on Linux and macOS only.
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+// buildTimeout bounds the build of the binary under test.
+const buildTimeout = 5 * time.Minute
+
+// peerbusBin is the binary every test runs; TestMain builds it once.
+var peerbusBin string
+
+func TestMain(m *testing.M) {
+	os.Exit(runMain(m))
+}
+
+func runMain(m *testing.M) int {
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(os.Stderr, "e2e: skipped, the suite stops processes with POSIX signals")
+		return 0
+	}
+	dir, err := os.MkdirTemp("", "peerbus-e2e-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "e2e: create the build directory: %v\n", err)
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	bin := filepath.Join(dir, "peerbus")
+	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/peerbus")
+	build.Dir = ".." // go test runs in e2e/, the module root is one up
+	build.Stdout, build.Stderr = os.Stderr, os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "e2e: build ./cmd/peerbus: %v\n", err)
+		return 1
+	}
+	peerbusBin = bin
+	return m.Run()
+}

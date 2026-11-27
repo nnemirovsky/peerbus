@@ -1,4 +1,4 @@
-.PHONY: build run install test test-coverage lint fmt vet tidy \
+.PHONY: build run install test test-coverage e2e lint fmt vet tidy \
         release release-snapshot deploy-validate clean help
 
 GO       ?= go
@@ -24,6 +24,12 @@ install:
 
 test:
 	$(GO) test ./... -race -count=1
+
+# e2e builds the real peerbus binary and drives it as subprocesses (a broker,
+# the CLI and the adapters) over loopback. The build tag keeps it out of
+# `go test ./...`.
+e2e:
+	$(GO) test -tags e2e -race -count=1 -timeout 300s ./e2e/...
 
 test-coverage:
 	$(GO) test ./... -coverprofile=coverage.out
@@ -89,6 +95,7 @@ help:
 	@echo ""
 	@echo "Test & Lint"
 	@echo "  make test                     Run all tests (-race -count=1)"
+	@echo "  make e2e                      Run the real-binary end-to-end suite (-race -count=1)"
 	@echo "  make test-coverage            Generate coverage.out + coverage.html"
 	@echo "  make lint                     Run golangci-lint (gofmt+vet fallback)"
 	@echo "  make fmt                      Format with gofumpt"
