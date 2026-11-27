@@ -1,0 +1,374 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// ErrBuiltinSubscription is returned by Unsubscribe for the inbox and the
+// broadcast log: every session reads those for as long as it exists.
+var ErrBuiltinSubscription = errors.New("store: the inbox and broadcast subscriptions cannot be removed")
+
+// ErrForeignInbox is returned by Subscribe for the inbox of another session:
+// an inbox is read by its own session only.
+var ErrForeignInbox = errors.New("store: an inbox is read by its own session only")
+
+// ErrBadSeq is returned by Ack for a seq that is negative or beyond the head
+// of the log.
+var ErrBadSeq = errors.New("store: seq is negative or beyond the head of the log")
+
+// FromMode says where Subscribe puts the cursor.
+type FromMode int
+
+// The modes of From.
+const (
+	// FromKeep leaves the cursor of an existing subscription alone and
+	// starts a new subscription at 0. It is the zero value: a subscribe
+	// without a position.
+	FromKeep FromMode = iota
+	// FromStart puts the cursor at 0, so everything retained is read again.
+	FromStart
+	// FromEnd puts the cursor at the head, so only later messages are read.
+	FromEnd
+	// FromSeq puts the cursor at From.Seq, so the first message read is
+	// Seq+1. A value beyond the head is clamped to the head.
+	FromSeq
+	// FromSession copies the cursor that the session From.Session of the same
+	// login has for the log, or 0 when that session does not read the log.
+	FromSession
+)
+
+// From is the position argument of Subscribe.
+type From struct {
+	Mode FromMode
+	// Seq is used by FromSeq.
+	Seq int64
+	// Session is used by FromSession: a session name of the same login.
+	Session string
+}
+
+// Subscription is one log a session reads, with its read cursor.
+type Subscription struct {
+	// LogID is the row id of the log, the key of the after floors of Unread.
+	LogID int64
+	Log   wire.LogRef
+	// Cursor is the seq of the last message the session has acked in the
+	// log.
+	Cursor int64
+	// Head is the seq of the newest message ever appended to the log.
+	Head int64
+	// Unread counts the retained messages above the cursor that the session
+	// did not send itself.
+	Unread int64
+}
+
+// insertSubscription adds a subscription of key to the log.
+func insertSubscription(tx *sql.Tx, key SessionKey, logID, cursor, now int64) error {
+	_, err := tx.Exec(`
+		INSERT INTO subscriptions (login, session, log_id, cursor, created) VALUES (?, ?, ?, ?, ?)`,
+		key.Login, key.Name, logID, cursor, now)
+	return err
+}
+
+// lookupCursor reads the cursor key has for the log. ok is false when key
+// does not subscribe to it.
+func lookupCursor(q queryer, key SessionKey, logID int64) (cursor int64, ok bool, err error) {
+	err = q.QueryRow(`SELECT cursor FROM subscriptions WHERE login = ? AND session = ? AND log_id = ?`,
+		key.Login, key.Name, logID).Scan(&cursor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return cursor, err == nil, err
+}
+
+// countUnread counts the messages of the log above cursor that peer did not
+// send.
+func countUnread(q queryer, logID, cursor int64, peer string) (int64, error) {
+	var n int64
+	err := q.QueryRow(`SELECT COUNT(*) FROM messages WHERE log_id = ? AND seq > ? AND sender <> ?`,
+		logID, cursor, peer).Scan(&n)
+	return n, err
+}
+
+// Subscribe makes the session of login read the log named by ref and returns
+// the subscription. A topic that does not exist is created when createTopic
+// is set (topicCreated reports it) and is ErrUnknownLog otherwise.
+//
+// from decides the cursor: see the FromMode values. Only FromKeep leaves an
+// existing cursor where it is; every other mode moves it, backwards included.
+// FromSession fails with ErrUnknownSession when login has no session of that
+// name.
+//
+// The session's own inbox and the broadcast log are subscribed from the start,
+// so for those Subscribe only moves the cursor. Another session's inbox is
+// ErrForeignInbox. A missing session is ErrUnknownSession. Every subscribe
+// counts as activity on the log.
+func (s *Store) Subscribe(login, session string, ref wire.LogRef, from From, createTopic bool) (sub Subscription, topicCreated bool, err error) {
+	if err := s.ready(); err != nil {
+		return Subscription{}, false, err
+	}
+	key := SessionKey{Login: login, Name: session}
+	now := toNanos(s.now())
+	err = withTx(s.db, func(tx *sql.Tx) error {
+		if _, err := lookupSession(tx, key); err != nil {
+			return err
+		}
+		if ref.Kind == wire.KindDirect && ref.Name != key.Peer() {
+			return ErrForeignInbox
+		}
+		l, created, err := resolveLog(tx, ref, createTopic, key.Peer(), now)
+		if err != nil {
+			return err
+		}
+		cursor, err := placeCursor(tx, key, l, from, now)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE logs SET last_activity = ? WHERE id = ?`, now, l.ID); err != nil {
+			return err
+		}
+		unread, err := countUnread(tx, l.ID, cursor, key.Peer())
+		if err != nil {
+			return err
+		}
+		sub = Subscription{LogID: l.ID, Log: l.Ref(), Cursor: cursor, Head: l.Head, Unread: unread}
+		topicCreated = created
+		return nil
+	})
+	if err != nil {
+		return Subscription{}, false, fmt.Errorf("subscribe %q to %s %q: %w", key.Peer(), ref.Kind, ref.Name, err)
+	}
+	return sub, topicCreated, nil
+}
+
+// placeCursor writes the subscription of key to the log with the cursor that
+// from asks for, and returns that cursor.
+func placeCursor(tx *sql.Tx, key SessionKey, l Log, from From, now int64) (int64, error) {
+	current, subscribed, err := lookupCursor(tx, key, l.ID)
+	if err != nil {
+		return 0, err
+	}
+	if subscribed && from.Mode == FromKeep {
+		return current, nil
+	}
+	cursor, err := from.cursor(tx, key.Login, l)
+	if err != nil {
+		return 0, err
+	}
+	if !subscribed {
+		return cursor, insertSubscription(tx, key, l.ID, cursor, now)
+	}
+	_, err = tx.Exec(`UPDATE subscriptions SET cursor = ? WHERE login = ? AND session = ? AND log_id = ?`,
+		cursor, key.Login, key.Name, l.ID)
+	return cursor, err
+}
+
+// cursor resolves the position f names in the log to a cursor value. For
+// FromKeep it is the cursor of a new subscription.
+func (f From) cursor(q queryer, login string, l Log) (int64, error) {
+	switch f.Mode {
+	case FromKeep, FromStart:
+		return 0, nil
+	case FromEnd:
+		return l.Head, nil
+	case FromSeq:
+		return min(max(f.Seq, 0), l.Head), nil
+	case FromSession:
+		other := SessionKey{Login: login, Name: f.Session}
+		if _, err := lookupSession(q, other); err != nil {
+			return 0, err
+		}
+		cursor, _, err := lookupCursor(q, other, l.ID)
+		return cursor, err
+	}
+	return 0, fmt.Errorf("store: unknown subscribe position %d", f.Mode)
+}
+
+// Unsubscribe removes the subscription the session of login has to the log
+// named by ref, with its cursor. The inbox and the broadcast log cannot be
+// unsubscribed (ErrBuiltinSubscription). A log or a subscription that does
+// not exist is a no-op.
+func (s *Store) Unsubscribe(login, session string, ref wire.LogRef) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	if ref.Kind != wire.KindTopic {
+		return ErrBuiltinSubscription
+	}
+	_, err := s.db.Exec(`
+		DELETE FROM subscriptions
+		WHERE login = ? AND session = ?
+		  AND log_id IN (SELECT id FROM logs WHERE kind = ? AND name = ?)`,
+		login, session, string(ref.Kind), ref.Name)
+	if err != nil {
+		return fmt.Errorf("unsubscribe: %w", err)
+	}
+	return nil
+}
+
+// Subscriptions returns every log the session of login reads, the inbox and
+// the broadcast log included, ordered by log id. A session that does not
+// exist reads nothing.
+func (s *Store) Subscriptions(login, session string) ([]Subscription, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	key := SessionKey{Login: login, Name: session}
+	rows, err := s.db.Query(`
+		SELECT l.id, l.kind, l.name, sub.cursor, l.head,
+		       (SELECT COUNT(*) FROM messages m
+		        WHERE m.log_id = l.id AND m.seq > sub.cursor AND m.sender <> ?)
+		FROM subscriptions sub JOIN logs l ON l.id = sub.log_id
+		WHERE sub.login = ? AND sub.session = ?
+		ORDER BY l.id ASC`, key.Peer(), key.Login, key.Name)
+	if err != nil {
+		return nil, fmt.Errorf("subscriptions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []Subscription
+	for rows.Next() {
+		var sub Subscription
+		var kind string
+		if err := rows.Scan(&sub.LogID, &kind, &sub.Log.Name, &sub.Cursor, &sub.Head, &sub.Unread); err != nil {
+			return nil, fmt.Errorf("subscriptions: %w", err)
+		}
+		sub.Log.Kind = wire.Kind(kind)
+		out = append(out, sub)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("subscriptions: %w", err)
+	}
+	return out, nil
+}
+
+// Subscribers returns the sessions that subscribe to the log with the given
+// id, ordered by login and name.
+func (s *Store) Subscribers(logID int64) ([]SessionKey, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`
+		SELECT login, session FROM subscriptions WHERE log_id = ?
+		ORDER BY login ASC, session ASC`, logID)
+	if err != nil {
+		return nil, fmt.Errorf("subscribers: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []SessionKey
+	for rows.Next() {
+		var key SessionKey
+		if err := rows.Scan(&key.Login, &key.Name); err != nil {
+			return nil, fmt.Errorf("subscribers: %w", err)
+		}
+		out = append(out, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("subscribers: %w", err)
+	}
+	return out, nil
+}
+
+// Unread returns up to limit messages the session of login has not acked,
+// across every log it reads, ordered by log id and then seq. The session's
+// own messages are left out. more reports that further unread messages exist
+// behind the returned ones.
+//
+// after holds optional floors keyed by log id: in such a log only messages
+// with a seq above max(cursor, floor) are returned, which lets a caller page
+// without acking. Unread never moves a cursor. A session that does not exist
+// has nothing unread.
+func (s *Store) Unread(login, session string, limit int, after map[int64]int64) (msgs []MessageRow, more bool, err error) {
+	if err := s.ready(); err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 {
+		return nil, false, fmt.Errorf("unread: limit must be positive, got %d", limit)
+	}
+	key := SessionKey{Login: login, Name: session}
+
+	var query strings.Builder
+	query.WriteString(`
+		SELECT ` + messageColumns + `
+		FROM subscriptions sub
+		JOIN logs l ON l.id = sub.log_id
+		JOIN messages m ON m.log_id = sub.log_id AND m.seq > sub.cursor
+		WHERE sub.login = ? AND sub.session = ? AND m.sender <> ?`)
+	args := []any{key.Login, key.Name, key.Peer()}
+	for logID, floor := range after {
+		query.WriteString(` AND (m.log_id <> ? OR m.seq > ?)`)
+		args = append(args, logID, floor)
+	}
+	// Ordering by the subscription's log id (the same value as m.log_id) lets
+	// SQLite walk the two indexes in order and stop at the limit, instead of
+	// sorting everything unread. One row more than asked for tells whether
+	// anything is left behind.
+	query.WriteString(` ORDER BY sub.log_id ASC, m.seq ASC LIMIT ?`)
+	args = append(args, limit+1)
+
+	rows, err := s.db.Query(query.String(), args...)
+	if err != nil {
+		return nil, false, fmt.Errorf("unread: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		row, err := scanMessage(rows)
+		if err != nil {
+			return nil, false, fmt.Errorf("unread: %w", err)
+		}
+		msgs = append(msgs, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("unread: %w", err)
+	}
+	if len(msgs) > limit {
+		return msgs[:limit], true, nil
+	}
+	return msgs, false, nil
+}
+
+// Ack records that the session of login has consumed the log named by ref up
+// to seq: the cursor becomes max(cursor, seq). Acks are cumulative and a
+// cursor never moves backwards. A seq that is negative or beyond the head of
+// the log is ErrBadSeq. Acking a log the session does not subscribe to is a
+// no-op.
+func (s *Store) Ack(login, session string, ref wire.LogRef, seq int64) error {
+	if err := s.ready(); err != nil {
+		return err
+	}
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		var logID, head int64
+		err := tx.QueryRow(`
+			SELECT l.id, l.head
+			FROM subscriptions sub JOIN logs l ON l.id = sub.log_id
+			WHERE sub.login = ? AND sub.session = ? AND l.kind = ? AND l.name = ?`,
+			login, session, string(ref.Kind), ref.Name).Scan(&logID, &head)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if seq < 0 || seq > head {
+			return ErrBadSeq
+		}
+		_, err = tx.Exec(`
+			UPDATE subscriptions SET cursor = ?
+			WHERE login = ? AND session = ? AND log_id = ? AND cursor < ?`,
+			seq, login, session, logID, seq)
+		return err
+	})
+	if errors.Is(err, ErrBadSeq) {
+		return ErrBadSeq
+	}
+	if err != nil {
+		return fmt.Errorf("ack: %w", err)
+	}
+	return nil
+}

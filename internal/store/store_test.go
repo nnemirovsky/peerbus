@@ -102,6 +102,72 @@ func nonAuditCalls(s *Store) map[string]func() error {
 		"SyncStaticTokens": func() error {
 			return s.SyncStaticTokens(map[string]string{"alice": "h1"})
 		},
+		"EnsureSession": func() error {
+			_, _, err := s.EnsureSession("alice", "laptop", false)
+			return err
+		},
+		"GetSession": func() error {
+			_, err := s.GetSession("alice", "laptop")
+			return err
+		},
+		"ListSessions": func() error {
+			_, err := s.ListSessions(time.Time{})
+			return err
+		},
+		"TouchSession": func() error {
+			return s.TouchSession("alice", "laptop")
+		},
+		"DeleteSession": func() error {
+			return s.DeleteSession("alice", "laptop")
+		},
+		"DeleteSessionsFor": func() error {
+			_, err := s.DeleteSessionsFor("alice")
+			return err
+		},
+		"EnsureTopic": func() error {
+			_, _, err := s.EnsureTopic("notes", "alice/laptop")
+			return err
+		},
+		"GetLog": func() error {
+			_, err := s.GetLog(topicRef("notes"))
+			return err
+		},
+		"ListTopics": func() error {
+			_, err := s.ListTopics("")
+			return err
+		},
+		"Append": func() error {
+			_, err := s.Append(MessageRow{
+				ID: "msg-0001", Log: topicRef("notes"), Sender: "alice/laptop", Payload: []byte(`{}`),
+			}, true)
+			return err
+		},
+		"GetMessage": func() error {
+			_, err := s.GetMessage("msg-0001")
+			return err
+		},
+		"Subscribe": func() error {
+			_, _, err := s.Subscribe("alice", "laptop", topicRef("notes"), From{}, true)
+			return err
+		},
+		"Unsubscribe": func() error {
+			return s.Unsubscribe("alice", "laptop", topicRef("notes"))
+		},
+		"Subscriptions": func() error {
+			_, err := s.Subscriptions("alice", "laptop")
+			return err
+		},
+		"Subscribers": func() error {
+			_, err := s.Subscribers(1)
+			return err
+		},
+		"Unread": func() error {
+			_, _, err := s.Unread("alice", "laptop", 10, nil)
+			return err
+		},
+		"Ack": func() error {
+			return s.Ack("alice", "laptop", topicRef("notes"), 1)
+		},
 	}
 }
 
@@ -218,7 +284,7 @@ func TestClosedStore(t *testing.T) {
 // error from every method, and never as one of the sentinels.
 func TestDatabaseErrors(t *testing.T) {
 	s := openTemp(t)
-	for _, table := range []string{"identities", "tokens", "audit"} {
+	for _, table := range []string{"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit"} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -227,7 +293,11 @@ func TestDatabaseErrors(t *testing.T) {
 	for name, call := range auditCalls(s) {
 		calls[name] = call
 	}
-	sentinels := []error{ErrClosed, ErrAuditOnly, ErrUnknownIdentity, ErrUnknownToken}
+	sentinels := []error{
+		ErrClosed, ErrAuditOnly, ErrUnknownIdentity, ErrUnknownToken,
+		ErrUnknownSession, ErrSessionExists, ErrUnknownLog, ErrIDConflict, ErrUnknownMessage,
+		ErrBuiltinSubscription, ErrForeignInbox, ErrBadSeq,
+	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
 			err := call()
