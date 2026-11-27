@@ -231,6 +231,7 @@ func subscribeTool(h *mcpHost) func(string) {
 
 // cliEndpoint is the CLI: `send`, and `pull` to receive.
 func cliEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
+	t.Helper()
 	u := staticUser(t, b, login, session)
 	e := &endpoint{name: "cli pull", peer: u.peer(), start: func() {}, user: u}
 	cliSend(u, e)
@@ -248,6 +249,7 @@ func cliEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
 
 // cliFollowEndpoint is the CLI receiving with `pull --follow`.
 func cliFollowEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
+	t.Helper()
 	u := staticUser(t, b, login, session)
 	e := &endpoint{name: "cli follow", peer: u.peer(), user: u}
 	cliSend(u, e)
@@ -260,6 +262,7 @@ func cliFollowEndpoint(t *testing.T, b *broker, login, session string) *endpoint
 
 // ccEndpoint is the claude/channel adapter: the tools send, pushes receive.
 func ccEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
+	t.Helper()
 	u := staticUser(t, b, login, session)
 	h := u.startAdapter("cc")
 	h.connect(u)
@@ -281,6 +284,7 @@ func ccEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
 // genericEndpoint is the plain stdio adapter: the tools send, bus_drain
 // receives.
 func genericEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
+	t.Helper()
 	u := staticUser(t, b, login, session)
 	h := u.startAdapter("generic")
 	h.connect(u)

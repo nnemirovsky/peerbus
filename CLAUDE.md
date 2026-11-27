@@ -32,7 +32,10 @@ before changing behaviour. Do not duplicate the protocol here.
   `internal/cli`. `--version` works before subcommand parsing.
 - `internal/wire` — protocol types: names and their validators, the payload
   (`BuildPayload`, `ParsePayload`), the message record, request and reply
-  types of every operation, the error codes and their HTTP statuses.
+  types of every operation, the error codes and their HTTP statuses
+  (`IsCode` matches one), and every constant both sides of the API need (the
+  paths, the header values, the limits, `DefaultSource`, the `from` words).
+  A value the broker and a client must agree on is defined here, once.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
   -X` by goreleaser and by the `VERSION` build argument of the Dockerfile).
 - `internal/hmac` — HMAC-SHA256 sign/verify over bytes; `MinSecretLen = 32`.
@@ -56,10 +59,12 @@ before changing behaviour. Do not duplicate the protocol here.
   clock, probes of a session's state and the one polling wait
   (`Eventually`).
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`,
-  `Receiver` (classify, drop invalid, dedupe).
+  `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
+  of every retry loop) and `BrokerLogin` (the login a client works as).
 - `internal/cli` — the client commands, config files and the config lock;
   `cli.Dial`, the start-up every client process shares.
-- `internal/mcp` — stdio MCP server and the `bus_*` tools.
+- `internal/mcp` — stdio MCP server and the `bus_*` tools; one table
+  (`tools`) holds the listing and the handler of each.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
   the adapter's own notices.
@@ -193,8 +198,9 @@ credentials file.
   authenticated login) and the tier say who sent a message. Nothing keys a
   rule on `source`, and in the channel meta it is `msg_source`, because Claude
   Code sets the `source` attribute of the tag itself.
-- **A client works as the login the broker names** (`whoami`), not the one in
-  the credentials file: the adapters and the commands that send or receive.
+- **A client works as the login the broker names** (`whoami`, through
+  `client.BrokerLogin`), not the one in the credentials file: the adapters and
+  the commands that send or receive.
   A stale stored login would drop every direct message as addressed to
   somebody else, and ack it.
 - **The cc adapter pushes nothing before `notifications/initialized`**, and
