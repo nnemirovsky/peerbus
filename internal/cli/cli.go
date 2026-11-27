@@ -71,6 +71,17 @@ func failWrap(err error, format string, args ...any) error {
 	return &exitError{code: ExitFailed, err: fmt.Errorf(format+": %w", append(args, err)...)}
 }
 
+// apiFail is a failed operation whose cause is a broker call. A rate-limit
+// error also says how long to wait.
+func apiFail(err error, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	var we *wire.Error
+	if errors.As(err, &we) && we.Code == wire.CodeRateLimited && we.RetryAfterSeconds > 0 {
+		return &exitError{code: ExitFailed, err: fmt.Errorf("%s: %w (retry in %d seconds)", msg, err, we.RetryAfterSeconds)}
+	}
+	return &exitError{code: ExitFailed, err: fmt.Errorf("%s: %w", msg, err)}
+}
+
 // errSilentUsage is returned after the flag package printed its own
 // complaint.
 var errSilentUsage = &exitError{code: ExitUsage}
@@ -140,6 +151,16 @@ func commands() []command {
 			"show the broker, identity, session and signing", (*app).status,
 		},
 		{"hmac", "hmac set|clear", "store or remove the shared HMAC secret (read from stdin)", (*app).hmac},
+		{"session", "session use|show|list|rm", "manage the session of this directory", (*app).session},
+		{"peers", "peers [--all]", "list the sessions on the broker", (*app).peers},
+		{"topic", "topic create|info|list", "create, inspect or list topics", (*app).topic},
+		{"subscribe", "subscribe TOPIC [--from FROM]", "subscribe the session to a topic", (*app).subscribe},
+		{"unsubscribe", "unsubscribe TOPIC", "unsubscribe the session from a topic", (*app).unsubscribe},
+		{
+			"send", "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
+			"send a message", (*app).send,
+		},
+		{"message", "message get ID [--json]", "show a message by id", (*app).message},
 	}
 }
 
@@ -220,19 +241,44 @@ func (a *app) flagSet(name, usage string) *flag.FlagSet {
 	return fs
 }
 
-// parse parses args and rejects leftover arguments when none are expected.
-func parse(fs *flag.FlagSet, args []string, positional int) error {
+// parse parses args and rejects leftover arguments: the command takes none.
+func parse(fs *flag.FlagSet, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
 		return errSilentUsage
 	}
-	if fs.NArg() != positional {
+	if fs.NArg() != 0 {
 		fs.Usage()
 		return errSilentUsage
 	}
 	return nil
+}
+
+// parseMixed parses args with flags allowed before, between and after the
+// positional arguments, and returns the positional ones. It rejects a count
+// outside [minArgs, 1].
+func parseMixed(fs *flag.FlagSet, args []string, minArgs int) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, errSilentUsage
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) < minArgs || len(pos) > 1 {
+		fs.Usage()
+		return nil, errSilentUsage
+	}
+	return pos, nil
 }
 
 // resolve resolves the configuration for a command.
@@ -280,13 +326,9 @@ func (c *conn) peer(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	login := c.r.Login
-	if login == "" {
-		who, err := c.client.WhoAmI(ctx)
-		if err != nil {
-			return "", failWrap(err, "cannot tell who you are")
-		}
-		login = who.Login
+	login, err := c.login(ctx)
+	if err != nil {
+		return "", err
 	}
 	return wire.PeerName(login, session), nil
 }
@@ -336,14 +378,36 @@ func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
 		Dedupe: client.NewDedupe(0),
 		Log:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
 	}
-	if c.r.HMACSecret != "" {
-		v, err := trust.NewHMACVerifier([]byte(c.r.HMACSecret))
-		if err != nil {
-			return nil, configErrorf(err, "the HMAC secret")
-		}
-		r.Verifiers = []trust.Verifier{v}
+	if r.Verifiers, err = c.verifiers(); err != nil {
+		return nil, err
 	}
 	return r, nil
+}
+
+// verifiers returns the signature verifiers the configuration allows: the
+// HMAC one when a secret is set, none otherwise.
+func (c *conn) verifiers() ([]trust.Verifier, error) {
+	if c.r.HMACSecret == "" {
+		return nil, nil
+	}
+	v, err := trust.NewHMACVerifier([]byte(c.r.HMACSecret))
+	if err != nil {
+		return nil, configErrorf(err, "the HMAC secret")
+	}
+	return []trust.Verifier{v}, nil
+}
+
+// login returns the caller's login: the one in the credentials file, else
+// what the broker says.
+func (c *conn) login(ctx context.Context) (string, error) {
+	if c.r.Login != "" {
+		return c.r.Login, nil
+	}
+	who, err := c.client.WhoAmI(ctx)
+	if err != nil {
+		return "", apiFail(err, "cannot tell who you are")
+	}
+	return who.Login, nil
 }
 
 // readSecret reads a single-line secret from stdin: at most limit bytes,

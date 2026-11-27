@@ -764,12 +764,12 @@ Commit: `feat(cli): add session, topic, subscribe, send and message commands`
 - Create: `internal/cli/session.go`, `internal/cli/topic.go`, `internal/cli/send.go`
 - Create: `internal/cli/session_test.go`, `internal/cli/topic_test.go`, `internal/cli/send_test.go`
 
-- [ ] `session.go`: `session use NAME [--dir DIR]` (ensure, then bind the git top level of DIR or DIR itself; `git rev-parse --show-toplevel` failure falls back to the directory), `session show`, `session list`, `session rm NAME` (also removes bindings to it), `peers [--all]` (default: attached or seen in the last 24 h; marks the caller's own session)
-- [ ] `topic.go`: `topic create NAME`, `topic info NAME`, `topic list [PREFIX]`, `subscribe TOPIC [--from …]`, `unsubscribe TOPIC`
-- [ ] `send.go`: `send` with exactly one of `--topic`, `--to`, `--broadcast`; the login part of `--to` is lowercased before the payload is built; body from `--json` (must be valid JSON), `--file PATH` (`-` = stdin; valid JSON is sent as is, anything else as `{"text": …}`), or the remaining arguments joined with spaces as `{"text": …}`; prints `sent <id> to <log> seq <n> (signed|unsigned)`; `message get ID [--json]` printing the framed text with its tier (classified with an empty `self`), or the raw record
-- [ ] every command resolves the session through `Resolve` and fails with exit 2 and a one-line hint (`run: peerbus session use <name>`) when none is set
-- [ ] write tests for each command against `brokertest`: success output, API errors mapped to exit 1 with the broker's message, usage errors exit 2, `send` argument conflicts, invalid `--json`, `--to Bob/laptop` reaches `bob/laptop` and is surfaced as valid by the receiver, signed send when an HMAC secret is configured, `rate_limited` message shows the retry time, `message get` on one's own sent direct message shows it
-- [ ] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/cli/...` - must pass before task 19
+- [x] `session.go`: `session use NAME [--dir DIR]` (ensure, then bind the git top level of DIR or DIR itself; `git rev-parse --show-toplevel` failure falls back to the directory), `session show`, `session list`, `session rm NAME` (also removes bindings to it), `peers [--all]` (default: attached or seen in the last 24 h; marks the caller's own session)
+- [x] `topic.go`: `topic create NAME`, `topic info NAME`, `topic list [PREFIX]`, `subscribe TOPIC [--from …]`, `unsubscribe TOPIC`
+- [x] `send.go`: `send` with exactly one of `--topic`, `--to`, `--broadcast`; the login part of `--to` is lowercased before the payload is built; body from `--json` (must be valid JSON), `--file PATH` (`-` = stdin; valid JSON is sent as is, anything else as `{"text": …}`), or the remaining arguments joined with spaces as `{"text": …}`; prints `sent <id> to <log> seq <n> (signed|unsigned)`; `message get ID [--json]` printing the framed text with its tier (classified with an empty `self`), or the raw record
+- [x] every command resolves the session through `Resolve` and fails with exit 2 and a one-line hint (`run: peerbus session use <name>`) when none is set
+- [x] write tests for each command against `brokertest`: success output, API errors mapped to exit 1 with the broker's message, usage errors exit 2, `send` argument conflicts, invalid `--json`, `--to Bob/laptop` reaches `bob/laptop` and is surfaced as valid by the receiver, signed send when an HMAC secret is configured, `rate_limited` message shows the retry time, `message get` on one's own sent direct message shows it
+- [x] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/cli/...` - must pass before task 19
 
 ### Task 19: CLI — `pull` and follow mode (chunk C gate)
 

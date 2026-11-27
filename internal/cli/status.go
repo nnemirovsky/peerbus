@@ -75,7 +75,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 	asJSON := fs.Bool("json", false, "print the report as one JSON object")
 	urlFlag := fs.String("url", "", "broker address")
 	sessionFlag := fs.String("session", "", "session name")
-	if err := parse(fs, args, 0); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 

@@ -51,7 +51,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	finish := fs.Bool("finish", false, "complete a login that --start began")
 	asJSON := fs.Bool("json", false, "with --start: print one JSON object")
 	wait := fs.Duration("wait", defaultFinishWait, "with --finish: how long to wait for the approval")
-	if err := parse(fs, args, 0); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	given := map[string]bool{}
@@ -265,7 +265,7 @@ func (a *app) pollLogin(ctx context.Context, c *client.Client, handle string, in
 // forget it locally even when the revoke failed.
 func (a *app) logout(ctx context.Context, args []string) error {
 	fs := a.flagSet("logout", "logout")
-	if err := parse(fs, args, 0); err != nil {
+	if err := parse(fs, args); err != nil {
 		return err
 	}
 	r, err := a.resolve(Flags{})
