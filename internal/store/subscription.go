@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -281,8 +280,9 @@ func (s *Store) Subscribers(logID int64) ([]SessionKey, error) {
 //
 // after holds optional floors keyed by log id: in such a log only messages
 // with a seq above max(cursor, floor) are returned, which lets a caller page
-// without acking. Unread never moves a cursor. A session that does not exist
-// has nothing unread.
+// without acking. The number of floors is not limited, and a floor for a log
+// the session does not read is ignored. Unread never moves a cursor. A
+// session that does not exist has nothing unread.
 func (s *Store) Unread(login, session string, limit int, after map[int64]int64) (msgs []MessageRow, more bool, err error) {
 	if err := s.ready(); err != nil {
 		return nil, false, err
@@ -291,46 +291,110 @@ func (s *Store) Unread(login, session string, limit int, after map[int64]int64) 
 		return nil, false, fmt.Errorf("unread: limit must be positive, got %d", limit)
 	}
 	key := SessionKey{Login: login, Name: session}
-
-	var query strings.Builder
-	query.WriteString(`
-		SELECT ` + messageColumns + `
-		FROM subscriptions sub
-		JOIN logs l ON l.id = sub.log_id
-		JOIN messages m ON m.log_id = sub.log_id AND m.seq > sub.cursor
-		WHERE sub.login = ? AND sub.session = ? AND m.sender <> ?`)
-	args := []any{key.Login, key.Name, key.Peer()}
-	for logID, floor := range after {
-		query.WriteString(` AND (m.log_id <> ? OR m.seq > ?)`)
-		args = append(args, logID, floor)
-	}
-	// Ordering by the subscription's log id (the same value as m.log_id) lets
-	// SQLite walk the two indexes in order and stop at the limit, instead of
-	// sorting everything unread. One row more than asked for tells whether
-	// anything is left behind.
-	query.WriteString(` ORDER BY sub.log_id ASC, m.seq ASC LIMIT ?`)
-	args = append(args, limit+1)
-
-	rows, err := s.db.Query(query.String(), args...)
+	// One row more than asked for tells whether anything is left behind.
+	err = withReadTx(s.db, func(tx *sql.Tx) error {
+		var err error
+		msgs, err = unreadMessages(tx, key, limit+1, after)
+		return err
+	})
 	if err != nil {
-		return nil, false, fmt.Errorf("unread: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		row, err := scanMessage(rows)
-		if err != nil {
-			return nil, false, fmt.Errorf("unread: %w", err)
-		}
-		msgs = append(msgs, row)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, false, fmt.Errorf("unread: %w", err)
 	}
 	if len(msgs) > limit {
 		return msgs[:limit], true, nil
 	}
 	return msgs, false, nil
+}
+
+// unreadFloor is one log a session may have unread messages in: the session
+// has seen the log up to seq.
+type unreadFloor struct {
+	logID int64
+	seq   int64
+}
+
+// unreadMessages reads up to limit unread messages of key, log by log.
+//
+// The floors are applied here and not in the SQL text: a query with one
+// condition per floor stops compiling at about a thousand of them (SQLite
+// limits the depth of an expression), which a session that reads many logs
+// reaches while it pages without acking. Reading log by log has no such
+// limit, and it stops at the first log that fills the page.
+func unreadMessages(tx *sql.Tx, key SessionKey, limit int, after map[int64]int64) ([]MessageRow, error) {
+	floors, err := unreadFloors(tx, key, after)
+	if err != nil || len(floors) == 0 {
+		return nil, err
+	}
+	stmt, err := tx.Prepare(`
+		SELECT ` + messageColumns + `
+		FROM messages m JOIN logs l ON l.id = m.log_id
+		WHERE m.log_id = ? AND m.seq > ? AND m.sender <> ?
+		ORDER BY m.seq ASC LIMIT ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	var msgs []MessageRow
+	peer := key.Peer()
+	for _, floor := range floors {
+		if len(msgs) >= limit {
+			break
+		}
+		msgs, err = appendMessages(msgs, stmt, floor.logID, floor.seq, peer, limit-len(msgs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return msgs, nil
+}
+
+// unreadFloors returns the logs key reads that hold a message above
+// max(cursor, after[log]), each with that floor, ordered by log id.
+func unreadFloors(tx *sql.Tx, key SessionKey, after map[int64]int64) ([]unreadFloor, error) {
+	rows, err := tx.Query(`
+		SELECT sub.log_id, sub.cursor, l.head
+		FROM subscriptions sub JOIN logs l ON l.id = sub.log_id
+		WHERE sub.login = ? AND sub.session = ? AND l.head > sub.cursor
+		ORDER BY sub.log_id ASC`, key.Login, key.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var floors []unreadFloor
+	for rows.Next() {
+		var floor unreadFloor
+		var head int64
+		if err := rows.Scan(&floor.logID, &floor.seq, &head); err != nil {
+			return nil, err
+		}
+		floor.seq = max(floor.seq, after[floor.logID])
+		if head > floor.seq {
+			floors = append(floors, floor)
+		}
+	}
+	return floors, rows.Err()
+}
+
+// appendMessages runs the prepared message query and appends its rows to
+// msgs. The rows are read to the end before it returns, so the statement can
+// run again.
+func appendMessages(msgs []MessageRow, stmt *sql.Stmt, args ...any) ([]MessageRow, error) {
+	rows, err := stmt.Query(args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		row, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, row)
+	}
+	return msgs, rows.Err()
 }
 
 // Ack records that the session of login has consumed the log named by ref up

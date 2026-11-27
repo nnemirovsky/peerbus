@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -123,6 +124,24 @@ func openDB(path string, create bool) (*sql.DB, error) {
 // Any error rolls the whole transaction back.
 func withTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
 	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// withReadTx runs fn inside one read-only transaction, so every query in fn
+// sees the same snapshot of the database. Unlike withTx it does not take the
+// write lock: _txlock applies to read-write transactions only.
+func withReadTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}

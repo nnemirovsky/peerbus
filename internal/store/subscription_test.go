@@ -529,6 +529,51 @@ func TestUnread(t *testing.T) {
 	}
 }
 
+// TestUnreadManyFloors: the number of after floors is not limited. A query
+// with one condition per floor stopped compiling at 994 of them (SQLite's
+// expression depth limit), so a session that reads many logs could no longer
+// page without acking.
+func TestUnreadManyFloors(t *testing.T) {
+	s := openTemp(t)
+	mustSession(t, s, "alice", "laptop")
+	const topics = 40
+	for i := range topics {
+		topic := fmt.Sprintf("topic-%02d", i)
+		mustSubscribe(t, s, "alice", "laptop", topic, From{})
+		postN(t, s, "bob/desk", topic, 2)
+	}
+	subs := mustSubscriptions(t, s, "alice", "laptop")
+
+	for _, floors := range []int{993, 994, 5000, 40000} {
+		t.Run(fmt.Sprintf("%d floors", floors), func(t *testing.T) {
+			// A floor of 1 in every topic the session reads, and the rest of
+			// the floors for logs it does not read.
+			after := make(map[int64]int64, floors)
+			var want []string
+			for _, sub := range subs {
+				if sub.Log.Kind != wire.KindTopic {
+					continue
+				}
+				after[sub.LogID] = 1
+				want = append(want, sub.Log.Name+"-2")
+			}
+			for id := int64(1_000_000); len(after) < floors; id++ {
+				after[id] = 7
+			}
+
+			got, more := mustUnread(t, s, "alice", "laptop", 500, after)
+			if !slices.Equal(got, want) || more {
+				t.Fatalf("Unread = (%v, %v), want (%v, false)", got, more, want)
+			}
+			// The same floors with a page that ends inside the result.
+			got, more = mustUnread(t, s, "alice", "laptop", topics-1, after)
+			if !slices.Equal(got, want[:topics-1]) || !more {
+				t.Fatalf("Unread with a short page = (%v, %v), want (%v, true)", got, more, want[:topics-1])
+			}
+		})
+	}
+}
+
 // TestUnreadIndependentCursors: two sessions of one login read the same logs
 // with cursors of their own.
 func TestUnreadIndependentCursors(t *testing.T) {
