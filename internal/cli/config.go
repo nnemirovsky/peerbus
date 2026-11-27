@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/hmac"
 )
@@ -160,6 +162,12 @@ type Resolved struct {
 	// Login is the login recorded in the credentials file next to the
 	// token; it is empty when the token came from elsewhere.
 	Login string
+	// StoredTokenSkipped says that credentials.json holds a token that was
+	// not used, because it was issued by another broker than URL, and that
+	// no other source gave one. StoredTokenURL is the broker it belongs to
+	// (empty when the file names none).
+	StoredTokenSkipped bool
+	StoredTokenURL     string
 	// BoundDir is the directory whose binding gave the session.
 	BoundDir string
 
@@ -173,6 +181,13 @@ type Resolved struct {
 // PEERBUS_URL / PEERBUS_TOKEN, then credentials.json. HMAC secret:
 // PEERBUS_HMAC_SECRET, then credentials.json. Session: flag, then
 // PEERBUS_SESSION, then the binding of the nearest bound ancestor of cwd.
+//
+// The token of credentials.json belongs to the broker whose address is stored
+// next to it, and it is a candidate only when the resolved URL is that
+// broker (sameBroker). When a flag or PEERBUS_URL names another address, the
+// stored token is left out, so it is never sent to a host that did not issue
+// it; the token then has to come from PEERBUS_TOKEN or from a login to that
+// address. The HMAC secret is not bound to a broker: it is never sent.
 //
 // A problem (a corrupt file, a secret shorter than hmac.MinSecretLen) is
 // returned as a *ConfigError together with everything that could still be
@@ -200,10 +215,17 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 	}
 
 	r.URL, r.URLFrom = pick(candidate{flags.URL, SourceFlag}, candidate{getenv(EnvURL), SourceEnv}, candidate{creds.URL, SourceFile})
-	r.Token, r.TokenFrom = pick(candidate{flags.Token, SourceFlag}, candidate{getenv(EnvToken), SourceEnv}, candidate{creds.Token, SourceFile})
+	stored := candidate{creds.Token, SourceFile}
+	if !sameBroker(r.URL, creds.URL) {
+		stored.value = "" // issued by another broker: not a candidate here
+	}
+	r.Token, r.TokenFrom = pick(candidate{flags.Token, SourceFlag}, candidate{getenv(EnvToken), SourceEnv}, stored)
 	r.HMACSecret, r.HMACFrom = pick(candidate{getenv(EnvHMACSecret), SourceEnv}, candidate{creds.HMACSecret, SourceFile})
-	if r.TokenFrom == SourceFile {
+	switch {
+	case r.TokenFrom == SourceFile:
 		r.Login = creds.Login
+	case r.Token == "" && r.URL != "" && creds.Token != "":
+		r.StoredTokenSkipped, r.StoredTokenURL = true, creds.URL
 	}
 	if r.HMACSecret != "" && len(r.HMACSecret) < hmac.MinSecretLen {
 		note(configErrorf(nil, "the HMAC secret from the %s is shorter than %d bytes", r.HMACFrom, hmac.MinSecretLen))
@@ -220,6 +242,39 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 		}
 	}
 	return r, first
+}
+
+// brokerKey reduces a broker address to what tells one broker from another:
+// the scheme and the host in lower case and the path without a trailing
+// slash. A query and a fragment are not part of it; the client drops them
+// too.
+func brokerKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+}
+
+// sameBroker reports whether two addresses name the same broker. An empty
+// address names none.
+func sameBroker(a, b string) bool {
+	return a != "" && b != "" && brokerKey(a) == brokerKey(b)
+}
+
+// NoTokenHint says what to do when no token was resolved: log in, or, when
+// the stored login belongs to another broker, why it was not used.
+func (r Resolved) NoTokenHint() string {
+	if !r.StoredTokenSkipped {
+		return "not logged in: run `peerbus login`"
+	}
+	owner := "no broker (the file names none)"
+	if r.StoredTokenURL != "" {
+		owner = r.StoredTokenURL
+	}
+	return fmt.Sprintf("not logged in to %s: the stored login is for %s and is not sent anywhere else. "+
+		"Run `peerbus login --url %s`, or set %s", r.URL, owner, r.URL, EnvToken)
 }
 
 // candidate is a value and the source it would come from.

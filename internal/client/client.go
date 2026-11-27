@@ -46,8 +46,10 @@ type Client struct {
 	// BaseURL is the broker's address, "http://host:port" or
 	// "https://host". A path prefix is kept.
 	BaseURL string
-	// Token is the bearer token of the login. It is empty for the calls
-	// that need none (Info, DeviceStart, DevicePoll).
+	// Token is the bearer token of the login. It is sent with every call
+	// except the three that take none (Info, DeviceStart, DevicePoll): those
+	// go out without it even when it is set, so asking an address who it
+	// is never hands that address a token.
 	Token string
 	// HTTP is the HTTP client. Nil means a client with the default
 	// transport. It must have no Timeout, or it would cut a stream off.
@@ -129,18 +131,28 @@ func (c *Client) transportError(op string, err error) error {
 	return &transportError{msg: c.redact(fmt.Sprintf("client: %s: %v", op, err)), cause: cause}
 }
 
-// call posts req as JSON to path and decodes the reply into out, which may
-// be nil for a reply that carries nothing.
+// call posts req as JSON to path, with the token, and decodes the reply into
+// out, which may be nil for a reply that carries nothing.
 func (c *Client) call(ctx context.Context, path string, req, out any) error {
+	return c.post(ctx, path, req, out, true)
+}
+
+// callOpen is call for an operation that takes no token: none is sent.
+func (c *Client) callOpen(ctx context.Context, path string, req, out any) error {
+	return c.post(ctx, path, req, out, false)
+}
+
+func (c *Client) post(ctx context.Context, path string, req, out any, auth bool) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("client: encode the request: %w", err)
 	}
-	return c.do(ctx, http.MethodPost, path, body, out)
+	return c.do(ctx, http.MethodPost, path, body, out, auth)
 }
 
-// do runs one request under the call timeout and decodes the reply.
-func (c *Client) do(ctx context.Context, method, path string, body []byte, out any) error {
+// do runs one request under the call timeout and decodes the reply. The
+// token is sent only when auth is set.
+func (c *Client) do(ctx context.Context, method, path string, body []byte, out any, auth bool) error {
 	target, err := c.endpoint(path)
 	if err != nil {
 		return err
@@ -160,7 +172,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
-	if c.Token != "" {
+	if auth && c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 	resp, err := c.httpClient().Do(req)
@@ -220,26 +232,26 @@ func isJSON(contentType string) bool {
 	return err == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json"))
 }
 
-// Info reads GET /v2/info. It needs no token.
+// Info reads GET /v2/info. It needs no token and sends none.
 func (c *Client) Info(ctx context.Context) (wire.InfoReply, error) {
 	var reply wire.InfoReply
-	err := c.do(ctx, http.MethodGet, wire.PathInfo, nil, &reply)
+	err := c.do(ctx, http.MethodGet, wire.PathInfo, nil, &reply, false)
 	return reply, err
 }
 
 // DeviceStart begins a device-flow login on a broker that runs the GitHub
-// provider. It needs no token.
+// provider. It needs no token and sends none.
 func (c *Client) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error) {
 	var reply wire.DeviceStartReply
-	err := c.call(ctx, wire.PathDeviceStart, wire.Empty{}, &reply)
+	err := c.callOpen(ctx, wire.PathDeviceStart, wire.Empty{}, &reply)
 	return reply, err
 }
 
 // DevicePoll asks whether the login with this handle was approved. It needs
-// no token.
+// no token and sends none.
 func (c *Client) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	var reply wire.DevicePollReply
-	err := c.call(ctx, wire.PathDevicePoll, req, &reply)
+	err := c.callOpen(ctx, wire.PathDevicePoll, req, &reply)
 	return reply, err
 }
 

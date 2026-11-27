@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
@@ -310,4 +311,115 @@ func TestStatusUsage(t *testing.T) {
 	env := newCLIEnv(t)
 	runCLI(t, env, "status", "extra").wantCode(t, 2)
 	runCLI(t, env, "status", "--nope").wantCode(t, 2)
+}
+
+// otherHost is a server that is not the broker of a stored login. It answers
+// like a broker would and records the Authorization header of every request.
+type otherHost struct {
+	*httptest.Server
+	mu   sync.Mutex
+	auth map[string][]string
+}
+
+func newOtherHost(t *testing.T) *otherHost {
+	t.Helper()
+	h := &otherHost{auth: map[string][]string{}}
+	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.auth[r.URL.Path] = append(h.auth[r.URL.Path], r.Header.Get("Authorization"))
+		h.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case wire.PathInfo:
+			_ = json.NewEncoder(w).Encode(wire.InfoReply{ProtocolVersion: wire.ProtocolVersion, BrokerVersion: version.Version})
+		case wire.PathWhoAmI:
+			_, _ = w.Write([]byte(`{"login":"mallory","provider":"static","via":"static","token":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(h.Close)
+	return h
+}
+
+// requests returns the paths that were asked for and every Authorization
+// header that arrived.
+func (h *otherHost) requests() (paths, headers []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for path, hs := range h.auth {
+		paths = append(paths, path)
+		for _, v := range hs {
+			if v != "" {
+				headers = append(headers, v)
+			}
+		}
+	}
+	return paths, headers
+}
+
+// TestStoredTokenIsNotSentToAnotherBroker: after a login to one broker, an
+// address from PEERBUS_URL or from `status --url` that names another host
+// gets no Authorization header from any command: the stored token belongs to
+// the broker that issued it. The commands say so, and a token given in the
+// environment is used there as before.
+func TestStoredTokenIsNotSentToAnotherBroker(t *testing.T) {
+	b := brokertest.New(t)
+	env := userWithSession(t, b, "alice", "laptop")
+	token := mustCreds(t, env).Token
+	other := newOtherHost(t)
+
+	// status --url: reports the other broker, sends it no token
+	r := runCLI(t, env, "status", "--url", other.URL).wantCode(t, 0)
+	for _, want := range []string{"broker:   " + other.URL + " (flag)", "identity: not logged in to " + other.URL, "the stored login is for " + b.URL()} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status --url lacks %q:\n%s", want, r.stdout)
+		}
+	}
+
+	// every command with the address from the environment
+	env.set(EnvURL, other.URL)
+	runCLI(t, env, "status").wantCode(t, 0)
+	for _, args := range [][]string{
+		{"topic", "list"},
+		{"peers"},
+		{"session", "list"},
+		{"session", "use", "laptop"},
+		{"subscribe", "notes"},
+		{"send", "--topic", "notes", "hello"},
+		{"pull"},
+		{"message", "get", "7f3c9a1e52b84d06a1c2e3f405162738"},
+	} {
+		r := runCLI(t, env, args...).wantCode(t, 2)
+		if !strings.Contains(r.stderr, "not logged in to "+other.URL) || !strings.Contains(r.stderr, "the stored login is for "+b.URL()) {
+			t.Errorf("%v: stderr = %q", args, r.stderr)
+		}
+		if strings.Contains(r.stderr+r.stdout, token) {
+			t.Errorf("%v printed the token", args)
+		}
+	}
+	paths, headers := other.requests()
+	if len(headers) != 0 {
+		t.Fatalf("the other host received Authorization headers %q on %v", headers, paths)
+	}
+	if len(paths) == 0 {
+		t.Fatal("the other host was never asked: the test proves nothing")
+	}
+
+	// a token from the environment is meant for the environment's address
+	env.set(EnvToken, "a-token-for-the-other-broker-0123456789")
+	runCLI(t, env, "topic", "list").wantCode(t, 0)
+	if _, headers := other.requests(); len(headers) == 0 || headers[0] != "Bearer a-token-for-the-other-broker-0123456789" {
+		t.Fatalf("the environment's token was not used: %q", headers)
+	}
+	for _, h := range func() []string { _, hs := other.requests(); return hs }() {
+		if strings.Contains(h, token) {
+			t.Fatal("the stored token reached the other host")
+		}
+	}
+
+	// back at its own broker the stored login works as before
+	delete(env.vars, EnvURL)
+	delete(env.vars, EnvToken)
+	runCLI(t, env, "topic", "list").wantCode(t, 0)
 }

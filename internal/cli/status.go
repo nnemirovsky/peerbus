@@ -130,7 +130,7 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, reachable bool) {
 	id := &rep.Identity
 	if r.Token == "" {
-		id.Error = "not logged in: run `peerbus login`"
+		id.Error = r.NoTokenHint()
 		return
 	}
 	id.TokenFrom = r.TokenFrom

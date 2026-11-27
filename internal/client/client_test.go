@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -512,5 +513,69 @@ func TestPullPageEndsEarly(t *testing.T) {
 	}
 	if len(unique) != total {
 		t.Errorf("paging returned a record twice: %v", seen)
+	}
+}
+
+// TestOpenCallsCarryNoToken: the three calls that take no token (info and
+// the two device-flow calls) go out without one even when the client holds
+// it, and so does the info call a stream starts with. Every other call
+// carries it.
+func TestOpenCallsCarryNoToken(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = r.Header.Get("Authorization")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == wire.PathStream {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"unknown_session","message":"no"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	// sent returns the Authorization header the last request to path had.
+	sent := func(path string) (header string, reached bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		header, reached = seen[path]
+		return header, reached
+	}
+	ctx := testContext(t)
+	c := client.New(srv.URL, secretToken)
+
+	if _, err := c.Info(ctx); err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if _, err := c.DeviceStart(ctx); err != nil {
+		t.Fatalf("DeviceStart: %v", err)
+	}
+	if _, err := c.DevicePoll(ctx, wire.DevicePollRequest{Handle: "h"}); err != nil {
+		t.Fatalf("DevicePoll: %v", err)
+	}
+	for _, path := range []string{wire.PathInfo, wire.PathDeviceStart, wire.PathDevicePoll} {
+		if got, ok := sent(path); !ok || got != "" {
+			t.Errorf("%s was sent with Authorization %q (reached: %v), want none", path, got, ok)
+		}
+	}
+
+	mu.Lock()
+	delete(seen, wire.PathInfo)
+	mu.Unlock()
+	if _, err := c.Stream(ctx, "laptop"); err == nil {
+		t.Fatal("Stream succeeded against a server without the session")
+	}
+	if got, ok := sent(wire.PathInfo); !ok || got != "" {
+		t.Errorf("the info call of Stream was sent with Authorization %q (reached: %v), want none", got, ok)
+	}
+	if _, err := c.WhoAmI(ctx); err != nil {
+		t.Fatalf("WhoAmI: %v", err)
+	}
+	for _, path := range []string{wire.PathStream, wire.PathWhoAmI} {
+		if got, _ := sent(path); got != "Bearer "+secretToken {
+			t.Errorf("%s was sent with Authorization %q, want the token", path, got)
+		}
 	}
 }

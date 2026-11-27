@@ -82,6 +82,47 @@ func TestResolvePrecedence(t *testing.T) {
 			want:  Resolved{Token: "tenv", TokenFrom: SourceEnv},
 		},
 		{
+			name:  "the stored token is not a candidate for another broker (environment)",
+			env:   map[string]string{EnvURL: "http://other"},
+			creds: Credentials{URL: "http://file", Token: "tfile", Login: "alice", HMACSecret: secret32},
+			want: Resolved{
+				URL: "http://other", URLFrom: SourceEnv, StoredTokenSkipped: true, StoredTokenURL: "http://file",
+				HMACSecret: secret32, HMACFrom: SourceFile,
+			},
+		},
+		{
+			name:  "the stored token is not a candidate for another broker (flag)",
+			flags: Flags{URL: "http://other"},
+			creds: Credentials{URL: "http://file", Token: "tfile", Login: "alice"},
+			want:  Resolved{URL: "http://other", URLFrom: SourceFlag, StoredTokenSkipped: true, StoredTokenURL: "http://file"},
+		},
+		{
+			name:  "another scheme, port or path is another broker",
+			env:   map[string]string{EnvURL: "https://file:8443/bus"},
+			creds: Credentials{URL: "http://file/bus", Token: "tfile", Login: "alice"},
+			want:  Resolved{URL: "https://file:8443/bus", URLFrom: SourceEnv, StoredTokenSkipped: true, StoredTokenURL: "http://file/bus"},
+		},
+		{
+			name:  "the environment's token goes to the environment's broker",
+			env:   map[string]string{EnvURL: "http://other", EnvToken: "tenv"},
+			creds: Credentials{URL: "http://file", Token: "tfile", Login: "alice"},
+			want:  Resolved{URL: "http://other", URLFrom: SourceEnv, Token: "tenv", TokenFrom: SourceEnv},
+		},
+		{
+			name:  "the same broker spelled differently keeps the stored token",
+			env:   map[string]string{EnvURL: "HTTP://File.Example/bus/"},
+			creds: Credentials{URL: "http://file.example/bus", Token: "tfile", Login: "alice"},
+			want: Resolved{
+				URL: "HTTP://File.Example/bus/", URLFrom: SourceEnv, Token: "tfile", TokenFrom: SourceFile, Login: "alice",
+			},
+		},
+		{
+			name:  "a stored token without its broker is not sent anywhere",
+			env:   map[string]string{EnvURL: "http://other"},
+			creds: Credentials{Token: "tfile", Login: "alice"},
+			want:  Resolved{URL: "http://other", URLFrom: SourceEnv, StoredTokenSkipped: true},
+		},
+		{
 			name: "session from the binding",
 			bind: Bindings{proj: "laptop"},
 			want: Resolved{Session: "laptop", SessionFrom: SourceBinding, BoundDir: proj},
@@ -264,5 +305,36 @@ func TestShortHMACSecret(t *testing.T) {
 	_, err = Resolve(Flags{}, getenvFrom(map[string]string{EnvConfigDir: t.TempDir(), EnvHMACSecret: "short"}), "")
 	if !errors.As(err, &ce) || !strings.Contains(err.Error(), "environment") {
 		t.Fatalf("Resolve error = %v, want a *ConfigError naming the environment", err)
+	}
+}
+
+// TestSameBroker: what counts as the address of the broker a token was
+// issued by.
+func TestSameBroker(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"http://broker.example", "http://broker.example", true},
+		{"http://broker.example", "http://broker.example/", true},
+		{"http://Broker.Example:47821", "HTTP://broker.example:47821", true},
+		{"http://broker.example/bus/", "http://broker.example/bus", true},
+		{" http://broker.example ", "http://broker.example", true},
+		{"http://broker.example?x=1#y", "http://broker.example", true},
+		{"http://broker.example", "https://broker.example", false},
+		{"http://broker.example", "http://broker.example:8080", false},
+		{"http://broker.example", "http://broker.example/bus", false},
+		{"http://broker.example", "http://evil.example", false},
+		{"http://broker.example", "http://broker.example.evil.example", false},
+		{"http://broker.example@evil.example", "http://broker.example", false},
+		{"", "http://broker.example", false},
+		{"http://broker.example", "", false},
+		{"", "", false},
+		{"not a url", "not a url", true},
+		{"not a url", "another", false},
+	} {
+		if got := sameBroker(tc.a, tc.b); got != tc.want {
+			t.Errorf("sameBroker(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
 	}
 }

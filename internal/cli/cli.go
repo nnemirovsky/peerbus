@@ -311,7 +311,7 @@ func (a *app) connect() (*conn, error) {
 		return nil, usagef("no broker address: run `peerbus login --url URL` or set %s", EnvURL)
 	}
 	if r.Token == "" {
-		return nil, usagef("not logged in: run `peerbus login`")
+		return nil, usagef("%s", r.NoTokenHint())
 	}
 	return &conn{a: a, r: r, client: client.New(r.URL, r.Token)}, nil
 }
