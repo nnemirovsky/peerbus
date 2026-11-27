@@ -14,13 +14,13 @@ import (
 // statusReport is what `peerbus status` shows. Every part reports its own
 // problem in Error, so one missing piece never hides the others.
 type statusReport struct {
-	Version       string         `json:"version"`
-	Problems      []string       `json:"problems,omitempty"`
-	Broker        statusBroker   `json:"broker"`
-	Identity      statusIdentity `json:"identity"`
-	Session       statusSession  `json:"session"`
-	Subscriptions []statusSub    `json:"subscriptions"`
-	Signing       statusSigning  `json:"signing"`
+	Version       string              `json:"version"`
+	Problems      []string            `json:"problems,omitempty"`
+	Broker        statusBroker        `json:"broker"`
+	Identity      statusIdentity      `json:"identity"`
+	Session       statusSession       `json:"session"`
+	Subscriptions []wire.Subscription `json:"subscriptions"`
+	Signing       statusSigning       `json:"signing"`
 }
 
 type statusBroker struct {
@@ -54,13 +54,6 @@ type statusSession struct {
 	Error    string `json:"error,omitempty"`
 }
 
-type statusSub struct {
-	Log    wire.LogRef `json:"log"`
-	Cursor int64       `json:"cursor"`
-	Head   int64       `json:"head"`
-	Unread int64       `json:"unread"`
-}
-
 type statusSigning struct {
 	HMAC bool   `json:"hmac"`
 	From string `json:"from,omitempty"`
@@ -78,7 +71,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 		return err
 	}
 
-	rep := statusReport{Version: version.Version, Subscriptions: []statusSub{}}
+	rep := statusReport{Version: version.Version, Subscriptions: []wire.Subscription{}}
 	r, err := a.resolve(Flags{URL: *urlFlag, Session: *sessionFlag})
 	if err != nil {
 		rep.Problems = append(rep.Problems, err.Error())
@@ -181,9 +174,7 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	case err != nil:
 		s.Error = err.Error()
 	default:
-		for _, sub := range subs.Subscriptions {
-			rep.Subscriptions = append(rep.Subscriptions, statusSub{Log: sub.Log, Cursor: sub.Cursor, Head: sub.Head, Unread: sub.Unread})
-		}
+		rep.Subscriptions = append(rep.Subscriptions, subs.Subscriptions...)
 	}
 }
 
