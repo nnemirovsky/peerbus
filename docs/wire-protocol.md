@@ -681,7 +681,10 @@ The payload text in `data:` is cut here for the page.
 - Treat a stream with no event and no ping for three keep-alive intervals as
   dead and attach again. Before `hello` has told the interval, the limit is 60
   seconds, counted from the moment the request is sent. A broker or proxy that
-  accepts the request and never answers is dead in the same way.
+  accepts the request and never answers is dead in the same way, and so is
+  one that answers with the header of a refusal and never sends its body: a
+  client that reads that body to report the refusal keeps the read under the
+  same limit, because the request of a stream has no deadline of its own.
 - Do not reconnect after `replaced`, or after `error` with the code
   `unauthorized`, `forbidden` or `unknown_session`: the broker will not serve
   this stream again until something outside the client changes (a new login,

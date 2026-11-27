@@ -363,6 +363,55 @@ func TestStreamAttachWithoutAnAnswer(t *testing.T) {
 	}
 }
 
+// TestStreamRefusalWithoutABody: a proxy answers the stream request with the
+// header of an error and never sends the body it announced. Stream reads the
+// body of a refusal to report it, and that read is under the watchdog like
+// the rest of the attach: nothing else bounds it, because a stream request
+// has no deadline.
+func TestStreamRefusalWithoutABody(t *testing.T) {
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc(wire.PathInfo, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.InfoReply{ProtocolVersion: wire.ProtocolVersion})
+	})
+	mux.HandleFunc(wire.PathStream, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("<html>"))
+		_ = http.NewResponseController(w).Flush()
+		select { // the rest of the body never comes
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	c := &client.Client{BaseURL: srv.URL, Token: secretToken, StreamIdle: 150 * time.Millisecond}
+	errc := make(chan error, 1)
+	go func() {
+		s, err := c.Stream(context.Background(), "laptop")
+		if err == nil {
+			_ = s.Close()
+		}
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, client.ErrStreamIdle) || !strings.Contains(err.Error(), "502") {
+			t.Fatalf("Stream = %v, want ErrStreamIdle that names the status 502", err)
+		}
+		if strings.Contains(err.Error(), secretToken) {
+			t.Fatalf("the error holds the token: %v", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Stream is still reading the body of a refusal that never arrives")
+	}
+}
+
 // TestStreamPingsHoldTheWatchdog: a ping counts as a sign of life.
 func TestStreamPingsHoldTheWatchdog(t *testing.T) {
 	const idle = 200 * time.Millisecond

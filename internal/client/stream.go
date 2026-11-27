@@ -32,7 +32,8 @@ var (
 	// ErrStreamIdle is what Next returns when neither an event nor a ping
 	// arrived for three keep-alive intervals, and what Stream returns when
 	// the broker did not answer the attach request within the limit of a
-	// stream that has not said hello. The stream is dead; attach again.
+	// stream that has not said hello, or answered it with the header of a
+	// refusal and no body. The stream is dead; attach again.
 	ErrStreamIdle = errors.New("client: the event stream went silent")
 	// ErrStreamClosed is what Next returns after Close.
 	ErrStreamClosed = errors.New("client: the event stream is closed")
@@ -100,7 +101,9 @@ type EventStream struct {
 // The idle watchdog runs from the moment the request is sent, not from the
 // first byte of the reply: a broker or a proxy that accepts the request and
 // never answers it is as dead as one that goes silent later, and Stream then
-// returns ErrStreamIdle after the limit of a stream without a hello.
+// returns ErrStreamIdle after the limit of a stream without a hello. The
+// same goes for an answer that is not a stream (a refusal, the error page of
+// a proxy) whose body stops arriving.
 //
 // The line limit of the reader comes from the broker's info, so Stream makes
 // one Info call first.
@@ -140,10 +143,18 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 		return nil, c.transportError("GET "+wire.PathStream, err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		// The watchdog keeps running while the body of the refusal is read:
+		// the request has no deadline of its own, and a proxy that sends the
+		// header of an error and then nothing would hold Stream for ever.
+		err := c.replyError(resp)
 		s.watch.Stop()
-		defer cancel()
-		defer func() { _ = resp.Body.Close() }()
-		return nil, c.replyError(resp)
+		cancel()
+		_ = resp.Body.Close()
+		if s.idle.Load() {
+			return nil, fmt.Errorf("client: GET %s answered HTTP %d and the rest of the answer did not arrive: %w",
+				wire.PathStream, resp.StatusCode, ErrStreamIdle)
+		}
+		return nil, err
 	}
 
 	s.body = resp.Body
