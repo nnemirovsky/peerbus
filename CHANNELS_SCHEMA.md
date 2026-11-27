@@ -443,4 +443,3 @@ None. The schema is fully documented in official sources and confirmed by refere
 4. **Telegram plugin reference implementation**: https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/telegram/server.ts
 5. **Discord plugin reference implementation**: https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/discord
 6. **Webhook receiver example** (official docs walkthrough): https://code.claude.com/docs/en/channels-reference.md#example-build-a-webhook-receiver
-
