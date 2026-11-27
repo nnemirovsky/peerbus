@@ -214,7 +214,7 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}
-	s.auditEvent(auditLogin, loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
+	s.auditEvent(loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
 	s.log.Info("login", "login", stored.Login, "provider", stored.Provider, "via", stored.Via)
 	return wire.DevicePollReply{
 		Status:    wire.DeviceStatusOK,
@@ -276,7 +276,7 @@ func (s *Service) Logout(caller Caller) error {
 		}
 		return fmt.Errorf("logout: %w", err)
 	}
-	s.auditEvent(auditTokenRevoke, tokenRevokeEvent{Login: caller.Login, Reason: reasonLogout})
+	s.auditEvent(tokenRevokeEvent{Login: caller.Login, Reason: reasonLogout})
 	s.log.Info("logout", "login", caller.Login)
 	return nil
 }

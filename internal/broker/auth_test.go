@@ -839,44 +839,85 @@ func TestConcurrentCallers(t *testing.T) {
 	})
 }
 
+// brokenEvent is an audit event that cannot be encoded: JSON has no channel.
+type brokenEvent struct {
+	C chan int `json:"c"`
+}
+
+func (brokenEvent) kind() string { return "broken" }
+
 func TestAuditEvents(t *testing.T) {
+	// One row per kind of event: its struct is recorded under its own kind,
+	// with its members in the order the audit chain hashes them.
 	tests := []struct {
-		name   string
-		kind   string
-		fields any
-		want   string
+		name  string
+		event auditable
+		want  string
 	}{
 		{
-			"login", auditLogin,
+			"login",
 			loginEvent{Login: "alice", Provider: "github", Via: "org:example-org"},
 			`{"event":"login","login":"alice","provider":"github","via":"org:example-org"}`,
 		},
 		{
-			"token revoke", auditTokenRevoke,
+			"token revoke",
 			tokenRevokeEvent{Login: "alice", Reason: reasonLogout},
 			`{"event":"token_revoke","login":"alice","reason":"logout"}`,
 		},
+		{"session create", sessionCreateEvent{Session: "alice/laptop"}, `{"event":"session_create","session":"alice/laptop"}`},
 		{
-			"session delete", auditSessionDelete,
+			"session delete",
 			sessionDeleteEvent{Session: "alice/laptop", Reason: reasonProviderChanged},
 			`{"event":"session_delete","session":"alice/laptop","reason":"provider_changed"}`,
 		},
-		{"empty fields are written", auditLogin, loginEvent{}, `{"event":"login","login":"","provider":"","via":""}`},
-		{"no fields", "noop", struct{}{}, `{"event":"noop"}`},
-		{"nil fields", "noop", nil, `{"event":"noop"}`},
+		{"topic create", topicCreateEvent{Topic: "notes", By: "alice/laptop"}, `{"event":"topic_create","topic":"notes","by":"alice/laptop"}`},
+		{"topic delete", topicDeleteEvent{Topic: "notes"}, `{"event":"topic_delete","topic":"notes"}`},
+		{
+			"post",
+			postEvent{
+				ID: "12345678", LogKind: "topic", LogName: "notes", Seq: 3, From: "alice/laptop",
+				SigAlg: wire.AlgHMAC, SigCheck: wire.SigCheckUnverified, PayloadHash: "ab",
+			},
+			`{"event":"post","id":"12345678","log_kind":"topic","log_name":"notes","seq":3,"from":"alice/laptop",` +
+				`"sig_alg":"hmac-sha256","sig_check":"unverified","key_fp":"","payload_hash":"ab"}`,
+		},
+		{
+			"deliver",
+			deliverEvent{ID: "12345678", To: "bob/desk", Via: viaStream},
+			`{"event":"deliver","id":"12345678","to":"bob/desk","via":"stream"}`,
+		},
+		{
+			"ack",
+			ackEvent{Session: "bob/desk", LogKind: "topic", LogName: "notes", Seq: 3},
+			`{"event":"ack","session":"bob/desk","log_kind":"topic","log_name":"notes","seq":3}`,
+		},
+		{
+			"migrate",
+			migrateEvent{From: 1, To: 2, DroppedMessages: 4},
+			`{"event":"migrate","from":1,"to":2,"dropped_messages":4}`,
+		},
+		{"empty fields are written", loginEvent{}, `{"event":"login","login":"","provider":"","via":""}`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := encodeAuditEvent(tc.kind, tc.fields)
+			got, err := encodeAuditEvent(tc.event)
 			if err != nil || string(got) != tc.want {
 				t.Errorf("encodeAuditEvent = %s, %v, want %s", got, err, tc.want)
+			}
+		})
+	}
+	for name, fields := range map[string]any{"no fields": struct{}{}, "nil fields": nil} {
+		t.Run(name, func(t *testing.T) {
+			got, err := encodeEvent("noop", fields)
+			if want := `{"event":"noop"}`; err != nil || string(got) != want {
+				t.Errorf("encodeEvent = %s, %v, want %s", got, err, want)
 			}
 		})
 	}
 
 	t.Run("fields that cannot be encoded write nothing", func(t *testing.T) {
 		tb := newTestBroker(t)
-		tb.svc.auditEvent("broken", make(chan int))
+		tb.svc.auditEvent(brokenEvent{C: make(chan int)})
 		if events := tb.auditEvents(t); len(events) != 0 {
 			t.Errorf("audit = %v, want nothing", events)
 		}
@@ -910,7 +951,7 @@ func TestAuditEvents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		svc.auditEvent(auditLogin, loginEvent{Login: "alice", Provider: "static", Via: "static"})
+		svc.auditEvent(loginEvent{Login: "alice", Provider: "static", Via: "static"})
 		if !strings.Contains(tb.log.String(), "audit append failed") {
 			t.Errorf("the failure was not logged: %s", tb.log.String())
 		}

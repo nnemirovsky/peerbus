@@ -78,7 +78,7 @@ func (s *Service) SessionEnsure(caller Caller, req wire.SessionEnsureRequest) (w
 	}
 	key := sess.Key()
 	if created {
-		s.auditEvent(auditSessionCreate, sessionCreateEvent{Session: key.Peer()})
+		s.auditEvent(sessionCreateEvent{Session: key.Peer()})
 		s.log.Info("session created", "session", key.Peer())
 	}
 	return wire.SessionEnsureReply{
@@ -136,7 +136,7 @@ func (s *Service) SessionDelete(caller Caller, req wire.SessionRequest) (wire.Em
 	if err != nil {
 		return wire.Empty{}, fmt.Errorf("session delete: %w", err)
 	}
-	s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: key.Peer(), Reason: reasonRequested})
+	s.auditEvent(sessionDeleteEvent{Session: key.Peer(), Reason: reasonRequested})
 	s.log.Info("session deleted", "session", key.Peer(), "reason", reasonRequested)
 	s.hub.closeSession(key, unknownSession(key.Name))
 	return wire.Empty{}, nil

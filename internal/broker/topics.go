@@ -38,7 +38,7 @@ func subscription(sub store.Subscription) wire.Subscription {
 // topicCreated records that a topic came into being. by is who created it:
 // a peer name, or a login for a topic created without a session.
 func (s *Service) topicCreated(topic, by string) {
-	s.auditEvent(auditTopicCreate, topicCreateEvent{Topic: topic, By: by})
+	s.auditEvent(topicCreateEvent{Topic: topic, By: by})
 	s.log.Info("topic created", "topic", topic, "by", by)
 }
 

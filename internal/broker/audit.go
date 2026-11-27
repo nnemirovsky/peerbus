@@ -49,6 +49,13 @@ const (
 	reasonLeftOrg = "left_org"
 )
 
+// auditable is one audit event: a struct that holds the fields of the event
+// and knows the kind it is recorded under, so a call cannot pair the fields
+// of one kind with the name of another.
+type auditable interface {
+	kind() string
+}
+
 // The fields of each kind of audit event. An event is hashed into the audit
 // chain as the bytes written here, so the order of the members is fixed: it
 // is the order of the struct fields.
@@ -60,11 +67,15 @@ type loginEvent struct {
 	Via      string `json:"via"`
 }
 
+func (loginEvent) kind() string { return auditLogin }
+
 // tokenRevokeEvent records that tokens of a login stopped working.
 type tokenRevokeEvent struct {
 	Login  string `json:"login"`
 	Reason string `json:"reason"`
 }
+
+func (tokenRevokeEvent) kind() string { return auditTokenRevoke }
 
 // sessionCreateEvent records that a session was created. Session is its peer
 // name.
@@ -72,12 +83,16 @@ type sessionCreateEvent struct {
 	Session string `json:"session"`
 }
 
+func (sessionCreateEvent) kind() string { return auditSessionCreate }
+
 // sessionDeleteEvent records that a session was deleted. Session is its peer
 // name.
 type sessionDeleteEvent struct {
 	Session string `json:"session"`
 	Reason  string `json:"reason"`
 }
+
+func (sessionDeleteEvent) kind() string { return auditSessionDelete }
 
 // topicCreateEvent records that a topic came into being, wherever that
 // happened. By is the peer name of the session that subscribed or posted, or
@@ -87,11 +102,15 @@ type topicCreateEvent struct {
 	By    string `json:"by"`
 }
 
+func (topicCreateEvent) kind() string { return auditTopicCreate }
+
 // topicDeleteEvent records that the retention sweep deleted a topic nobody
 // used any longer.
 type topicDeleteEvent struct {
 	Topic string `json:"topic"`
 }
+
+func (topicDeleteEvent) kind() string { return auditTopicDelete }
 
 // postEvent records that a message was appended to a log. From is the
 // authenticated sender. PayloadHash is the blake3 of the payload bytes in
@@ -108,6 +127,8 @@ type postEvent struct {
 	PayloadHash string `json:"payload_hash"`
 }
 
+func (postEvent) kind() string { return auditPost }
+
 // deliverEvent records that a message was handed to a session. To is the
 // peer name of that session and Via is how the record got there.
 type deliverEvent struct {
@@ -115,6 +136,8 @@ type deliverEvent struct {
 	To  string `json:"to"`
 	Via string `json:"via"`
 }
+
+func (deliverEvent) kind() string { return auditDeliver }
 
 // ackEvent records that a session acknowledged a log it reads up to Seq.
 // Session is its peer name.
@@ -124,6 +147,8 @@ type ackEvent struct {
 	LogName string `json:"log_name"`
 	Seq     int64  `json:"seq"`
 }
+
+func (ackEvent) kind() string { return auditAck }
 
 // migrateEvent records that the database was converted from an older schema
 // when the broker started. From and To are schema versions, and
@@ -135,30 +160,37 @@ type migrateEvent struct {
 	DroppedMessages int `json:"dropped_messages"`
 }
 
+func (migrateEvent) kind() string { return auditMigrate }
+
 // auditEvent appends one event to the audit log through the broker's single
 // appender. The event is a compact JSON object: the member "event" with the
-// kind, then the members of fields, a struct, in the order it declares them.
+// kind of ev, then the members of ev in the order its struct declares them.
 //
 // A nil appender is a no-op. A failed append is logged and does not fail the
 // operation: the store write it describes is already committed, in a
 // transaction of its own.
-func (s *Service) auditEvent(kind string, fields any) {
+func (s *Service) auditEvent(ev auditable) {
 	if s.audit == nil {
 		return
 	}
-	event, err := encodeAuditEvent(kind, fields)
+	event, err := encodeAuditEvent(ev)
 	if err != nil {
-		s.log.Warn("audit event not encoded", "event", kind, "err", err)
+		s.log.Warn("audit event not encoded", "event", ev.kind(), "err", err)
 		return
 	}
 	if _, err := s.audit.Append(event); err != nil {
-		s.log.Warn("audit append failed", "event", kind, "err", err)
+		s.log.Warn("audit append failed", "event", ev.kind(), "err", err)
 	}
 }
 
-// encodeAuditEvent returns the bytes of an audit event: {"event":kind}
-// followed by the members of fields.
-func encodeAuditEvent(kind string, fields any) ([]byte, error) {
+// encodeAuditEvent returns the bytes of an audit event.
+func encodeAuditEvent(ev auditable) ([]byte, error) {
+	return encodeEvent(ev.kind(), ev)
+}
+
+// encodeEvent returns {"event":kind} followed by the members of fields, a
+// struct. Fields without a member, nil included, leave the kind alone.
+func encodeEvent(kind string, fields any) ([]byte, error) {
 	head, err := json.Marshal(struct {
 		Event string `json:"event"`
 	}{kind})
@@ -188,9 +220,9 @@ func (s *Service) recordHandover(h store.Handover, provider string) {
 	if h.Previous.Provider != provider {
 		reason = reasonProviderChanged
 	}
-	s.auditEvent(auditTokenRevoke, tokenRevokeEvent{Login: h.Previous.Login, Reason: reason})
+	s.auditEvent(tokenRevokeEvent{Login: h.Previous.Login, Reason: reason})
 	for _, session := range h.Sessions {
-		s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: session.Peer(), Reason: reason})
+		s.auditEvent(sessionDeleteEvent{Session: session.Peer(), Reason: reason})
 	}
 	s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
 		"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
@@ -211,7 +243,7 @@ func AuditMigration(appender *audit.Appender, res store.MigrationResult) error {
 	if !res.Migrated() {
 		return nil
 	}
-	event, err := encodeAuditEvent(auditMigrate, migrateEvent{
+	event, err := encodeAuditEvent(migrateEvent{
 		From:            res.FromVersion,
 		To:              store.SchemaVersion,
 		DroppedMessages: res.DroppedMessages,

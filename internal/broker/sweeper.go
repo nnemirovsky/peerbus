@@ -45,7 +45,7 @@ func (s *Service) Sweep(now time.Time) error {
 		errs = append(errs, fmt.Errorf("sweep: %w", err))
 	}
 	for _, topic := range topics {
-		s.auditEvent(auditTopicDelete, topicDeleteEvent{Topic: topic})
+		s.auditEvent(topicDeleteEvent{Topic: topic})
 	}
 
 	sessions, err := s.store.PruneSessions(now.Add(-s.cfg.SessionTTL))
@@ -53,7 +53,7 @@ func (s *Service) Sweep(now time.Time) error {
 		errs = append(errs, fmt.Errorf("sweep: %w", err))
 	}
 	for _, key := range sessions {
-		s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: key.Peer(), Reason: reasonExpired})
+		s.auditEvent(sessionDeleteEvent{Session: key.Peer(), Reason: reasonExpired})
 		s.hub.closeSession(key, unknownSession(key.Name))
 	}
 
@@ -132,7 +132,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		// back on every re-check; only the one that revoked something is an
 		// event.
 		if revoked > 0 {
-			s.auditEvent(auditTokenRevoke, tokenRevokeEvent{Login: login, Reason: reasonLeftOrg})
+			s.auditEvent(tokenRevokeEvent{Login: login, Reason: reasonLeftOrg})
 			s.log.Info("tokens revoked", "login", login, "reason", reasonLeftOrg, "tokens", revoked)
 		}
 	}

@@ -41,7 +41,7 @@ func checkLogRef(ref wire.LogRef) error {
 // delivered records that a message was handed to the session with the peer
 // name to, by way of via.
 func (s *Service) delivered(id, to, via string) {
-	s.auditEvent(auditDeliver, deliverEvent{ID: id, To: to, Via: via})
+	s.auditEvent(deliverEvent{ID: id, To: to, Via: via})
 }
 
 // Pull returns records the caller's session called req.Session has not
@@ -164,7 +164,7 @@ func (s *Service) Ack(caller Caller, req wire.AckRequest) (wire.AckReply, error)
 			continue
 		}
 		reply.Acked++
-		s.auditEvent(auditAck, ackEvent{
+		s.auditEvent(ackEvent{
 			Session: peer,
 			LogKind: string(entry.Log.Kind),
 			LogName: entry.Log.Name,

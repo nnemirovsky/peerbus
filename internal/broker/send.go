@@ -270,7 +270,7 @@ func (s *Service) post(peer string, ref wire.LogRef, out outgoing) (reply wire.S
 		s.topicCreated(ref.Name, peer)
 	}
 	hash := blake3.Sum256(out.raw)
-	s.auditEvent(auditPost, postEvent{
+	s.auditEvent(postEvent{
 		ID:          row.ID,
 		LogKind:     string(ref.Kind),
 		LogName:     ref.Name,
