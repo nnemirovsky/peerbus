@@ -8,11 +8,16 @@ import (
 	"time"
 )
 
+// mustIdentity records login as a new login or as the same holder as
+// before. A call that makes the login change hands fails the test.
 func mustIdentity(t *testing.T, s *Store, login, provider string) Identity {
 	t.Helper()
-	id, err := s.UpsertIdentity(Identity{Login: login, Provider: provider, Subject: "id-" + login, Via: "user"})
+	id, handover, err := s.UpsertIdentity(Identity{Login: login, Provider: provider, Subject: "id-" + login, Via: "user"})
 	if err != nil {
 		t.Fatalf("UpsertIdentity(%q): %v", login, err)
+	}
+	if handover != nil {
+		t.Fatalf("UpsertIdentity(%q): unexpected hand-over %+v", login, handover)
 	}
 	return id
 }
@@ -35,23 +40,34 @@ func mustLookup(t *testing.T, s *Store, hash string) Token {
 	return tok
 }
 
-func mustSync(t *testing.T, s *Store, tokens map[string]string) {
+// mustSync syncs the static configuration and returns the hand-overs.
+func mustSync(t *testing.T, s *Store, tokens map[string]string) []Handover {
 	t.Helper()
-	if err := s.SyncStaticTokens(tokens); err != nil {
+	handovers, err := s.SyncStaticTokens(tokens)
+	if err != nil {
 		t.Fatalf("SyncStaticTokens(%v): %v", tokens, err)
+	}
+	return handovers
+}
+
+// mustNoToken fails the test unless no token row has the hash.
+func mustNoToken(t *testing.T, s *Store, hash string) {
+	t.Helper()
+	if tok, err := s.LookupToken(hash); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("LookupToken(%q) = (%+v, %v), want ErrUnknownToken", hash, tok, err)
 	}
 }
 
 func TestUpsertIdentity(t *testing.T) {
 	s, clock := openClocked(t)
 
-	first, err := s.UpsertIdentity(Identity{
+	first, handover, err := s.UpsertIdentity(Identity{
 		Login: "alice", Provider: "github", Subject: "1001", Via: "org:example-org",
 		// The time fields of the argument are ignored.
 		FirstSeen: testEpoch.Add(-time.Hour), LastLogin: testEpoch.Add(-time.Hour),
 	})
-	if err != nil {
-		t.Fatalf("UpsertIdentity: %v", err)
+	if err != nil || handover != nil {
+		t.Fatalf("UpsertIdentity = (_, %+v, %v), want no hand-over and no error", handover, err)
 	}
 	want := Identity{
 		Login: "alice", Provider: "github", Subject: "1001", Via: "org:example-org",
@@ -61,14 +77,17 @@ func TestUpsertIdentity(t *testing.T) {
 		t.Fatalf("first upsert = %+v, want %+v", first, want)
 	}
 
+	// The same holder logs in again: the tokens and sessions stay.
+	mustToken(t, s, Token{Hash: "alice-device", Login: "alice", Label: "device"})
+	mustSession(t, s, "alice", "laptop")
 	clock.Advance(time.Hour)
-	second, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "2002", Via: "user"})
-	if err != nil {
-		t.Fatalf("second UpsertIdentity: %v", err)
+	second, handover, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"})
+	if err != nil || handover != nil {
+		t.Fatalf("second UpsertIdentity = (_, %+v, %v), want no hand-over and no error", handover, err)
 	}
 	later := testEpoch.Add(time.Hour)
 	want = Identity{
-		Login: "alice", Provider: "github", Subject: "2002", Via: "user",
+		Login: "alice", Provider: "github", Subject: "1001", Via: "user",
 		FirstSeen: testEpoch, LastLogin: later, CheckedAt: later,
 	}
 	if second != want {
@@ -81,6 +100,160 @@ func TestUpsertIdentity(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("GetIdentity = %+v, want %+v", got, want)
+	}
+	if tok := mustLookup(t, s, "alice-device"); tok.Revoked() {
+		t.Fatalf("token of the same holder = %+v, want it untouched", tok)
+	}
+	if _, err := s.GetSession("alice", "laptop"); err != nil {
+		t.Fatalf("session of the same holder: %v", err)
+	}
+}
+
+// TestUpsertIdentityHandover: a login recorded with another provider or
+// another subject belongs to someone else. Everything the former holder had
+// goes in the same call: every token, static ones included (RevokeTokensFor
+// skips those, so a static token would otherwise authenticate as the new
+// holder), and every session with its inbox, so the new holder reads none of
+// the former holder's direct messages.
+func TestUpsertIdentityHandover(t *testing.T) {
+	tests := []struct {
+		name string
+		// seed makes alice a holder with tokens, and returns their hashes.
+		seed func(t *testing.T, s *Store) []string
+		next Identity
+	}{
+		{
+			name: "static to github",
+			seed: func(t *testing.T, s *Store) []string {
+				mustSync(t, s, map[string]string{"alice": "alice-static", "bob": "bob-token"})
+				// The only by-login revoker leaves the static token alone.
+				if revoked, skipped, err := s.RevokeTokensFor("alice"); err != nil || revoked != 0 || skipped != 1 {
+					t.Fatalf("RevokeTokensFor = (%d, %d, %v), want (0, 1, nil)", revoked, skipped, err)
+				}
+				return []string{"alice-static"}
+			},
+			next: Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"},
+		},
+		{
+			name: "another subject under one provider",
+			seed: func(t *testing.T, s *Store) []string {
+				if _, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}); err != nil {
+					t.Fatalf("UpsertIdentity: %v", err)
+				}
+				mustIdentity(t, s, "bob", "github")
+				mustToken(t, s, Token{Hash: "alice-device", Login: "alice", Label: "device"})
+				mustToken(t, s, Token{Hash: "alice-revoked", Login: "alice"})
+				mustToken(t, s, Token{Hash: "alice-static", Login: "alice", Label: Static})
+				mustToken(t, s, Token{Hash: "bob-token", Login: "bob", Label: "device"})
+				if err := s.RevokeToken("alice-revoked"); err != nil {
+					t.Fatalf("RevokeToken: %v", err)
+				}
+				return []string{"alice-device", "alice-revoked", "alice-static"}
+			},
+			next: Identity{Login: "alice", Provider: "github", Subject: "2002", Via: "org:example-org"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, clock := openClocked(t)
+			hashes := tc.seed(t, s)
+			previous, err := s.GetIdentity("alice")
+			if err != nil {
+				t.Fatalf("GetIdentity: %v", err)
+			}
+			mustSession(t, s, "alice", "laptop")
+			mustSession(t, s, "alice", "desk")
+			mustSession(t, s, "bob", "desk")
+			mustSubscribe(t, s, "alice", "desk", "notes", From{})
+			mustAppend(t, s, "direct-0001", "bob/desk", inboxRef("alice/laptop"))
+			mustAppend(t, s, "direct-0002", "alice/desk", inboxRef("bob/desk"))
+			mustAppend(t, s, "notes-0001", "bob/desk", topicRef("notes"))
+
+			clock.Advance(time.Hour)
+			stored, handover, err := s.UpsertIdentity(tc.next)
+			if err != nil {
+				t.Fatalf("UpsertIdentity: %v", err)
+			}
+			later := testEpoch.Add(time.Hour)
+			want := tc.next
+			want.FirstSeen, want.LastLogin, want.CheckedAt = later, later, later
+			if stored != want {
+				t.Fatalf("stored = %+v, want %+v (a new row for the new holder)", stored, want)
+			}
+			if handover == nil {
+				t.Fatal("UpsertIdentity reported no hand-over")
+			}
+			wantSessions := []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}
+			if handover.Previous != previous || handover.Tokens != len(hashes) || !slices.Equal(handover.Sessions, wantSessions) {
+				t.Fatalf("hand-over = %+v, want previous %+v, %d tokens, sessions %v", handover, previous, len(hashes), wantSessions)
+			}
+
+			for _, hash := range hashes {
+				mustNoToken(t, s, hash)
+			}
+			if toks, err := s.ListTokens("alice"); err != nil || len(toks) != 0 {
+				t.Fatalf("ListTokens(alice) = (%v, %v), want none", toks, err)
+			}
+			for _, name := range []string{"laptop", "desk"} {
+				if _, err := s.GetSession("alice", name); !errors.Is(err, ErrUnknownSession) {
+					t.Fatalf("GetSession(alice/%s): got %v, want ErrUnknownSession", name, err)
+				}
+			}
+			if _, err := s.GetMessage("direct-0001"); !errors.Is(err, ErrUnknownMessage) {
+				t.Fatalf("direct message to the former holder: got %v, want ErrUnknownMessage", err)
+			}
+
+			// The new holder starts a session under the old name and reads
+			// nothing the former holder was sent.
+			mustSession(t, s, "alice", "laptop")
+			if got, more := mustUnread(t, s, "alice", "laptop", 10, nil); len(got) != 0 || more {
+				t.Fatalf("unread of the new holder = (%v, %v), want nothing", got, more)
+			}
+
+			// The other login and the shared logs are not touched.
+			if tok := mustLookup(t, s, "bob-token"); tok.Login != "bob" || tok.Revoked() {
+				t.Fatalf("bob's token = %+v, want it untouched", tok)
+			}
+			if got, _ := mustUnread(t, s, "bob", "desk", 10, nil); !slices.Equal(got, []string{"direct-0002"}) {
+				t.Fatalf("unread of bob/desk = %v, want direct-0002", got)
+			}
+			if _, err := s.GetMessage("notes-0001"); err != nil {
+				t.Fatalf("topic message: %v", err)
+			}
+
+			// The new holder logging in again is no hand-over.
+			mustToken(t, s, Token{Hash: "alice-new", Login: "alice", Label: "device"})
+			if _, handover, err := s.UpsertIdentity(tc.next); err != nil || handover != nil {
+				t.Fatalf("second UpsertIdentity = (_, %+v, %v), want no hand-over and no error", handover, err)
+			}
+			if tok := mustLookup(t, s, "alice-new"); tok.Revoked() {
+				t.Fatalf("token of the new holder = %+v, want it untouched", tok)
+			}
+		})
+	}
+}
+
+// TestUpsertIdentityHandoverRollsBack: a hand-over that cannot complete
+// deletes nothing.
+func TestUpsertIdentityHandoverRollsBack(t *testing.T) {
+	s := openTemp(t)
+	mustIdentity(t, s, "alice", "github")
+	mustToken(t, s, Token{Hash: "alice-device", Login: "alice", Label: "device"})
+	mustSession(t, s, "alice", "laptop")
+	// The hand-over deletes tokens first, then sessions: without a sessions
+	// table it fails after the first delete.
+	if _, err := s.db.Exec(`ALTER TABLE sessions RENAME TO sessions_gone`); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	if _, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: Static, Subject: "alice", Via: Static}); err == nil {
+		t.Fatal("UpsertIdentity: want an error, got nil")
+	}
+	if tok := mustLookup(t, s, "alice-device"); tok.Login != "alice" {
+		t.Fatalf("token after the failed hand-over = %+v, want it kept", tok)
+	}
+	if id, err := s.GetIdentity("alice"); err != nil || id.Provider != "github" {
+		t.Fatalf("identity after the failed hand-over = (%+v, %v), want the github row", id, err)
 	}
 }
 
@@ -95,7 +268,7 @@ func TestUpsertIdentityRejects(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := s.UpsertIdentity(tc.id); err == nil {
+			if _, _, err := s.UpsertIdentity(tc.id); err == nil {
 				t.Fatal("UpsertIdentity: want an error, got nil")
 			}
 		})
@@ -563,7 +736,7 @@ func TestSyncStaticTokens(t *testing.T) {
 			"empty hash":       {"erin": "", "alice": "hash-a3"},
 			"one hash for two": {"erin": "hash-a3", "alice": "hash-a3"},
 		} {
-			if err := s.SyncStaticTokens(tokens); err == nil {
+			if _, err := s.SyncStaticTokens(tokens); err == nil {
 				t.Fatalf("%s: want an error, got nil", name)
 			}
 		}
@@ -602,34 +775,115 @@ func TestSyncStaticTokens(t *testing.T) {
 // TestSyncStaticTokensProviderChange: a login that another provider admitted
 // and that the static configuration now names changes hands. The tokens the
 // other provider issued must stop working, or they would authenticate as the
-// static login.
+// static login, and the sessions go with them, or the static holder would
+// read the direct messages queued for the former one.
 func TestSyncStaticTokensProviderChange(t *testing.T) {
-	s, _ := openClocked(t)
-	mustIdentity(t, s, "alice", "github")
+	s, clock := openClocked(t)
+	alice := mustIdentity(t, s, "alice", "github")
 	mustToken(t, s, Token{Hash: "alice-device", Login: "alice", Label: "device"})
 	mustToken(t, s, Token{Hash: "alice-unlabelled", Login: "alice"})
 	mustIdentity(t, s, "bob", "github")
 	mustToken(t, s, Token{Hash: "bob-device", Login: "bob", Label: "device"})
+	carol := mustIdentity(t, s, "carol", "github")
+	mustSession(t, s, "alice", "laptop")
+	mustSession(t, s, "alice", "desk")
+	mustSession(t, s, "bob", "desk")
+	mustSubscribe(t, s, "alice", "laptop", "notes", From{})
+	mustAppend(t, s, "direct-0001", "bob/desk", inboxRef("alice/laptop"))
+	mustAppend(t, s, "direct-0002", "alice/laptop", inboxRef("bob/desk"))
 
-	mustSync(t, s, map[string]string{"alice": "hash-a"})
+	clock.Advance(time.Hour)
+	handovers := mustSync(t, s, map[string]string{"alice": "hash-a", "carol": "hash-c", "dave": "hash-d"})
 
+	// alice had tokens and sessions, carol had neither, dave is new.
+	want := []Handover{
+		{Previous: alice, Tokens: 2, Sessions: []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}},
+		{Previous: carol},
+	}
+	if len(handovers) != len(want) {
+		t.Fatalf("hand-overs = %+v, want %+v", handovers, want)
+	}
+	for i, got := range handovers {
+		if got.Previous != want[i].Previous || got.Tokens != want[i].Tokens || !slices.Equal(got.Sessions, want[i].Sessions) {
+			t.Fatalf("hand-over %d = %+v, want %+v", i, got, want[i])
+		}
+	}
+
+	later := testEpoch.Add(time.Hour)
 	id, err := s.GetIdentity("alice")
 	if err != nil {
 		t.Fatalf("GetIdentity: %v", err)
 	}
-	if id.Provider != Static || id.Subject != "alice" || id.Via != Static {
-		t.Fatalf("alice = %+v, want a static identity", id)
+	wantID := Identity{
+		Login: "alice", Provider: Static, Subject: "alice", Via: Static,
+		FirstSeen: later, LastLogin: later, CheckedAt: later,
+	}
+	if id != wantID {
+		t.Fatalf("alice = %+v, want %+v", id, wantID)
 	}
 	for _, hash := range []string{"alice-device", "alice-unlabelled"} {
-		if _, err := s.LookupToken(hash); !errors.Is(err, ErrUnknownToken) {
-			t.Fatalf("%s: got %v, want ErrUnknownToken", hash, err)
-		}
+		mustNoToken(t, s, hash)
 	}
 	if got := mustLookup(t, s, "hash-a"); got.Login != "alice" || got.Label != Static {
 		t.Fatalf("alice's static token = %+v", got)
 	}
+
+	// The static holder of the login gets none of the former holder's
+	// sessions, cursors or direct messages.
+	for _, name := range []string{"laptop", "desk"} {
+		if _, err := s.GetSession("alice", name); !errors.Is(err, ErrUnknownSession) {
+			t.Fatalf("GetSession(alice/%s): got %v, want ErrUnknownSession", name, err)
+		}
+	}
+	if _, err := s.GetMessage("direct-0001"); !errors.Is(err, ErrUnknownMessage) {
+		t.Fatalf("direct message to the former holder: got %v, want ErrUnknownMessage", err)
+	}
+	mustSession(t, s, "alice", "laptop")
+	if got, more := mustUnread(t, s, "alice", "laptop", 10, nil); len(got) != 0 || more {
+		t.Fatalf("unread of the static holder = (%v, %v), want nothing", got, more)
+	}
+	if _, ok := subscriptionTo(t, s, "alice", "laptop", topicRef("notes")); ok {
+		t.Fatal("the static holder inherited a topic subscription")
+	}
+
+	// bob is not configured: his row, token, session and inbox stay.
 	if got := mustLookup(t, s, "bob-device"); got.Revoked() {
 		t.Fatalf("bob is not configured, his token must stay: %+v", got)
+	}
+	if got, _ := mustUnread(t, s, "bob", "desk", 10, nil); !slices.Equal(got, []string{"direct-0002"}) {
+		t.Fatalf("unread of bob/desk = %v, want direct-0002", got)
+	}
+
+	// The next start with the same configuration hands nothing over.
+	if again := mustSync(t, s, map[string]string{"alice": "hash-a", "carol": "hash-c", "dave": "hash-d"}); len(again) != 0 {
+		t.Fatalf("second sync reported hand-overs: %+v", again)
+	}
+	if _, err := s.GetSession("alice", "laptop"); err != nil {
+		t.Fatalf("session of the static holder after the second sync: %v", err)
+	}
+}
+
+// TestSyncStaticTokensBackToGitHub walks one login through static, github
+// and static again: no token of an earlier holder survives a change.
+func TestSyncStaticTokensBackToGitHub(t *testing.T) {
+	s, _ := openClocked(t)
+	mustSync(t, s, map[string]string{"alice": "hash-a"})
+
+	// The broker now runs the github provider; alice signs in there.
+	if _, handover, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}); err != nil || handover == nil || handover.Tokens != 1 {
+		t.Fatalf("UpsertIdentity = (_, %+v, %v), want a hand-over of one token", handover, err)
+	}
+	mustNoToken(t, s, "hash-a")
+	mustToken(t, s, Token{Hash: "alice-device", Login: "alice", Label: "device"})
+
+	// Back to the static provider with the same configuration.
+	handovers := mustSync(t, s, map[string]string{"alice": "hash-a"})
+	if len(handovers) != 1 || handovers[0].Previous.Provider != "github" || handovers[0].Tokens != 1 {
+		t.Fatalf("hand-overs = %+v, want one from github with one token", handovers)
+	}
+	mustNoToken(t, s, "alice-device")
+	if got := mustLookup(t, s, "hash-a"); got.Login != "alice" || got.Label != Static || got.Revoked() {
+		t.Fatalf("alice's static token = %+v, want it live again", got)
 	}
 }
 

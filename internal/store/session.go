@@ -243,21 +243,30 @@ func (s *Store) DeleteSessionsFor(login string) ([]SessionKey, error) {
 	}
 	var keys []SessionKey
 	err := withTx(s.db, func(tx *sql.Tx) error {
-		names, err := queryStrings(tx, `SELECT name FROM sessions WHERE login = ? ORDER BY name ASC`, login)
-		if err != nil {
-			return err
-		}
-		for _, name := range names {
-			key := SessionKey{Login: login, Name: name}
-			if err := deleteSession(tx, key); err != nil {
-				return err
-			}
-			keys = append(keys, key)
-		}
-		return nil
+		var err error
+		keys, err = deleteSessionsOf(tx, login)
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("delete sessions for %q: %w", login, err)
+	}
+	return keys, nil
+}
+
+// deleteSessionsOf deletes every session of login inside the caller's
+// transaction and returns their keys ordered by name.
+func deleteSessionsOf(tx *sql.Tx, login string) ([]SessionKey, error) {
+	names, err := queryStrings(tx, `SELECT name FROM sessions WHERE login = ? ORDER BY name ASC`, login)
+	if err != nil {
+		return nil, err
+	}
+	var keys []SessionKey
+	for _, name := range names {
+		key := SessionKey{Login: login, Name: name}
+		if err := deleteSession(tx, key); err != nil {
+			return nil, fmt.Errorf("delete %q: %w", key.Peer(), err)
+		}
+		keys = append(keys, key)
 	}
 	return keys, nil
 }

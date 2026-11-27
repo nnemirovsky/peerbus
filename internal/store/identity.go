@@ -10,7 +10,9 @@ import (
 
 // Static is the provider and the via of an identity, and the label of a
 // token, that come from the static-token configuration. SyncStaticTokens owns
-// those rows; RevokeTokensFor leaves such tokens alone.
+// those rows; RevokeTokensFor leaves such tokens alone. A static token goes
+// away with the configuration entry, or when its login changes hands (see
+// Handover).
 const Static = "static"
 
 // revokedRetention is how long a revoked token row is kept before
@@ -35,7 +37,8 @@ type Identity struct {
 	// Via records how the login was admitted: "static", "user" or
 	// "org:<name>".
 	Via string
-	// FirstSeen is when the row was created and never changes afterwards.
+	// FirstSeen is when the row was created. It never changes while the login
+	// stays with its holder.
 	FirstSeen time.Time
 	// LastLogin is the time of the latest UpsertIdentity.
 	LastLogin time.Time
@@ -103,31 +106,93 @@ func scanToken(row scanner) (Token, error) {
 	return t, nil
 }
 
+// Handover reports what a login lost when it changed hands. A login changes
+// hands when it is recorded with another provider or another subject than
+// its identity row holds: whoever held it before is somebody else, so the
+// row, every token of the login (static ones included) and every session of
+// the login (with its cursors, its inbox and the messages in that inbox) are
+// deleted in the transaction that records the new holder.
+type Handover struct {
+	// Previous is the identity row of the former holder.
+	Previous Identity
+	// Tokens is the number of token rows deleted.
+	Tokens int
+	// Sessions are the deleted sessions, ordered by name.
+	Sessions []SessionKey
+}
+
+// handOver clears the way for a holder of login with the given provider and
+// subject. It returns nil when the login is new or stays with its holder,
+// and otherwise deletes what the former holder had: see Handover.
+func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
+	previous, err := scanIdentity(tx.QueryRow(
+		`SELECT `+identityColumns+` FROM identities WHERE login = ?`, login))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if previous.Provider == provider && previous.Subject == subject {
+		return nil, nil
+	}
+	res, err := tx.Exec(`DELETE FROM tokens WHERE login = ?`, login)
+	if err != nil {
+		return nil, err
+	}
+	tokens, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := deleteSessionsOf(tx, login)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM identities WHERE login = ?`, login); err != nil {
+		return nil, err
+	}
+	return &Handover{Previous: previous, Tokens: int(tokens), Sessions: sessions}, nil
+}
+
 // UpsertIdentity records a login. A new row gets the store's current time as
-// FirstSeen, LastLogin and CheckedAt. An existing row keeps its FirstSeen and
-// takes the given provider, subject and via with a fresh LastLogin and
-// CheckedAt. The time fields of the argument are ignored. It returns the row
-// as stored.
-func (s *Store) UpsertIdentity(id Identity) (Identity, error) {
+// FirstSeen, LastLogin and CheckedAt. A row of the same holder (same provider
+// and subject) keeps its FirstSeen and takes the given via with a fresh
+// LastLogin and CheckedAt. The time fields of the argument are ignored. It
+// returns the row as stored.
+//
+// A row with another provider or subject means the login changed hands. The
+// same transaction then deletes the former holder's tokens and sessions and
+// starts a new row; the returned Handover says what was deleted. It is nil
+// in every other case.
+func (s *Store) UpsertIdentity(id Identity) (Identity, *Handover, error) {
 	if err := s.ready(); err != nil {
-		return Identity{}, err
+		return Identity{}, nil, err
 	}
 	if id.Login == "" || id.Provider == "" {
-		return Identity{}, fmt.Errorf("upsert identity: login and provider are required")
+		return Identity{}, nil, fmt.Errorf("upsert identity: login and provider are required")
 	}
 	now := toNanos(s.now())
-	stored, err := scanIdentity(s.db.QueryRow(`
-		INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(login) DO UPDATE SET
-			provider = excluded.provider, subject = excluded.subject, via = excluded.via,
-			last_login = excluded.last_login, checked_at = excluded.checked_at
-		RETURNING `+identityColumns,
-		id.Login, id.Provider, id.Subject, id.Via, now, now, now))
+	var stored Identity
+	var handover *Handover
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		var err error
+		handover, err = handOver(tx, id.Login, id.Provider, id.Subject)
+		if err != nil {
+			return err
+		}
+		stored, err = scanIdentity(tx.QueryRow(`
+			INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(login) DO UPDATE SET
+				via = excluded.via, last_login = excluded.last_login, checked_at = excluded.checked_at
+			RETURNING `+identityColumns,
+			id.Login, id.Provider, id.Subject, id.Via, now, now, now))
+		return err
+	})
 	if err != nil {
-		return Identity{}, fmt.Errorf("upsert identity: %w", err)
+		return Identity{}, nil, fmt.Errorf("upsert identity: %w", err)
 	}
-	return stored, nil
+	return stored, handover, nil
 }
 
 // GetIdentity returns the identity row of login, or ErrUnknownIdentity.
@@ -360,16 +425,18 @@ func (s *Store) PruneTokens(now time.Time) (int, error) {
 //   - a token labelled Static whose hash is not configured is deleted.
 //
 // A configured login whose identity row came from another provider changes
-// hands here, so the tokens that provider issued to it are deleted as well.
-func (s *Store) SyncStaticTokens(tokens map[string]string) error {
+// hands here: the tokens and the sessions of its former holder are deleted
+// before the static row is written. The hand-overs are returned ordered by
+// login.
+func (s *Store) SyncStaticTokens(tokens map[string]string) ([]Handover, error) {
 	if err := s.ready(); err != nil {
-		return err
+		return nil, err
 	}
 	logins := make([]string, 0, len(tokens))
 	owner := make(map[string]string, len(tokens))
 	for login, hash := range tokens {
 		if login == "" || hash == "" {
-			return fmt.Errorf("sync static tokens: empty login or token hash")
+			return nil, fmt.Errorf("sync static tokens: empty login or token hash")
 		}
 		logins = append(logins, login)
 	}
@@ -377,48 +444,44 @@ func (s *Store) SyncStaticTokens(tokens map[string]string) error {
 	for _, login := range logins {
 		hash := tokens[login]
 		if other, dup := owner[hash]; dup {
-			return fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
+			return nil, fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
 		}
 		owner[hash] = login
 	}
 
 	now := toNanos(s.now())
+	var handovers []Handover
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		for _, login := range logins {
-			if err := syncStaticLogin(tx, login, tokens[login], now); err != nil {
+			handover, err := syncStaticLogin(tx, login, tokens[login], now)
+			if err != nil {
 				return err
+			}
+			if handover != nil {
+				handovers = append(handovers, *handover)
 			}
 		}
 		return deleteUnconfiguredStatic(tx, owner)
 	})
 	if err != nil {
-		return fmt.Errorf("sync static tokens: %w", err)
+		return nil, fmt.Errorf("sync static tokens: %w", err)
 	}
-	return nil
+	return handovers, nil
 }
 
 // syncStaticLogin writes the identity row and the token row of one configured
-// login.
-func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) error {
-	var provider string
-	err := tx.QueryRow(`SELECT provider FROM identities WHERE login = ?`, login).Scan(&provider)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-	case err != nil:
-		return err
-	case provider != Static:
-		if _, err := tx.Exec(`DELETE FROM tokens WHERE login = ? AND label <> ?`, login, Static); err != nil {
-			return err
-		}
+// login, after taking the login over from a holder another provider admitted.
+func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, error) {
+	handover, err := handOver(tx, login, Static, login)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(login) DO UPDATE SET
-			provider = excluded.provider, subject = excluded.subject, via = excluded.via,
-			checked_at = excluded.checked_at`,
+		ON CONFLICT(login) DO UPDATE SET via = excluded.via, checked_at = excluded.checked_at`,
 		login, Static, login, Static, now, now, now); err != nil {
-		return err
+		return nil, err
 	}
 	_, err = tx.Exec(`
 		INSERT INTO tokens (hash, login, label, created, expires, revoked)
@@ -426,7 +489,10 @@ func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) error {
 		ON CONFLICT(hash) DO UPDATE SET
 			login = excluded.login, label = excluded.label, expires = 0, revoked = 0`,
 		hash, login, Static, now)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return handover, nil
 }
 
 // deleteUnconfiguredStatic deletes the static tokens whose hash is not a key

@@ -62,7 +62,7 @@ func openClocked(t *testing.T) (*Store, *fakeClock) {
 func nonAuditCalls(s *Store) map[string]func() error {
 	return map[string]func() error{
 		"UpsertIdentity": func() error {
-			_, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
+			_, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
 			return err
 		},
 		"GetIdentity": func() error {
@@ -100,7 +100,8 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"SyncStaticTokens": func() error {
-			return s.SyncStaticTokens(map[string]string{"alice": "h1"})
+			_, err := s.SyncStaticTokens(map[string]string{"alice": "h1"})
+			return err
 		},
 		"EnsureSession": func() error {
 			_, _, err := s.EnsureSession("alice", "laptop", false)
@@ -210,7 +211,7 @@ func TestOpenMemory(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 
-	if _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
+	if _, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}
 	got, err := s.GetIdentity("alice")
@@ -227,7 +228,7 @@ func TestOpenMemory(t *testing.T) {
 func TestWithClock(t *testing.T) {
 	s, clock := openClocked(t)
 	clock.Advance(90 * time.Minute)
-	id, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
+	id, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
 	if err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}
@@ -237,7 +238,7 @@ func TestWithClock(t *testing.T) {
 
 	wall := openTemp(t)
 	before := time.Now()
-	id, err = wall.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
+	id, _, err = wall.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
 	if err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}

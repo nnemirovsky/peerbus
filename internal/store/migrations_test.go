@@ -114,7 +114,7 @@ func buildV2(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
+	if _, _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}
 	if _, err := audit.NewAppender(st).Append([]byte(`{"kind":"login","login":"alice"}`)); err != nil {
@@ -237,7 +237,7 @@ func TestOpenFresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
+	if _, _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}
 	if err := st.Close(); err != nil {
@@ -400,7 +400,7 @@ func TestMigrateV1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open after Migrate: %v", err)
 	}
-	if _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
+	if _, _, err := st.UpsertIdentity(store.Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}); err != nil {
 		t.Fatalf("UpsertIdentity: %v", err)
 	}
 	if _, err := audit.NewAppender(st).Append([]byte(`{"kind":"migrate","from":1,"to":2}`)); err != nil {
