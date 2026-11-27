@@ -437,12 +437,12 @@ Commit: `chore(build): align go 1.26 across docs, docker image and gofumpt pin`
 - Modify: `.github/workflows/lint.yml`
 - Modify: `Makefile`
 
-- [ ] confirm `go.mod` (`go 1.26.0`) is what CI uses (`go-version-file: go.mod` in every workflow) and leave it unchanged
-- [ ] `CLAUDE.md` and `CONTRIBUTING.md`: replace every "Go 1.25" statement with Go 1.26 (the `go` directive in `go.mod`); `CLAUDE.md`: replace the reference to `.github/workflows/ci.yml` with the real workflows (`test.yml`, `lint.yml`)
-- [ ] `Dockerfile`: build stage `golang:1.26`
-- [ ] `.github/workflows/lint.yml`: pin gofumpt to `v0.12.0` and fix the comment; `Makefile` `fmt` comment: same version
-- [ ] run `docker build -t peerbus:plan1-check .` if docker is available and confirm it builds (skip with a note if docker is unavailable)
-- [ ] no Go code changes in this task, so no new tests; run `go build ./... && go test -count=1 ./...` to confirm the tree is green before the rewrite starts
+- [x] confirm `go.mod` (`go 1.26.0`) is what CI uses (`go-version-file: go.mod` in every workflow) and leave it unchanged
+- [x] `CLAUDE.md` and `CONTRIBUTING.md`: replace every "Go 1.25" statement with Go 1.26 (the `go` directive in `go.mod`); `CLAUDE.md`: replace the reference to `.github/workflows/ci.yml` with the real workflows (`test.yml`, `lint.yml`)
+- [x] `Dockerfile`: build stage `golang:1.26`
+- [x] `.github/workflows/lint.yml`: pin gofumpt to `v0.12.0` and fix the comment; `Makefile` `fmt` comment: same version
+- [x] run `docker build -t peerbus:plan1-check .` if docker is available and confirm it builds (skip with a note if docker is unavailable) — built on docker 29.10.0, `peerbus --version` runs in the image
+- [x] no Go code changes in this task, so no new tests; run `go build ./... && go test -count=1 ./...` to confirm the tree is green before the rewrite starts
 
 ### Task 2: Retire the v1 runtime and introduce the wire v2 types
 

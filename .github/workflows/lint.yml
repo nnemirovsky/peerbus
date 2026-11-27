@@ -37,8 +37,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Install gofumpt
-        # v0.12 needs go 1.26, and this module is on 1.25.
-        run: go install mvdan.cc/gofumpt@v0.11.0
+        # Pinned so CI and local formatting agree. v0.12 needs go 1.26,
+        # which is the module's go directive.
+        run: go install mvdan.cc/gofumpt@v0.12.0
 
       - name: Check formatting
         run: |

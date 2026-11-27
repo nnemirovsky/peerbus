@@ -55,10 +55,13 @@ go test ./...
 go test -race ./...   # CI runs this; must be clean
 ```
 
-CI (`.github/workflows/ci.yml`) pins **Go 1.25** (= the `go` directive in
-`go.mod`, `go 1.25.0`) and runs gofmt check, `go vet`, build, `go test ./...`,
-then `go test -race ./...`. `modernc.org/sqlite` is pure-Go — **no cgo**, no C
-toolchain required.
+CI runs on **Go 1.26**, read from the `go` directive in `go.mod`
+(`go 1.26.0`; every workflow that sets up Go uses
+`go-version-file: go.mod`).
+`.github/workflows/test.yml` runs `go vet ./...` and `go test ./... -race`
+with a 60% total coverage floor; `.github/workflows/lint.yml` runs
+golangci-lint and a gofumpt formatting check. `modernc.org/sqlite` is
+pure-Go — **no cgo**, no C toolchain required.
 
 Broker:
 

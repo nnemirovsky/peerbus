@@ -44,7 +44,8 @@ lint:
 	fi
 
 # fmt uses gofumpt (a strict gofmt superset). Install once with:
-#   go install mvdan.cc/gofumpt@latest
+#   go install mvdan.cc/gofumpt@v0.12.0
+# (the version .github/workflows/lint.yml pins).
 fmt:
 	gofumpt -w .
 

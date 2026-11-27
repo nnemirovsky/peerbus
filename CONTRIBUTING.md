@@ -8,7 +8,7 @@ process; it does not duplicate those.
 
 ## Prerequisites
 
-- **Go 1.25+** (matches the `go` directive in `go.mod`; CI pins Go 1.25).
+- **Go 1.26+** (matches the `go` directive in `go.mod`, which CI reads).
 - **No cgo / no C toolchain** — `modernc.org/sqlite` is pure-Go. Do not add
   cgo dependencies.
 - `golangci-lint` is optional; `make lint` falls back to `gofmt` + `go vet`.
