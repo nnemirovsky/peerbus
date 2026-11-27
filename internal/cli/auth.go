@@ -107,7 +107,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 	if err != nil {
 		return loginError(err)
 	}
-	return a.saveLogin(r, reply)
+	return a.saveLogin(ctx, r, reply)
 }
 
 // loginWithToken logs in with a token read from stdin, after the broker
@@ -124,19 +124,18 @@ func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
 	if err != nil {
 		return failWrap(err, "the broker did not accept the token")
 	}
-	return a.saveLogin(r, wire.DevicePollReply{Token: token, Login: who.Login})
+	return a.saveLogin(ctx, r, wire.DevicePollReply{Token: token, Login: who.Login})
 }
 
 // saveLogin stores the token of a completed login, keeping the HMAC secret
 // and replacing everything else that identifies the login.
-func (a *app) saveLogin(r Resolved, reply wire.DevicePollReply) error {
-	creds, err := LoadCredentials(r.ConfigDir)
+func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollReply) error {
+	err := UpdateCredentials(ctx, r.ConfigDir, func(c *Credentials) error {
+		c.URL, c.Token, c.Login = r.URL, reply.Token, reply.Login
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	creds.URL, creds.Token, creds.Login = r.URL, reply.Token, reply.Login
-	if err := SaveCredentials(r.ConfigDir, creds); err != nil {
-		return failWrap(err, "cannot save the login")
+		return updateFailure(err, "cannot save the login")
 	}
 	_, _ = fmt.Fprintf(a.stdout(), "logged in to %s as %s\n", r.URL, reply.Login)
 	return nil
@@ -189,7 +188,7 @@ func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration) e
 		pending.ExpiresAt, a.now().Add(wait), false)
 	switch {
 	case err == nil:
-		if err := a.saveLogin(r, reply); err != nil {
+		if err := a.saveLogin(ctx, r, reply); err != nil {
 			return err
 		}
 		return removeFile(r.ConfigDir, pendingLoginFile)
@@ -283,13 +282,12 @@ func (a *app) logout(ctx context.Context, args []string) error {
 	} else {
 		revokeErr = errors.New("no broker address is known")
 	}
-	creds, err := LoadCredentials(r.ConfigDir)
+	err = UpdateCredentials(ctx, r.ConfigDir, func(c *Credentials) error {
+		c.Token, c.Login = "", ""
+		return nil
+	})
 	if err != nil {
-		return err
-	}
-	creds.Token, creds.Login = "", ""
-	if err := SaveCredentials(r.ConfigDir, creds); err != nil {
-		return failWrap(err, "cannot update the credentials file")
+		return updateFailure(err, "cannot update the credentials file")
 	}
 
 	var we *wire.Error
@@ -308,7 +306,7 @@ func (a *app) logout(ctx context.Context, args []string) error {
 }
 
 // hmac implements `peerbus hmac set|clear`.
-func (a *app) hmac(_ context.Context, args []string) error {
+func (a *app) hmac(ctx context.Context, args []string) error {
 	const usage = "hmac set|clear"
 	fs := a.flagSet("hmac", usage)
 	if err := fs.Parse(args); err != nil {
@@ -328,15 +326,23 @@ func (a *app) hmac(_ context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	creds, err := LoadCredentials(dir)
-	if err != nil {
+	if _, err := LoadCredentials(dir); err != nil {
 		return err
+	}
+	store := func(secret string) error {
+		err := UpdateCredentials(ctx, dir, func(c *Credentials) error {
+			c.HMACSecret = secret
+			return nil
+		})
+		if err != nil {
+			return updateFailure(err, "cannot update the credentials file")
+		}
+		return nil
 	}
 
 	if fs.Arg(0) == "clear" {
-		creds.HMACSecret = ""
-		if err := SaveCredentials(dir, creds); err != nil {
-			return failWrap(err, "cannot update the credentials file")
+		if err := store(""); err != nil {
+			return err
 		}
 		_, _ = fmt.Fprintln(a.stdout(), "the HMAC secret was removed: messages are sent unsigned")
 		return nil
@@ -348,9 +354,8 @@ func (a *app) hmac(_ context.Context, args []string) error {
 	if len(secret) < hmac.MinSecretLen {
 		return usagef("the HMAC secret must be at least %d bytes (read %d from stdin)", hmac.MinSecretLen, len(secret))
 	}
-	creds.HMACSecret = secret
-	if err := SaveCredentials(dir, creds); err != nil {
-		return failWrap(err, "cannot update the credentials file")
+	if err := store(secret); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintln(a.stdout(), "the HMAC secret was stored: messages are signed with it")
 	return nil

@@ -97,7 +97,9 @@ func LoadCredentials(dir string) (Credentials, error) {
 }
 
 // SaveCredentials writes credentials.json atomically with mode 0600 into a
-// directory of mode 0700.
+// directory of mode 0700. It replaces the whole file: a command that changes
+// what is stored uses UpdateCredentials, which reads and writes under the lock
+// of the config directory.
 func SaveCredentials(dir string, c Credentials) error {
 	return writeJSON(dir, credentialsFile, c)
 }
@@ -118,7 +120,8 @@ func LoadBindings(dir string) (Bindings, error) {
 	return b, nil
 }
 
-// SaveBindings writes sessions.json like SaveCredentials writes its file.
+// SaveBindings writes sessions.json like SaveCredentials writes its file. A
+// command that adds or removes a binding uses UpdateBindings.
 func SaveBindings(dir string, b Bindings) error {
 	return writeJSON(dir, bindingsFile, b)
 }

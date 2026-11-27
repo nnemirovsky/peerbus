@@ -99,13 +99,15 @@ func (a *app) sessionUse(ctx context.Context, args []string) error {
 	if top, ok := gitTopLevel(ctx, target); ok {
 		target = top
 	}
-	bindings, err := LoadBindings(c.r.ConfigDir)
+	// Under the lock: agents started together in several worktrees each
+	// add their own binding, and none may write back a file it read before
+	// another one's change.
+	err = UpdateBindings(ctx, c.r.ConfigDir, func(b Bindings) (bool, error) {
+		b[target] = name
+		return true, nil
+	})
 	if err != nil {
-		return err
-	}
-	bindings[target] = name
-	if err := SaveBindings(c.r.ConfigDir, bindings); err != nil {
-		return failWrap(err, "cannot save the directory binding")
+		return updateFailure(err, "cannot save the directory binding")
 	}
 	_, err = fmt.Fprintf(a.stdout(), "session %s is ready; %s is bound to it\n", name, target)
 	return err
@@ -208,21 +210,19 @@ func (a *app) sessionRm(ctx context.Context, args []string) error {
 	if err := c.client.SessionDelete(ctx, wire.SessionDeleteRequest{Session: name}); err != nil {
 		return apiFail(err, "cannot remove the session %s", name)
 	}
-	bindings, err := LoadBindings(c.r.ConfigDir)
-	if err != nil {
-		return err
-	}
 	removed := 0
-	for dir, bound := range bindings {
-		if bound == name {
-			delete(bindings, dir)
-			removed++
+	err = UpdateBindings(ctx, c.r.ConfigDir, func(b Bindings) (bool, error) {
+		removed = 0
+		for dir, bound := range b {
+			if bound == name {
+				delete(b, dir)
+				removed++
+			}
 		}
-	}
-	if removed > 0 {
-		if err := SaveBindings(c.r.ConfigDir, bindings); err != nil {
-			return failWrap(err, "cannot save the directory bindings")
-		}
+		return removed > 0, nil
+	})
+	if err != nil {
+		return updateFailure(err, "cannot save the directory bindings")
 	}
 	_, err = fmt.Fprintf(a.stdout(), "removed session %s and %d directory binding(s)\n", name, removed)
 	return err
