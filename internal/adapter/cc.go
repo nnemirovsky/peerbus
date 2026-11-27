@@ -144,18 +144,18 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 			Self:      self,
 			Verifiers: m.cfg.Verifiers,
 			Dedupe:    client.NewDedupe(),
-			Log:       log,
+			Logger:    log,
 		},
 		// a push is consumed only when the write succeeded
 		Handler: func(_ context.Context, s trust.Surfaced) error { return srv.Deliver(s) },
 		OnConnect: func() {
 			if err := srv.AnnounceSelf(self); err != nil {
-				log.Warn("could not announce the connection", "error", err)
+				log.Warn("could not announce the connection", "err", err)
 			}
 		},
 		OnReplaced: func() {
 			if err := srv.AnnounceReplaced(self); err != nil {
-				log.Warn("could not announce the takeover", "error", err)
+				log.Warn("could not announce the takeover", "err", err)
 			}
 		},
 	}
@@ -172,7 +172,7 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 			if err = m.recreate(ctx, session); err == nil {
 				f.Receiver.ForgetAll()
 				if err := srv.AnnounceRecreated(self); err != nil {
-					log.Warn("could not announce the new session", "error", err)
+					log.Warn("could not announce the new session", "err", err)
 				}
 				continue
 			}
@@ -181,9 +181,9 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 			}
 			// it cannot be made again: that is why delivery ends
 		}
-		log.Error("the stream ended, no more messages are pushed", "error", err)
+		log.Error("the stream ended, no more messages are pushed", "err", err)
 		if err := srv.AnnounceStopped(self, err.Error()); err != nil {
-			log.Warn("could not announce the end of delivery", "error", err)
+			log.Warn("could not announce the end of delivery", "err", err)
 		}
 		return
 	}
@@ -215,6 +215,6 @@ func (m *ccMode) removeMinted() {
 	err := m.cfg.Client.SessionDelete(ctx, wire.SessionDeleteRequest{Session: m.link.session})
 	if err != nil && !isCode(err, wire.CodeUnknownSession) {
 		m.cfg.logger().Warn("could not remove the session this run had minted; it stays until its TTL runs out",
-			"session", m.link.self, "error", err)
+			"session", m.link.self, "err", err)
 	}
 }

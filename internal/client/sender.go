@@ -40,8 +40,8 @@ type Sender struct {
 	Peer string
 	// Signer signs the payload bytes. Nil sends unsigned messages.
 	Signer trust.Signer
-	// Now is the clock for the payload timestamp. Nil means time.Now.
-	Now func() time.Time
+	// Clock is the source of the payload timestamp. Nil means time.Now.
+	Clock func() time.Time
 	// RetryDelay is the pause before the first retry. Zero means 200 ms.
 	RetryDelay time.Duration
 }
@@ -54,8 +54,8 @@ type Sender struct {
 // at once.
 func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.RawMessage) (wire.SendReply, error) {
 	now := time.Now
-	if s.Now != nil {
-		now = s.Now
+	if s.Clock != nil {
+		now = s.Clock
 	}
 	payload, err := wire.BuildPayload(wire.Payload{
 		ID:     wire.NewMessageID(),

@@ -78,7 +78,7 @@ func runCLI(t *testing.T, env *cliEnv, args ...string) result {
 		Stderr: &stderr,
 		Getenv: func(k string) string { return env.vars[k] },
 		Cwd:    env.cwd,
-		Now:    env.clock.Now,
+		Clock:  env.clock.Now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			if env.onSleep != nil {
 				env.onSleep(stderr.String())

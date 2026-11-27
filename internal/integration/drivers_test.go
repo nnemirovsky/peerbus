@@ -209,7 +209,7 @@ func startAPI(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 		sender: &client.Sender{Client: c, Session: cfg.session, Peer: cfg.self(), Signer: signer},
 		rcv: &client.Receiver{
 			Self: cfg.self(), Verifiers: verifiers, Dedupe: client.NewDedupe(),
-			Log: testLog{t}.logger(),
+			Logger: testLog{t}.logger(),
 		},
 	}
 }
@@ -521,7 +521,7 @@ func startMCPHost(t testing.TB, mode string, cfg adapter.Config, onNote func(str
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	cfg.Stdin, cfg.Stdout = inR, outW
-	cfg.Log = testLog{t}.logger()
+	cfg.Logger = testLog{t}.logger()
 	m, err := ctor(cfg)
 	if err != nil {
 		t.Fatalf("build the %s adapter: %v", mode, err)

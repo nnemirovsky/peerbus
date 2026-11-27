@@ -53,7 +53,7 @@ func TestReceiverFilter(t *testing.T) {
 		Self:      selfPeer,
 		Verifiers: []trust.Verifier{verifier},
 		Dedupe:    client.NewDedupe(),
-		Log:       slog.New(slog.NewTextHandler(&logs, nil)),
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 	}
 
 	signed := record(t, id("1"), 1, "bob/desk", wire.KindTopic, topicName, signer)
@@ -106,7 +106,7 @@ func TestReceiverFilter(t *testing.T) {
 // was confirmed. After that the same record is new again, because the broker
 // sends it once more only when somebody rewinds the cursor on purpose.
 func TestReceiverForget(t *testing.T) {
-	r := &client.Receiver{Self: selfPeer, Dedupe: client.NewDedupe(), Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	r := &client.Receiver{Self: selfPeer, Dedupe: client.NewDedupe(), Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	id := func(n string) string { return strings.Repeat(n, 32) }
 	one := record(t, id("1"), 1, "bob/desk", wire.KindTopic, topicName, nil)
 	two := record(t, id("2"), 2, "bob/desk", wire.KindTopic, topicName, nil)
@@ -152,7 +152,7 @@ func mustJSON(t *testing.T, v any) string {
 }
 
 func TestReceiverWithoutDedupe(t *testing.T) {
-	r := &client.Receiver{Self: selfPeer, Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	r := &client.Receiver{Self: selfPeer, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	m := record(t, strings.Repeat("a", 32), 1, "bob/desk", wire.KindTopic, topicName, nil)
 	surface, _ := r.Filter([]wire.Message{m, m})
 	if len(surface) != 2 {

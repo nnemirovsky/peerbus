@@ -371,7 +371,7 @@ func TestParity_BadTokenRejected(t *testing.T) {
 	t.Cleanup(func() { _ = hold.Close() })
 	m, err := ctor(adapter.Config{
 		Client: bad, Session: "x", Login: "alice",
-		Stdin: stdin, Stdout: io.Discard, Log: testLog{t}.logger(),
+		Stdin: stdin, Stdout: io.Discard, Logger: testLog{t}.logger(),
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -39,7 +39,7 @@ func pullAs(t *testing.T, b *brokertest.Broker, login, session, secret string) [
 	if err != nil {
 		t.Fatal(err)
 	}
-	rcv := &client.Receiver{Self: wire.PeerName(login, session), Log: slogDiscard()}
+	rcv := &client.Receiver{Self: wire.PeerName(login, session), Logger: slogDiscard()}
 	if secret != "" {
 		v, err := trust.NewHMACVerifier([]byte(secret))
 		if err != nil {

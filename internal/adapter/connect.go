@@ -115,7 +115,7 @@ func (c Config) retry(ctx context.Context, l *link, op func(ctx context.Context)
 		}
 		l.failing(err)
 		pause := backoff/2 + rand.N(backoff/2+1)
-		c.logger().Warn("cannot reach the broker, trying again", "error", err, "in", pause)
+		c.logger().Warn("cannot reach the broker, trying again", "err", err, "in", pause)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

@@ -54,9 +54,9 @@ type Config struct {
 	// os.Stdout.
 	Stdin  io.Reader
 	Stdout io.Writer
-	// Log receives the adapter's diagnostics. It must not be stdout, which
-	// is the MCP channel. Nil means slog.Default.
-	Log *slog.Logger
+	// Logger receives the adapter's diagnostics. It must not write to
+	// stdout, which is the MCP channel. Nil means none are written.
+	Logger *slog.Logger
 
 	// What follows are knobs for tests; zero means the default.
 
@@ -104,12 +104,12 @@ func (c Config) stdio() (io.Reader, io.Writer) {
 	return in, out
 }
 
-// logger returns the configured logger or slog.Default.
+// logger returns the configured logger, or one that writes nothing.
 func (c Config) logger() *slog.Logger {
-	if c.Log != nil {
-		return c.Log
+	if c.Logger != nil {
+		return c.Logger
 	}
-	return slog.Default()
+	return slog.New(slog.DiscardHandler)
 }
 
 // Constructor builds a Mode from the adapter configuration.

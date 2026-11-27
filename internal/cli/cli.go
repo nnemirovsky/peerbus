@@ -34,8 +34,8 @@ type Env struct {
 	Getenv func(string) string
 	// Cwd is the working directory; it selects the directory binding.
 	Cwd string
-	// Now is the clock. Nil means time.Now.
-	Now func() time.Time
+	// Clock is the source of time. Nil means time.Now.
+	Clock func() time.Time
 	// Sleep waits for d or until ctx ends. Nil means a real timer. A test
 	// replaces it so that a polling loop needs no real waiting.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -94,8 +94,8 @@ type app struct {
 }
 
 func (a *app) now() time.Time {
-	if a.env.Now != nil {
-		return a.env.Now()
+	if a.env.Clock != nil {
+		return a.env.Clock()
 	}
 	return time.Now()
 }
@@ -421,7 +421,7 @@ func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
 		Session: c.r.Session,
 		Peer:    peer,
 		Signer:  signer,
-		Now:     c.a.now,
+		Clock:   c.a.now,
 	}, nil
 }
 
@@ -441,7 +441,7 @@ func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
 		Self:      peer,
 		Verifiers: verifiers,
 		Dedupe:    client.NewDedupe(),
-		Log:       slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
+		Logger:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
 	}, nil
 }
 
@@ -529,6 +529,6 @@ func DefaultEnv() Env {
 		Stderr: os.Stderr,
 		Getenv: os.Getenv,
 		Cwd:    cwd,
-		Now:    time.Now,
+		Clock:  time.Now,
 	}
 }

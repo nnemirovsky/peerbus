@@ -175,7 +175,7 @@ func TestConnect_WorksAsTheLoginTheBrokerNames(t *testing.T) {
 	var logs strings.Builder
 	cfg := cfgFor(t, b, "bob", "work")
 	cfg.Login = "carol" // what the file says; the token is bob's
-	cfg.Log = logTo(&logs)
+	cfg.Logger = logTo(&logs)
 	h := startHost(t, newGeneric, cfg)
 	h.Handshake()
 

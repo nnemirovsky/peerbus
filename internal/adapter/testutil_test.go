@@ -42,7 +42,7 @@ func cfgFor(t testing.TB, b *brokertest.Broker, login, session string) Config {
 		Client:  client.New(b.URL(), b.Token(login)),
 		Session: session,
 		Login:   login,
-		Log:     slog.New(slog.NewTextHandler(testWriter{t}, nil)),
+		Logger:  slog.New(slog.NewTextHandler(testWriter{t}, nil)),
 	}
 }
 

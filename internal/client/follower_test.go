@@ -46,7 +46,7 @@ func newHarness(t *testing.T, c *client.Client, handler func(text string) error)
 		Receiver: &client.Receiver{
 			Self:   selfPeer,
 			Dedupe: client.NewDedupe(),
-			Log:    slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+			Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
 		},
 		Handler: func(_ context.Context, s trust.Surfaced) error {
 			var text string

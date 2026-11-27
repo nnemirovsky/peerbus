@@ -87,7 +87,7 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		Verifiers: d.Verifiers,
 		Stdin:     env.Stdin,
 		Stdout:    env.Stdout,
-		Log:       slog.New(slog.NewTextHandler(stderr, nil)),
+		Logger:    slog.New(slog.NewTextHandler(stderr, nil)),
 	})
 	if err != nil {
 		return usage("%v", err)

@@ -172,7 +172,7 @@ func TestPullDoesNotAckWhatItCouldNotPrint(t *testing.T) {
 				Stderr: &stderr,
 				Getenv: func(k string) string { return bob.vars[k] },
 				Cwd:    bob.cwd,
-				Now:    bob.clock.Now,
+				Clock:  bob.clock.Now,
 			})
 			if code != 1 || !strings.Contains(stderr.String(), "broken pipe") {
 				t.Fatalf("exit code %d, want 1 and the write error; stderr = %q", code, stderr.String())
@@ -494,7 +494,7 @@ func runFollow(t *testing.T, env *cliEnv, out *followOutput, extra ...string) (c
 			Stderr: &stderr,
 			Getenv: func(k string) string { return env.vars[k] },
 			Cwd:    env.cwd,
-			Now:    env.clock.Now,
+			Clock:  env.clock.Now,
 		})
 		ch <- result{stderr: stderr.String(), code: code}
 	}()

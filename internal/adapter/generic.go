@@ -3,7 +3,6 @@ package adapter
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -41,7 +40,6 @@ func init() { Register(ModeGeneric, newGeneric) }
 type genericBus struct {
 	*apiBus
 	rcv *client.Receiver
-	log *slog.Logger
 
 	maxRecords, maxBytes int
 
@@ -103,7 +101,7 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 		b.settle(nil)
 		return nil
 	case isCode(err, wire.CodeUnknownSession):
-		b.log.Warn("the session is gone on the broker; the acks of the last batch are dropped", "error", err)
+		b.log.Warn("the session is gone on the broker; the acks of the last batch are dropped", "err", err)
 		b.settle(nil)
 		return nil
 	case !isCode(err, wire.CodeBadRequest):
@@ -115,7 +113,7 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 		switch {
 		case err == nil:
 		case isCode(err, wire.CodeBadRequest), isCode(err, wire.CodeUnknownSession):
-			b.log.Warn("the broker refuses an ack for good; it is dropped", "log", e.Log, "seq", e.Seq, "error", err)
+			b.log.Warn("the broker refuses an ack for good; it is dropped", "log", e.Log, "seq", e.Seq, "err", err)
 		default:
 			if failed == nil {
 				failed = err
@@ -147,7 +145,7 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.flushLocked(ctx, session); err != nil {
-		b.log.Warn("could not acknowledge the previous batch, it stays pending", "error", err)
+		b.log.Warn("could not acknowledge the previous batch, it stays pending", "err", err)
 	}
 
 	var out []mcp.InboundMessage
@@ -166,7 +164,7 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 				// What was examined is pending already: hand it over
 				// rather than lose it to the ack of the next drain, which
 				// reads on from where this one stopped.
-				b.log.Warn("pull failed after a partial drain", "error", err)
+				b.log.Warn("pull failed after a partial drain", "err", err)
 				return out, true, nil
 			}
 			return nil, false, fmt.Errorf("pull: %w", err)
@@ -257,9 +255,8 @@ func newGeneric(cfg Config) (Mode, error) {
 		rcv: &client.Receiver{
 			Verifiers: cfg.Verifiers,
 			Dedupe:    client.NewDedupe(),
-			Log:       cfg.logger(),
+			Logger:    cfg.logger(),
 		},
-		log:        cfg.logger(),
 		maxRecords: cfg.drainRecords,
 		maxBytes:   cfg.drainBytes,
 	}

@@ -21,16 +21,16 @@ type Receiver struct {
 	// confirmed yet, so that a redelivery is not shown twice. Nil disables
 	// the check.
 	Dedupe *Dedupe
-	// Log receives one line per dropped invalid record. Nil means
-	// slog.Default.
-	Log *slog.Logger
+	// Logger receives one line per dropped invalid record. Nil means none
+	// are written.
+	Logger *slog.Logger
 }
 
 func (r *Receiver) logger() *slog.Logger {
-	if r.Log != nil {
-		return r.Log
+	if r.Logger != nil {
+		return r.Logger
 	}
-	return slog.Default()
+	return slog.New(slog.DiscardHandler)
 }
 
 // Examine classifies one record. surface is true when the record is new and

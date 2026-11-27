@@ -229,7 +229,7 @@ credentials file.
   the stream resends records that were already acked.
 - **Test knobs are unexported or injected, never environment variables.**
   `broker.Config` timing fields, `client.Client.CallTimeout` and
-  `StreamIdle`, `cli.Env.Now` and `cli.Env.Sleep`. A test never waits on real
+  `StreamIdle`, `cli.Env.Clock` and `cli.Env.Sleep`. A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.

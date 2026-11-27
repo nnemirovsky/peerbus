@@ -93,7 +93,7 @@ func connected(t *testing.T, secret string) (*conn, *brokertest.Broker) {
 	if secret != "" {
 		env.set(EnvHMACSecret, secret)
 	}
-	a := &app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(k string) string { return env.vars[k] }, Cwd: env.cwd, Now: env.clock.Now}}
+	a := &app{env: Env{Stderr: &bytes.Buffer{}, Getenv: func(k string) string { return env.vars[k] }, Cwd: env.cwd, Clock: env.clock.Now}}
 	c, err := a.connect()
 	if err != nil {
 		t.Fatal(err)
@@ -233,7 +233,7 @@ func TestCommandsWaitingForStdinEndWithTheContext(t *testing.T) {
 				done <- RunContext(ctx, tc.args, Env{
 					Stdin: stdin, Stdout: &stdout, Stderr: &stderr,
 					Getenv: func(k string) string { return env.vars[k] },
-					Cwd:    env.cwd, Now: env.clock.Now,
+					Cwd:    env.cwd, Clock: env.clock.Now,
 				})
 			}()
 			select {
