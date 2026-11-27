@@ -1,4 +1,4 @@
-# peerbus v2, plan 1 of 5: core (wire v2, sessions, topics, identity, API, CLI, stdio adapters)
+# peerbus v2, plan 1 of 6: core (wire v2, sessions, topics, identity, API, CLI, stdio adapters)
 
 ## Overview
 
@@ -14,7 +14,7 @@ Direct messages and the general broadcast stay, next to topics.
 
 This is a **clean break**: wire v1, the WebSocket transport and the `register` handshake are removed. The shared HMAC secret survives as an optional signature scheme over the new payload bytes.
 
-The whole v2 effort is five plans, one PR each, stacked. This file is plan 1.
+The whole v2 effort is six plans, one PR each, stacked. This file is plan 1.
 
 | Plan | Scope |
 | --- | --- |
@@ -23,8 +23,9 @@ The whole v2 effort is five plans, one PR each, stacked. This file is plan 1.
 | 3. Push and remote | broker-push webhooks (per-webhook HMAC, replay protection, encrypted at rest, destination rules, auto-disable), remote MCP served by the broker (bearer auth), parity and e2e suites extended to all five surfaces |
 | 4. Plugin and skills | Claude plugin and marketplace, usage and setup skills, one canonical instruction text rendered into the skill, an `AGENTS.md` snippet and the MCP `instructions` field, plugin version in `peerbus status`, pinned-release installer |
 | 5. MCP OAuth | the broker as a small OAuth authorization server for zero-install remote MCP, with a paste-the-redirect fallback when the browser cannot reach the broker and a path that works from a non-interactive session |
+| 6. OIDC provider | a generic OpenID Connect identity provider next to `github` and `static`, configured by issuer URL, client id, login-claim mapping and allow rules, so a deployment can use its own single sign-on without code changes |
 
-Plans 2-5 are written when their turn comes. This plan designs the envelope and the API in full so they add no wire change: later plans add a signature algorithm, a push sink type and new endpoints, never a new message shape.
+Plans 2-6 are written when their turn comes. This plan designs the envelope and the API in full so they add no wire change: later plans add a signature algorithm, a push sink type and new endpoints, never a new message shape.
 
 ## Context (from discovery)
 
@@ -928,5 +929,6 @@ Commit: `docs(plans): complete the v2 core plan`
 - Plan 3: broker-push webhooks and the remote MCP, with the parity and e2e suites extended to all five surfaces. The remaining end-to-end checks belong there: a real webhook receiver that rejects a bad signature, and the remote MCP from a client with nothing installed.
 - Plan 4: Claude plugin, skills, canonical instruction text, installer.
 - Plan 5: MCP OAuth facade. Requirements already set by the owner: the browser that finishes the GitHub step may be outside the network the broker lives in, so the redirect back to the broker cannot be assumed to work — offer a fallback where the user pastes the full redirected URL or the code into the terminal; the flow must also be startable and completable from a non-interactive session (an agent harness with no browser of its own), for example through a device-code path; both paths need tests.
+- Plan 6: generic OIDC identity provider (added by the owner during plan 1). It reuses plan 5's authorization-code and callback handling, uses the device grant where the issuer's discovery document advertises one, and has to settle two things GitHub provides and OIDC does not: how membership is re-checked for a login whose broker token does not expire, and where a sender's signing keys come from.
 
 **Release:** nothing is tagged until the effort is complete or the owner decides otherwise; the next tag is a breaking release.
