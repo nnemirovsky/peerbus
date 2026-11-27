@@ -12,7 +12,7 @@ import (
 
 // topic implements `peerbus topic create|info|list`.
 func (a *app) topic(ctx context.Context, args []string) error {
-	const usage = "topic create NAME | info NAME | list [PREFIX]"
+	usage := usageOf("topic")
 	if len(args) == 0 {
 		return usagef("usage: %s %s", programName, usage)
 	}
@@ -115,7 +115,7 @@ func validFrom(from string) bool {
 
 // subscribe implements `peerbus subscribe`.
 func (a *app) subscribe(ctx context.Context, args []string) error {
-	fs := a.flagSet("subscribe", "subscribe TOPIC [--from start|end|seq:N|session:NAME]")
+	fs := a.commandFlags("subscribe")
 	from := fs.String("from", "", "where to start reading: start, end, seq:N or session:NAME")
 	pos, err := parseMixed(fs, args, 1)
 	if err != nil {
@@ -147,7 +147,7 @@ func (a *app) subscribe(ctx context.Context, args []string) error {
 
 // unsubscribe implements `peerbus unsubscribe`.
 func (a *app) unsubscribe(ctx context.Context, args []string) error {
-	fs := a.flagSet("unsubscribe", "unsubscribe TOPIC")
+	fs := a.commandFlags("unsubscribe")
 	pos, err := parseMixed(fs, args, 1)
 	if err != nil {
 		return err

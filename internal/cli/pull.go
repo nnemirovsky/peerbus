@@ -50,7 +50,7 @@ func (p *printer) print(s trust.Surfaced) error {
 
 // pull implements `peerbus pull`.
 func (a *app) pull(ctx context.Context, args []string) error {
-	fs := a.flagSet("pull", "pull [--follow] [--json] [--no-ack] [--limit N]")
+	fs := a.commandFlags("pull")
 	follow := fs.Bool("follow", false, "stay attached and print messages as they arrive")
 	asJSON := fs.Bool("json", false, "print one JSON object per message")
 	noAck := fs.Bool("no-ack", false, "print without acking: the messages stay unread")

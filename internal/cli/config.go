@@ -324,27 +324,29 @@ func writeJSON(dir, name string, v any) error {
 		return fmt.Errorf("write %s: %w", filepath.Join(dir, name), err)
 	}
 	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("write %s: %w", name, err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
+	if err := writeAndClose(tmp, data); err != nil {
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	target := filepath.Join(dir, name)
 	if err := renameOver(os.Rename, runtime.GOOS == "windows", tmpName, target); err != nil {
-		cleanup()
+		_ = os.Remove(tmpName)
 		return fmt.Errorf("write %s: %w", target, err)
 	}
 	return nil
+}
+
+// writeAndClose writes data to f, flushes it to disk and closes f. It closes
+// f whatever fails and returns the first failure.
+func writeAndClose(f *os.File, data []byte) error {
+	_, err := f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // Windows refuses to rename over a file that another process has open at that

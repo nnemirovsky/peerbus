@@ -167,16 +167,22 @@ func TestPeerUsesTheLoginOfTheCredentials(t *testing.T) {
 	}
 }
 
-// TestHelpersRefuseAShortSecret: a secret that slipped past resolution is a
-// configuration error, never a silently unsigned message.
-func TestHelpersRefuseAShortSecret(t *testing.T) {
-	c, _ := connected(t, "")
-	c.r.HMACSecret = "short"
-	if _, err := c.sender(context.Background()); err == nil || c.a.report(err) != 2 {
-		t.Fatalf("sender: %v", err)
+// TestKeysRefuseAShortSecret: the one place that builds the signer and the
+// verifiers (Dial calls it, and every command works with what Dial built)
+// takes a short secret for a configuration error, never for "no secret": a
+// message is not sent unsigned because its secret was unusable.
+func TestKeysRefuseAShortSecret(t *testing.T) {
+	a := &app{env: Env{Stderr: &bytes.Buffer{}}}
+	signer, verifiers, err := hmacKeys("short")
+	if err == nil || a.report(err) != ExitUsage || signer != nil || len(verifiers) != 0 {
+		t.Fatalf("hmacKeys of a short secret = %v, %d verifiers, %v; want a configuration error and no keys",
+			signer, len(verifiers), err)
 	}
-	if _, err := c.receiver(context.Background()); err == nil || c.a.report(err) != 2 {
-		t.Fatalf("receiver: %v", err)
+	if signer, verifiers, err := hmacKeys(""); err != nil || signer != nil || len(verifiers) != 0 {
+		t.Fatalf("hmacKeys without a secret = %v, %d verifiers, %v; want no keys and no error", signer, len(verifiers), err)
+	}
+	if signer, verifiers, err := hmacKeys(secret32); err != nil || signer == nil || len(verifiers) != 1 {
+		t.Fatalf("hmacKeys = %v, %d verifiers, %v; want a signer and one verifier", signer, len(verifiers), err)
 	}
 }
 

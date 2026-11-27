@@ -41,40 +41,61 @@ var (
 	errLoginDenied  = errors.New("this login is not allowed on this broker")
 )
 
-// login implements `peerbus login`.
-func (a *app) login(ctx context.Context, args []string) error {
-	const usage = "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]"
-	fs := a.flagSet("login", usage)
-	urlFlag := fs.String("url", "", "broker address")
-	tokenStdin := fs.Bool("token-stdin", false, "read a login token from stdin instead of using the device flow")
-	start := fs.Bool("start", false, "begin a device-flow login and exit without waiting")
-	finish := fs.Bool("finish", false, "complete a login that --start began")
-	asJSON := fs.Bool("json", false, "with --start: print one JSON object")
-	wait := fs.Duration("wait", defaultFinishWait, "with --finish: how long to wait for the approval")
+// loginOptions are the flags of `peerbus login`.
+type loginOptions struct {
+	url        string
+	tokenStdin bool
+	start      bool
+	finish     bool
+	asJSON     bool
+	wait       time.Duration
+}
+
+// loginFlags parses the flags of `peerbus login` and refuses the
+// combinations that mean nothing.
+func (a *app) loginFlags(args []string) (loginOptions, error) {
+	var o loginOptions
+	fs := a.commandFlags("login")
+	fs.StringVar(&o.url, "url", "", "broker address")
+	fs.BoolVar(&o.tokenStdin, "token-stdin", false, "read a login token from stdin instead of using the device flow")
+	fs.BoolVar(&o.start, "start", false, "begin a device-flow login and exit without waiting")
+	fs.BoolVar(&o.finish, "finish", false, "complete a login that --start began")
+	fs.BoolVar(&o.asJSON, "json", false, "with --start: print one JSON object")
+	fs.DurationVar(&o.wait, "wait", defaultFinishWait, "with --finish: how long to wait for the approval")
 	if err := parse(fs, args); err != nil {
-		return err
+		return o, err
 	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	switch {
-	case *start && *finish:
-		return usagef("--start and --finish cannot be combined")
-	case (*start || *finish) && *tokenStdin:
-		return usagef("--token-stdin cannot be combined with --start or --finish")
-	case *asJSON && !*start:
-		return usagef("--json belongs to --start")
-	case given["wait"] && !*finish:
-		return usagef("--wait belongs to --finish")
-	case *wait < 0:
-		return usagef("--wait must not be negative")
+	case o.start && o.finish:
+		return o, usagef("--start and --finish cannot be combined")
+	case (o.start || o.finish) && o.tokenStdin:
+		return o, usagef("--token-stdin cannot be combined with --start or --finish")
+	case o.asJSON && !o.start:
+		return o, usagef("--json belongs to --start")
+	case given["wait"] && !o.finish:
+		return o, usagef("--wait belongs to --finish")
+	case o.wait < 0:
+		return o, usagef("--wait must not be negative")
 	}
+	return o, nil
+}
 
-	r, err := a.resolve(Flags{URL: *urlFlag})
+// login implements `peerbus login`. It has three ways: a token from stdin,
+// a device-flow login it waits for, and a device-flow login in two steps
+// (--start, then --finish) for a caller that cannot wait.
+func (a *app) login(ctx context.Context, args []string) error {
+	o, err := a.loginFlags(args)
 	if err != nil {
 		return err
 	}
-	if *finish {
-		return a.loginFinish(ctx, r, *wait)
+	r, err := a.resolve(Flags{URL: o.url})
+	if err != nil {
+		return err
+	}
+	if o.finish {
+		return a.loginFinish(ctx, r, o.wait)
 	}
 	if r.URL == "" {
 		return usagef("no broker address: pass --url or set %s", EnvURL)
@@ -85,21 +106,26 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return failWrap(err, "cannot reach the broker at %s", r.URL)
 	}
 
-	if *tokenStdin || !info.Auth.DeviceFlow {
-		if *start {
+	if o.tokenStdin || !info.Auth.DeviceFlow {
+		if o.start {
 			return failf("this broker uses the %s provider, which has no device-flow login: "+
 				"use `peerbus login --token-stdin`", info.Auth.Provider)
 		}
 		return a.loginWithToken(ctx, r)
 	}
+	return a.loginDevice(ctx, c, r, o)
+}
 
+// loginDevice begins a device-flow login. With --start it records the login
+// and returns; otherwise it shows the code and waits for the approval.
+func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o loginOptions) error {
 	begun, err := c.DeviceStart(ctx)
 	if err != nil {
 		return failWrap(err, "cannot start the login")
 	}
 	expires := a.now().Add(time.Duration(begun.ExpiresIn) * time.Second)
-	if *start {
-		return a.loginStart(r, begun, expires, *asJSON)
+	if o.start {
+		return a.loginStart(r, begun, expires, o.asJSON)
 	}
 	_, _ = fmt.Fprintf(a.stderr(), "Open %s and enter the code %s\nWaiting for the approval (the code expires at %s)...\n",
 		begun.VerificationURI, begun.UserCode, expires.UTC().Format(time.RFC3339))
@@ -268,7 +294,7 @@ func (a *app) pollLogin(ctx context.Context, c *client.Client, handle string, in
 // configuration somebody else put there, possibly shared: it is neither
 // revoked nor can it be forgotten here, and the command says so.
 func (a *app) logout(ctx context.Context, args []string) error {
-	fs := a.flagSet("logout", "logout")
+	fs := a.commandFlags("logout")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
@@ -332,13 +358,9 @@ func (a *app) logout(ctx context.Context, args []string) error {
 
 // hmac implements `peerbus hmac set|clear`.
 func (a *app) hmac(ctx context.Context, args []string) error {
-	const usage = "hmac set|clear"
-	fs := a.flagSet("hmac", usage)
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return err
-		}
-		return errSilentUsage
+	fs := a.commandFlags("hmac")
+	if err := parseFlags(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 1 || (fs.Arg(0) != "set" && fs.Arg(0) != "clear") {
 		fs.Usage()

@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -101,30 +100,25 @@ func (a *app) sendBody(ctx context.Context, jsonFlag, file string, jsonGiven, fi
 	return textBody(strings.Join(rest, " "))
 }
 
-// sendLabel names the log a message landed in.
+// sendLabel names the log a message landed in: logLabel, but an inbox is
+// somebody else's here, so it is named after its session.
 func sendLabel(l wire.LogRef) string {
-	switch l.Kind {
-	case wire.KindTopic:
-		return "topic " + l.Name
-	case wire.KindDirect:
+	if l.Kind == wire.KindDirect {
 		return "direct " + l.Name
 	}
-	return "broadcast"
+	return logLabel(l)
 }
 
 // send implements `peerbus send`.
 func (a *app) send(ctx context.Context, args []string) error {
-	fs := a.flagSet("send", "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]")
+	fs := a.commandFlags("send")
 	topic := fs.String("topic", "", "send to a topic")
 	to := fs.String("to", "", "send to one session, LOGIN/SESSION")
 	broadcast := fs.Bool("broadcast", false, "send to every session")
 	jsonFlag := fs.String("json", "", "the body, as a JSON value")
 	file := fs.String("file", "", "read the body from a file, - for stdin")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return err
-		}
-		return errSilentUsage
+	if err := parseFlags(fs, args); err != nil {
+		return err
 	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
@@ -163,9 +157,9 @@ func (a *app) send(ctx context.Context, args []string) error {
 // message implements `peerbus message get`.
 func (a *app) message(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "get" {
-		return usagef("usage: %s message get ID [--json]", programName)
+		return usagef("usage: %s %s", programName, usageOf("message"))
 	}
-	fs := a.flagSet("message get", "message get ID [--json]")
+	fs := a.flagSet("message get", usageOf("message"))
 	asJSON := fs.Bool("json", false, "print the raw record")
 	pos, err := parseMixed(fs, args[1:], 1)
 	if err != nil {
@@ -190,11 +184,7 @@ func (a *app) message(ctx context.Context, args []string) error {
 		_, err = a.stdout().Write(out)
 		return err
 	}
-	verifiers, err := c.verifiers()
-	if err != nil {
-		return err
-	}
-	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", verifiers...)}
+	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", c.verifiers...)}
 	if s.Tier == trust.TierInvalid {
 		return failf("the message %s is invalid (%s): use --json to see the raw record", msg.ID, s.Note)
 	}

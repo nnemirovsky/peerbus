@@ -14,7 +14,7 @@ import (
 
 // session implements `peerbus session use|show|list|rm`.
 func (a *app) session(ctx context.Context, args []string) error {
-	const usage = "session use NAME [--dir DIR] | show | list | rm NAME"
+	usage := usageOf("session")
 	if len(args) == 0 {
 		return usagef("usage: %s %s", programName, usage)
 	}
@@ -228,7 +228,7 @@ func (a *app) sessionRm(ctx context.Context, args []string) error {
 
 // peers implements `peerbus peers`.
 func (a *app) peers(ctx context.Context, args []string) error {
-	fs := a.flagSet("peers", "peers [--all]")
+	fs := a.commandFlags("peers")
 	all := fs.Bool("all", false, "list every session, not only the attached or recently seen ones")
 	if err := parse(fs, args); err != nil {
 		return err

@@ -133,40 +133,81 @@ func (a *app) stdin() io.Reader {
 
 // command is one entry of the subcommand table.
 type command struct {
-	name    string
-	usage   string
+	name string
+	// usage is the line of the command in the list `peerbus help` prints.
+	usage string
+	// detail is the usage the command itself prints, for a command that says
+	// more there than its line of the list has room for. Empty means usage.
+	detail  string
 	summary string
 	run     func(a *app, ctx context.Context, args []string) error
 }
 
-// commands returns the subcommand table.
+// commands returns the subcommand table. It is the one place that holds the
+// usage of a command: the list of every command (Usage) and the command
+// itself (usageOf) both read it here.
 func commands() []command {
 	return []command{
 		{
-			"login", "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
-			"log in to a broker", (*app).login,
+			name:    "login",
+			usage:   "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			summary: "log in to a broker", run: (*app).login,
 		},
-		{"logout", "logout", "revoke the login token and forget it", (*app).logout},
+		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
 		{
-			"status", "status [--json] [--url URL] [--session NAME]",
-			"show the broker, identity, session and signing", (*app).status,
+			name:    "status",
+			usage:   "status [--json] [--url URL] [--session NAME]",
+			summary: "show the broker, identity, session and signing", run: (*app).status,
 		},
-		{"hmac", "hmac set|clear", "store or remove the shared HMAC secret (read from stdin)", (*app).hmac},
-		{"session", "session use|show|list|rm", "manage the session of this directory", (*app).session},
-		{"peers", "peers [--all]", "list the sessions on the broker", (*app).peers},
-		{"topic", "topic create|info|list", "create, inspect or list topics", (*app).topic},
-		{"subscribe", "subscribe TOPIC [--from FROM]", "subscribe the session to a topic", (*app).subscribe},
-		{"unsubscribe", "unsubscribe TOPIC", "unsubscribe the session from a topic", (*app).unsubscribe},
 		{
-			"send", "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
-			"send a message", (*app).send,
+			name: "hmac", usage: "hmac set|clear",
+			summary: "store or remove the shared HMAC secret (read from stdin)", run: (*app).hmac,
 		},
-		{"message", "message get ID [--json]", "show a message by id", (*app).message},
 		{
-			"pull", "pull [--follow] [--json] [--no-ack] [--limit N]",
-			"print unread messages and ack them", (*app).pull,
+			name: "session", usage: "session use|show|list|rm",
+			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
+			summary: "manage the session of this directory", run: (*app).session,
+		},
+		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
+		{
+			name: "topic", usage: "topic create|info|list",
+			detail:  "topic create NAME | info NAME | list [PREFIX]",
+			summary: "create, inspect or list topics", run: (*app).topic,
+		},
+		{
+			name: "subscribe", usage: "subscribe TOPIC [--from FROM]",
+			detail:  "subscribe TOPIC [--from start|end|seq:N|session:NAME]",
+			summary: "subscribe the session to a topic", run: (*app).subscribe,
+		},
+		{
+			name: "unsubscribe", usage: "unsubscribe TOPIC",
+			summary: "unsubscribe the session from a topic", run: (*app).unsubscribe,
+		},
+		{
+			name:    "send",
+			usage:   "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
+			summary: "send a message", run: (*app).send,
+		},
+		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
+		{
+			name:    "pull",
+			usage:   "pull [--follow] [--json] [--no-ack] [--limit N]",
+			summary: "print unread messages and ack them", run: (*app).pull,
 		},
 	}
+}
+
+// usageOf returns the usage the command called name prints about itself.
+func usageOf(name string) string {
+	for _, c := range commands() {
+		if c.name == name {
+			if c.detail != "" {
+				return c.detail
+			}
+			return c.usage
+		}
+	}
+	return name
 }
 
 // Handles reports whether name is a command of this package.
@@ -241,13 +282,27 @@ func (a *app) flagSet(name, usage string) *flag.FlagSet {
 	return fs
 }
 
+// commandFlags returns the flag set of the command called name, with the
+// usage the subcommand table holds for it.
+func (a *app) commandFlags(name string) *flag.FlagSet {
+	return a.flagSet(name, usageOf(name))
+}
+
+// parseFlags parses args and turns a failure into what a command returns:
+// flag.ErrHelp after -h, and errSilentUsage for anything else, because the
+// flag package has printed its complaint by then.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	err := fs.Parse(args)
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return errSilentUsage
+}
+
 // parse parses args and rejects leftover arguments: the command takes none.
 func parse(fs *flag.FlagSet, args []string) error {
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return err
-		}
-		return errSilentUsage
+	if err := parseFlags(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
@@ -262,11 +317,8 @@ func parse(fs *flag.FlagSet, args []string) error {
 func parseMixed(fs *flag.FlagSet, args []string, minArgs int) ([]string, error) {
 	var pos []string
 	for {
-		if err := fs.Parse(args); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil, err
-			}
-			return nil, errSilentUsage
+		if err := parseFlags(fs, args); err != nil {
+			return nil, err
 		}
 		if fs.NArg() == 0 {
 			break
@@ -285,6 +337,12 @@ func parseMixed(fs *flag.FlagSet, args []string, minArgs int) ([]string, error) 
 func (a *app) resolve(flags Flags) (Resolved, error) {
 	return Resolve(flags, a.getenv, a.env.Cwd)
 }
+
+// What a command says when the configuration lacks the broker or the session.
+const (
+	hintNoBroker  = "no broker address: run `peerbus login --url URL` or set " + EnvURL
+	hintNoSession = "no session is set: run `peerbus session use NAME`"
+)
 
 // Dialed is what a client process has before it talks to the broker: the
 // resolved configuration, a client that carries the token, and the signer and
@@ -310,7 +368,7 @@ func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
 		return Dialed{Resolved: r}, err
 	}
 	if r.URL == "" {
-		return Dialed{Resolved: r}, usagef("no broker address: run `peerbus login --url URL` or set %s", EnvURL)
+		return Dialed{Resolved: r}, usagef("%s", hintNoBroker)
 	}
 	if r.Token == "" {
 		return Dialed{Resolved: r}, usagef("%s", r.NoTokenHint())
@@ -340,12 +398,15 @@ func hmacKeys(secret string) (trust.Signer, []trust.Verifier, error) {
 	return s, []trust.Verifier{v}, nil
 }
 
-// conn is a command's connection to the broker: the resolved configuration
-// and a client carrying the token.
+// conn is a command's connection to the broker: what Dial built, the resolved
+// configuration, a client carrying the token, and the signer and the
+// verifiers of the HMAC secret when one is configured.
 type conn struct {
-	a      *app
-	r      Resolved
-	client *client.Client
+	a         *app
+	r         Resolved
+	client    *client.Client
+	signer    trust.Signer
+	verifiers []trust.Verifier
 }
 
 // connect resolves the configuration and builds a client. It needs a
@@ -355,14 +416,14 @@ func (a *app) connect() (*conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &conn{a: a, r: d.Resolved, client: d.Client}, nil
+	return &conn{a: a, r: d.Resolved, client: d.Client, signer: d.Signer, verifiers: d.Verifiers}, nil
 }
 
 // session returns the resolved session name, or a usage error with the hint
 // that tells how to set one.
 func (c *conn) session() (string, error) {
 	if c.r.Session == "" {
-		return "", usagef("no session is set: run `peerbus session use NAME`")
+		return "", usagef("%s", hintNoSession)
 	}
 	return c.r.Session, nil
 }
@@ -407,10 +468,6 @@ func (c *conn) messagingPeer(ctx context.Context) (string, error) {
 
 // sender builds a Sender for the resolved session.
 func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
-	signer, _, err := hmacKeys(c.r.HMACSecret)
-	if err != nil {
-		return nil, err
-	}
 	peer, err := c.messagingPeer(ctx)
 	if err != nil {
 		return nil, err
@@ -419,7 +476,7 @@ func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
 		Client:  c.client,
 		Session: c.r.Session,
 		Peer:    peer,
-		Signer:  signer,
+		Signer:  c.signer,
 		Clock:   c.a.now,
 	}, nil
 }
@@ -428,27 +485,16 @@ func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
 // caller's peer name and it verifies HMAC signatures when a secret is
 // configured.
 func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
-	verifiers, err := c.verifiers()
-	if err != nil {
-		return nil, err
-	}
 	peer, err := c.messagingPeer(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return &client.Receiver{
 		Self:      peer,
-		Verifiers: verifiers,
+		Verifiers: c.verifiers,
 		Dedupe:    client.NewDedupe(),
 		Logger:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
 	}, nil
-}
-
-// verifiers returns the signature verifiers the configuration allows: the
-// HMAC one when a secret is set, none otherwise.
-func (c *conn) verifiers() ([]trust.Verifier, error) {
-	_, v, err := hmacKeys(c.r.HMACSecret)
-	return v, err
 }
 
 // login returns the caller's login for display: the one in the credentials

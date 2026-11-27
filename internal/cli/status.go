@@ -62,8 +62,7 @@ type statusSigning struct {
 // status implements `peerbus status`. It reports what it can and exits 0
 // even when a part is missing: the report is the answer.
 func (a *app) status(ctx context.Context, args []string) error {
-	const usage = "status [--json] [--url URL] [--session NAME]"
-	fs := a.flagSet("status", usage)
+	fs := a.commandFlags("status")
 	asJSON := fs.Bool("json", false, "print the report as one JSON object")
 	urlFlag := fs.String("url", "", "broker address")
 	sessionFlag := fs.String("session", "", "session name")
@@ -101,7 +100,7 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	b := &rep.Broker
 	b.URL, b.URLFrom = r.URL, r.URLFrom
 	if r.URL == "" {
-		b.Error = "no broker address: run `peerbus login --url URL` or set " + EnvURL
+		b.Error = hintNoBroker
 		return false
 	}
 	info, err := c.Info(ctx)
@@ -143,7 +142,7 @@ func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved,
 func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, c *client.Client) {
 	s := &rep.Session
 	if r.Session == "" {
-		s.Error = "no session is set: run `peerbus session use NAME`"
+		s.Error = hintNoSession
 		return
 	}
 	s.Name, s.From, s.BoundDir = r.Session, r.SessionFrom, r.BoundDir
