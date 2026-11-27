@@ -8,12 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
-
-// recentPeerWindow is how recently a session must have been seen to count
-// as active in `peerbus peers`.
-const recentPeerWindow = 24 * time.Hour
 
 // session implements `peerbus session use|show|list|rm`.
 func (a *app) session(ctx context.Context, args []string) error {
@@ -244,24 +241,24 @@ func (a *app) peers(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	list, err := c.client.SessionList(ctx, wire.SessionListRequest{})
+	// Without --all the broker keeps the sessions that are in use: an
+	// attached one is seen at every keep-alive of its stream.
+	var req wire.SessionListRequest
+	if !*all {
+		req.ActiveWithinSeconds = int64(client.ActivePeersWindow / time.Second)
+	}
+	list, err := c.client.SessionList(ctx, req)
 	if err != nil {
 		return apiFail(err, "cannot list the sessions")
 	}
-	now := a.now()
-	shown := 0
 	for _, p := range list.Sessions {
-		if !*all && !p.Attached && now.Sub(p.LastSeenAt) > recentPeerWindow {
-			continue
-		}
 		mark := ""
 		if p.Name == self {
 			mark = "  (you)"
 		}
 		_, _ = fmt.Fprintf(a.stdout(), "%-40s %s%s\n", p.Name, peerState(p), mark)
-		shown++
 	}
-	if shown == 0 && !*all {
+	if len(list.Sessions) == 0 && !*all {
 		_, _ = fmt.Fprintln(a.stderr(), "no active peers: pass --all to list every session")
 	}
 	return nil

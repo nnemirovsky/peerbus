@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -94,14 +93,7 @@ func (l *link) await(ctx context.Context, wait time.Duration) error {
 // server error (client.Retryable); the pause doubles from retryMin to
 // retryMax, with jitter.
 func (c Config) retry(ctx context.Context, l *link, op func(ctx context.Context) error) error {
-	minB, maxB := c.retryMin, c.retryMax
-	if minB <= 0 {
-		minB = defaultRetryMin
-	}
-	if maxB < minB {
-		maxB = max(defaultRetryMax, minB)
-	}
-	backoff := minB
+	backoff := client.NewBackoff(c.retryMin, c.retryMax, defaultRetryMin, defaultRetryMax)
 	for {
 		err := op(ctx)
 		if err == nil {
@@ -114,14 +106,11 @@ func (c Config) retry(ctx context.Context, l *link, op func(ctx context.Context)
 			return err
 		}
 		l.failing(err)
-		pause := backoff/2 + rand.N(backoff/2+1)
+		pause := backoff.Next()
 		c.logger().Warn("cannot reach the broker, trying again", "err", err, "in", pause)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pause):
+		if err := client.Sleep(ctx, pause); err != nil {
+			return err
 		}
-		backoff = min(backoff*2, maxB)
 	}
 }
 
@@ -135,12 +124,12 @@ func (c Config) retry(ctx context.Context, l *link, op func(ctx context.Context)
 // addressed to somebody else, and every send a sender mismatch.
 func (c Config) connect(ctx context.Context, l *link, ensure func(ctx context.Context) (string, error)) (session, self string, err error) {
 	var login string
+	var differs bool
 	err = c.retry(ctx, l, func(ctx context.Context) error {
-		who, err := c.Client.WhoAmI(ctx)
-		if err != nil {
+		var err error
+		if login, differs, err = c.Client.BrokerLogin(ctx, c.Login); err != nil {
 			return fmt.Errorf("cannot tell who you are: %w", err)
 		}
-		login = wire.NormalizeLogin(who.Login)
 		return nil
 	})
 	if err != nil {
@@ -149,9 +138,9 @@ func (c Config) connect(ctx context.Context, l *link, ensure func(ctx context.Co
 	if err := wire.ValidateLogin(login); err != nil {
 		return "", "", fmt.Errorf("the broker named an unusable login: %w", err)
 	}
-	if stored := wire.NormalizeLogin(c.Login); stored != "" && stored != login {
+	if differs {
 		c.logger().Warn("the stored login is not the one the broker knows this token as; working as the broker's",
-			"stored", stored, "broker", login)
+			"stored", wire.NormalizeLogin(c.Login), "broker", login)
 	}
 	err = c.retry(ctx, l, func(ctx context.Context) error {
 		name, err := ensure(ctx)

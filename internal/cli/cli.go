@@ -393,15 +393,14 @@ func (c *conn) messagingPeer(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	who, err := c.client.WhoAmI(ctx)
+	login, differs, err := c.client.BrokerLogin(ctx, c.r.Login)
 	if err != nil {
 		return "", apiFail(err, "cannot tell who you are")
 	}
-	login := wire.NormalizeLogin(who.Login)
-	if stored := wire.NormalizeLogin(c.r.Login); stored != "" && stored != login {
+	if differs {
 		_, _ = fmt.Fprintf(c.a.stderr(),
 			"%s: note: the stored login is %s, but the broker knows this token as %s; working as %s. Run `peerbus login` to store it.\n",
-			programName, stored, login, login)
+			programName, wire.NormalizeLogin(c.r.Login), login, login)
 	}
 	return wire.PeerName(login, session), nil
 }

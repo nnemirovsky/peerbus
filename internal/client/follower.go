@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"math/rand/v2"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/trust"
@@ -63,29 +62,18 @@ type Follower struct {
 // (unknown_session). Every other failure, an idle stream included, is
 // followed by a new attach after the backoff.
 func (f *Follower) Run(ctx context.Context) error {
-	minB, maxB := f.MinBackoff, f.MaxBackoff
-	if minB <= 0 {
-		minB = DefaultMinBackoff
-	}
-	if maxB < minB {
-		maxB = max(DefaultMaxBackoff, minB)
-	}
-	backoff := minB
+	backoff := NewBackoff(f.MinBackoff, f.MaxBackoff, DefaultMinBackoff, DefaultMaxBackoff)
 	for {
 		stop, caughtUp, err := f.attach(ctx)
 		if stop {
 			return err
 		}
 		if caughtUp {
-			backoff = minB
+			backoff.Reset()
 		}
-		pause := backoff/2 + rand.N(backoff/2+1)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(pause):
+		if err := Sleep(ctx, backoff.Next()); err != nil {
+			return err
 		}
-		backoff = min(backoff*2, maxB)
 	}
 }
 

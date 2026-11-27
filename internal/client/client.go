@@ -35,6 +35,13 @@ const (
 	maxErrorBytes = 64 << 10
 )
 
+// ActivePeersWindow is how recently a session must have been seen to be
+// listed as a peer by default (`peerbus peers`, the bus_peers tool): a client
+// asks for it with SessionListRequest.ActiveWithinSeconds. A session that
+// nobody has used for longer is still on the broker until its TTL runs out,
+// and whoever read it in a list would write to it and never get an answer.
+const ActivePeersWindow = 24 * time.Hour
+
 // Client talks to one broker. The zero value of CallTimeout and HTTP are
 // fine: a call takes at most DefaultCallTimeout and the client uses a plain
 // http.Client with the default transport.
@@ -131,17 +138,24 @@ func (c *Client) transportError(op string, err error) error {
 	return &transportError{msg: c.redact(fmt.Sprintf("client: %s: %v", op, err)), cause: cause}
 }
 
-// call posts req as JSON to path, with the token, and decodes the reply into
-// out, which may be nil for a reply that carries nothing.
-func (c *Client) call(ctx context.Context, path string, req, out any) error {
-	return c.post(ctx, path, req, out, true)
+// call posts req as JSON to path, with the token, and returns the reply
+// decoded as a Resp.
+func call[Resp any](ctx context.Context, c *Client, path string, req any) (Resp, error) {
+	var reply Resp
+	err := c.post(ctx, path, req, &reply, true)
+	return reply, err
 }
 
 // callOpen is call for an operation that takes no token: none is sent.
-func (c *Client) callOpen(ctx context.Context, path string, req, out any) error {
-	return c.post(ctx, path, req, out, false)
+func callOpen[Resp any](ctx context.Context, c *Client, path string, req any) (Resp, error) {
+	var reply Resp
+	err := c.post(ctx, path, req, &reply, false)
+	return reply, err
 }
 
+// post posts req as JSON to path and decodes the reply into out, which may be
+// nil for a reply that carries nothing. The token is sent only when auth is
+// set.
 func (c *Client) post(ctx context.Context, path string, req, out any, auth bool) error {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -242,98 +256,90 @@ func (c *Client) Info(ctx context.Context) (wire.InfoReply, error) {
 // DeviceStart begins a device-flow login on a broker that runs the GitHub
 // provider. It needs no token and sends none.
 func (c *Client) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error) {
-	var reply wire.DeviceStartReply
-	err := c.callOpen(ctx, wire.PathDeviceStart, wire.Empty{}, &reply)
-	return reply, err
+	return callOpen[wire.DeviceStartReply](ctx, c, wire.PathDeviceStart, wire.Empty{})
 }
 
 // DevicePoll asks whether the login with this handle was approved. It needs
 // no token and sends none.
 func (c *Client) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
-	var reply wire.DevicePollReply
-	err := c.callOpen(ctx, wire.PathDevicePoll, req, &reply)
-	return reply, err
+	return callOpen[wire.DevicePollReply](ctx, c, wire.PathDevicePoll, req)
 }
 
 // WhoAmI returns the identity and token the broker sees.
 func (c *Client) WhoAmI(ctx context.Context) (wire.WhoAmIReply, error) {
-	var reply wire.WhoAmIReply
-	err := c.call(ctx, wire.PathWhoAmI, wire.Empty{}, &reply)
-	return reply, err
+	return call[wire.WhoAmIReply](ctx, c, wire.PathWhoAmI, wire.Empty{})
+}
+
+// BrokerLogin asks the broker who the caller is and returns that login in
+// lower case: the login a client works as, whatever its own files say. stored
+// is the login the client has on record for the token, or empty; differs
+// reports that it names another login than the broker does.
+func (c *Client) BrokerLogin(ctx context.Context, stored string) (login string, differs bool, err error) {
+	who, err := c.WhoAmI(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	login = wire.NormalizeLogin(who.Login)
+	stored = wire.NormalizeLogin(stored)
+	return login, stored != "" && stored != login, nil
 }
 
 // Logout revokes the presented token.
 func (c *Client) Logout(ctx context.Context) error {
-	return c.call(ctx, wire.PathLogout, wire.Empty{}, nil)
+	return c.post(ctx, wire.PathLogout, wire.Empty{}, nil, true)
 }
 
 // SessionEnsure creates the caller's session when it is absent and touches
 // it.
 func (c *Client) SessionEnsure(ctx context.Context, req wire.SessionEnsureRequest) (wire.SessionEnsureReply, error) {
-	var reply wire.SessionEnsureReply
-	err := c.call(ctx, wire.PathSessionEnsure, req, &reply)
-	return reply, err
+	return call[wire.SessionEnsureReply](ctx, c, wire.PathSessionEnsure, req)
 }
 
 // SessionList returns every identity's sessions.
 func (c *Client) SessionList(ctx context.Context, req wire.SessionListRequest) (wire.SessionListReply, error) {
-	var reply wire.SessionListReply
-	err := c.call(ctx, wire.PathSessionList, req, &reply)
-	return reply, err
+	return call[wire.SessionListReply](ctx, c, wire.PathSessionList, req)
 }
 
 // SessionDelete deletes one of the caller's sessions.
 func (c *Client) SessionDelete(ctx context.Context, req wire.SessionRequest) error {
-	return c.call(ctx, wire.PathSessionDelete, req, nil)
+	return c.post(ctx, wire.PathSessionDelete, req, nil, true)
 }
 
 // TopicEnsure creates a topic when it is absent.
 func (c *Client) TopicEnsure(ctx context.Context, req wire.TopicRequest) (wire.TopicEnsureReply, error) {
-	var reply wire.TopicEnsureReply
-	err := c.call(ctx, wire.PathTopicEnsure, req, &reply)
-	return reply, err
+	return call[wire.TopicEnsureReply](ctx, c, wire.PathTopicEnsure, req)
 }
 
 // TopicList lists the topics, optionally under a prefix.
 func (c *Client) TopicList(ctx context.Context, req wire.TopicListRequest) (wire.TopicListReply, error) {
-	var reply wire.TopicListReply
-	err := c.call(ctx, wire.PathTopicList, req, &reply)
-	return reply, err
+	return call[wire.TopicListReply](ctx, c, wire.PathTopicList, req)
 }
 
 // TopicInfo describes one topic.
 func (c *Client) TopicInfo(ctx context.Context, req wire.TopicRequest) (wire.TopicInfoReply, error) {
-	var reply wire.TopicInfoReply
-	err := c.call(ctx, wire.PathTopicInfo, req, &reply)
-	return reply, err
+	return call[wire.TopicInfoReply](ctx, c, wire.PathTopicInfo, req)
 }
 
 // Subscribe subscribes a session to a topic, creating the topic when it is
 // absent.
 func (c *Client) Subscribe(ctx context.Context, req wire.SubscribeRequest) (wire.SubscribeReply, error) {
-	var reply wire.SubscribeReply
-	err := c.call(ctx, wire.PathSubscribe, req, &reply)
-	return reply, err
+	return call[wire.SubscribeReply](ctx, c, wire.PathSubscribe, req)
 }
 
 // Unsubscribe removes a session's subscription to a topic.
 func (c *Client) Unsubscribe(ctx context.Context, req wire.UnsubscribeRequest) error {
-	return c.call(ctx, wire.PathUnsubscribe, req, nil)
+	return c.post(ctx, wire.PathUnsubscribe, req, nil, true)
 }
 
 // Subscriptions lists the logs a session reads, with cursors and unread
 // counts.
 func (c *Client) Subscriptions(ctx context.Context, req wire.SessionRequest) (wire.SubscriptionsReply, error) {
-	var reply wire.SubscriptionsReply
-	err := c.call(ctx, wire.PathSubscriptions, req, &reply)
-	return reply, err
+	return call[wire.SubscriptionsReply](ctx, c, wire.PathSubscriptions, req)
 }
 
 // Send posts a message.
 func (c *Client) Send(ctx context.Context, req wire.SendRequest) (wire.SendReply, error) {
-	var reply wire.SendReply
-	err := c.call(ctx, wire.PathSend, req, &reply)
-	return reply, err
+	return call[wire.SendReply](ctx, c, wire.PathSend, req)
 }
 
 // Pull returns one page of the session's unread records. It never advances
@@ -344,21 +350,15 @@ func (c *Client) Send(ctx context.Context, req wire.SendRequest) (wire.SendReply
 // loops until More is false, acking or raising the After floors between
 // calls, and never stops because a page came back short.
 func (c *Client) Pull(ctx context.Context, req wire.PullRequest) (wire.PullReply, error) {
-	var reply wire.PullReply
-	err := c.call(ctx, wire.PathPull, req, &reply)
-	return reply, err
+	return call[wire.PullReply](ctx, c, wire.PathPull, req)
 }
 
 // Ack moves the session's cursors. Acks are cumulative per log.
 func (c *Client) Ack(ctx context.Context, req wire.AckRequest) (wire.AckReply, error) {
-	var reply wire.AckReply
-	err := c.call(ctx, wire.PathAck, req, &reply)
-	return reply, err
+	return call[wire.AckReply](ctx, c, wire.PathAck, req)
 }
 
 // MessageGet returns one message by id.
 func (c *Client) MessageGet(ctx context.Context, req wire.MessageGetRequest) (wire.Message, error) {
-	var reply wire.Message
-	err := c.call(ctx, wire.PathMessageGet, req, &reply)
-	return reply, err
+	return call[wire.Message](ctx, c, wire.PathMessageGet, req)
 }

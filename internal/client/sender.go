@@ -83,10 +83,8 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 		if err == nil || attempt >= sendRetries || ctx.Err() != nil || !Retryable(err) {
 			return reply, err
 		}
-		select {
-		case <-ctx.Done():
+		if Sleep(ctx, delay) != nil {
 			return wire.SendReply{}, err
-		case <-time.After(delay):
 		}
 		delay *= 2
 	}

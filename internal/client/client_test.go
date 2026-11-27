@@ -579,3 +579,31 @@ func TestOpenCallsCarryNoToken(t *testing.T) {
 		}
 	}
 }
+
+// TestBrokerLogin: the login a client works as is the broker's answer, and a
+// stored login that names somebody else is reported, in whatever case either
+// is spelled.
+func TestBrokerLogin(t *testing.T) {
+	ctx := testContext(t)
+	b := brokertest.New(t)
+	alice := loginClient(b, "alice")
+	for _, tc := range []struct {
+		name, stored string
+		differs      bool
+	}{
+		{"nothing stored", "", false},
+		{"the same login", "alice", false},
+		{"the same login in another case", "Alice", false},
+		{"another login", "bob", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			login, differs, err := alice.BrokerLogin(ctx, tc.stored)
+			if err != nil || login != "alice" || differs != tc.differs {
+				t.Fatalf("BrokerLogin(%q) = %q, %v, %v, want alice, %v", tc.stored, login, differs, err, tc.differs)
+			}
+		})
+	}
+	if _, _, err := client.New(b.URL(), "no such token").BrokerLogin(ctx, "alice"); !wire.IsCode(err, wire.CodeUnauthorized) {
+		t.Fatalf("BrokerLogin with a token the broker does not know = %v, want unauthorized", err)
+	}
+}

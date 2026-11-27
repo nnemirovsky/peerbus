@@ -13,12 +13,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// activePeersWindow is how recently a session must have been seen to be
-// listed by bus_peers: the window of `peerbus peers`. A session that nobody
-// has used for longer is still on the broker until its TTL runs out, and an
-// agent that reads the list would write to it and never get an answer.
-const activePeersWindow = 24 * time.Hour
-
 // apiBus is the part of mcp.Bus that both adapter modes share: everything but
 // Drain, over the broker client and a Sender. It never touches the seen-id
 // cache.
@@ -138,13 +132,14 @@ func (b *apiBus) Topics(ctx context.Context, prefix string) ([]wire.TopicInfo, e
 }
 
 // Peers returns this session's peer name and the other sessions that are in
-// use: attached, or seen inside activePeersWindow.
+// use: seen inside client.ActivePeersWindow, which an attached session
+// always is.
 func (b *apiBus) Peers(ctx context.Context) (string, []wire.PeerInfo, error) {
 	if _, err := b.session(ctx); err != nil {
 		return "", nil, err
 	}
 	reply, err := b.client.SessionList(ctx, wire.SessionListRequest{
-		ActiveWithinSeconds: int64(activePeersWindow / time.Second),
+		ActiveWithinSeconds: int64(client.ActivePeersWindow / time.Second),
 	})
 	if err != nil {
 		return "", nil, err

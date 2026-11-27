@@ -199,7 +199,7 @@ func TestConnect_WorksAsTheLoginTheBrokerNames(t *testing.T) {
 func TestBus_PeersListsOnlySessionsInUse(t *testing.T) {
 	b := brokertest.New(t)
 	ensureSession(t, b, "bob", "old")
-	b.Advance(activePeersWindow + time.Hour)
+	b.Advance(client.ActivePeersWindow + time.Hour)
 	ensureSession(t, b, "bob", "fresh")
 	alice := startGeneric(t, b, "alice", "work")
 
@@ -215,7 +215,7 @@ func TestBus_PeersListsOnlySessionsInUse(t *testing.T) {
 		names = append(names, p.Name)
 	}
 	if len(names) != 1 || names[0] != "bob/fresh" {
-		t.Fatalf("peers = %v, want only bob/fresh: bob/old was last seen more than %s ago", names, activePeersWindow)
+		t.Fatalf("peers = %v, want only bob/fresh: bob/old was last seen more than %s ago", names, client.ActivePeersWindow)
 	}
 	// the broker still has it
 	list, err := client.New(b.URL(), b.Token("alice")).SessionList(context.Background(), wire.SessionListRequest{})
