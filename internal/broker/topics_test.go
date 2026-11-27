@@ -39,7 +39,7 @@ func (tb *testBroker) unsubscribe(t *testing.T, login, session, topic string) re
 // ack moves the cursor of a session straight through the store.
 func (tb *testBroker) ack(t *testing.T, login, session string, ref wire.LogRef, seq int64) {
 	t.Helper()
-	if err := tb.store.Ack(login, session, ref, seq); err != nil {
+	if _, err := tb.store.Ack(login, session, ref, seq); err != nil {
 		t.Fatalf("Ack(%s/%s, %s %q, %d): %v", login, session, ref.Kind, ref.Name, seq, err)
 	}
 }

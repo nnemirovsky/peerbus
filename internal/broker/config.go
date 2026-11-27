@@ -64,6 +64,9 @@ const (
 	defaultKeepAlive = 20 * time.Second
 	// defaultSweepInterval is the time between two retention sweeps.
 	defaultSweepInterval = 10 * time.Minute
+	// defaultWriteTimeout is how long one write to an event stream may take
+	// before the broker gives the client up.
+	defaultWriteTimeout = 30 * time.Second
 )
 
 // Config is the configuration of a broker.
@@ -118,10 +121,12 @@ type Config struct {
 	// MaxMessageBytes is the limit on the size of a payload.
 	MaxMessageBytes int
 
-	// keepAlive and sweepInterval are knobs for tests: the time between two
-	// keep-alive pings on an event stream and between two retention sweeps.
+	// keepAlive, sweepInterval and writeTimeout are knobs for tests: the time
+	// between two keep-alive pings on an event stream, the time between two
+	// retention sweeps, and how long one write to an event stream may take.
 	keepAlive     time.Duration
 	sweepInterval time.Duration
+	writeTimeout  time.Duration
 }
 
 // LoadConfig returns the effective configuration: base, overridden by every
@@ -265,6 +270,9 @@ func (c Config) withDefaults() Config {
 	if c.sweepInterval == 0 {
 		c.sweepInterval = defaultSweepInterval
 	}
+	if c.writeTimeout == 0 {
+		c.writeTimeout = defaultWriteTimeout
+	}
 	return c
 }
 
@@ -284,6 +292,7 @@ func (c Config) checkLimits() error {
 		{"the rate window", c.RateWindow},
 		{"the keep-alive interval", c.keepAlive},
 		{"the sweep interval", c.sweepInterval},
+		{"the write timeout of an event stream", c.writeTimeout},
 	} {
 		if v.d <= 0 {
 			return fmt.Errorf("broker config: %s must be positive", v.what)

@@ -61,11 +61,6 @@ func unknownRecipient(peer string) *wire.Error {
 	return wire.UnknownRecipient(fmt.Sprintf("there is no session %q to deliver to", peer))
 }
 
-// notify tells the stream hub that a message was appended to a log, so the
-// attached sessions that read the log get it. The hub arrives with the event
-// stream; until then nobody listens.
-func (s *Service) notify(int64) {}
-
 // Send posts one message from the caller's session called req.Session and
 // returns where it landed: the id, the log and the seq in that log.
 //
@@ -242,8 +237,9 @@ func (s *Service) checkRecipient(peer string) error {
 }
 
 // post appends the message to its log. posted reports that this call stored
-// it: then the audit rows are written and the stream hub is told. A retry of
-// a stored message returns the original reply with posted unset.
+// it: then the audit rows are written and the stream hub wakes the attached
+// sessions that read the log. A retry of a stored message returns the
+// original reply with posted unset.
 func (s *Service) post(peer string, ref wire.LogRef, out outgoing) (reply wire.SendReply, posted bool, err error) {
 	row := store.MessageRow{
 		ID:       out.payload.ID,
@@ -297,7 +293,7 @@ func (s *Service) post(peer string, ref wire.LogRef, out outgoing) (reply wire.S
 	})
 	s.log.Debug("message posted", "id", row.ID, "log_kind", string(ref.Kind), "log_name", ref.Name,
 		"seq", res.Seq, "from", peer)
-	s.notify(res.LogID)
+	s.hub.notify(ref, res.LogID)
 	return reply, true, nil
 }
 

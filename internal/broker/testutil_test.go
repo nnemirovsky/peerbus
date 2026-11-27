@@ -1,12 +1,16 @@
 package broker
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +27,10 @@ import (
 // requestTimeout bounds every request a test sends, so a broker that hangs
 // fails the test instead of blocking it.
 const requestTimeout = 30 * time.Second
+
+// streamTimeout bounds every wait of a test for something an event stream
+// has to do.
+const streamTimeout = 20 * time.Second
 
 // testClock is a clock a test moves by hand. The store, the service and the
 // GitHub provider of a test broker all read it.
@@ -92,9 +100,12 @@ type testBroker struct {
 	srv *httptest.Server
 	// client sends the requests of the test, each with a timeout.
 	client *http.Client
-	store  *store.Store
-	clock  *testClock
-	log    *logCapture
+	// streams opens the event streams of the test. It has no timeout: a
+	// stream lives until the test or the broker ends it.
+	streams *http.Client
+	store   *store.Store
+	clock   *testClock
+	log     *logCapture
 	// gh is the fake GitHub of a broker that runs the GitHub provider, nil
 	// for a static one.
 	gh *githubfake.Server
@@ -115,6 +126,7 @@ type brokerOptions struct {
 	provider identity.Provider
 	noAudit  bool
 	config   Config
+	options  []Option
 }
 
 type brokerOption func(*brokerOptions)
@@ -147,6 +159,14 @@ func withoutAudit() brokerOption {
 	return func(o *brokerOptions) { o.noAudit = true }
 }
 
+// withStreamHooks lets the test watch the event streams of the broker from
+// the inside.
+func withStreamHooks(hooks streamHooks) brokerOption {
+	return func(o *brokerOptions) {
+		o.options = append(o.options, func(s *Service) { s.hooks = hooks })
+	}
+}
+
 // rebuiltFrom closes previous and builds the new broker over its database,
 // with its clock and, for a GitHub broker, its fake GitHub: the same
 // deployment, started again with another configuration.
@@ -164,9 +184,10 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	}
 
 	tb := &testBroker{
-		log:    &logCapture{},
-		tokens: make(map[string]string),
-		client: &http.Client{Timeout: requestTimeout},
+		log:     &logCapture{},
+		tokens:  make(map[string]string),
+		client:  &http.Client{Timeout: requestTimeout},
+		streams: &http.Client{Transport: &http.Transport{}},
 	}
 	if o.previous != nil {
 		o.previous.close()
@@ -218,7 +239,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 		appender = audit.NewAppender(st)
 	}
 	tb.svc, err = NewService(o.config, st, provider, appender,
-		WithClock(tb.clock.Now), WithLogger(tb.log.logger()))
+		append([]Option{WithClock(tb.clock.Now), WithLogger(tb.log.logger())}, o.options...)...)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -226,12 +247,19 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	return tb
 }
 
-// close stops the server and closes the store. It is safe to call twice.
+// close ends the event streams, stops the server and closes the store. It is
+// safe to call twice.
 func (tb *testBroker) close() {
 	tb.closeOnce.Do(func() {
+		// The server waits for its handlers, and the handler of a stream
+		// returns only when the stream ends.
+		if tb.svc != nil {
+			tb.svc.Shutdown()
+		}
 		if tb.srv != nil {
 			tb.srv.Close()
 		}
+		tb.streams.CloseIdleConnections()
 		_ = tb.store.Close()
 	})
 }
@@ -393,4 +421,259 @@ func assertNoSecret(t *testing.T, what, text string, secrets ...string) {
 			t.Errorf("%s holds a secret (%d characters, starting %q)", what, len(secret), secret[:4])
 		}
 	}
+}
+
+// sseEvent is one thing an event stream sent: an event with its name and
+// data, or a comment line (then name is empty).
+type sseEvent struct {
+	name    string
+	data    string
+	comment string
+}
+
+// sseStream is the client end of an event stream under test. A goroutine
+// reads the stream and hands over one sseEvent at a time, so a test that
+// stops taking events stops the reading as well.
+type sseStream struct {
+	header http.Header
+	// events is closed when the stream ends.
+	events chan sseEvent
+	// cancel makes the client drop the stream.
+	cancel context.CancelFunc
+}
+
+// streamURL is the address of the event stream of a session.
+func (tb *testBroker) streamURL(session string) string {
+	return tb.srv.URL + wire.PathStream + "?" + wire.StreamSessionParam + "=" + url.QueryEscape(session)
+}
+
+// dialStream sends the request of an event stream and, once the header of a
+// 200 arrived, returns the header and the body, which is the stream. The
+// caller closes the body. Any other answer is an error that holds the status
+// and the text. It fails no test, so it can run in a goroutine of its own.
+func (tb *testBroker) dialStream(ctx context.Context, token, session string) (http.Header, io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.streamURL(session), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := tb.streams.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer func() { _ = resp.Body.Close() }()
+		text, _ := io.ReadAll(resp.Body)
+		return nil, nil, fmt.Errorf("status %d: %s", resp.StatusCode, text)
+	}
+	return resp.Header, resp.Body, nil
+}
+
+// readStream starts reading the events of an open stream until the stream
+// ends or ctx does, and closes the body then.
+func readStream(ctx context.Context, cancel context.CancelFunc, header http.Header, body io.ReadCloser) *sseStream {
+	s := &sseStream{header: header, events: make(chan sseEvent), cancel: cancel}
+	go func() {
+		defer func() { _ = body.Close() }()
+		s.read(ctx, body)
+	}()
+	return s
+}
+
+// attach opens the event stream of a session with a token, which has to
+// work, and starts reading it. The test ends the stream at the latest.
+func (tb *testBroker) attach(t *testing.T, token, session string) *sseStream {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	header, body, err := tb.dialStream(ctx, token, session)
+	if err != nil {
+		t.Fatalf("GET stream of %q: %v", session, err)
+	}
+	return readStream(ctx, cancel, header, body)
+}
+
+// attachAs is attach for a session of a static login.
+func (tb *testBroker) attachAs(t *testing.T, login, session string) *sseStream {
+	t.Helper()
+	return tb.attach(t, tb.token(t, login), session)
+}
+
+// streamError asks for an event stream that the broker has to refuse, and
+// returns the refusal.
+func (tb *testBroker) streamError(t *testing.T, token, session string) reply {
+	t.Helper()
+	header := map[string]string{}
+	if token != "" {
+		header = authHeader(token)
+	}
+	return tb.send(t, http.MethodGet, wire.PathStream+"?"+wire.StreamSessionParam+"="+url.QueryEscape(session), header, nil)
+}
+
+// read parses the stream line by line until it ends. A line that is neither
+// a field this broker writes nor a comment is handed over as an event named
+// "malformed", so no test passes over it.
+func (s *sseStream) read(ctx context.Context, body io.Reader) {
+	defer close(s.events)
+	emit := func(ev sseEvent) bool {
+		select {
+		case s.events <- ev:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	r := bufio.NewReader(body)
+	var ev sseEvent
+	pending := false
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		line = strings.TrimSuffix(line, "\n")
+		switch {
+		case line == "":
+			if pending && !emit(ev) {
+				return
+			}
+			ev, pending = sseEvent{}, false
+		case strings.HasPrefix(line, ": "):
+			if !emit(sseEvent{comment: strings.TrimPrefix(line, ": ")}) {
+				return
+			}
+		case strings.HasPrefix(line, "event: ") && !pending:
+			ev.name, pending = strings.TrimPrefix(line, "event: "), true
+		case strings.HasPrefix(line, "data: ") && pending && ev.data == "":
+			ev.data = strings.TrimPrefix(line, "data: ")
+		default:
+			if !emit(sseEvent{name: "malformed", data: line}) {
+				return
+			}
+		}
+	}
+}
+
+// next returns the next event or comment of the stream. ok is false when
+// the stream ended instead.
+func (s *sseStream) next(t *testing.T) (ev sseEvent, ok bool) {
+	t.Helper()
+	select {
+	case ev, ok = <-s.events:
+		return ev, ok
+	case <-time.After(streamTimeout):
+		t.Fatal("the stream sent nothing and did not end")
+		return sseEvent{}, false
+	}
+}
+
+// nextEvent returns the next event of the stream, passing over comments.
+func (s *sseStream) nextEvent(t *testing.T) sseEvent {
+	t.Helper()
+	for {
+		ev, ok := s.next(t)
+		if !ok {
+			t.Fatal("the stream ended, want an event")
+		}
+		if ev.name != "" {
+			return ev
+		}
+	}
+}
+
+// expect returns the next event, which must have the given name.
+func (s *sseStream) expect(t *testing.T, name string) sseEvent {
+	t.Helper()
+	ev := s.nextEvent(t)
+	if ev.name != name {
+		t.Fatalf("event = %q with data %.200s, want %q", ev.name, ev.data, name)
+	}
+	return ev
+}
+
+// message returns the record of the next event, which must be a message.
+func (s *sseStream) message(t *testing.T) wire.Message {
+	t.Helper()
+	return decodeRecord(t, s.expect(t, wire.EventMessage).data)
+}
+
+// messages returns the records of the next n events, which must be
+// messages.
+func (s *sseStream) messages(t *testing.T, n int) []wire.Message {
+	t.Helper()
+	msgs := make([]wire.Message, 0, n)
+	for range n {
+		msgs = append(msgs, s.message(t))
+	}
+	return msgs
+}
+
+// backlog reads the start of a stream: hello, the unread records and
+// caught-up. It returns the records.
+func (s *sseStream) backlog(t *testing.T) []wire.Message {
+	t.Helper()
+	s.expect(t, wire.EventHello)
+	var msgs []wire.Message
+	for {
+		ev := s.nextEvent(t)
+		switch ev.name {
+		case wire.EventMessage:
+			msgs = append(msgs, decodeRecord(t, ev.data))
+		case wire.EventCaughtUp:
+			return msgs
+		default:
+			t.Fatalf("event = %q with data %.200s, want a message or caught-up", ev.name, ev.data)
+		}
+	}
+}
+
+// errorEvent returns the error of the next event, which must be an error
+// with the given code, and checks that the stream ends behind it.
+func (s *sseStream) errorEvent(t *testing.T, code string) *wire.Error {
+	t.Helper()
+	ev := s.expect(t, wire.EventError)
+	var apiErr wire.Error
+	if err := json.Unmarshal([]byte(ev.data), &apiErr); err != nil {
+		t.Fatalf("data of the error event %s: %v", ev.data, err)
+	}
+	if apiErr.Code != code {
+		t.Fatalf("error event = %s (%s), want %s", apiErr.Code, apiErr.Message, code)
+	}
+	s.ended(t)
+	return &apiErr
+}
+
+// ended checks that the stream ends without another event.
+func (s *sseStream) ended(t *testing.T) {
+	t.Helper()
+	for {
+		ev, ok := s.next(t)
+		if !ok {
+			return
+		}
+		if ev.name != "" {
+			t.Fatalf("event %q with data %.200s, want the end of the stream", ev.name, ev.data)
+		}
+	}
+}
+
+// decodeRecord decodes the data of a message event.
+func decodeRecord(t *testing.T, data string) wire.Message {
+	t.Helper()
+	var msg wire.Message
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&msg); err != nil {
+		t.Fatalf("data of the message event %.200s: %v", data, err)
+	}
+	return msg
+}
+
+// idsOf returns the ids of records, in order.
+func idsOf(msgs []wire.Message) []string {
+	ids := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		ids = append(ids, msg.ID)
+	}
+	return ids
 }

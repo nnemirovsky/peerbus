@@ -45,6 +45,10 @@ type Service struct {
 	deviceStarts *bucket
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
+	// hub holds the event streams of the attached sessions.
+	hub *hub
+	// hooks lets a test of this package watch an event stream from inside.
+	hooks streamHooks
 }
 
 // Option configures a Service at NewService.
@@ -90,7 +94,18 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
+	s.hub = newHub(st, s.log)
 	return s, nil
+}
+
+// Shutdown ends every event stream, so the HTTP server that carries them can
+// stop. A stream that is ended this way gets no closing event: its client
+// sees the stream end and attaches again, to this broker or to the next one.
+//
+// Shutdown is final. A stream that asks to attach afterwards is refused, and
+// every other operation keeps working until the store is closed.
+func (s *Service) Shutdown() {
+	s.hub.shutdown()
 }
 
 // Caller is an authenticated caller of the API: the result of Authenticate.

@@ -14,6 +14,16 @@ const (
 	auditSessionDelete = "session_delete"
 	auditTopicCreate   = "topic_create"
 	auditPost          = "post"
+	auditDeliver       = "deliver"
+	auditAck           = "ack"
+)
+
+// The ways a message reaches a session, as a deliver event names them.
+const (
+	// viaStream: the broker wrote the record to the session's event stream.
+	viaStream = "stream"
+	// viaPull: the session asked for its unread records.
+	viaPull = "pull"
 )
 
 // The reasons of a token_revoke and of a session_delete event.
@@ -81,6 +91,23 @@ type postEvent struct {
 	SigCheck    string `json:"sig_check"`
 	KeyFP       string `json:"key_fp"`
 	PayloadHash string `json:"payload_hash"`
+}
+
+// deliverEvent records that a message was handed to a session. To is the
+// peer name of that session and Via is how the record got there.
+type deliverEvent struct {
+	ID  string `json:"id"`
+	To  string `json:"to"`
+	Via string `json:"via"`
+}
+
+// ackEvent records that a session acknowledged a log it reads up to Seq.
+// Session is its peer name.
+type ackEvent struct {
+	Session string `json:"session"`
+	LogKind string `json:"log_kind"`
+	LogName string `json:"log_name"`
+	Seq     int64  `json:"seq"`
 }
 
 // auditEvent appends one event to the audit log through the broker's single

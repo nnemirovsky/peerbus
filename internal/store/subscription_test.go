@@ -26,8 +26,13 @@ func postN(t *testing.T, s *Store, sender, topic string, n int) {
 
 func mustAck(t *testing.T, s *Store, login, session string, ref wire.LogRef, seq int64) {
 	t.Helper()
-	if err := s.Ack(login, session, ref, seq); err != nil {
+	applied, err := s.Ack(login, session, ref, seq)
+	if err != nil {
 		t.Fatalf("Ack(%s/%s, %s %q, %d): %v", login, session, ref.Kind, ref.Name, seq, err)
+	}
+	if !applied {
+		t.Fatalf("Ack(%s/%s, %s %q, %d) was not applied: the session does not read the log",
+			login, session, ref.Kind, ref.Name, seq)
 	}
 }
 
@@ -605,28 +610,33 @@ func TestAck(t *testing.T) {
 	mustAppend(t, s, "direct-2", "alice/laptop", inboxRef("bob/desk"))
 
 	steps := []struct {
-		name       string
-		ref        wire.LogRef
-		seq        int64
-		wantErr    error
-		wantCursor int64
+		name        string
+		ref         wire.LogRef
+		seq         int64
+		wantErr     error
+		wantApplied bool
+		wantCursor  int64
 	}{
-		{"a first ack", topicRef("notes"), 3, nil, 3},
-		{"a lower ack does not move the cursor back", topicRef("notes"), 1, nil, 3},
-		{"the same ack again", topicRef("notes"), 3, nil, 3},
-		{"seq 0", topicRef("notes"), 0, nil, 3},
-		{"beyond the head", topicRef("notes"), 6, ErrBadSeq, 3},
-		{"far beyond the head", topicRef("notes"), 1 << 40, ErrBadSeq, 3},
-		{"negative", topicRef("notes"), -1, ErrBadSeq, 3},
-		{"a higher ack covers everything below it", topicRef("notes"), 5, nil, 5},
-		{"a topic the session does not read", topicRef("minutes"), 1, nil, 5},
-		{"beyond the head of a topic the session does not read", topicRef("minutes"), 99, nil, 5},
-		{"a topic that does not exist", topicRef("agenda"), 1, nil, 5},
-		{"another session's inbox", inboxRef("bob/desk"), 1, nil, 5},
+		{"a first ack", topicRef("notes"), 3, nil, true, 3},
+		{"a lower ack does not move the cursor back", topicRef("notes"), 1, nil, true, 3},
+		{"the same ack again", topicRef("notes"), 3, nil, true, 3},
+		{"seq 0", topicRef("notes"), 0, nil, true, 3},
+		{"beyond the head", topicRef("notes"), 6, ErrBadSeq, false, 3},
+		{"far beyond the head", topicRef("notes"), 1 << 40, ErrBadSeq, false, 3},
+		{"negative", topicRef("notes"), -1, ErrBadSeq, false, 3},
+		{"a higher ack covers everything below it", topicRef("notes"), 5, nil, true, 5},
+		{"a topic the session does not read", topicRef("minutes"), 1, nil, false, 5},
+		{"beyond the head of a topic the session does not read", topicRef("minutes"), 99, nil, false, 5},
+		{"a topic that does not exist", topicRef("agenda"), 1, nil, false, 5},
+		{"another session's inbox", inboxRef("bob/desk"), 1, nil, false, 5},
 	}
 	for _, step := range steps {
-		if err := s.Ack("alice", "laptop", step.ref, step.seq); !errors.Is(err, step.wantErr) {
+		applied, err := s.Ack("alice", "laptop", step.ref, step.seq)
+		if !errors.Is(err, step.wantErr) {
 			t.Fatalf("%s: Ack: got %v, want %v", step.name, err, step.wantErr)
+		}
+		if applied != step.wantApplied {
+			t.Fatalf("%s: Ack applied = %v, want %v", step.name, applied, step.wantApplied)
 		}
 		if got := mustCursor(t, s, "alice", "laptop", topicRef("notes")); got != step.wantCursor {
 			t.Fatalf("%s: cursor = %d, want %d", step.name, got, step.wantCursor)
@@ -644,11 +654,11 @@ func TestAck(t *testing.T) {
 	if got, _ := mustUnread(t, s, "alice", "laptop", 10, nil); len(got) != 0 {
 		t.Fatalf("unread after acking everything = %v, want nothing", got)
 	}
-	if err := s.Ack("alice", "laptop", broadcastRef, 1); !errors.Is(err, ErrBadSeq) {
+	if _, err := s.Ack("alice", "laptop", broadcastRef, 1); !errors.Is(err, ErrBadSeq) {
 		t.Fatalf("ack of an empty broadcast log: got %v, want ErrBadSeq", err)
 	}
-	if err := s.Ack("alice", "phone", topicRef("notes"), 1); err != nil {
-		t.Fatalf("ack by a session that does not exist: got %v, want a no-op", err)
+	if applied, err := s.Ack("alice", "phone", topicRef("notes"), 1); err != nil || applied {
+		t.Fatalf("ack by a session that does not exist: got %v, %v, want a no-op", applied, err)
 	}
 }
 

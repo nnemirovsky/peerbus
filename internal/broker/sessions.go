@@ -49,11 +49,6 @@ func (s *Service) session(caller Caller, name string) (store.SessionKey, error) 
 	return store.SessionKey{Login: caller.Login, Name: name}, nil
 }
 
-// attached reports whether an event stream follows the session. The stream
-// hub answers this once the broker serves streams; until then no session is
-// attached.
-func (s *Service) attached(store.SessionKey) bool { return false }
-
 // SessionEnsure returns the caller's session called req.Session, creating it
 // when it is absent. A new session reads its own inbox from the start and
 // the broadcast log from its head, so it sees no earlier broadcast. An
@@ -83,7 +78,7 @@ func (s *Service) SessionEnsure(caller Caller, req wire.SessionEnsureRequest) (w
 			Name:       sess.Name,
 			CreatedAt:  sess.Created,
 			LastSeenAt: sess.LastSeen,
-			Attached:   s.attached(key),
+			Attached:   s.hub.attached(key),
 		},
 		Created: created,
 	}, nil
@@ -110,7 +105,7 @@ func (s *Service) SessionList(_ Caller, req wire.SessionListRequest) (wire.Sessi
 		key := sess.Key()
 		reply.Sessions = append(reply.Sessions, wire.PeerInfo{
 			Name:       key.Peer(),
-			Attached:   s.attached(key),
+			Attached:   s.hub.attached(key),
 			LastSeenAt: sess.LastSeen,
 		})
 	}
@@ -119,7 +114,8 @@ func (s *Service) SessionList(_ Caller, req wire.SessionListRequest) (wire.Sessi
 
 // SessionDelete deletes the caller's session called req.Session together
 // with its subscriptions, its cursors, its inbox and the direct messages
-// that wait in that inbox.
+// that wait in that inbox. An event stream that follows the session gets the
+// error "unknown_session" and is closed.
 func (s *Service) SessionDelete(caller Caller, req wire.SessionDeleteRequest) (wire.Empty, error) {
 	if err := wire.ValidateSessionName(req.Session); err != nil {
 		return wire.Empty{}, invalidName(err)
@@ -134,5 +130,6 @@ func (s *Service) SessionDelete(caller Caller, req wire.SessionDeleteRequest) (w
 	key := store.SessionKey{Login: caller.Login, Name: req.Session}
 	s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: key.Peer(), Reason: reasonRequested})
 	s.log.Info("session deleted", "session", key.Peer(), "reason", reasonRequested)
+	s.hub.closeSession(key, unknownSession(key.Name))
 	return wire.Empty{}, nil
 }

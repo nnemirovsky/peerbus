@@ -32,8 +32,9 @@ type api struct {
 // /v2, as internal/wire names them.
 //
 // A path is matched exactly; anything else answers "not_found". Every reply
-// is JSON and every failure has the body of a wire.ErrorReply. A handler that
-// panics answers "internal".
+// is JSON, except the event stream once it has started, and every failure
+// has the body of a wire.ErrorReply. A handler that panics answers
+// "internal".
 func (s *Service) Handler() http.Handler {
 	a := &api{s: s}
 	a.routes = map[string]http.Handler{
@@ -64,7 +65,10 @@ func (s *Service) Handler() http.Handler {
 		wire.PathUnsubscribe:   operation(s, s.Unsubscribe),
 		wire.PathSubscriptions: operation(s, s.Subscriptions),
 		wire.PathSend:          operation(s, s.Send),
+		wire.PathPull:          operation(s, s.Pull),
+		wire.PathAck:           operation(s, s.Ack),
 		wire.PathMessageGet:    operation(s, s.MessageGet),
+		wire.PathStream:        http.HandlerFunc(s.serveStream),
 	}
 	return a
 }

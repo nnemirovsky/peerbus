@@ -400,13 +400,15 @@ func appendMessages(msgs []MessageRow, stmt *sql.Stmt, args ...any) ([]MessageRo
 // Ack records that the session of login has consumed the log named by ref up
 // to seq: the cursor becomes max(cursor, seq). Acks are cumulative and a
 // cursor never moves backwards. A seq that is negative or beyond the head of
-// the log is ErrBadSeq. Acking a log the session does not subscribe to is a
-// no-op.
-func (s *Store) Ack(login, session string, ref wire.LogRef, seq int64) error {
+// the log is ErrBadSeq.
+//
+// applied reports that the session reads the log, so the ack counted. Acking
+// a log the session does not subscribe to is a no-op with applied unset.
+func (s *Store) Ack(login, session string, ref wire.LogRef, seq int64) (applied bool, err error) {
 	if err := s.ready(); err != nil {
-		return err
+		return false, err
 	}
-	err := withTx(s.db, func(tx *sql.Tx) error {
+	err = withTx(s.db, func(tx *sql.Tx) error {
 		var logID, head int64
 		err := tx.QueryRow(`
 			SELECT l.id, l.head
@@ -422,6 +424,7 @@ func (s *Store) Ack(login, session string, ref wire.LogRef, seq int64) error {
 		if seq < 0 || seq > head {
 			return ErrBadSeq
 		}
+		applied = true
 		_, err = tx.Exec(`
 			UPDATE subscriptions SET cursor = ?
 			WHERE login = ? AND session = ? AND log_id = ? AND cursor < ?`,
@@ -429,10 +432,10 @@ func (s *Store) Ack(login, session string, ref wire.LogRef, seq int64) error {
 		return err
 	})
 	if errors.Is(err, ErrBadSeq) {
-		return ErrBadSeq
+		return false, ErrBadSeq
 	}
 	if err != nil {
-		return fmt.Errorf("ack: %w", err)
+		return false, fmt.Errorf("ack: %w", err)
 	}
-	return nil
+	return applied, nil
 }

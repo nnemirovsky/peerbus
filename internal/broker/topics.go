@@ -50,12 +50,6 @@ func (s *Service) topicCreated(topic, by string) {
 	s.log.Info("topic created", "topic", topic, "by", by)
 }
 
-// subscriptionChanged tells the stream hub that the session's cursor on a
-// log was placed at cursor, or that the session stopped reading the log, so
-// an attached stream reads the log again from there. The hub arrives with
-// the event stream; until then nobody listens.
-func (s *Service) subscriptionChanged(store.SessionKey, int64, int64) {}
-
 // TopicEnsure returns the topic called req.Topic, creating it when it is
 // absent. The topic records the caller's login as its creator: the request
 // names no session.
@@ -142,6 +136,9 @@ func parseFrom(from string) (store.From, error) {
 // it the cursor moves, backwards included. "session:<name>" copies the
 // cursor of another session of the caller's own login, and is
 // "unknown_session" when the caller has no session of that name.
+//
+// An event stream that follows the session reads the topic from the cursor
+// at once: what waits above it arrives without a new post.
 func (s *Service) Subscribe(caller Caller, req wire.SubscribeRequest) (wire.SubscribeReply, error) {
 	ref, err := topicRef(req.Topic)
 	if err != nil {
@@ -172,7 +169,14 @@ func (s *Service) Subscribe(caller Caller, req wire.SubscribeRequest) (wire.Subs
 	if created {
 		s.topicCreated(ref.Name, key.Peer())
 	}
-	s.subscriptionChanged(key, sub.LogID, sub.Cursor)
+	if from.Mode == store.FromKeep {
+		// The cursor of an existing subscription stayed where it was, and a
+		// new one starts where its stream has sent nothing: there is no mark
+		// to reset, only a backlog to look for.
+		s.hub.wake(key)
+	} else {
+		s.hub.subscriptionChanged(key, sub.LogID, sub.Cursor)
+	}
 	return wire.SubscribeReply{Subscription: subscription(sub)}, nil
 }
 
@@ -202,7 +206,7 @@ func (s *Service) Unsubscribe(caller Caller, req wire.UnsubscribeRequest) (wire.
 	if err := s.store.Unsubscribe(key.Login, key.Name, ref); err != nil {
 		return wire.Empty{}, fmt.Errorf("unsubscribe: %w", err)
 	}
-	s.subscriptionChanged(key, topic.ID, 0)
+	s.hub.subscriptionChanged(key, topic.ID, 0)
 	return wire.Empty{}, nil
 }
 

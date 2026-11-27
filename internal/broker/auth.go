@@ -47,7 +47,26 @@ func (s *Service) Authenticate(ctx context.Context, bearer string) (Caller, erro
 	if bearer == "" {
 		return Caller{}, wire.Unauthorized("a bearer token is required")
 	}
-	hash := identity.HashToken(bearer)
+	return s.authenticate(identity.HashToken(bearer))
+}
+
+// recheck runs the checks of Authenticate again for a caller that passed
+// them before. An event stream calls it on every keep-alive, with the hash
+// of its token: the token itself is not kept for the life of the stream.
+func (s *Service) recheck(caller Caller) error {
+	again, err := s.authenticate(caller.TokenHash)
+	if err != nil {
+		return err
+	}
+	if again.Login != caller.Login {
+		return wire.Unauthorized("the token belongs to another login now: log in again")
+	}
+	return nil
+}
+
+// authenticate returns the caller behind the token with the given hash, or
+// the error of Authenticate that says why the token does not work.
+func (s *Service) authenticate(hash string) (Caller, error) {
 	token, err := s.store.LookupToken(hash)
 	if errors.Is(err, store.ErrUnknownToken) {
 		return Caller{}, wire.Unauthorized("unknown token")
@@ -152,8 +171,8 @@ func (s *Service) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error
 // A login that comes back with another subject or under another provider
 // than its stored identity has changed hands. The store then deletes every
 // token and session of the former holder in the transaction that records the
-// new one, and the broker writes the audit rows of that hand-over before it
-// issues the token.
+// new one, and the broker writes the audit rows of that hand-over and ends
+// the event streams of the deleted sessions before it issues the token.
 func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	flow, err := s.deviceFlow()
 	if err != nil {
@@ -185,6 +204,12 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		reason := s.auditHandover(*handover, stored.Provider)
 		s.log.Info("login changed hands", "login", stored.Login, "reason", reason,
 			"tokens_deleted", handover.Tokens, "sessions_deleted", len(handover.Sessions))
+		// The former holder's sessions are gone and so are its tokens: a
+		// stream that still follows one of them ends here.
+		for _, session := range handover.Sessions {
+			s.hub.closeSession(session, wire.Unauthorized(
+				"this login belongs to another holder now: log in again"))
+		}
 	}
 
 	token, row, err := s.IssueToken(stored.Login, labelLogin)

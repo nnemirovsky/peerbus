@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -157,6 +158,40 @@ func TestAuthenticate(t *testing.T) {
 }
 
 // TestBearer_Refused covers every token the broker turns away with 401.
+// TestRecheck: the check an event stream repeats on every keep-alive is the
+// one of Authenticate, for the caller the stream started with.
+func TestRecheck(t *testing.T) {
+	tb := newTestBroker(t)
+	alice, err := tb.svc.Authenticate(context.Background(), tb.token(t, "alice"))
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if err := tb.svc.recheck(alice); err != nil {
+		t.Errorf("recheck of a caller that just authenticated = %v", err)
+	}
+
+	codeOf := func(err error) string {
+		var apiErr *wire.Error
+		if !errors.As(err, &apiErr) {
+			return fmt.Sprintf("no API error: %v", err)
+		}
+		return apiErr.Code
+	}
+	// A token that stands for another login than the stream started with.
+	if got := codeOf(tb.svc.recheck(Caller{Login: "bob", TokenHash: alice.TokenHash})); got != wire.CodeUnauthorized {
+		t.Errorf("recheck with the token of another login = %s, want unauthorized", got)
+	}
+	if got := codeOf(tb.svc.recheck(Caller{Login: "alice", TokenHash: identity.HashToken("pbt_unknown")})); got != wire.CodeUnauthorized {
+		t.Errorf("recheck with an unknown token = %s, want unauthorized", got)
+	}
+	if err := tb.store.RevokeToken(alice.TokenHash); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if got := codeOf(tb.svc.recheck(alice)); got != wire.CodeUnauthorized {
+		t.Errorf("recheck after the revocation = %s, want unauthorized", got)
+	}
+}
+
 func TestBearer_Refused(t *testing.T) {
 	tb := newTestBroker(t, withConfig(func(c *Config) { c.TokenTTL = time.Hour }))
 
