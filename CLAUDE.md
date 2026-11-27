@@ -209,7 +209,21 @@ credentials file.
 - **Invalid messages are dropped before any surface.** The client library logs
   them, acks them and moves on. The tier is computed by the receiver
   (`trust.Classify`), including the check that a direct message names the
-  receiving session.
+  receiving session. A lookup by id (`message get`) has no receiving session
+  and skips only that check; its `--json` form is the one place an invalid
+  record is printed, always with `"tier":"invalid"`, the reason and no framed
+  text. Nothing prints a record that was not classified.
+- **An identity is the account, not the name.** A GitHub identity is bound to
+  the numeric id (`Subject`); a login name can pass to another account. A
+  decision about an identity that is taken by name (the org member check of
+  the re-check) is confirmed against the id (`GitHub.holderOf`) before it
+  keeps anybody's access. An answer that decides nothing never revokes.
+- **A minted cc session name is minted once per run** (`ccMode.mint`) and
+  tried again as it is while the broker cannot be reached: a create whose
+  answer was lost may have been carried out, and another name would leave
+  that session behind. `session_exists` for a name with an unanswered create
+  is settled by the age of the session on the broker's clock
+  (`ccMode.createdHere`); any other `session_exists` rotates the name.
 - **Body lines are prefixed and escaped.** Every body line starts with `| `;
   line breaks of every Unicode kind become `\n`; a tab stays; other control
   characters and invalid UTF-8 become U+FFFD, so no control character of a

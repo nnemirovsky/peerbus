@@ -600,7 +600,9 @@ Message ids are unique across the broker.
   second rate-limit charge.
 
 A client that retries a send after a network error re-sends the same payload
-string, so the retry is safe.
+string, so the retry is safe. Pause before a retry, with a pause that grows
+and is jittered: the clients that failed together when a broker restarted
+must not come back together.
 
 ## 10. Event stream
 
