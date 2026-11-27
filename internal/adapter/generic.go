@@ -193,7 +193,7 @@ func (m *genericMode) flushOnClose() {
 // serve runs srv.Serve in its own goroutine and returns when it does, or as
 // soon as ctx ends: a read of stdin that never returns, as with a host that
 // keeps the pipe open, must not hold the process.
-func serve(ctx context.Context, srv *mcp.Server) error {
+func serve(ctx context.Context, srv interface{ Serve(context.Context) error }) error {
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
 	select {

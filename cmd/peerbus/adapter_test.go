@@ -52,6 +52,11 @@ func TestAdapterFailFast(t *testing.T) {
 		{"short secret", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_HMAC_SECRET": "short"}, "shorter than 32 bytes"},
 		{"generic without a session", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t"}, "needs a session"},
 		{"invalid session name", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
+		{"cc: no url", []string{"--adapter=cc"}, map[string]string{"PEERBUS_TOKEN": "t"}, "no broker address"},
+		{"cc: no token", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example"}, "not logged in"},
+		{"cc: short secret", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": "short"}, "shorter than 32 bytes"},
+		{"cc: v1 name variable", []string{"--adapter=cc"}, map[string]string{"PEERBUS_NAME": "x", "PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t"}, "PEERBUS_SESSION"},
+		{"cc: invalid session name", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
 		{"secret of the right length is not an error by itself", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": long}, "needs a session"},
 	}
 	for _, tc := range tests {
@@ -170,5 +175,55 @@ func TestAdapterBrokerRefusesTheToken(t *testing.T) {
 	env, _, errb := adapterEnv(t, vars, strings.NewReader(""))
 	if code := adapterRun(context.Background(), []string{"--adapter=generic"}, env); code != 1 {
 		t.Fatalf("exit %d, want 1 (stderr=%q)", code, errb.String())
+	}
+}
+
+// TestAdapterCCRunsWithoutASession: the cc adapter mints its own session name
+// and serves MCP until the host closes stdin, then exits 0.
+func TestAdapterCCRunsWithoutASession(t *testing.T) {
+	b := brokertest.New(t)
+	vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice")}
+	inR, inW := io.Pipe()
+	env, out, errb := adapterEnv(t, vars, inR)
+
+	done := make(chan int, 1)
+	go func() { done <- adapterRun(context.Background(), []string{"--adapter=cc"}, env) }()
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	_ = inW.Close()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adapter did not end after stdin closed")
+	}
+	if !strings.Contains(out.String(), "claude/channel") {
+		t.Fatalf("stdout = %q, want an initialize answer with the channel capability", out.String())
+	}
+}
+
+// TestAdapterCCEndsOnContextWithStdinOpen: the signal context of main ends the
+// cc adapter with exit 0 while the host still holds the pipe open.
+func TestAdapterCCEndsOnContextWithStdinOpen(t *testing.T) {
+	b := brokertest.New(t)
+	vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work"}
+	inR, inW := io.Pipe()
+	defer func() { _ = inW.Close() }()
+	env, _, errb := adapterEnv(t, vars, inR)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- adapterRun(ctx, []string{"--adapter=cc"}, env) }()
+	cancel()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adapter did not end when its context was cancelled")
 	}
 }

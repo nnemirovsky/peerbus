@@ -60,17 +60,28 @@ type Config struct {
 
 // validate checks what every mode needs and returns the caller's peer name.
 func (c Config) validate() (peer string, err error) {
-	if c.Client == nil {
-		return "", errors.New("adapter: no broker client")
+	login, err := c.validateLogin()
+	if err != nil {
+		return "", err
 	}
 	if err := wire.ValidateSessionName(c.Session); err != nil {
 		return "", fmt.Errorf("adapter: %w", err)
 	}
-	login := wire.NormalizeLogin(c.Login)
+	return wire.PeerName(login, c.Session), nil
+}
+
+// validateLogin checks the client and the login, and returns the login in its
+// canonical form. A mode that may pick its own session name uses it instead
+// of validate.
+func (c Config) validateLogin() (login string, err error) {
+	if c.Client == nil {
+		return "", errors.New("adapter: no broker client")
+	}
+	login = wire.NormalizeLogin(c.Login)
 	if err := wire.ValidateLogin(login); err != nil {
 		return "", fmt.Errorf("adapter: %w", err)
 	}
-	return wire.PeerName(login, c.Session), nil
+	return login, nil
 }
 
 // stdio returns the MCP streams, defaulting to the process's.

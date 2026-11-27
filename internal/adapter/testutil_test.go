@@ -99,9 +99,19 @@ type host struct {
 // returns the host that drives it. The mode is stopped when the test ends.
 func startHost(t testing.TB, newMode Constructor, cfg Config) *host {
 	t.Helper()
+	return startHostWith(t, newMode, cfg, nil)
+}
+
+// startHostWith is startHost with wrapOut applied to the writer the mode
+// writes to, so a test can make the writes fail.
+func startHostWith(t testing.TB, newMode Constructor, cfg Config, wrapOut func(io.Writer) io.Writer) *host {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	cfg.Stdin, cfg.Stdout = inR, outW
+	if wrapOut != nil {
+		cfg.Stdout = wrapOut(outW)
+	}
 	mode, err := newMode(cfg)
 	if err != nil {
 		t.Fatalf("build the mode: %v", err)

@@ -277,6 +277,7 @@ func (s *Server) signalInitialized() {
 	s.initializedOnce.Do(func() {
 		s.initializedMu.Lock()
 		defer s.initializedMu.Unlock()
+		s.initialized = true
 		if s.initializedCh != nil {
 			close(s.initializedCh)
 		}
@@ -432,8 +433,7 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 	case "initialize":
 		s.handleInitialize(req)
 	case "notifications/initialized", "initialized":
-		s.initialized = true // notification — no response
-		s.signalInitialized()
+		s.signalInitialized() // notification — no response
 	case "ping":
 		if !isNotification {
 			s.writeResult(req.ID, struct{}{})
