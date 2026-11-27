@@ -121,7 +121,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "  token revoke --login LOGIN [--db PATH]\n")
 	_, _ = fmt.Fprintf(w, "                               revoke the login tokens of a login (on the broker host)\n")
 	_, _ = fmt.Fprintf(w, "  audit verify [--db PATH]     walk the blake3 audit hash-chain\n")
-	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (generic)\n\n")
+	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (cc or generic)\n\n")
 	_, _ = fmt.Fprintf(w, "flags:\n")
 	_, _ = fmt.Fprintf(w, "  --version                    print version and exit\n")
 	_, _ = fmt.Fprintf(w, "  -h, --help                   print this help and exit\n")

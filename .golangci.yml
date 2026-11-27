@@ -18,7 +18,8 @@ linters:
       # internal/hmac and internal/version intentionally shadow stdlib
       # package names. They are internal/ packages (never importable
       # outside this module) and the names are the clearest description of
-      # what they hold (an HMAC envelope wrapper, the build version). The
+      # what they hold (HMAC-SHA256 sign and verify over bytes, the build
+      # version). The
       # var-naming rule's stdlib-conflict check is noise here.
       - path: internal/hmac/
         linters:

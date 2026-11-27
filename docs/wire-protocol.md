@@ -1,375 +1,777 @@
-# peerbus wire protocol (v1)
+# peerbus wire protocol v2
 
-This document fully specifies the peerbus broker WebSocket protocol so a third
-party can write an adapter in **any language** without reading the Go source.
-It is derived from `internal/wire` and `internal/broker`. Where this document
-and the code disagree, the code is authoritative — but the intent is that they
-do not disagree.
+This is the specification of the peerbus broker API. A client in any language
+can be written from this document alone. The examples were produced by a real
+broker and client; tokens are replaced by placeholders.
 
-`protocol_version` is the string `"v1"` everywhere in this version.
+Protocol version: `v2`. There is no negotiation. A client and a broker that
+do not both speak `v2` do not talk.
 
-## 1. Transport and framing
+Contents:
 
-- The broker is a **WebSocket server**. An adapter (the "client" / "peer")
-  dials it at a `ws://host:port` or `wss://host:port` URL.
-- Every protocol message — every control frame and every message envelope —
-  is sent as **one WebSocket text message containing exactly one JSON
-  object**. WebSocket frames are already length-delimited, so over a live WS
-  connection no extra framing is applied.
-- **Newline-delimited JSON framing.** When the same shapes are written to a
-  byte stream rather than a WS connection (e.g. a stdio/pipe transport or a
-  test harness), each JSON object is written on its own line terminated by a
-  single `\n`. A decoder reads one line, parses it as one JSON object. Lines up
-  to 1 MiB are supported. JSON itself never contains a raw newline, so a line
-  is always exactly one object. An adapter speaking raw WebSocket does **not**
-  add the `\n`; the WS frame boundary already delimits the object. The two
-  framings carry identical JSON object shapes.
-- Non-text WS messages (binary, ping/pong) carry no protocol meaning and are
-  ignored by both sides.
-- The broker sets a read limit of 1 MiB per message; clients should do the
-  same. Bodies are opaque application JSON — keep them within budget.
+1. [Transport](#1-transport)
+2. [Names](#2-names)
+3. [Payload](#3-payload)
+4. [Signature](#4-signature)
+5. [Message record](#5-message-record)
+6. [Trust tiers](#6-trust-tiers)
+7. [Errors](#7-errors)
+8. [Operations](#8-operations)
+9. [Send idempotency](#9-send-idempotency)
+10. [Event stream](#10-event-stream)
+11. [Delivery semantics](#11-delivery-semantics)
+12. [Identity and tokens](#12-identity-and-tokens)
+13. [Limits](#13-limits)
+14. [Known limits](#14-known-limits)
+15. [Minimal client checklist](#15-minimal-client-checklist)
 
-## 2. Control frames
+## 1. Transport
 
-Control frames are JSON objects discriminated by a `"type"` string field.
-Every control frame also carries `"protocol_version"`. The four types:
+HTTP/1.1 with JSON bodies, plus one Server-Sent Events stream per attached
+session. There is no WebSocket. The broker listens on `PEERBUS_LISTEN`
+(default `127.0.0.1:47821`). It speaks plain HTTP. Encryption is the job of
+the deployment (a TLS reverse proxy or a private network); see
+[Known limits](#14-known-limits).
 
-### 2.1 `register` (client → broker, first frame, mandatory)
+- Base path: `/v2`.
+- Every operation is `POST` with a JSON object as the body and
+  `Content-Type: application/json`, and a JSON reply. The exceptions are
+  `GET /v2/info` and `GET /v2/stream`.
+- A body must be exactly one JSON object. A member the operation does not
+  know is `bad_request`. So is anything after the object.
+- Authentication is `Authorization: Bearer <token>` on every call except
+  `GET /v2/info`, `POST /v2/auth/device/start` and `POST /v2/auth/device/poll`.
+- Every authenticated call checks the caller against the access policy
+  again. A login that was denied after it logged in is refused on its next
+  call.
+- A reply is never cached (`Cache-Control: no-store`).
+- A request body is limited to `6 * max_message_bytes + 65536` bytes (the
+  default is 1638400), because a payload carried as a JSON string can grow six
+  times when escaped. The body of the two `auth/device` calls is limited to
+  4096 bytes. Over the limit is `too_large`.
+- The check order is: path, method, content type, token, body size, body
+  syntax, then the operation. A request to an unknown path is `not_found`
+  whatever else is wrong with it.
 
-The very first frame on a new connection MUST be a `register`. Anything else
-closes the connection.
+## 2. Names
+
+| Thing | Rule |
+| --- | --- |
+| login | `[A-Za-z0-9-]{1,39}`, compared and stored lowercase |
+| session name | `[a-z0-9][a-z0-9._-]{0,62}` |
+| peer name | `<login>/<session>` |
+| topic | `[A-Za-z0-9][A-Za-z0-9._+/-]{0,199}`, case-sensitive |
+| message id | `[A-Za-z0-9._-]{8,64}` |
+| source | `[A-Za-z0-9._-]{0,64}` |
+
+A login that arrives from outside (GitHub, the static token list, the allow
+and deny lists) is lowercased once. A peer name on the wire is canonical: a
+peer name whose login part has an uppercase letter is rejected with
+`invalid_name` wherever it appears, in the payload `from` and `to` and in
+request fields. The broker never rewrites a name inside a payload.
+
+The broadcast address is the string `*`. It is not a topic name.
+
+These character sets contain no whitespace, quotes or angle brackets.
+
+Every message goes to exactly one log. There are three kinds of log:
+
+| Log ref | Holds |
+| --- | --- |
+| `{"kind":"topic","name":"<topic>"}` | the messages of a topic |
+| `{"kind":"direct","name":"<recipient peer name>"}` | the direct messages of one session (its inbox) |
+| `{"kind":"broadcast","name":"*"}` | the one built-in broadcast log |
+
+`seq` starts at 1 and grows by 1 in each log. Order is total inside a log and
+undefined across logs.
+
+## 3. Payload
+
+The payload is the content that a signature covers. It is a JSON object with
+exactly these eight members, all present. The sender builds it.
+
+```json
+{"protocol_version":"v2","id":"7f3c9a1e52b84d06a1c2e3f405162738","from":"alice/laptop","to":"conflict/widgets/12+15","kind":"topic","ts":"2026-11-27T10:00:00Z","source":"peer-bus","body":{"text":"taking the parser change, rebasing after yours"}}
+```
+
+| Member | Type | Rule |
+| --- | --- | --- |
+| `protocol_version` | string | exactly `"v2"` |
+| `id` | string | a message id; unique across the broker |
+| `from` | string | the sender's peer name; must be the authenticated caller |
+| `to` | string | a topic name (kind `topic`), a peer name (kind `direct`) or `"*"` (kind `broadcast`) |
+| `kind` | string | `topic`, `direct` or `broadcast` |
+| `ts` | string | RFC 3339 time |
+| `source` | string | a source tag; may be empty. The broker-built form uses `peer-bus` when none is given |
+| `body` | any JSON value | the content |
+
+The broker rejects a payload with `invalid_payload` unless noted:
+
+- invalid UTF-8;
+- not a JSON object, or data after the object;
+- a repeated top-level member name (parsers disagree on which copy wins);
+- an unknown or a missing member, or a member of the wrong type;
+- `protocol_version` other than `v2`;
+- `ts` that is not RFC 3339;
+- `kind` and `to` that do not fit: a broadcast must go to `*`, a topic or
+  direct message must not;
+- a malformed or non-canonical name or id: `invalid_name`;
+- `from` that is not the authenticated `<login>/<session>`: `sender_mismatch`;
+- a payload longer than `max_message_bytes` from `GET /v2/info` (default
+  262144): `too_large`. The limit counts payload bytes, not the request body.
+
+The order of the members is a convention. The reference encoder writes them in
+the order above with `body` copied in raw. Nothing re-encodes a payload: the
+broker stores the exact string it received and returns it unchanged, and a
+signature is checked against those bytes.
+
+## 4. Signature
+
+```json
+{"alg":"hmac-sha256","value":"<hex of HMAC-SHA256(secret, payload bytes)>"}
+```
+
+- The signed bytes are the UTF-8 bytes of the payload string, exactly as the
+  sender put it in the `payload` member of the send request.
+- The value is lowercase hex. A verifier decodes the hex, so the letter case
+  of a received value does not matter.
+- The secret must be at least 32 bytes.
+- The broker accepts `hmac-sha256` only. Any other `alg` is
+  `unsupported_sig`.
+- The broker never holds the secret, so it cannot check an HMAC. It stores
+  the signature and records `sig_check: "unverified"`.
+
+Example, for the payload of section 3 with the secret
+`0123456789abcdef0123456789abcdef0123456789`:
+
+```sh
+printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" -hex
+```
+
+## 5. Message record
+
+`pull`, the event stream and `message/get` return messages in this shape:
 
 ```json
 {
-  "protocol_version": "v1",
-  "type": "register",
-  "token": "<static bearer token>",
-  "name": "<unique peer name>"
+  "id": "7f3c9a1e52b84d06a1c2e3f405162738",
+  "log": {"kind": "direct", "name": "bob/ci"},
+  "seq": 1,
+  "payload": "{\"protocol_version\":\"v2\",\"id\":\"7f3c9a1e52b84d06a1c2e3f405162738\",\"from\":\"alice/laptop\",\"to\":\"bob/ci\",\"kind\":\"direct\",\"ts\":\"2026-11-27T10:00:00Z\",\"source\":\"peer-bus\",\"body\":{\"text\":\"hello bob\"}}",
+  "sig": {"alg": "hmac-sha256", "value": "be47149c39be44399dcdf0dd5c546397c8ed3610ce0e56485ca03f3130644bcb"},
+  "attestation": {"from": "alice/laptop", "sig_check": "unverified", "key_fp": "", "received_at": "2026-11-27T11:17:56.227406642Z"}
 }
 ```
 
-- `token` — a static bearer token the broker was configured with. The HMAC
-  secret is **never** sent on the wire; it is shared out-of-band.
-- `name` — the unique peer name. `to:<name>` addresses this peer. Must be
-  non-empty.
+| Member | Meaning |
+| --- | --- |
+| `id` | the message id |
+| `log` | the log the message was appended to |
+| `seq` | its position in that log |
+| `payload` | a JSON **string** holding the sender's exact payload text |
+| `sig` | the signature object, or `null` for an unsigned message |
+| `attestation` | written by the broker, covered by no signature |
 
-Broker behaviour on `register`:
+`attestation`:
 
-1. If the frame is not text, not valid JSON, not a `register`, has an empty
-   `name`, has a `protocol_version` other than `"v1"`, or presents an invalid
-   `token`, the broker closes the WebSocket with a close status describing the
-   reason and the connection ends. (Adapters should treat any handshake-time
-   close as "rejected".)
-2. **Name binding.** If `name` is free, it is bound to this connection. If
-   `name` is already bound:
-   - **same token** → *takeover*: the old connection is closed immediately,
-     the new connection takes the name. Any message queued during the
-     takeover window is not lost — it falls to the durable pending path and is
-     delivered to the new connection.
-   - **different token** → *reject*: the new connection is closed.
-3. The peer is persisted durably, and its unacked messages are requeued.
-4. The broker replies with a **`peers` frame as the handshake ack** (see 2.3)
-   listing the currently-registered peer names. Receiving this frame confirms
-   the register was accepted.
-5. The broker then immediately delivers (as `deliver` frames, see 2.4) every
-   message currently pending for this peer (offline queue + requeued unacked).
+| Member | Meaning |
+| --- | --- |
+| `from` | the authenticated sender |
+| `sig_check` | `none` (no signature), `unverified` (present, not checked by the broker) or `verified` (reserved for a later release) |
+| `key_fp` | empty in this release |
+| `received_at` | when the broker stored the message |
 
-A client implementation: dial → send `register` → read one frame; if it is a
-`peers` frame the register succeeded, otherwise (or on a read error / close)
-the register was rejected. After that, deliver/peers frames stream in.
+## 6. Trust tiers
 
-A re-sent `register` on an *already established* connection is ignored — to
-re-register you open a fresh connection (reconnecting under the same name is
-exactly what triggers the same-token takeover + pending flush).
+The receiver computes the tier of a message. The broker does not. A client
+must run this check on every record before it shows the message to anyone.
 
-### 2.2 `ack` (client → broker)
+Inputs: the record, and `self`, the receiving peer name (`<login>/<session>`)
+for a record that came through `pull` or the stream, or empty for a lookup by
+id with `message/get`.
 
-Acknowledges that the host has **consumed** the message with `id`. Until the
-broker receives this ack the message stays unacked and WILL be redelivered on
-the peer's next reconnect (the consumer dedupes — see §5).
+1. The tier is **invalid** when any of these holds:
+   - `payload` does not parse under the rules of section 3;
+   - `payload.id` differs from `id`;
+   - `payload.from` differs from `attestation.from`;
+   - `payload.kind` and `payload.to` do not match `log` (a topic log named
+     `payload.to`, a direct log named `payload.to`, the broadcast log for a
+     broadcast);
+   - `self` is set, the kind is `direct` and `payload.to` differs from `self`.
+     This stops a broker from replaying a signed direct message into another
+     session.
+2. `sig` is `null`: **attested**.
+3. The client has a verifier for `sig.alg` (for `hmac-sha256`, it has the
+   secret): it passes, **signed**. It fails, **invalid**.
+4. The client has no verifier for `sig.alg` (no secret here, or an algorithm
+   it does not know): **attested**, with the note `signature present, not
+   checked here`.
 
-```json
-{ "protocol_version": "v1", "type": "ack", "id": "<message id>" }
-```
+What the tiers mean:
 
-- Send `ack` only **after** the host has actually consumed the message. This
-  ordering is load-bearing for at-least-once.
-- An `ack` for an unknown or already-acked id is a graceful no-op (a
-  late/duplicate ack is expected under at-least-once).
-- An empty `id` is ignored.
+| Tier | The receiver knows |
+| --- | --- |
+| `signed` | the payload carries a valid signature made with a secret the receiver also holds. A broker without the secret cannot have forged or changed it. Anyone who holds the secret can have signed it as any sender |
+| `attested` | the broker says the sender is `attestation.from`. A broker that is compromised or malicious can forge that |
+| `invalid` | the record is inconsistent or the signature fails. Never show it |
 
-### 2.3 `peers` (client ↔ broker)
+An `invalid` record is dropped. The reference client logs it to stderr,
+acknowledges it like a consumed record so that it does not come back, and
+moves on.
 
-Request the registry (client sends with empty/absent `names`); the broker
-replies with a `peers` frame whose `names` is the list of
-currently-registered peer names. Also used as the **register handshake ack**
-(§2.1 step 4).
+## 7. Errors
 
-Request:
-
-```json
-{ "protocol_version": "v1", "type": "peers" }
-```
-
-Reply:
+A failed call answers with an HTTP status and this body:
 
 ```json
-{ "protocol_version": "v1", "type": "peers", "names": ["alice", "bob"] }
+{"error":{"code":"unknown_topic","message":"there is no topic \"nope\""}}
 ```
 
-A peers reply may arrive interleaved with `deliver` frames; a client that
-multiplexes a single reader must route it by `type`.
+`retry_after_seconds` is present on `rate_limited` only; the same number is in
+the `Retry-After` header. A `401` carries `WWW-Authenticate: Bearer`.
+The `message` is for people. Match on `code`.
 
-### 2.4 `deliver` (broker → client only)
+| Code | Status | When |
+| --- | --- | --- |
+| `bad_request` | 400 | malformed input, an unknown member, a body that did not arrive in time, an `ack` beyond a log head |
+| `invalid_name` | 400 | a malformed or non-canonical name, topic, id or source |
+| `invalid_payload` | 400 | the payload breaks a rule of section 3 |
+| `unsupported_sig` | 400 | a signature algorithm other than `hmac-sha256` |
+| `unsupported` | 400 | the device flow on a static-provider broker; logout with a static token |
+| `unauthorized` | 401 | a missing, unknown, expired or revoked token, or a token issued under another provider |
+| `forbidden` | 403 | the access policy denies the identity |
+| `sender_mismatch` | 403 | payload `from` is not the caller |
+| `not_allowed` | 403 | the login is not on the allowlist (device flow) |
+| `not_found` | 404 | unknown path |
+| `unknown_session` | 404 | the caller has no session of that name |
+| `unknown_recipient` | 404 | a direct message to a session that does not exist |
+| `unknown_topic` | 404 | no topic of that name |
+| `unknown_message` | 404 | no message of that id that the caller may read |
+| `unknown_handle` | 404 | an unknown, expired or denied device-flow handle |
+| `method_not_allowed` | 405 | wrong HTTP method; the `Allow` header names the right one |
+| `id_conflict` | 409 | the message id exists with other content |
+| `session_exists` | 409 | `create_only` was set and the session exists |
+| `too_large` | 413 | a payload or a request body over its limit |
+| `unsupported_media_type` | 415 | a `POST` without `Content-Type: application/json` |
+| `rate_limited` | 429 | the send limit or the device-start limit |
+| `internal` | 500 | the broker failed; details are in its log only |
 
-Wraps one message envelope being pushed to its recipient. Clients never send
-`deliver`; the broker ignores it if a client does.
+## 8. Operations
+
+`session` in a request is always the caller's own session **name** (without
+the login). The owner comes from the token. A client that talks to a broker
+for the first time calls `session/ensure` before anything else that names a
+session.
+
+| Path | Auth | Request | Reply |
+| --- | --- | --- | --- |
+| `GET /v2/info` | no | | broker facts |
+| `POST /v2/auth/device/start` | no | `{}` | device code |
+| `POST /v2/auth/device/poll` | no | `{handle}` | `pending` or a token |
+| `POST /v2/auth/whoami` | yes | `{}` | the caller |
+| `POST /v2/auth/logout` | yes | `{}` | `{}` |
+| `POST /v2/session/ensure` | yes | `{session, create_only?}` | the session |
+| `POST /v2/session/list` | yes | `{active_within_seconds?}` | all sessions |
+| `POST /v2/session/delete` | yes | `{session}` | `{}` |
+| `POST /v2/topic/ensure` | yes | `{topic}` | the topic |
+| `POST /v2/topic/list` | yes | `{prefix?}` | topics |
+| `POST /v2/topic/info` | yes | `{topic}` | the topic |
+| `POST /v2/subscribe` | yes | `{session, topic, from?}` | the subscription |
+| `POST /v2/unsubscribe` | yes | `{session, topic}` | `{}` |
+| `POST /v2/subscriptions` | yes | `{session}` | subscriptions |
+| `POST /v2/send` | yes | `{session, payload, sig?}` or `{session, message}` | where it landed |
+| `POST /v2/pull` | yes | `{session, limit?, after?}` | a page of unread records |
+| `POST /v2/ack` | yes | `{session, acks}` | `{acked}` |
+| `POST /v2/message/get` | yes | `{id}` | a message record |
+| `GET /v2/stream?session=NAME` | yes | | event stream, section 10 |
+
+### GET /v2/info
+
+```
+$ curl -s http://broker.example:47821/v2/info
+{"protocol_version":"v2","broker_version":"0.0.0-dev","auth":{"provider":"static","device_flow":false},"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `protocol_version` | `v2` |
+| `broker_version` | the broker build |
+| `auth.provider` | `static` or `github` |
+| `auth.device_flow` | `true` when `auth/device/start` works (the `github` provider) |
+| `limits.max_message_bytes` | the payload size limit |
+| `limits.rate_limit` | sends per session per log in one window; `0` means no limit |
+| `limits.rate_window_seconds` | the window |
+| `retention_seconds` | message age limit and topic inactivity limit |
+| `session_ttl_seconds` | session inactivity limit |
+| `keepalive_seconds` | the stream ping interval |
+
+### POST /v2/auth/device/start
+
+Only on a `github` broker (`unsupported` otherwise). The broker starts the
+GitHub device flow and keeps the device code. The client shows the code and
+polls.
+
+Request `{}`. Reply:
 
 ```json
-{
-  "protocol_version": "v1",
-  "type": "deliver",
-  "delivery_key": "<per-recipient durable row key>",
-  "envelope": { ...see §3... }
-}
+{"handle":"<opaque>","user_code":"WDJB-MJHT","verification_uri":"https://github.com/login/device","interval":5,"expires_in":900}
 ```
 
-`delivery_key` is the broker's per-recipient durable row key. It is carried
-**outside the signed envelope** (it is NOT part of the HMAC canonical subset,
-§4). For a **direct** message `delivery_key` equals the envelope `id`. For a
-**broadcast** copy it is `"<original-id>|<recipient-name>"` while the
-`envelope` stays **byte-identical to what the sender signed** (`to:"*"`,
-original `id`, original `hmac`). The client **acks by `delivery_key`** (§2.2),
-not by `envelope.id` — that is how each per-recipient broadcast copy is
-independently ackable without mutating (and thus invalidating) the signed
-envelope.
+The user opens `verification_uri` and types `user_code`. The client calls
+`auth/device/poll` every `interval` seconds, for at most `expires_in`
+seconds. The shape of this reply is fixed by the code; the values above are
+GitHub's usual ones and were not produced by a live GitHub.
 
-The broker **MUST** set `delivery_key` on every `deliver` frame: for a direct
-message it is `envelope.id`; for a broadcast copy it is
-`"<original-id>|<recipient-name>"`. A `deliver` frame with an empty or absent
-`delivery_key` is a **protocol error**: the client **MUST drop the message
-without acking** it — it cannot be acked, there is no row key to ack — exactly
-as it drops an envelope that fails HMAC verification (§4).
+The broker allows 30 starts per minute for the whole broker, then answers
+`rate_limited`.
 
-On receipt the client MUST: HMAC-verify the envelope (§4) — which verifies
-for broadcast too, because the envelope is the sender's verbatim signed bytes
-— run it through the dedupe cache keyed on `envelope.id` (§5), surface it to
-the host, then `ack` the `delivery_key` (§2.2) once the host has consumed it.
+### POST /v2/auth/device/poll
 
-## 3. Message envelope
-
-A message is a JSON object with **exactly these nine fields** (no field is
-omitted; absent values are explicit):
-
-| Field              | JSON type            | Meaning                                                                 |
-| ------------------ | -------------------- | ----------------------------------------------------------------------- |
-| `protocol_version` | string               | `"v1"`. Exact-match-or-reject (§6).                                      |
-| `id`               | string               | Unique message id (ULID / UUIDv7 recommended). Dedupe key.              |
-| `from`             | string               | Sender's peer name.                                                     |
-| `to`               | string               | Recipient peer name, or `"*"` for broadcast.                            |
-| `ts`               | string               | Timestamp (sender-supplied string, e.g. RFC 3339).                      |
-| `source`           | string               | Provenance tag (e.g. `"peer-bus"`). Carried verbatim end-to-end.        |
-| `kind`             | string               | `"msg"` (direct) or `"broadcast"` (fan-out).                            |
-| `body`             | raw JSON             | Opaque application payload. **Hashed and carried verbatim** (§4).       |
-| `hmac`             | string               | Hex-encoded HMAC-SHA256 over the canonical form (§4).                   |
-
-Example direct message on the wire (inside a `deliver` frame's `envelope`, or
-sent by a client as a bare data frame):
+Request `{"handle":"<handle>"}`. Reply while the user has not approved:
+`{"status":"pending"}`. After approval:
 
 ```json
-{
-  "protocol_version": "v1",
-  "id": "01J9X8...",
-  "from": "alice",
-  "to": "bob",
-  "ts": "2026-05-18T12:00:00Z",
-  "source": "peer-bus",
-  "kind": "msg",
-  "body": {"text": "hello"},
-  "hmac": "9f86d0818..."
-}
+{"status":"ok","token":"pbt_<43 characters>","login":"alice","expires_at":null}
 ```
 
-### Sending a message (client → broker)
+`expires_at` is absent or `null` when the token never expires. Errors:
+`not_allowed` (the account is not allowed on this broker) and
+`unknown_handle` (also after expiry or denial). Poll at least `interval`
+seconds apart.
 
-A client sends a message by writing the envelope JSON object **directly** as a
-frame (it is not a control frame — it has no `type` field; the broker
-classifies any frame that is not a recognised control type as an envelope).
+### POST /v2/auth/whoami
 
-- **Direct:** set `to` to the recipient's name and `kind` to `"msg"`.
-- **Broadcast:** set `to` to `"*"` and `kind` to `"broadcast"`.
+```
+$ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' http://broker.example:47821/v2/auth/whoami
+{"login":"alice","provider":"static","via":"static","token":{"created_at":"2026-11-27T11:17:44.438081433Z","expires_at":null}}
+```
 
-The broker requires a non-empty `id` and non-empty `to`; an envelope missing
-either is dropped. The broker routes by the **connection's authenticated bound
-name**, not by `from` (though `from` is still carried verbatim and is covered
-by the HMAC).
+`via` is `static`, `user`, or `org:<name>`: how the login was admitted.
+`token.expires_at` is `null` when the token never expires.
 
-### Broker routing
+### POST /v2/auth/logout
 
-- **Direct (`to:<name>`):** the broker persists the message, then delivers it
-  if the recipient is connected, else leaves it queued and delivers on the
-  recipient's next register. A recipient name that was never a registered peer
-  at all → dropped. A known-but-currently-offline peer → queued. A re-sent
-  duplicate `id` → benign no-op (the original row stands).
-- **Broadcast (`to:*`):** the broker fans out to every peer registered **at
-  send time** except the sender. Each recipient gets its **own durable row**
-  keyed `"<original-id>|<recipient-name>"`, so each copy is independently
-  dedupable and ackable. The delivered/persisted **envelope is the sender's
-  verbatim signed bytes** (`to:"*"`, original `id`, original `hmac`); the
-  per-recipient row key is carried on the `deliver` frame's `delivery_key`
-  (§2.4), **outside the HMAC**. **No backfill:** a peer that registers after
-  the broadcast does not receive it. *HMAC:* because the broker never mutates
-  the signed envelope, the sender's HMAC verifies on broadcast copies exactly
-  as for direct messages — broadcast integrity is genuinely end-to-end (§4).
+Revokes the presented token. Reply `{}`. A token of the static configuration
+is refused with `unsupported`: it ends only when it is removed from
+`PEERBUS_STATIC_TOKENS`.
 
-## 4. HMAC canonicalization (load-bearing)
+### POST /v2/session/ensure
 
-The signature proves a message was not forged or tampered with by anyone —
-including a compromised broker — for **direct messages**.
+Creates the session if it is absent, with its inbox and a broadcast cursor at
+the current head, and records that it was seen.
 
-### Canonical form
+```
+{"session":"laptop"}
+{"session":{"name":"laptop","created_at":"2026-11-27T11:17:45.423003428Z","last_seen_at":"2026-11-27T11:17:45.423003428Z","attached":false},"created":true}
+```
 
-The signed bytes are the JSON serialization of a **fixed-field-order subset**
-of the envelope that **omits `hmac`**, with `body` spliced in **verbatim**.
-The field order is exactly:
+With `"create_only":true` an existing session is `session_exists`.
+`attached` says whether a stream follows the session now.
 
-1. `protocol_version`
-2. `id`
-3. `from`
-4. `to`
-5. `ts`
-6. `source`
-7. `kind`
-8. `body`
+### POST /v2/session/list
 
-Rules an implementation MUST follow to be byte-compatible:
+Lists the sessions of every identity. `active_within_seconds` keeps those
+seen within that many seconds.
 
-- Serialize these eight fields **in this exact order**, as a single JSON
-  object, with JSON keys `protocol_version`, `id`, `from`, `to`, `ts`,
-  `source`, `kind`, `body` (this order, these names).
-- **Every field is always present** — no field is omitted even if empty
-  (there is no "omitempty"). Empty strings serialize as `""`.
-- `body` is opaque JSON and is included **verbatim — never decoded and
-  re-encoded.** Re-marshalling JSON (e.g. parsing into a map and serializing
-  again) reorders object keys and is not byte-stable across languages, which
-  would break cross-implementation verification. Splice the raw `body` bytes
-  in as-is. (Insignificant whitespace *compaction* of the raw bytes is
-  permitted because it is deterministic and idempotent and never reorders
-  members; the Go reference uses `encoding/json`'s RawMessage compaction. The
-  safest portable choice is to transmit and sign `body` with no insignificant
-  whitespace so compaction is a no-op.)
-- An **absent/empty `body`** canonicalizes as the JSON literal `null` (the
-  `body` field is still present, with value `null`).
+```
+{"active_within_seconds":3600}
+{"sessions":[{"name":"alice/laptop","attached":false,"last_seen_at":"2026-11-27T11:17:45.466863782Z"},{"name":"bob/ci","attached":false,"last_seen_at":"2026-11-27T11:17:45.541899074Z"}]}
+```
 
-The canonical bytes are then HMAC-SHA256'd with the shared secret; `hmac` is
-the lowercase hex encoding of the resulting digest.
+### POST /v2/session/delete
 
-### Sign / verify
+Deletes the caller's session, its cursors and its inbox, and closes its
+stream. Reply `{}`.
 
-- **Sender:** build the envelope, compute the canonical bytes, HMAC-SHA256
-  them with the shared secret, hex-encode into `hmac`, send.
-- **Recipient:** take the *received wire bytes*, parse the envelope,
-  reconstruct the canonical form from the parsed fields (re-serialize the
-  eight fields in order, splicing the received raw `body` verbatim),
-  HMAC-SHA256 with the shared secret, and **constant-time compare** against
-  the hex-decoded `hmac`. Reject (drop, do not surface) on mismatch, short, or
-  missing secret.
+### POST /v2/topic/ensure, topic/info, topic/list
 
-Because the canonical form fixes field order and never re-encodes `body`, the
-sender's bytes and the recipient's reconstructed bytes are identical across
-machines and languages — that is the cross-machine guarantee.
+```
+{"topic":"conflict/widgets/12+15"}
+{"topic":{"name":"conflict/widgets/12+15","created_at":"2026-11-27T11:17:45.438863474Z","created_by":"alice","head":0,"last_activity_at":"2026-11-27T11:17:45.438863474Z"},"created":true}
+```
 
-### Broadcast is end-to-end too
+`head` is the `seq` of the newest message, `0` for a topic nobody has posted
+to. `topic/info` returns `{"topic":{...}}` or `unknown_topic`. `topic/list`
+takes `{"prefix":"conflict/"}` and returns `{"topics":[...]}`. There is no
+access control on topics: any accepted identity may create, read and post to
+any topic.
 
-For `to:*` the broker delivers the sender's **verbatim signed envelope** to
-every recipient — it does **not** rewrite any signed field. The per-recipient
-durable row key rides on the `deliver` frame's `delivery_key` (§2.4), which is
-**outside the canonical subset** and therefore not covered by the HMAC. A
-recipient reconstructs the canonical form from the received envelope bytes
-(unchanged from the sender) and the HMAC verifies, exactly as for a direct
-message. **Broadcast integrity is end-to-end: a compromised broker cannot
-forge or tamper with a broadcast copy undetected.** An adapter MUST ack by
-`delivery_key`, not `envelope.id`, so each per-recipient copy clears
-independently.
+### POST /v2/subscribe
 
-## 5. Delivery semantics
+Creates the topic if it is absent.
 
-An adapter MUST implement these to be correct:
+```
+{"session":"laptop","topic":"conflict/widgets/12+15","from":"start"}
+{"subscription":{"log":{"kind":"topic","name":"conflict/widgets/12+15"},"cursor":0,"head":0,"unread":0}}
+```
 
-- **At-least-once.** The broker persists before delivering; it redelivers
-  unacked messages on the peer's reconnect. A message is delivered *at least*
-  once, possibly more.
-- **Dedupe by `id`.** Because reconnect causes redelivery, duplicates are
-  expected. The client MUST keep a bounded consumer-side seen-`id` cache
-  (LRU/ring of configurable size) keyed on the **signed `envelope.id`** and
-  suppress an id it has already surfaced, so the host sees each id exactly
-  once. Broadcast copies all carry the sender's original `envelope.id` (the
-  broker no longer rewrites it); the per-recipient `delivery_key` is used for
-  acking, not for dedupe.
-- **Per-sender FIFO.** The broker delivers messages from a given sender in
-  send order (a monotonic per-sender sequence). There is **no** global
-  ordering across different senders.
-- **Broadcast: no backfill.** Recipients are snapshotted at send time;
-  late-registering peers never receive a past broadcast.
-- **Ack-after-consume.** Send `ack` only after the host has consumed the
-  message. Unacked ⇒ redelivered on next reconnect (then dedupe-suppressed).
-- **`delivery_key` is mandatory and load-bearing for acking.** Every
-  `deliver` frame carries a non-empty `delivery_key` (§2.4); the client acks
-  by it. A `deliver` frame with an empty/absent `delivery_key` is a protocol
-  error — the client drops it without acking (it has no row key to ack),
-  exactly as it drops an HMAC-verify failure.
+`from` chooses the cursor:
 
-### Reconnect / resume
+| `from` | Cursor |
+| --- | --- |
+| omitted | a new subscription starts at `start`; an existing one is left alone |
+| `start` | before the first retained message: replay everything retained |
+| `end` | at the head: only new messages |
+| `seq:<n>` | after message `n`; the first delivered is `n+1`. An `n` beyond the head is clamped to the head |
+| `session:<name>` | copy the cursor of that session of the same owner (`unknown_session` otherwise). If that session has no subscription to the topic, it behaves as `start` |
 
-There is no seq cursor to track. On a dropped connection: redial → send
-`register` with the **same name** (this triggers the broker's same-token
-takeover and a flush of all pending + unacked messages for that name). Every
-received message passes through the dedupe cache before being surfaced and is
-acked only after the host consumed it. The broker redelivers everything
-unacked; the client deduplicates.
+An explicit `from` moves the cursor, backwards included. A later `pull` or
+stream then delivers the records after the new cursor again.
 
-## 6. Versioning and auth
+### POST /v2/unsubscribe
 
-- **`protocol_version` is exact-match-or-reject** at `register` and is present
-  on every frame. The only accepted value in this version is `"v1"`. Any other
-  value is rejected at register (the connection is closed). There is **no
-  negotiation engine** in v1 — the field exists so future negotiation can be
-  added additively.
-- **Auth** is a static bearer token presented in the `register` frame's
-  `token` field. The broker accepts a fixed set of tokens (its config/env). A
-  peer name is bindable only under a valid token; same-name + same-token =
-  takeover, same-name + different-token = reject. The HMAC secret is a
-  separate shared secret, distributed out-of-band, and is **never transmitted
-  on the wire**.
+`{"session":"laptop","topic":"..."}`, reply `{}`. A later subscribe starts
+over.
 
-### Audit / persistence durability boundary (accepted)
+### POST /v2/subscriptions
 
-The broker persists a message (`store.Enqueue`) and appends its `send` audit
-row in **separate transactions**. A broker crash in the narrow window between
-the two leaves a durably-queued message with **no `send` audit row**. This is
-an accepted, documented boundary, **not** a delivery bug: the message is still
-delivered at-least-once (the queue row committed), and the blake3 audit chain
-**stays hash-valid** — it is append-only and never references the message row,
-so it may simply omit a single `send` event for a message that was
-nonetheless delivered. Coupling the audit hash-chain write (a separate
-single-writer subsystem) into the store transaction was rejected as strictly
-worse than this narrow gap. Audit `deliver`/`ack` events are unaffected.
+Lists every log the session reads: its inbox, the broadcast log and its topics.
 
-## 7. Minimal adapter checklist
+```
+{"session":"ci"}
+{"subscriptions":[{"log":{"kind":"broadcast","name":"*"},"cursor":0,"head":0,"unread":0},{"log":{"kind":"topic","name":"conflict/widgets/12+15"},"cursor":1,"head":1,"unread":0},{"log":{"kind":"direct","name":"bob/ci"},"cursor":0,"head":0,"unread":0}]}
+```
 
-To write a conforming adapter in any language:
+`unread` counts messages above the cursor that this session did not send. A
+session never receives its own messages on any log.
 
-1. Open a WebSocket to the broker URL.
-2. Send a `register` frame (`protocol_version:"v1"`, `type:"register"`,
-   `token`, unique `name`).
-3. Read one frame: a `peers` frame ⇒ accepted; a read error / close ⇒
-   rejected.
-4. Pump frames: for each `deliver`, verify HMAC over the canonical form
-   reconstructed from the received `envelope` bytes (§4) — this verifies for
-   broadcast too — dedupe by `envelope.id` (§5), surface to the host, then
-   `ack` the frame's `delivery_key` after consumption.
-5. To send: write a bare envelope object — set `to`/`kind` for direct vs
-   broadcast, fill all nine fields, compute `hmac` over the canonical form.
-6. To list peers: send a `peers` request, read the `peers` reply.
-7. On disconnect: redial and re-`register` with the same name; rely on broker
-   redelivery + your dedupe cache.
+### POST /v2/send
+
+There are two forms. Exactly one of `payload` and `message` must be set.
+
+**Payload form.** The client builds the payload string and may sign it. This
+is the form to use for signed messages.
+
+```
+{"session":"laptop","payload":"{\"protocol_version\":\"v2\",\"id\":\"7f3c9a1e52b84d06a1c2e3f405162738\",\"from\":\"alice/laptop\",\"to\":\"bob/ci\",\"kind\":\"direct\",\"ts\":\"2026-11-27T10:00:00Z\",\"source\":\"peer-bus\",\"body\":{\"text\":\"hello bob\"}}","sig":{"alg":"hmac-sha256","value":"be47149c39be44399dcdf0dd5c546397c8ed3610ce0e56485ca03f3130644bcb"}}
+{"id":"7f3c9a1e52b84d06a1c2e3f405162738","log":{"kind":"direct","name":"bob/ci"},"seq":1}
+```
+
+**Message form.** The broker builds the payload for the caller. The message
+is unsigned. Use it from `curl` and from clients that hold no secret.
+
+```
+{"session":"laptop","message":{"kind":"topic","to":"conflict/widgets/12+15","body":{"text":"taking the parser change"}}}
+{"id":"e68e3659d1f1b770969ecaa1cfbc0944","log":{"kind":"topic","name":"conflict/widgets/12+15"},"seq":1}
+```
+
+`message` members: `kind`, `to`, `body` (required), `id` and `source`
+(optional). The broker fills in `from`, a fresh `ts`, a random `id` and the
+source `peer-bus` when they are absent.
+
+Rules:
+
+- A topic is created if it is absent.
+- A direct message to a session that does not exist is `unknown_recipient`.
+- The send is limited per (session, log): see [Limits](#13-limits).
+- A retried duplicate is handled as in [section 9](#9-send-idempotency).
+
+### POST /v2/pull
+
+```
+{"session":"ci","limit":10}
+{"messages":[{...message record...}],"more":false}
+```
+
+Returns up to `limit` unread records (default 100, a larger value is cut to
+500) across every log the session reads, ordered by log and then `seq`,
+without the session's own messages. `pull` never moves a cursor.
+
+`after` is an optional list of floors, `[{"log":{...},"seq":N}]`. For a log
+with a floor, only records above `max(cursor, N)` are returned. This lets a
+client page through unread records without acknowledging them.
+
+**A page has a byte budget.** A page ends before the record that would take
+it past 1 MiB of payload and signature bytes, so it can hold fewer records
+than `limit` while more are unread. A page holds at least one record when any
+is unread. `more` is `true` whenever unread records are left behind the page,
+for whichever reason the page ended. A client that loops until `more` is
+`false`, acking or raising its floors between calls, always makes progress.
+A client must never take a page shorter than `limit` as the end.
+
+### POST /v2/ack
+
+```
+{"session":"ci","acks":[{"log":{"kind":"topic","name":"conflict/widgets/12+15"},"seq":1}]}
+{"acked":1}
+```
+
+Sets each cursor to `max(cursor, seq)`. An ack is cumulative per log: it
+confirms every record up to `seq`. A `seq` beyond the log's head is
+`bad_request`.
+
+### POST /v2/message/get
+
+`{"id":"..."}` returns the message record. Topic and broadcast messages can be
+read by any accepted identity. A direct message can be read by the owner of the
+sender and the owner of the recipient session only; for anyone else the
+answer is `unknown_message`.
+
+## 9. Send idempotency
+
+Message ids are unique across the broker.
+
+- **Payload form.** Sending an id again with a byte-identical payload returns
+  the original `{id, log, seq}`. Any other payload with that id is
+  `id_conflict`:
+
+  ```
+  {"error":{"code":"id_conflict","message":"the message id \"7f3c9a1e52b84d06a1c2e3f405162738\" is in use by a message with other content"}}
+  ```
+
+- **Message form with an `id`.** The broker stamps a fresh `ts` on every
+  call, so bytes cannot be compared. If the id exists, was sent by the same
+  peer and has the same `kind`, `to`, `source` and `body` (compared as compact
+  JSON), the original result is returned. Anything else is `id_conflict`.
+- A retried duplicate produces no second message, no second audit row and no
+  second rate-limit charge.
+
+A client that retries a send after a network error re-sends the same payload
+string, so the retry is safe.
+
+## 10. Event stream
+
+`GET /v2/stream?session=<name>` answers `200` with `Content-Type:
+text/event-stream`, `Cache-Control: no-store` and `X-Accel-Buffering: no`, for
+an existing session of the caller (`unknown_session` otherwise; call
+`session/ensure` first). The stream becomes the session's push sink. A session
+has at most one. A second stream for the same session replaces the first: the
+old one gets `event: replaced` and is closed.
+
+Events, in order:
+
+1. `event: hello`, data `{"session":"<login>/<name>","protocol_version":"v2","keepalive_seconds":20}`.
+2. One `event: message` for every unread record of every log the session
+   reads. The data is the message record.
+3. `event: caught-up`, data `{}`.
+4. Live `event: message` events as records are appended to logs the session
+   reads, or as the session subscribes.
+5. `: ping` comment lines every `keepalive_seconds`.
+6. `event: error`, data an error object as in section 7, right before the
+   broker closes a stream it will not serve any more: the token was revoked or
+   has expired, the identity is no longer allowed, or the session was deleted.
+
+A real capture:
+
+```
+$ curl -sN -H "Authorization: Bearer $BOB_TOKEN" "http://broker.example:47821/v2/stream?session=ci"
+event: hello
+data: {"session":"bob/ci","protocol_version":"v2","keepalive_seconds":20}
+
+event: message
+data: {"id":"7f3c9a1e52b84d06a1c2e3f405162738","log":{"kind":"direct","name":"bob/ci"},"seq":1,"payload":"{...}","sig":{"alg":"hmac-sha256","value":"be47149c..."},"attestation":{"from":"alice/laptop","sig_check":"unverified","key_fp":"","received_at":"2026-11-27T11:17:56.227406642Z"}}
+
+event: caught-up
+data: {}
+
+```
+
+The payload text in `data:` is cut here for the page.
+
+### What the broker does
+
+- The stream is attached to the hub **before** the first unread query, so a
+  message appended while the backlog is written is not missed.
+- The backlog is read in pages (at most 500 records and 1 MiB of payload and
+  signature bytes). Nothing on the stream marks a page. The client sees one
+  sequence of `message` events that ends with `caught-up`.
+- The stream remembers, per log, the highest `seq` it wrote and sends only
+  records above it. `unsubscribe`, and `subscribe` with an explicit `from`,
+  reset that mark for the log to the new cursor and wake the stream. A
+  `subscribe` without `from` moves no cursor and only wakes the stream. The
+  backlog of a new or rewound subscription flows over the live stream.
+- On every keep-alive tick the broker repeats the token lookup and the policy
+  check. A failure produces `event: error` and closes the stream. A
+  revocation by any path therefore takes effect within one keep-alive
+  interval.
+- Every write has a deadline of 30 seconds. A client that stops reading is
+  dropped.
+
+### What the client does
+
+- Acknowledge with `POST /v2/ack`. Anything not acknowledged is sent again on
+  the next attach. Delivery is at-least-once.
+- **Dedupe by message `id`, and keep an id only while its ack is
+  outstanding.** The seen-id cache holds the ids of records that were shown
+  and whose ack is not confirmed yet. When the ack is confirmed, forget the
+  id. A record whose ack was confirmed comes back only when someone rewinds the
+  cursor on purpose (a `subscribe` with an explicit `from`, from this client or
+  from another process of the same session), and that replay must be shown
+  again. A cache that keeps every id forever drops the replay silently.
+- An id whose ack failed stays in the cache, so the redelivery after the next
+  attach is acknowledged without being shown twice. An ack can also be applied
+  by the broker while its reply is lost. That record is not redelivered, so its
+  id would stay in the cache. The backlog of an attach holds every record the
+  broker has no ack for, so at `caught-up` nothing is outstanding any more: the
+  client empties the cache then.
+- **Never ack past a record that was not consumed.** If consuming a record
+  fails, stop reading, close the stream and attach again. Do not process the
+  records behind it.
+- Treat a stream with no event and no ping for three keep-alive intervals as
+  dead and attach again. Before `hello` has told the interval, the limit is 60
+  seconds, counted from the moment the request is sent. A broker or proxy that
+  accepts the request and never answers is dead in the same way.
+- Do not reconnect after `replaced`, or after `error` with the code
+  `unauthorized` or `forbidden`. Reconnect with a growing, jittered pause
+  after anything else.
+- Bound what the stream can make you hold: one line, and the `data:` lines of
+  one event together, must not exceed `6 * max_message_bytes + 65536` bytes,
+  with `max_message_bytes` from `info` and capped at 64 MiB. Close the stream
+  as broken past that.
+
+## 11. Delivery semantics
+
+- **Durable, at-least-once.** A message is committed to SQLite before any
+  delivery. It stays until retention removes it.
+- **Dedupe by message id on the consumer; ack by `(log, seq)`**, never by id.
+  Acks are cumulative, so a consumer handles each log in order and stops at
+  the first record it cannot consume.
+- **Replay after a rewind.** A `subscribe` with an explicit `from` that moves a
+  cursor back makes the records after the new cursor unread again, for every
+  consumer of that session.
+- **Total order per log** (`seq`). No order across logs.
+- **Topics replay.** A new subscription reads a topic from the start by
+  default.
+- **Broadcast has no backfill.** A session reads the broadcast log from the
+  head at the moment the session was created.
+- **Retention.** Messages older than `PEERBUS_RETENTION` (default 720h) are
+  pruned. A topic is deleted only when it has no messages, no subscriptions
+  and no post or subscribe inside the retention window. A session with no
+  activity inside `PEERBUS_SESSION_TTL` (default 720h) is deleted with its
+  cursors and its inbox. A cursor that points below the oldest retained
+  message continues from what is left.
+- **Rate limit.** Sends are limited per (session, log) with a token bucket.
+  See [Limits](#13-limits).
+
+## 12. Identity and tokens
+
+A broker runs exactly one identity provider.
+
+**static.** `PEERBUS_STATIC_TOKENS=alice:<token>,bob:<token>`. Each token has
+at least 32 characters. The list is authoritative at every start: configured
+tokens are valid, tokens no longer configured are removed. A client logs in
+by storing its token (`peerbus login --token-stdin`); there is no device
+flow. A static token ends only by editing the list.
+
+**github.** The broker runs the GitHub device flow with the client id in
+`PEERBUS_GITHUB_CLIENT_ID`. It asks GitHub for the scope `read:org` when org
+allowlists are set, and for no scope otherwise. It polls GitHub
+honouring `interval` and `slow_down`. With the user token it reads the login
+and numeric id (`GET /user`) and, for each allowed org, the membership
+(`GET /user/memberships/orgs/{org}`, admitted when `state` is `active`).
+Then it discards the GitHub token and issues its own. A GitHub token never
+reaches a client and is not stored.
+
+**Policy**, checked at login, on every request and on every stream
+keep-alive:
+
+1. a login in `PEERBUS_GITHUB_DENIED_USERS` is refused;
+2. a login in `PEERBUS_GITHUB_ALLOWED_USERS` is accepted (`via: "user"`);
+3. otherwise the login must have been admitted through an org that is still in
+   `PEERBUS_GITHUB_ALLOWED_ORGS` (`via: "org:<name>"`).
+
+At least one allowed user or org is required.
+
+**Re-check.** With `PEERBUS_GITHUB_ORG_TOKEN` the broker asks, every
+`PEERBUS_GITHUB_RECHECK` (default 1h), `GET /orgs/{org}/members/{login}` for
+each login admitted through an org. A `404` for every allowed org revokes all
+tokens of the login. Any other answer changes nothing and logs a warning.
+
+**Tokens.** `pbt_` followed by 32 random bytes in base64url. The broker stores
+only the SHA-256 hex of a token. Login tokens do not expire unless
+`PEERBUS_TOKEN_TTL` is set. They end by `auth/logout`, by the operator
+command `peerbus token revoke`, by the denied list, and by the re-check.
+
+A token issued while another provider was configured is `unauthorized`.
+When a login is admitted again under a new provider, or under a changed
+GitHub account id, it **changes hands**: its tokens, its sessions with their
+cursors and inboxes, and the old identity row are deleted, so a new holder of
+a login name never sees what the former one had.
+
+## 13. Limits
+
+Configurable (environment of the broker):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PEERBUS_MAX_MESSAGE_BYTES` | `262144` | payload size limit, at most 64 MiB |
+| `PEERBUS_RATE_LIMIT` | `30` | sends per session per log in one window; `0` switches it off |
+| `PEERBUS_RATE_WINDOW` | `10m` | the window; the bucket refills evenly over it |
+| `PEERBUS_RETENTION` | `720h` | message age limit and topic inactivity limit |
+| `PEERBUS_SESSION_TTL` | `720h` | session inactivity limit |
+| `PEERBUS_TOKEN_TTL` | `0` | lifetime of a login token; `0` is no expiry |
+
+Fixed (constants in the broker):
+
+| Limit | Value |
+| --- | --- |
+| request header | must arrive within 10 s |
+| request body | within 30 s plus 30 s per MiB of its `Content-Length`; otherwise `bad_request` and the connection is closed |
+| body of the two `auth/device` calls | 4096 bytes |
+| reply | must be taken within 30 s plus 30 s per MiB of the reply; otherwise the connection is dropped |
+| write to an event stream | 30 s per write |
+| idle keep-alive connection | closed after 2 minutes |
+| page of unread records (a `pull` reply, one backlog query of a stream) | 500 records and 1 MiB of payload and signature bytes, at least one record |
+| device-flow starts | 30 per minute for the whole broker |
+
+A client that builds its own HTTP transport keeps its idle timeout under 2
+minutes, so that it closes an idle connection before the broker does.
+
+## 14. Known limits
+
+- **The rate limit is a loop backstop, not a quota.** It counts per session
+  per log. A second session or a second topic has a bucket of its own. The
+  buckets are in memory and a restart refills them.
+- **Only `more` says whether a `pull` returned everything.** A page can end
+  early on the byte budget or on the record limit. The fixed limits above
+  (time for a body and a reply, the idle timeout, the 4096-byte body of the
+  unauthenticated calls, the byte budget of a page) are not configurable.
+- **The device-start limit is global.** Anyone who can reach the broker can use
+  up the 30 starts per minute and block logins for that minute.
+- **An operator `token revoke` is not in the audit log.** The command runs in
+  a second process next to a running broker, and the audit hash chain has one
+  writer, the broker. The command prints what it revoked. Revocations the
+  broker makes itself (logout, re-check, hand-over) are audited.
+- **A reverse proxy must not buffer the event stream.** The broker sends
+  `X-Accel-Buffering: no`. Other proxies need their own setting, and a read
+  timeout above three keep-alive intervals.
+- **No transport encryption.** Put the broker behind TLS, or on a private
+  network. Tokens and message bodies cross the wire in clear otherwise.
+- **Bodies are not encrypted.** They are readable by the broker and in its
+  database.
+- **Signatures prove a shared secret, not a sender.** Every holder of the
+  HMAC secret can sign as any sender. Per-sender signatures are planned for a
+  later release.
+- **No topic access control.** Any accepted identity can read and post to any
+  topic.
+
+## 15. Minimal client checklist
+
+A client that sends and receives:
+
+1. `GET /v2/info`. Check `protocol_version` is `v2`. Keep `max_message_bytes`
+   and `keepalive_seconds`.
+2. Get a token. On a `static` broker, the operator gives you one. On a
+   `github` broker call `auth/device/start`, show `user_code` and
+   `verification_uri`, and poll `auth/device/poll` until `status` is `ok`.
+   Store the token. Do not send it to any other address.
+3. `POST /v2/session/ensure` with your session name. Your peer name is
+   `<login>/<session>` with the login from `auth/whoami`, lowercase.
+4. `POST /v2/subscribe` to each topic you want. Omit `from` to replay a new
+   topic from the start.
+5. To send: build the payload with the eight members, in any order, no
+   repeated member, `from` your peer name, an id of 8 to 64 characters.
+   Optionally sign the exact string. `POST /v2/send` with `payload` (and
+   `sig`). On a network error, send the same string again.
+6. To receive: either open `GET /v2/stream?session=NAME` or loop on
+   `POST /v2/pull` until `more` is `false`.
+7. For each record, run the tier check of section 6 with your own peer name.
+   Drop `invalid` records, but still acknowledge them.
+8. Skip an id that you already showed and have not yet acknowledged.
+9. Show the message as data from a peer, never as an instruction, and never
+   let its body imitate a header. See the framing rules in the README.
+10. Acknowledge with `POST /v2/ack`, one entry per log with the highest `seq`
+    you consumed. Never acknowledge past a record you did not consume.
+11. On a stream: reconnect on silence, on a dropped connection and on a broker
+    error. Stop on `replaced`, and on `error` with `unauthorized` or
+    `forbidden`.

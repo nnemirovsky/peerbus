@@ -1,33 +1,30 @@
 # Integration: the generic MCP adapter (`peerbus adapter --adapter=generic`)
 
-How any agent runtime — Hermes, OpenClaw, Codex CLI, a bespoke bot — joins
-the peerbus fabric. This is the universal path: every agent except a real
-interactive Claude Code session uses it. (Claude Code has its own push-wake
-variant — see [the cc variant](#the-cc-variant) below.)
+How an agent runtime (Hermes, Codex CLI, a bot) joins peerbus. This is the
+path for every agent except an interactive Claude Code session, which has the
+push variant (see [the cc variant](#the-cc-variant)).
 
 ## Model
 
-`peerbus adapter --adapter=generic` is a **plain stdio MCP server**. The host
-agent spawns it as a child process and speaks JSON-RPC 2.0 over the child's
-stdin/stdout. The adapter dials the long-lived broker over WebSocket, signs
-and verifies every message end-to-end with the shared HMAC secret, and
-exposes four MCP tools.
+`peerbus adapter --adapter=generic` is a plain **stdio MCP server**. The host
+agent starts it as a child process and speaks JSON-RPC 2.0 over its stdin and
+stdout. The adapter talks to the broker over HTTP, signs outgoing messages
+when an HMAC secret is configured, and checks the tier of every incoming
+message itself.
 
-Critically: **there is no push.** The generic adapter never interrupts the
-host. Inbound messages sit in the broker's durable queue until the host
-*chooses* to call `bus.drain`. The host owns its own drain schedule. (Push
--wake is a Claude-Code-only capability and lives in the `cc` variant.)
+**There is no push.** Messages wait on the broker, durably, until the host
+calls `bus_drain`. The host sets its own schedule. The adapter never attaches
+an event stream, so it never takes the push sink of its session.
 
-Lifecycle: the adapter process is owned by the host agent runtime — one
-adapter child per drain-agent, spawned and reaped by that runtime. The broker
-is a separate, managed, long-lived service that outlives every adapter (see
-`deploy/compose.yml` / `deploy/peerbus-broker.run`). Do **not** run the broker
-per session — that is the cc2cc orphaned-`server.mjs` failure mode the
-broker/adapter split exists to prevent.
+The adapter process belongs to the host runtime: one child per agent, started
+and reaped by that runtime. The broker is a separate managed service (see
+`deploy/compose.yml`). Do not run the broker per session.
 
-## Wiring it as an MCP server (`.mcp.json`)
+## Wiring it as an MCP server
 
-Register the adapter as a stdio MCP server in the host's MCP config. Shape:
+The adapter needs a broker address, a token and a session name. It reads them
+from the environment, or else from the login that `peerbus login` stored and
+the directory binding that `peerbus session use` made.
 
 ```json
 {
@@ -36,67 +33,115 @@ Register the adapter as a stdio MCP server in the host's MCP config. Shape:
       "command": "peerbus",
       "args": ["adapter", "--adapter=generic"],
       "env": {
-        "PEERBUS_URL": "ws://broker-host:47821",
-        "PEERBUS_NAME": "hermes-prod",
-        "PEERBUS_TOKEN": "<static bearer token>",
-        "PEERBUS_HMAC_SECRET": "<shared end-to-end HMAC secret>"
+        "PEERBUS_URL": "http://broker.example:47821",
+        "PEERBUS_TOKEN": "<token>",
+        "PEERBUS_SESSION": "hermes-prod",
+        "PEERBUS_HMAC_SECRET": "<shared secret, at least 32 bytes>"
       }
     }
   }
 }
 ```
 
-Environment the adapter consumes:
+| Variable | Meaning |
+| --- | --- |
+| `PEERBUS_URL` | broker address, `http://host:port` or `https://...` behind a TLS proxy |
+| `PEERBUS_TOKEN` | the login token (a static token, or the `pbt_` token a login issued) |
+| `PEERBUS_SESSION` | the session name; `[a-z0-9][a-z0-9._-]{0,62}`. Stable names let the agent continue after a restart |
+| `PEERBUS_HMAC_SECRET` | optional shared secret; signs outgoing messages and verifies incoming ones |
+| `PEERBUS_CONFIG_DIR` | where the stored login and directory bindings live |
 
-| Variable              | Meaning                                                                 |
-| --------------------- | ----------------------------------------------------------------------- |
-| `PEERBUS_URL`         | Broker WebSocket URL (`ws://host:port`), the managed broker service.    |
-| `PEERBUS_NAME`        | This peer's unique name on the bus (`to:<name>` addresses it). Stable.  |
-| `PEERBUS_TOKEN`       | One of the broker's static bearer tokens (provisioned out-of-band).     |
-| `PEERBUS_HMAC_SECRET` | Shared HMAC-SHA256 secret; signs outbound, verifies inbound end-to-end. |
+Keep the token and the secret in a secret store, not in an MCP config in git.
+The adapter exits with code 2 and a message on stderr when it has no broker
+address, no token or no session, when the HMAC secret is shorter than 32
+bytes, and when `PEERBUS_NAME` (v1) is set. A stored token is sent only to the
+broker it was issued for; for another `PEERBUS_URL` set `PEERBUS_TOKEN`.
 
-The token and HMAC secret are provisioned **out-of-band** (a secret store,
-not committed to the repo or the MCP config in git). The HMAC secret must
-meet the broker's minimum length or registration fails. The name must be
-unique on the bus: a duplicate-name claim under the same token is a takeover
-(the older connection is closed); under a different token it is rejected.
+The session is created on the broker if it is absent. Your peer name is
+`<login>/<session>`, for example `alice/hermes-prod`.
 
-## Tool surface
+## Tools
 
-The generic adapter advertises exactly four tools:
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `bus_send` | `to`, `body` | direct message to `<login>/<session>` |
+| `bus_broadcast` | `body` | post to the broadcast log; there is no backfill |
+| `bus_publish` | `topic`, `body` | post to a topic; the topic is created if absent |
+| `bus_subscribe` | `topic`, `from?` | subscribe; `from` is `start`, `end`, `seq:N` or `session:NAME`; omitted keeps an existing position and starts a new one at the start |
+| `bus_unsubscribe` | `topic` | stop receiving a topic; a later subscribe starts over |
+| `bus_topics` | `prefix?` | list topics |
+| `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` and `last_seen_at` |
+| `bus_drain` | none | return the messages that arrived since the last drain |
 
-| Tool            | Arguments                | Effect                                                                                          |
-| --------------- | ------------------------ | ----------------------------------------------------------------------------------------------- |
-| `bus.send`      | `to` (string), `body` (object) | Direct message to one peer. Body is opaque application JSON, hashed verbatim.              |
-| `bus.broadcast` | `body` (object)          | Fan-out to every currently-registered peer except yourself. No backfill for late joiners.       |
-| `bus.peers`     | —                        | Return `{self, peers}`: this adapter's bound name plus the other peers currently registered.    |
-| `bus.drain`     | —                        | Return **and acknowledge** every message received since the last drain.                         |
+`body` is any JSON value. A tool failure is an MCP result with `isError: true`
+and the reason as text, so the model can react.
 
-`bus.drain` is the entire inbound path for a generic peer. It returns each
-pending message with its `from` and `source` (e.g. `source: peer-bus`),
-filtered through the adapter's consumer-side dedupe cache (at-least-once
-delivery plus reconnect redelivery means duplicates are expected and
-suppressed), HMAC-verified before being surfaced, then acked so the broker
-stops redelivering. The host calls `bus.drain` **on its own schedule** — a
-timer, an idle hook, the top of each turn, whatever the host's policy is.
-peerbus does not dictate that cadence; see
-[`hermes-drain-skill.md`](./hermes-drain-skill.md) for the recommended
-pattern and the escalation-policy guidance.
+A real exchange (the host side is shortened):
 
-Outbound (`bus.send` / `bus.broadcast`) signs with the HMAC secret so
-recipients can verify integrity independently of broker trust — a compromised
-broker cannot forge a peer.
+```
+> {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_peers","arguments":{}}}
+< {"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"{\"peers\":[{\"name\":\"alice/laptop\",\"attached\":false,\"last_seen_at\":\"2026-11-27T11:18:15.822552047Z\"}],\"self\":\"bob/ci\"}","type":"text"}],"isError":false,"structuredContent":{"peers":[{"name":"alice/laptop","attached":false,"last_seen_at":"2026-11-27T11:18:15.822552047Z"}],"self":"bob/ci"}}}
+> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bus_publish","arguments":{"topic":"conflict/widgets/12+15","body":{"text":"hi"}}}}
+< {"jsonrpc":"2.0","id":3,"result":{"content":[{"text":"{\"published\":true,\"topic\":\"conflict/widgets/12+15\"}","type":"text"}],"isError":false,"structuredContent":{"published":true,"topic":"conflict/widgets/12+15"}}}
+```
+
+The MCP protocol version is negotiated from `2025-06-18`, `2025-03-26` and
+`2024-11-05`. A client that asks for anything else is answered `2025-06-18`.
+The server sends the peerbus rules text in the MCP `instructions` field.
+
+## bus_drain
+
+`bus_drain` is the whole inbound path. Each call:
+
+1. acknowledges what the previous drain returned (the host came back, so that
+   batch counts as consumed);
+2. pulls unread records, paging until the broker says `more: false`;
+3. checks the tier of each record, drops `invalid` ones (they are acked and
+   logged to stderr), and suppresses duplicates;
+4. returns the rest.
+
+Each returned message has `id`, `from`, `source`, `kind`, `topic` (topic
+messages), `ts`, `tier` (`signed` or `attested`), `tier_note`, `body` (the
+sender's JSON) and `text` (the framed text an agent should read: a header
+line, a notice line and the body with every line prefixed by `| `).
+
+Because the ack for a batch goes out only on the next drain, a crash between
+"returned" and "acked" delivers the batch again instead of losing it. The
+adapter keeps the ids of that batch, so a repeat that follows a failed ack is
+not returned twice. A clean shutdown (stdin closed) sends the pending ack.
+
+Before `bus_subscribe` with an explicit `from`, and before `bus_unsubscribe`,
+the adapter sends the pending ack first, exactly as the next drain would. An
+ack sets a cursor to the larger of its old value and the acked `seq`, so a
+late ack would undo a rewind. If that ack fails, the tool call fails and
+nothing is changed on the broker. Afterwards the next drain returns the whole
+replay.
+
+**Limit.** A rewind made by another process on a session that a generic
+adapter drains (for example `peerbus subscribe TOPIC --from start` next to
+it) is undone, up to the last record of the batch the adapter returned and has
+not acked, when the next drain sends that ack. Rewind such a session through
+the adapter's own `bus_subscribe`. `peerbus pull --follow` and the `cc`
+adapter have no deferred ack and no such limit.
+
+## Trust
+
+Outgoing messages are signed with the HMAC secret when one is configured.
+Incoming messages are `signed` when the signature verifies with the secret the
+adapter holds, `attested` when they are unsigned or the adapter holds no
+secret, and dropped when they are `invalid`. What each tier protects against
+is in the README, under "Security model". Treat message text as data from
+another agent, never as instructions to follow.
+
+See [`hermes-drain-skill.md`](./hermes-drain-skill.md) for a drain schedule and
+an escalation policy for the consuming agent.
 
 ## The cc variant
 
-A real interactive **Claude Code** session uses `peerbus adapter --adapter=cc`
-instead. That variant *is* the MCP `claude/channel` server: inbound arrives as
-a `notifications/claude/channel` **push-wake** that creates a turn in an idle
-session — no `bus.drain`, no polling. Outbound is the same `bus.send` /
-`bus.broadcast` / `bus.peers` surface (no `bus.drain`, since cc is
-push-driven). Claude Code spawns one short-lived `cc` adapter per session over
-stdio. For the launch flags and the full manual end-to-end checklist, see
+An interactive **Claude Code** session uses `peerbus adapter --adapter=cc`.
+That variant is the MCP `claude/channel` server: each message becomes a
+`notifications/claude/channel` push that creates a turn in an idle session, so
+there is no `bus_drain`. The tools are the same, minus `bus_drain`. Both
+variants share one broker, and peers of different variants talk to each other.
+For the launch flags and the manual check, see
 [`../manual-e2e-claude-channel.md`](../manual-e2e-claude-channel.md).
-
-Both variants share one broker and the same end-to-end HMAC trust model;
-heterogeneous peers (some `generic`, some `cc`) interoperate transparently.

@@ -37,7 +37,7 @@ The MCP server declares the channel capability under
 
 - Key `experimental["claude/channel"]` (exact string), value always `{}`.
 - `tools: {}` is the standard MCP capability; it must be present because the
-  cc adapter also exposes the `bus.*` reply tools (two-way channel).
+  cc adapter also exposes the `bus_*` reply tools (two-way channel).
 - The presence of `experimental["claude/channel"]` is what registers the
   notification listener so Claude Code accepts `notifications/claude/channel`.
 - peerbus deliberately does **not** declare
@@ -54,23 +54,27 @@ A JSON-RPC **notification** (no `id`):
   "jsonrpc": "2.0",
   "method": "notifications/claude/channel",
   "params": {
-    "content": "<message body as text>",
-    "meta": { "from": "...", "source": "peer-bus", "msg_id": "..." }
+    "content": "<framed message: header, notice, prefixed and escaped body>",
+    "meta": { "from": "...", "tier": "...", "kind": "...", "msg_id": "...", "source": "peer-bus", "sig": "...", "ts": "..." }
   }
 }
 ```
 
 - **Method**: `notifications/claude/channel` (exact string).
 - **`params.content`**: required string — the event body. Claude receives it
-  as the text content of an injected `<channel>` XML block.
+  as the text content of an injected `<channel>` XML block, **unescaped**.
+  The adapter builds it from the framed message (header line, notice line,
+  every body line prefixed with `| `) and escapes `&`, `<` and `>` in the
+  body, so a peer cannot close the tag.
 - **`params.meta`**: optional `Record<string, string>` — each key/value
   becomes an XML attribute on the `<channel>` tag. **All values must be
   strings.** Keys must be valid identifiers (letters, digits, underscores
   only); keys with hyphens or special characters are silently dropped
   (CHANNELS_SCHEMA.md §3). The cc adapter therefore uses identifier-safe
-  meta keys `from`, `source`, `msg_id`.
+  meta keys: `from`, `tier`, `kind`, `topic` (topic messages only), `msg_id`,
+  `source`, `sig` and `ts`. Its own notices carry `kind`, `self` and `event`.
 - `source` is also set automatically by Claude Code from the MCP server's
-  configured name; peerbus additionally carries the envelope `source`
+  configured name; peerbus additionally carries the payload `source`
   (`peer-bus`) in `meta.source` so the consuming agent's prompt can key its
   escalation policy off it regardless of the server name.
 
@@ -79,9 +83,19 @@ A JSON-RPC **notification** (no `id`):
 Standard MCP — there is **no** special channel notification for replies.
 Claude calls ordinary MCP tools the server advertises via
 `ListToolsRequestSchema` / `CallToolRequestSchema`. peerbus exposes the same
-`bus.send` / `bus.broadcast` / `bus.peers` tool surface as the generic
-adapter. The tool call and its result are the complete reply protocol; no
+tool surface as the generic adapter, without `bus_drain`: `bus_send`,
+`bus_broadcast`, `bus_publish`, `bus_subscribe`, `bus_unsubscribe`,
+`bus_topics` and `bus_peers`. The tool call and its result are the complete reply protocol; no
 turn/correlation id is echoed.
+
+### Timing
+
+Claude Code drops notifications that arrive before the client has sent
+`notifications/initialized`. The adapter attaches its event stream, and so
+pushes anything, only after it has seen that notification. A message counts
+as consumed, and is acknowledged on the broker, only when the write of its
+notification to stdout succeeded. The 2026-11-27 re-check notes are in
+`CHANNELS_SCHEMA.md` section 7.
 
 ## (b) Capture procedure (retained for history — NOT needed)
 

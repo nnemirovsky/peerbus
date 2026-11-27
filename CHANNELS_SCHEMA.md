@@ -394,6 +394,20 @@ async function onInbound(message: PlatformMessage) {
 
 ---
 
+## 7. Re-check notes (2026-11-27)
+
+Re-checked against the channels documentation and the Claude Code changelog when peerbus v2 was written. What changed for the cc adapter, and what did not:
+
+- **Transport**: channels are still stdio MCP servers only. There is no remote or HTTP channel. The cc adapter is a stdio process that the Claude Code session starts, and it talks to the broker over HTTP and SSE on its own.
+- **Flag**: `--dangerously-load-development-channels` is still required for a custom channel. The flag is ignored under `-p` (non-interactive print mode), so a channel cannot be exercised from a headless run. The live check is manual (`docs/manual-e2e-claude-channel.md`) and CI covers the adapter with a fake MCP host.
+- **MCP revision**: revision `2026-07-28` is not registered by Claude Code. The adapter negotiates from `2025-06-18`, `2025-03-26` and `2024-11-05` and answers `2025-06-18` to anything else.
+- **Meta keys**: the rule of section 3 holds. A key must be an identifier (letters, digits, underscore); any other key is dropped silently. peerbus uses `from`, `tier`, `kind`, `topic`, `msg_id`, `source`, `sig` and `ts` for a message, and `kind`, `self` and `event` for the adapter's own notices. Meta values are attribute values, so peerbus sends only names and ids that match its name rules, which contain no quote, whitespace or angle bracket.
+- **Content is not escaped**: Claude Code puts `content` into the `<channel>` tag as it is. A body containing `</channel>` would close the tag. The adapter therefore escapes `&`, `<` and `>` in the body and prefixes every body line with `| ` before it builds `content`.
+- **Notifications before `initialized` are dropped**: a push sent before the client has sent `notifications/initialized` never reaches the session. The adapter pushes nothing, and attaches no stream, until it has seen that notification, and it counts a push as consumed (and acknowledges the message) only when the write to stdout succeeded.
+- **Permission relay** (`notifications/claude/channel/permission`) is still not declared by peerbus.
+
+---
+
 ## Summary Table
 
 | Component | Method/Key | Exact Syntax | Source |

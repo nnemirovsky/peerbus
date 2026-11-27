@@ -15,7 +15,7 @@ verify, and hand messages to the host. Neither knows or cares what a message
 load-bearing:
 
 - The bus carries a `source` tag (e.g. `source: peer-bus`) in every message
-  envelope. That tag is the **only** hook peerbus provides. It is a fact
+  payload. That tag is the **only** hook peerbus provides. It is a fact
   ("this message arrived from the peer bus"), not a policy ("therefore wake
   the human").
 - The decision of *whether to think, act silently, or escalate to the human*
@@ -44,11 +44,12 @@ Recommended shape of that skill (prose — adapt to Hermes's skill format):
    imposes none. Pick something that balances latency against churn for the
    workload; a few minutes is usually fine for peer coordination.
 
-2. **Drain.** Invoke the generic adapter's drain tool (the bus.drain MCP
+2. **Drain.** Invoke the generic adapter's drain tool (the `bus_drain` MCP
    tool exposed by the `peerbus` MCP server — see
    [`generic-adapter.md`](./generic-adapter.md) for the wiring). It returns
-   and acknowledges every message received since the last drain. Each item
-   carries its sender and its `source` tag.
+   every message received since the last drain and acknowledges it on the
+   next drain. Each item carries its sender, its `source` tag and its tier
+   (`signed` or `attested`; `invalid` messages never reach Hermes).
 
 3. **Think first.** For each drained message tagged `source: peer-bus`,
    Hermes reasons about it *on its own* before doing anything human-facing.
@@ -66,8 +67,9 @@ Recommended shape of that skill (prose — adapt to Hermes's skill format):
    escalate. The bar is "a real decision is needed," not "something
    happened."
 
-5. **Go quiet.** After processing, Hermes returns to idle. No standing
-   subscription, no busy-loop, no background chatter. The next drain is the
+5. **Go quiet.** After processing, Hermes returns to idle. No busy-loop, no
+   background chatter. Subscriptions to topics are durable on the broker, so
+   Hermes subscribes once and later drains pick up what was posted meanwhile. The next drain is the
    next timer tick.
 
 ## The `source: peer-bus` escalation policy guidance
@@ -91,6 +93,10 @@ Tuning notes for whoever owns the Hermes prompt:
   and unambiguous** in the prompt. This is the single most important line;
   a weak version of it turns the peer bus into a notification firehose and
   defeats the purpose of an autonomous peer.
+- Weigh the tier. `attested` means the broker vouches for the sender and
+  nothing more, `signed` means a signature checked here. A message that asks
+  for something sensitive deserves a harder look when it is only `attested`.
+  The README's security model says what each tier does and does not prove.
 - Keep the policy keyed off the `source` tag, not off the sender identity or
   message content heuristics — the tag is the stable contract peerbus
   guarantees.

@@ -90,7 +90,7 @@ release:
 deploy-validate:
 	@if command -v docker >/dev/null 2>&1; then \
 		echo "docker compose -f deploy/compose.yml config -q"; \
-		PEERBUS_TOKENS=validate \
+		PEERBUS_STATIC_TOKENS=alice:validate \
 			docker compose -f deploy/compose.yml config -q; \
 	else \
 		echo "docker not found; skipping compose validation (deploy-validate requires docker)"; \
