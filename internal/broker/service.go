@@ -88,6 +88,19 @@ func WithSweepInterval(d time.Duration) Option {
 	}
 }
 
+// WithPageBytes sets the byte budget of one page of unread records, which is
+// 1 MiB otherwise: a pull reply, and one read of an event stream from the
+// store, end before the record that would take them past it. A test that
+// wants a page to end early without megabytes of messages lowers it. A value
+// that is not positive changes nothing.
+func WithPageBytes(n int) Option {
+	return func(s *Service) {
+		if n > 0 {
+			s.cfg.pageBytes = n
+		}
+	}
+}
+
 // NewService returns the broker API over st, with provider as the one
 // identity provider. appender is the single audit writer of this broker; nil
 // switches the audit log off. Fields of cfg that are not set take their

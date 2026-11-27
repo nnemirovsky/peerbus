@@ -281,6 +281,50 @@ func TestKeepAlive(t *testing.T) {
 	stream.mustReach(t, ": ping")
 }
 
+// TestWithPageBytes: with a small byte budget a pull ends early and says
+// that more is left, and a client that follows "more" reads everything once.
+func TestWithPageBytes(t *testing.T) {
+	const messages = 3
+	b := brokertest.New(t, brokertest.WithPageBytes(1000))
+	alice, bob := b.Token("alice"), b.Token("bob")
+	call[wire.SessionEnsureReply](t, b, wire.PathSessionEnsure, alice, wire.SessionEnsureRequest{Session: "laptop"})
+	call[wire.SessionEnsureReply](t, b, wire.PathSessionEnsure, bob, wire.SessionEnsureRequest{Session: "desk"})
+	text, err := json.Marshal(map[string]string{"text": strings.Repeat("x", 400)})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var want []string
+	for range messages {
+		sent := call[wire.SendReply](t, b, wire.PathSend, bob, wire.SendRequest{
+			Session: "desk",
+			Message: &wire.SendMessage{Kind: wire.KindDirect, To: "alice/laptop", Body: text},
+		})
+		want = append(want, sent.ID)
+	}
+
+	var got []string
+	req := wire.PullRequest{Session: "laptop", Limit: 100}
+	for page := 0; ; page++ {
+		if page > messages {
+			t.Fatalf("paging does not end: %d pages for %d messages", page, messages)
+		}
+		pulled := call[wire.PullReply](t, b, wire.PathPull, alice, req)
+		if len(pulled.Messages) == 0 || len(pulled.Messages) == messages {
+			t.Fatalf("page %d holds %d records, want some and not all of them", page, len(pulled.Messages))
+		}
+		for _, msg := range pulled.Messages {
+			got = append(got, msg.ID)
+			req.After = []wire.PullFloor{{Log: msg.Log, Seq: msg.Seq}}
+		}
+		if !pulled.More {
+			break
+		}
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("paged = %v, want every message once, in order: %v", got, want)
+	}
+}
+
 // TestWithConfig: the limits of the broker are the test's to set, and the
 // org token reaches the GitHub provider.
 func TestWithConfig(t *testing.T) {

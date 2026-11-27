@@ -67,6 +67,11 @@ const (
 	// defaultWriteTimeout is how long one write to an event stream may take
 	// before the broker gives the client up.
 	defaultWriteTimeout = 30 * time.Second
+	// defaultPageBytes is the byte budget of one page of unread records: a
+	// pull reply, or one read of an event stream from the store. The payload
+	// limit is the largest record, so the default is a few of the largest
+	// records, or hundreds of ordinary ones.
+	defaultPageBytes = 1 << 20
 )
 
 // Config is the configuration of a broker.
@@ -121,12 +126,15 @@ type Config struct {
 	// MaxMessageBytes is the limit on the size of a payload.
 	MaxMessageBytes int
 
-	// keepAlive, sweepInterval and writeTimeout are knobs for tests: the time
-	// between two keep-alive pings on an event stream, the time between two
-	// retention sweeps, and how long one write to an event stream may take.
+	// keepAlive, sweepInterval, writeTimeout and pageBytes are knobs for
+	// tests, fixed in a real broker: the time between two keep-alive pings on
+	// an event stream, the time between two retention sweeps, how long one
+	// write to an event stream may take, and the byte budget of a page of
+	// unread records.
 	keepAlive     time.Duration
 	sweepInterval time.Duration
 	writeTimeout  time.Duration
+	pageBytes     int
 }
 
 // LoadConfig returns the effective configuration: base, overridden by every
@@ -273,6 +281,9 @@ func (c Config) withDefaults() Config {
 	if c.writeTimeout == 0 {
 		c.writeTimeout = defaultWriteTimeout
 	}
+	if c.pageBytes == 0 {
+		c.pageBytes = defaultPageBytes
+	}
 	return c
 }
 
@@ -300,6 +311,9 @@ func (c Config) checkLimits() error {
 	}
 	if c.MaxMessageBytes <= 0 || c.MaxMessageBytes > MaxMessageBytesLimit {
 		return fmt.Errorf("broker config: the message size limit must be between 1 and %d bytes", MaxMessageBytesLimit)
+	}
+	if c.pageBytes <= 0 {
+		return errors.New("broker config: the byte budget of a page must be positive")
 	}
 	return nil
 }

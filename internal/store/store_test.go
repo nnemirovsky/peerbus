@@ -163,7 +163,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"Unread": func() error {
-			_, _, err := s.Unread("alice", "laptop", 10, nil)
+			_, _, err := s.Unread("alice", "laptop", 10, anyBytes, nil)
 			return err
 		},
 		"Ack": func() error {

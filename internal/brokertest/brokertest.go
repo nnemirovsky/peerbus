@@ -54,6 +54,7 @@ type options struct {
 	config        broker.Config
 	keepAlive     time.Duration
 	sweepInterval time.Duration
+	pageBytes     int
 }
 
 // Option configures the broker New builds.
@@ -87,6 +88,15 @@ func WithKeepAlive(d time.Duration) Option {
 // WithSweepInterval sets the time between two retention sweeps.
 func WithSweepInterval(d time.Duration) Option {
 	return func(o *options) { o.sweepInterval = d }
+}
+
+// WithPageBytes sets the byte budget of one page of unread records, which is
+// 1 MiB otherwise. A pull reply ends before the record that would take its
+// payloads past the budget, with "more" set and at least one record in it,
+// so a small budget lets a test see a page end early without megabytes of
+// messages.
+func WithPageBytes(n int) Option {
+	return func(o *options) { o.pageBytes = n }
 }
 
 // clock is a clock that stands still until it is moved.
@@ -224,7 +234,8 @@ func (b *Broker) start() {
 
 	svc, err := broker.NewService(b.opts.config, b.store, provider, b.appender,
 		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
-		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval))
+		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
+		broker.WithPageBytes(b.opts.pageBytes))
 	if err != nil {
 		b.t.Fatalf("brokertest: the service: %v", err)
 	}

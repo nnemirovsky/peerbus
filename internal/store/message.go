@@ -45,6 +45,13 @@ type MessageRow struct {
 	Received time.Time
 }
 
+// Size is what the message counts against the byte budget of a page of
+// Unread: the bytes of its payload and of its signature, the two parts whose
+// size the sender chooses. The rest of a row is short names and numbers.
+func (m MessageRow) Size() int {
+	return len(m.Payload) + len(m.SigValue)
+}
+
 // AppendResult reports what Append did.
 type AppendResult struct {
 	// LogID is the row id of the log that holds the message.

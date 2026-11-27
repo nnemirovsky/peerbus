@@ -34,6 +34,7 @@ func TestNewService_Errors(t *testing.T) {
 		{"no provider", Config{}, tb.store, nil},
 		{"negative token lifetime", Config{TokenTTL: -time.Second}, tb.store, provider},
 		{"message size limit too large", Config{MaxMessageBytes: MaxMessageBytesLimit + 1}, tb.store, provider},
+		{"negative page budget", Config{pageBytes: -1}, tb.store, provider},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

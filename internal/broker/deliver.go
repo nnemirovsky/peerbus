@@ -14,7 +14,8 @@ const (
 	defaultPullLimit = 100
 	// maxPullLimit is the most records one pull returns. A request that asks
 	// for more gets this many, and "more" in the reply says that some are
-	// left.
+	// left. The byte budget of a page (Config.pageBytes) can end a pull
+	// before either limit.
 	maxPullLimit = 500
 )
 
@@ -55,6 +56,14 @@ func (s *Service) delivered(id, to, via string) {
 // own messages are left out. More in the reply says that unread records
 // remain behind the returned ones.
 //
+// A reply also has a byte budget, so that a backlog of large records is
+// never in memory as a whole: the page ends before the record that would
+// take its payloads and signatures past the budget (1 MiB), with More set.
+// A pull can therefore return fewer records than its limit while more are
+// left; only More says whether a client has everything. The first unread
+// record is returned whatever its size, so a client that follows More with
+// acks or floors always moves on.
+//
 // A pull never moves a cursor: what it returned comes back until it is
 // acked. req.After lets a client page without acking. It holds floors, and
 // in the log of a floor only the records above max(cursor, floor) are
@@ -86,7 +95,7 @@ func (s *Service) Pull(caller Caller, req wire.PullRequest) (wire.PullReply, err
 	if err != nil {
 		return wire.PullReply{}, err
 	}
-	rows, more, err := s.store.Unread(key.Login, key.Name, limit, after)
+	rows, more, err := s.store.Unread(key.Login, key.Name, limit, s.cfg.pageBytes, after)
 	if err != nil {
 		return wire.PullReply{}, fmt.Errorf("pull: %w", err)
 	}

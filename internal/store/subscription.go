@@ -273,37 +273,41 @@ func (s *Store) Subscribers(logID int64) ([]SessionKey, error) {
 	return out, nil
 }
 
-// Unread returns up to limit messages the session of login has not acked,
-// across every log it reads, ordered by log id and then seq. The session's
-// own messages are left out. more reports that further unread messages exist
-// behind the returned ones.
+// Unread returns one page of the messages the session of login has not
+// acked, across every log it reads, ordered by log id and then seq. The
+// session's own messages are left out. more reports that further unread
+// messages exist behind the returned ones.
+//
+// A page has two bounds. It holds at most limit messages, and it ends before
+// the message that would take it past maxBytes bytes (see MessageRow.Size),
+// so a backlog of large messages is never read into memory as a whole. The
+// first unread message is returned whatever its size: a page is empty only
+// when nothing is unread, and a caller that follows more always moves on.
 //
 // after holds optional floors keyed by log id: in such a log only messages
 // with a seq above max(cursor, floor) are returned, which lets a caller page
 // without acking. The number of floors is not limited, and a floor for a log
 // the session does not read is ignored. Unread never moves a cursor. A
 // session that does not exist has nothing unread.
-func (s *Store) Unread(login, session string, limit int, after map[int64]int64) (msgs []MessageRow, more bool, err error) {
+func (s *Store) Unread(login, session string, limit, maxBytes int, after map[int64]int64) (msgs []MessageRow, more bool, err error) {
 	if err := s.ready(); err != nil {
 		return nil, false, err
 	}
 	if limit <= 0 {
 		return nil, false, fmt.Errorf("unread: limit must be positive, got %d", limit)
 	}
+	if maxBytes <= 0 {
+		return nil, false, fmt.Errorf("unread: the byte budget must be positive, got %d", maxBytes)
+	}
 	key := SessionKey{Login: login, Name: session}
-	// One row more than asked for tells whether anything is left behind.
+	page := unreadPage{limit: limit, maxBytes: maxBytes}
 	err = withReadTx(s.db, func(tx *sql.Tx) error {
-		var err error
-		msgs, err = unreadMessages(tx, key, limit+1, after)
-		return err
+		return page.read(tx, key, after)
 	})
 	if err != nil {
 		return nil, false, fmt.Errorf("unread: %w", err)
 	}
-	if len(msgs) > limit {
-		return msgs[:limit], true, nil
-	}
-	return msgs, false, nil
+	return page.msgs, page.more, nil
 }
 
 // unreadFloor is one log a session may have unread messages in: the session
@@ -313,17 +317,30 @@ type unreadFloor struct {
 	seq   int64
 }
 
-// unreadMessages reads up to limit unread messages of key, log by log.
+// unreadPage is one page of unread messages while it is read.
+type unreadPage struct {
+	// limit and maxBytes are the two bounds of the page.
+	limit    int
+	maxBytes int
+
+	msgs []MessageRow
+	// used is the size of msgs in bytes.
+	used int
+	// more says that a message was found that the page had no room for.
+	more bool
+}
+
+// read fills the page with the unread messages of key, log by log.
 //
 // The floors are applied here and not in the SQL text: a query with one
 // condition per floor stops compiling at about a thousand of them (SQLite
 // limits the depth of an expression), which a session that reads many logs
 // reaches while it pages without acking. Reading log by log has no such
 // limit, and it stops at the first log that fills the page.
-func unreadMessages(tx *sql.Tx, key SessionKey, limit int, after map[int64]int64) ([]MessageRow, error) {
+func (p *unreadPage) read(tx *sql.Tx, key SessionKey, after map[int64]int64) error {
 	floors, err := unreadFloors(tx, key, after)
 	if err != nil || len(floors) == 0 {
-		return nil, err
+		return err
 	}
 	stmt, err := tx.Prepare(`
 		SELECT ` + messageColumns + `
@@ -331,22 +348,49 @@ func unreadMessages(tx *sql.Tx, key SessionKey, limit int, after map[int64]int64
 		WHERE m.log_id = ? AND m.seq > ? AND m.sender <> ?
 		ORDER BY m.seq ASC LIMIT ?`)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = stmt.Close() }()
 
-	var msgs []MessageRow
 	peer := key.Peer()
 	for _, floor := range floors {
-		if len(msgs) >= limit {
+		// One row more than the page has room for tells whether anything is
+		// left behind, so a page that is full looks at the next log as well.
+		if err := p.readLog(stmt, floor.logID, floor.seq, peer, p.limit-len(p.msgs)+1); err != nil {
+			return err
+		}
+		if p.more {
 			break
 		}
-		msgs, err = appendMessages(msgs, stmt, floor.logID, floor.seq, peer, limit-len(msgs))
-		if err != nil {
-			return nil, err
-		}
 	}
-	return msgs, nil
+	return nil
+}
+
+// readLog runs the prepared message query and adds its rows to the page
+// until one does not fit. It reads no row behind that one, so the page holds
+// at most its byte budget and one message more in memory. The query is
+// closed before readLog returns, so the statement can run again.
+func (p *unreadPage) readLog(stmt *sql.Stmt, args ...any) error {
+	rows, err := stmt.Query(args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		row, err := scanMessage(rows)
+		if err != nil {
+			return err
+		}
+		size := row.Size()
+		if len(p.msgs) >= p.limit || (len(p.msgs) > 0 && size > p.maxBytes-p.used) {
+			p.more = true
+			return nil
+		}
+		p.msgs = append(p.msgs, row)
+		p.used += size
+	}
+	return rows.Err()
 }
 
 // unreadFloors returns the logs key reads that hold a message above
@@ -375,26 +419,6 @@ func unreadFloors(tx *sql.Tx, key SessionKey, after map[int64]int64) ([]unreadFl
 		}
 	}
 	return floors, rows.Err()
-}
-
-// appendMessages runs the prepared message query and appends its rows to
-// msgs. The rows are read to the end before it returns, so the statement can
-// run again.
-func appendMessages(msgs []MessageRow, stmt *sql.Stmt, args ...any) ([]MessageRow, error) {
-	rows, err := stmt.Query(args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		row, err := scanMessage(rows)
-		if err != nil {
-			return nil, err
-		}
-		msgs = append(msgs, row)
-	}
-	return msgs, rows.Err()
 }
 
 // Ack records that the session of login has consumed the log named by ref up

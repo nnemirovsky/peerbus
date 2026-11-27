@@ -82,11 +82,15 @@ func mustCursor(t *testing.T, s *Store, login, session string, ref wire.LogRef) 
 	return sub.Cursor
 }
 
+// anyBytes is a byte budget for Unread that no page of a test reaches, for
+// the tests that bound a page by its number of messages.
+const anyBytes = 1 << 40
+
 // mustUnread returns the ids of the unread messages of the session, in
-// order, and the more flag.
+// order, and the more flag. The page is bounded by limit only.
 func mustUnread(t *testing.T, s *Store, login, session string, limit int, after map[int64]int64) ([]string, bool) {
 	t.Helper()
-	rows, more, err := s.Unread(login, session, limit, after)
+	rows, more, err := s.Unread(login, session, limit, anyBytes, after)
 	if err != nil {
 		t.Fatalf("Unread(%s/%s): %v", login, session, err)
 	}

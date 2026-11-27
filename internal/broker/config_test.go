@@ -55,6 +55,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		keepAlive:       20 * time.Second,
 		sweepInterval:   10 * time.Minute,
 		writeTimeout:    30 * time.Second,
+		pageBytes:       1 << 20,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("LoadConfig(Config{}) =\n%+v\nwant\n%+v", cfg, want)
@@ -166,6 +167,7 @@ func TestLoadConfig_EnvOverridesStruct(t *testing.T) {
 		want.RateWindow = DefaultRateWindow
 		want.sweepInterval = defaultSweepInterval
 		want.writeTimeout = defaultWriteTimeout
+		want.pageBytes = defaultPageBytes
 		if !reflect.DeepEqual(cfg, want) {
 			t.Errorf("LoadConfig(base) =\n%+v\nwant\n%+v", cfg, want)
 		}

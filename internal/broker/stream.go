@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	// streamPageSize is how many records a stream reads from the store in
-	// one query.
+	// streamPageSize is the most records a stream reads from the store in
+	// one query. The byte budget of a page (Config.pageBytes) ends a read
+	// earlier when the records are large.
 	streamPageSize = 500
 	// eventStreamType is the media type of an event stream.
 	eventStreamType = "text/event-stream"
@@ -466,7 +467,7 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 				delete(d.marks, logID)
 			}
 		}
-		rows, more, err := d.s.store.Unread(key.Login, key.Name, streamPageSize, d.marks)
+		rows, more, err := d.s.store.Unread(key.Login, key.Name, streamPageSize, d.s.cfg.pageBytes, d.marks)
 		if err != nil {
 			return fmt.Errorf("stream: %w", err)
 		}

@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -515,7 +517,7 @@ func TestUnread(t *testing.T) {
 	}
 
 	// A returned row is the whole message.
-	rows, _, err := s.Unread("alice", "laptop", 1, map[int64]int64{inbox: 1, mustLog(t, s, broadcastRef).ID: 1})
+	rows, _, err := s.Unread("alice", "laptop", 1, anyBytes, map[int64]int64{inbox: 1, mustLog(t, s, broadcastRef).ID: 1})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("Unread = (%v, %v), want one row", rows, err)
 	}
@@ -525,13 +527,132 @@ func TestUnread(t *testing.T) {
 	}
 
 	for _, limit := range []int{0, -1} {
-		if _, _, err := s.Unread("alice", "laptop", limit, nil); err == nil {
+		if _, _, err := s.Unread("alice", "laptop", limit, anyBytes, nil); err == nil {
 			t.Fatalf("Unread with limit %d: want an error, got nil", limit)
+		}
+		if _, _, err := s.Unread("alice", "laptop", 10, limit, nil); err == nil {
+			t.Fatalf("Unread with a byte budget of %d: want an error, got nil", limit)
 		}
 	}
 	if got, more := mustUnread(t, s, "alice", "phone", 100, nil); len(got) != 0 || more {
 		t.Fatalf("Unread of a session that does not exist = (%v, %v), want nothing", got, more)
 	}
+}
+
+// TestUnreadByteBudget: a page ends before the message that would take it
+// past its byte budget and says that more is left, so a backlog of large
+// messages is never read as a whole. The first unread message comes whatever
+// its size, so a reader that follows "more" always moves on.
+func TestUnreadByteBudget(t *testing.T) {
+	s := openTemp(t)
+	mustSession(t, s, "alice", "laptop")
+	mustSubscribe(t, s, "alice", "laptop", "notes", From{})
+	mustSubscribe(t, s, "alice", "laptop", "minutes", From{})
+
+	// add appends a message whose payload and signature have these sizes.
+	add := func(id string, ref wire.LogRef, payload, sig int) {
+		t.Helper()
+		row := MessageRow{ID: id, Log: ref, Sender: "bob/desk", Payload: bytes.Repeat([]byte("p"), payload)}
+		if sig > 0 {
+			row.SigAlg, row.SigValue, row.SigCheck = wire.AlgHMAC, strings.Repeat("a", sig), wire.SigCheckUnverified
+		}
+		if _, err := s.Append(row, true); err != nil {
+			t.Fatalf("Append(%s): %v", id, err)
+		}
+	}
+	// By log id: the inbox, the broadcast log, notes, minutes.
+	add("direct-1", inboxRef("alice/laptop"), 100, 0)
+	add("bcast-1", broadcastRef, 100, 0)
+	add("notes-1", topicRef("notes"), 100, 0)
+	add("notes-2", topicRef("notes"), 1000, 0)
+	add("notes-3", topicRef("notes"), 60, 40)
+	add("minutes-1", topicRef("minutes"), 100, 0)
+	add("minutes-2", topicRef("minutes"), 100, 0)
+	all := []string{"direct-1", "bcast-1", "notes-1", "notes-2", "notes-3", "minutes-1", "minutes-2"}
+
+	tests := []struct {
+		name     string
+		limit    int
+		maxBytes int
+		want     []string
+		wantMore bool
+	}{
+		{"a budget nothing reaches", 100, anyBytes, all, false},
+		{"a budget of exactly everything", 100, 1600, all, false},
+		{"one byte short of everything", 100, 1599, all[:6], true},
+		{"the page ends before the message that does not fit", 100, 300, all[:3], true},
+		{"a message that fits exactly is in", 100, 200, all[:2], true},
+		{"one byte short of the second message", 100, 199, all[:1], true},
+		{"the first message comes whatever its size", 100, 1, all[:1], true},
+		{"the budget ends the page in the middle of a log", 100, 1300, all[:4], true},
+		{"a signature counts", 100, 1399, all[:4], true},
+		{"a signature that fits", 100, 1400, all[:5], true},
+		{"the limit ends the page first", 2, 1300, all[:2], true},
+		{"the budget ends the page first", 5, 300, all[:3], true},
+		{"both bounds met by the last message", 7, 1600, all, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, more, err := s.Unread("alice", "laptop", tc.limit, tc.maxBytes, nil)
+			if err != nil {
+				t.Fatalf("Unread: %v", err)
+			}
+			if got := rowIDs(rows); !slices.Equal(got, tc.want) || more != tc.wantMore {
+				t.Fatalf("Unread = (%v, %v), want (%v, %v)", got, more, tc.want, tc.wantMore)
+			}
+		})
+	}
+
+	// A message larger than the whole budget is a page of its own, wherever
+	// it stands, and paging with floors still returns everything once.
+	for _, maxBytes := range []int{1, 150, 250, 1100, 1600} {
+		t.Run(fmt.Sprintf("paging with a budget of %d", maxBytes), func(t *testing.T) {
+			var got []string
+			floors := map[int64]int64{}
+			for page := 0; ; page++ {
+				if page > len(all) {
+					t.Fatalf("paging does not end: %d pages for %d messages", page, len(all))
+				}
+				rows, more, err := s.Unread("alice", "laptop", 100, maxBytes, floors)
+				if err != nil {
+					t.Fatalf("Unread: %v", err)
+				}
+				size := 0
+				for _, row := range rows {
+					got = append(got, row.ID)
+					floors[row.LogID] = row.Seq
+					size += row.Size()
+				}
+				if len(rows) > 1 && size > maxBytes {
+					t.Fatalf("a page of %d messages holds %d bytes, over the budget of %d", len(rows), size, maxBytes)
+				}
+				if !more {
+					break
+				}
+				if len(rows) == 0 {
+					t.Fatal("a page without messages says that more are left")
+				}
+			}
+			if !slices.Equal(got, all) {
+				t.Fatalf("paged = %v, want every message once, in order: %v", got, all)
+			}
+		})
+	}
+
+	// The session's own messages take no room and are not "more".
+	mustAppend(t, s, "own-1", "alice/laptop", topicRef("minutes"))
+	if got, more := mustUnread(t, s, "alice", "laptop", 7, nil); !slices.Equal(got, all) || more {
+		t.Fatalf("Unread with an own message behind the page = (%v, %v), want (%v, false)", got, more, all)
+	}
+}
+
+// rowIDs returns the ids of rows, in order.
+func rowIDs(rows []MessageRow) []string {
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	return ids
 }
 
 // TestUnreadManyFloors: the number of after floors is not limited. A query

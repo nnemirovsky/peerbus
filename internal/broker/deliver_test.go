@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/http"
@@ -241,6 +242,145 @@ func TestPull_Limit(t *testing.T) {
 	if body := strings.TrimSpace(string(empty.body)); body != `{"messages":[],"more":false}` {
 		t.Errorf("body of an empty pull = %s", body)
 	}
+}
+
+// appendSized appends n messages of bob/desk to a log, each with a payload of
+// size bytes, and returns their ids.
+func (tb *testBroker) appendSized(t *testing.T, ref wire.LogRef, n, size int) []string {
+	t.Helper()
+	ids := make([]string, 0, n)
+	payload := bytes.Repeat([]byte("x"), size)
+	for range n {
+		id := fmt.Sprintf("sized-message-%06d", messageCounter.Add(1))
+		if _, err := tb.store.Append(store.MessageRow{ID: id, Log: ref, Sender: "bob/desk", Payload: payload}, true); err != nil {
+			t.Fatalf("Append to %s %q: %v", ref.Kind, ref.Name, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// TestPull_ByteBudget: a pull has a byte budget next to its limit. It ends
+// before the record that would take its payloads past the budget and says
+// that more is left, so the broker never holds a backlog of large records in
+// memory, and a client that follows "more" still reads everything once.
+func TestPull_ByteBudget(t *testing.T) {
+	const size = 1000
+	budget := withConfig(func(c *Config) { c.pageBytes = 3*size + size/2 })
+
+	t.Run("the budget ends a page before the limit does", func(t *testing.T) {
+		tb := twoPeers(t, withoutAudit(), budget)
+		tb.mustSubscribe(t, "alice", "laptop", "notes", "")
+		ids := tb.appendSized(t, topicLog("notes"), 8, size)
+
+		for _, limit := range []int{0, 4, 100, maxPullLimit} {
+			got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: limit})
+			if !slices.Equal(idsOf(got.Messages), ids[:3]) || !got.More {
+				t.Errorf("limit %d: %d records, more %v; want the first 3 and more", limit, len(got.Messages), got.More)
+			}
+		}
+		// A limit below the budget still rules.
+		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: 2})
+		if !slices.Equal(idsOf(got.Messages), ids[:2]) || !got.More {
+			t.Errorf("limit 2: %d records, more %v; want the first 2 and more", len(got.Messages), got.More)
+		}
+
+		// Acking what a page held moves on to the next one.
+		tb.ack(t, "alice", "laptop", topicLog("notes"), 3)
+		got = tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop"})
+		if !slices.Equal(idsOf(got.Messages), ids[3:6]) || !got.More {
+			t.Errorf("second page: %v, more %v; want the next 3 and more", idsOf(got.Messages), got.More)
+		}
+		tb.ack(t, "alice", "laptop", topicLog("notes"), 6)
+		got = tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop"})
+		if !slices.Equal(idsOf(got.Messages), ids[6:]) || got.More {
+			t.Errorf("last page: %v, more %v; want the last 2 and no more", idsOf(got.Messages), got.More)
+		}
+	})
+
+	t.Run("a record larger than the budget comes alone", func(t *testing.T) {
+		tb := twoPeers(t, withoutAudit(), budget)
+		tb.mustSubscribe(t, "alice", "laptop", "notes", "")
+		// By log: the inbox, then the topic.
+		small := tb.appendSized(t, inboxLog("alice/laptop"), 1, size)
+		large := tb.appendSized(t, topicLog("notes"), 1, 10*size)
+		after := tb.appendSized(t, topicLog("notes"), 1, size)
+		want := [][]string{small, large, after}
+
+		req := wire.PullRequest{Session: "laptop"}
+		for page, ids := range want {
+			got := tb.mustPull(t, "alice", req)
+			if !slices.Equal(idsOf(got.Messages), ids) || got.More != (page < len(want)-1) {
+				t.Fatalf("page %d = %v, more %v; want %v", page, idsOf(got.Messages), got.More, ids)
+			}
+			for _, msg := range got.Messages {
+				req.After = append(req.After, wire.PullFloor{Log: msg.Log, Seq: msg.Seq})
+			}
+		}
+		if record := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", After: req.After[:1]}).Messages[0]; len(record.Payload) != 10*size {
+			t.Errorf("the large record came with %d bytes of payload, want all %d", len(record.Payload), 10*size)
+		}
+	})
+
+	t.Run("paging with floors returns every record once", func(t *testing.T) {
+		tb := twoPeers(t, withoutAudit(), budget)
+		tb.mustSubscribe(t, "alice", "laptop", "notes", "")
+		want := tb.appendSized(t, inboxLog("alice/laptop"), 2, size)
+		want = append(want, tb.appendSized(t, broadcastLog, 5, size)...)
+		want = append(want, tb.appendSized(t, topicLog("notes"), 4, size)...)
+
+		var got []string
+		floors := map[wire.LogRef]int64{}
+		pages := 0
+		for ; ; pages++ {
+			if pages > len(want) {
+				t.Fatalf("paging does not end: %d pages for %d records", pages, len(want))
+			}
+			req := wire.PullRequest{Session: "laptop", Limit: maxPullLimit}
+			for ref, seq := range floors {
+				req.After = append(req.After, wire.PullFloor{Log: ref, Seq: seq})
+			}
+			reply := tb.mustPull(t, "alice", req)
+			for _, msg := range reply.Messages {
+				got = append(got, msg.ID)
+				floors[msg.Log] = msg.Seq
+			}
+			if !reply.More {
+				break
+			}
+			if len(reply.Messages) == 0 {
+				t.Fatal("a page without records says that more are left")
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("paged =\n%v\nwant every record once, in order:\n%v", got, want)
+		}
+		if pages != 3 {
+			t.Errorf("%d records of %d bytes took %d pages with more, want 3", len(want), size, pages)
+		}
+	})
+
+	t.Run("the option of the service", func(t *testing.T) {
+		tb := twoPeers(t, withoutAudit(), withOption(WithPageBytes(2*size)), withOption(WithPageBytes(0)), withOption(WithPageBytes(-1)))
+		ids := tb.appendSized(t, inboxLog("alice/laptop"), 3, size)
+		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop"})
+		if !slices.Equal(idsOf(got.Messages), ids[:2]) || !got.More {
+			t.Errorf("%d records, more %v; want the first 2 and more", len(got.Messages), got.More)
+		}
+	})
+
+	t.Run("the default budget", func(t *testing.T) {
+		tb := twoPeers(t, withoutAudit())
+		if tb.svc.cfg.pageBytes != 1<<20 {
+			t.Fatalf("the default budget is %d bytes, want 1 MiB", tb.svc.cfg.pageBytes)
+		}
+		// Five of the largest messages are more than a page.
+		ids := tb.appendSized(t, inboxLog("alice/laptop"), 5, wire.MaxMessageBytesDefault)
+		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: maxPullLimit})
+		if !slices.Equal(idsOf(got.Messages), ids[:4]) || !got.More {
+			t.Errorf("%d records, more %v; want the first 4 and more", len(got.Messages), got.More)
+		}
+	})
 }
 
 // TestPull_PagingWithAfter: with the floors of what it has seen a client

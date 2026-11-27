@@ -230,6 +230,42 @@ func TestStream_BacklogOfSeveralPages(t *testing.T) {
 	}
 }
 
+// TestStream_BacklogOfLargeRecords: a stream reads its backlog from the store
+// under a byte budget, so it never holds a backlog of large records in
+// memory. The client sees none of that: every record arrives, in order.
+func TestStream_BacklogOfLargeRecords(t *testing.T) {
+	const (
+		records = 10
+		size    = 1000
+	)
+	var pages atomic.Int64
+	tb := twoPeers(t, withoutAudit(), withConfig(func(c *Config) { c.pageBytes = 3*size + size/2 }),
+		withStreamHooks(streamHooks{backlogRead: func(store.SessionKey) { pages.Add(1) }}))
+	tb.mustSubscribe(t, "alice", "laptop", "notes", "")
+	want := tb.appendSized(t, topicLog("notes"), records, size)
+	// A record larger than the whole budget is a read of its own.
+	want = append(want, tb.appendSized(t, topicLog("notes"), 1, 10*size)...)
+
+	s := tb.attachAs(t, "alice", "laptop")
+	backlog := s.backlog(t)
+	if !slices.Equal(idsOf(backlog), want) {
+		t.Errorf("%d records arrived, want all %d in order", len(backlog), len(want))
+	}
+	if got := len(backlog[len(backlog)-1].Payload); got != 10*size {
+		t.Errorf("the large record came with %d bytes of payload, want %d", got, 10*size)
+	}
+	// Three records fit a read: 3, 3, 3, 1, and the large one.
+	if got := pages.Load(); got != 5 {
+		t.Errorf("the backlog took %d queries, want 5", got)
+	}
+
+	// The stream goes on live where the backlog ended.
+	live := tb.sendText(t, "bob", "desk", "notes", "live")
+	if msg := s.message(t); msg.ID != live.ID || msg.Seq != records+2 {
+		t.Errorf("live record = %s seq %d, want %s seq %d", msg.ID, msg.Seq, live.ID, records+2)
+	}
+}
+
 // TestStream_AppendDuringBacklog: the stream is in the hub before it reads
 // its backlog, so a message that arrives while the backlog is on its way is
 // delivered behind it.
