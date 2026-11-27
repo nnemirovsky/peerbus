@@ -42,7 +42,13 @@ import (
 )
 
 func main() {
+	// The first SIGINT or SIGTERM cancels ctx, and every command ends in an
+	// orderly way: a follow stops, a login stops polling, a command that
+	// waits for stdin stops waiting. From then on the signals have their
+	// default effect again, so a second one ends a process that is stuck in
+	// something no context reaches (a write to a pipe nobody reads).
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
 	code := dispatchContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)

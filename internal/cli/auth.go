@@ -113,7 +113,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 // loginWithToken logs in with a token read from stdin, after the broker
 // accepted it.
 func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
-	token, err := a.readSecret(maxSecretStdin)
+	token, err := a.readSecret(ctx, maxSecretStdin)
 	if err != nil {
 		return err
 	}
@@ -373,7 +373,7 @@ func (a *app) hmac(ctx context.Context, args []string) error {
 		_, _ = fmt.Fprintln(a.stdout(), "the HMAC secret was removed: messages are sent unsigned")
 		return nil
 	}
-	secret, err := a.readSecret(maxSecretStdin)
+	secret, err := a.readSecret(ctx, maxSecretStdin)
 	if err != nil {
 		return err
 	}

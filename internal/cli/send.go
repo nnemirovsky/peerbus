@@ -59,8 +59,9 @@ func textBody(text string) (json.RawMessage, error) {
 }
 
 // sendBody builds the message body from --json, --file or the remaining
-// arguments, of which exactly one source must be given.
-func (a *app) sendBody(jsonFlag, file string, jsonGiven, fileGiven bool, rest []string) (json.RawMessage, error) {
+// arguments, of which exactly one source must be given. Reading the file (or
+// stdin, or a named pipe) stops when ctx ends.
+func (a *app) sendBody(ctx context.Context, jsonFlag, file string, jsonGiven, fileGiven bool, rest []string) (json.RawMessage, error) {
 	sources := 0
 	for _, set := range []bool{jsonGiven, fileGiven, len(rest) > 0} {
 		if set {
@@ -89,7 +90,7 @@ func (a *app) sendBody(jsonFlag, file string, jsonGiven, fileGiven bool, rest []
 			defer func() { _ = f.Close() }()
 			r = f
 		}
-		data, err := io.ReadAll(io.LimitReader(r, maxBodyFile+1))
+		data, err := readInput(ctx, r, maxBodyFile)
 		if err != nil {
 			return nil, failWrap(err, "cannot read the message body")
 		}
@@ -136,7 +137,7 @@ func (a *app) send(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	body, err := a.sendBody(*jsonFlag, *file, given["json"], given["file"], fs.Args())
+	body, err := a.sendBody(ctx, *jsonFlag, *file, given["json"], given["file"], fs.Args())
 	if err != nil {
 		return err
 	}

@@ -3,9 +3,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/trust"
@@ -174,5 +177,108 @@ func TestHelpersRefuseAShortSecret(t *testing.T) {
 	}
 	if _, err := c.receiver(context.Background()); err == nil || c.a.report(err) != 2 {
 		t.Fatalf("receiver: %v", err)
+	}
+}
+
+// silentStdin is a stdin that is open and never delivers anything, like a
+// terminal nobody types at or the pipe of a harness that keeps its end open.
+// entered is closed when a command starts to read from it.
+type silentStdin struct {
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func newSilentStdin(t *testing.T) *silentStdin {
+	s := &silentStdin{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(s.release) })
+	return s
+}
+
+func (s *silentStdin) Read([]byte) (int, error) {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return 0, io.EOF
+}
+
+// TestCommandsWaitingForStdinEndWithTheContext: SIGINT and SIGTERM reach a
+// command as the end of its context. A command that is waiting for stdin at
+// that moment (a token, a secret, a message body) must end too, with a
+// failure, instead of staying alive until stdin closes.
+func TestCommandsWaitingForStdinEndWithTheContext(t *testing.T) {
+	b := brokertest.New(t)
+	gh := githubBroker(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+		// loggedIn says the command needs alice's session
+		loggedIn bool
+	}{
+		{"login on a static broker", []string{"login", "--url", b.URL()}, false},
+		{"login --token-stdin", []string{"login", "--token-stdin", "--url", gh.URL()}, false},
+		{"hmac set", []string{"hmac", "set"}, false},
+		{"send --file -", []string{"send", "--topic", "notes", "--file", "-"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCLIEnv(t)
+			if tc.loggedIn {
+				env = userWithSession(t, b, "alice", "laptop")
+			}
+			stdin := newSilentStdin(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			done := make(chan int, 1)
+			go func() {
+				done <- RunContext(ctx, tc.args, Env{
+					Stdin: stdin, Stdout: &stdout, Stderr: &stderr,
+					Getenv: func(k string) string { return env.vars[k] },
+					Cwd:    env.cwd, Now: env.clock.Now,
+				})
+			}()
+			select {
+			case <-stdin.entered:
+			case code := <-done:
+				t.Fatalf("the command ended with %d before it read stdin: %s", code, stderr.String())
+			case <-time.After(waitLimit):
+				t.Fatal("the command never read stdin")
+			}
+			cancel() // what a signal does
+			select {
+			case code := <-done:
+				if code != ExitFailed || !strings.Contains(stderr.String(), "interrupted") {
+					t.Fatalf("exit code %d, stderr %q, want a failure that says interrupted", code, stderr.String())
+				}
+			case <-time.After(waitLimit):
+				t.Fatal("the command is still waiting for stdin after its context ended")
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q", stdout.String())
+			}
+			if tc.args[0] != "send" {
+				if got := mustCreds(t, env); got.Token != "" || got.HMACSecret != "" {
+					t.Errorf("credentials after the interrupt = %+v", got)
+				}
+			}
+		})
+	}
+}
+
+// TestReadInput: the read ends with its data, with the limit, or with the
+// context.
+func TestReadInput(t *testing.T) {
+	data, err := readInput(context.Background(), strings.NewReader("abc"), 10)
+	if err != nil || string(data) != "abc" {
+		t.Fatalf("readInput = %q, %v", data, err)
+	}
+	// one byte more than the limit is read, so the caller can tell
+	data, err = readInput(context.Background(), strings.NewReader("abcdef"), 3)
+	if err != nil || len(data) != 4 {
+		t.Fatalf("readInput over the limit = %q, %v", data, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := readInput(ctx, newSilentStdin(t), 10); !errors.Is(err, errInterrupted) {
+		t.Fatalf("readInput with an ended context = %v, want errInterrupted", err)
 	}
 }

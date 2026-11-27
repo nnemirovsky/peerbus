@@ -448,10 +448,41 @@ func jsonLine(v any) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
+// errInterrupted is what readInput returns when the command was told to stop
+// while it was waiting for input.
+var errInterrupted = errors.New("interrupted while waiting for input")
+
+// readInput reads r to its end, at most limit+1 bytes, or until ctx ends
+// (errInterrupted).
+//
+// A read from a terminal, or from a pipe whose writer stays open and silent,
+// has no end and cannot be given a context. Left to itself it would keep a
+// command alive through SIGINT and SIGTERM, which only cancel the context, so
+// the read runs in a goroutine of its own and the command stops waiting for
+// it when the context ends. The goroutine is left behind then; the process
+// is about to exit.
+func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(r, limit+1))
+		done <- result{data, err}
+	}()
+	select {
+	case res := <-done:
+		return res.data, res.err
+	case <-ctx.Done():
+		return nil, errInterrupted
+	}
+}
+
 // readSecret reads a single-line secret from stdin: at most limit bytes,
-// surrounding whitespace removed.
-func (a *app) readSecret(limit int64) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(a.stdin(), limit+1))
+// surrounding whitespace removed. It stops waiting when ctx ends.
+func (a *app) readSecret(ctx context.Context, limit int64) (string, error) {
+	data, err := readInput(ctx, a.stdin(), limit)
 	if err != nil {
 		return "", failWrap(err, "cannot read stdin")
 	}
