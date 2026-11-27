@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -28,6 +29,9 @@ const (
 	// events. A record near the size limit grows the buffer far beyond what
 	// the next events need.
 	keptBufferBytes = 64 << 10
+	// placementLocks is the number of locks that order stream reads against
+	// cursor placements.
+	placementLocks = 64
 )
 
 var (
@@ -125,6 +129,10 @@ type hub struct {
 	streams map[store.SessionKey]*stream
 	// closed is set by shutdown: the hub takes no stream any more.
 	closed bool
+
+	// placement orders the reads of a stream against the placement of a
+	// cursor; see placementLock.
+	placement [placementLocks]sync.Mutex
 }
 
 func newHub(st *store.Store, log *slog.Logger) *hub {
@@ -228,6 +236,31 @@ func (h *hub) notify(ref wire.LogRef, logID int64) {
 		}
 		h.wake(readers...)
 	}
+}
+
+// placementLock returns the lock that orders the reads of a session's stream
+// and the placements of its cursors. A fixed set of locks serves every
+// session, so nothing has to be cleaned up when a session goes.
+func (h *hub) placementLock(key store.SessionKey) *sync.Mutex {
+	sum := fnv.New32a()
+	_, _ = sum.Write([]byte(key.Login))
+	_, _ = sum.Write([]byte{'/'})
+	_, _ = sum.Write([]byte(key.Name))
+	return &h.placement[sum.Sum32()%placementLocks]
+}
+
+// holdPlacement takes the placement lock of the session until the returned
+// function is called. A caller that places a cursor of the session holds it
+// from before the write to the store until it has told the stream with
+// subscriptionChanged, and the stream reads the store under the same lock,
+// so the stream sees the new cursor and the reset together or neither. A
+// read that lands between the two would send the records of the new cursor,
+// the client would ack some of them, and the reset would then make the
+// stream read again from the moved cursor and send the rest a second time.
+func (h *hub) holdPlacement(key store.SessionKey) (release func()) {
+	m := h.placementLock(key)
+	m.Lock()
+	return m.Unlock
 }
 
 // subscriptionChanged tells the session's stream that its cursor on the log
@@ -460,14 +493,7 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 			}
 		default:
 		}
-		for logID, cursor := range d.st.takeResets() {
-			if cursor > 0 {
-				d.marks[logID] = cursor
-			} else {
-				delete(d.marks, logID)
-			}
-		}
-		rows, more, err := d.s.store.Unread(key.Login, key.Name, streamPageSize, d.s.cfg.pageBytes, d.marks)
+		rows, more, err := d.readUnread()
 		if err != nil {
 			return fmt.Errorf("stream: %w", err)
 		}
@@ -490,6 +516,23 @@ func (d *delivery) flush(ctx context.Context, backlog bool) error {
 			return nil
 		}
 	}
+}
+
+// readUnread applies the resets that arrived and reads one page of the
+// records the session has not acked and this stream has not written. It runs
+// under the placement lock of the session, so a cursor is never placed halfway
+// through it.
+func (d *delivery) readUnread() ([]store.MessageRow, bool, error) {
+	defer d.s.hub.holdPlacement(d.st.key)()
+	for logID, cursor := range d.st.takeResets() {
+		if cursor > 0 {
+			d.marks[logID] = cursor
+		} else {
+			delete(d.marks, logID)
+		}
+	}
+	key := d.st.key
+	return d.s.store.Unread(key.Login, key.Name, streamPageSize, d.s.cfg.pageBytes, d.marks)
 }
 
 // keepAlive does what is due once per keep-alive interval: it records that

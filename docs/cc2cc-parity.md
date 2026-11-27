@@ -1,42 +1,47 @@
 # cc2cc → peerbus parity matrix
 
 This is the validation matrix proving peerbus does not regress any of the
-[`non4me/cc2cc`](https://github.com/non4me/cc2cc) launch/ergonomics behaviors
-called out in the plan's discovery context. Each row states the cc2cc
-behavior, the peerbus mechanism that subsumes it, and the **exact test in
-`internal/integration/parity_test.go`** that proves it.
+[`non4me/cc2cc`](https://github.com/non4me/cc2cc) launch and ergonomics
+behaviors called out in the plan's discovery context. Each row states the cc2cc
+behavior, the peerbus v2 mechanism that subsumes it, and the tests in
+`internal/integration` that prove it.
 
-The full plan (Task 1 `✅ RESOLVED`) is in force: the cc adapter (Task 11) is
-built and the `cc` parity rows (auto-register/unique-name, push-wake) are
-**in scope**. The generic-only reduced variant was rescinded.
+The suite drives a real broker (`internal/brokertest`, a SQLite file) through
+four surfaces behind one `Driver` interface: the raw API client, the CLI, the
+`cc` adapter and the `generic` adapter. `TestParityMatrix` sends every kind
+of message (topic, direct, broadcast), unsigned and HMAC-signed, from every
+surface to every surface (16 ordered pairs) and checks sender, kind, topic,
+body, tier and framing, and that the message shows exactly once.
 
-| # | Parity row | cc2cc behavior | peerbus mechanism | Proving test(s) |
-|---|------------|----------------|-------------------|-----------------|
-| 1 | Auto-register / unique name | each Claude session auto-claims a unique peer name on launch | broker `register` binds a unique name under a bearer token; the cc adapter mints `cc-<host>-<pid>-<rand>` via `channel.UniqueName` when no name is configured; duplicate-name claim under the same token is a takeover, under a different token is rejected | `TestParity_AutoRegisterUniqueName`, `TestParity_CCAutoRegisterUniqueName` |
-| 2 | Peer discovery | a session can list the other live peers | broker `peers` control frame returns the current registry; exposed to agents as the `bus.peers` MCP tool | `TestParity_PeerDiscovery` |
-| 3 | Direct message | session A messages session B by name | `send` to `<name>`: durable enqueue + deliver-if-connected else queue; HMAC-signed end-to-end | `TestParity_DirectMessage` |
-| 4 | Broadcast | a session fans a message out to all other sessions | `to:*` broadcast fans out to every currently-registered peer **except the sender**, one durable copy + own ack each; no late-joiner backfill. The broadcast copy is the sender's **verbatim signed envelope** (`to:"*"`, original id/HMAC) — per-recipient routing/ack rides on `wire.Deliver.delivery_key`, OUTSIDE the HMAC subset — so it verifies **end-to-end exactly like a direct message**. The parity test now **hard-asserts** real generic-bus delivery + end-to-end HMAC verify (no log-and-skip tolerance). | `TestParity_BroadcastFanOutSenderExcluded` |
-| 5 | HMAC signing / trust | messages are HMAC-SHA256 signed; recipients reject forged ones | per-message HMAC over the canonical envelope carried end-to-end; recipient verifies before surfacing; a compromised broker cannot forge a peer. Holds for **both** direct and broadcast: the broker never mutates the signed envelope, so neither path is broker-trusted. | `TestParity_HMACSignedDeliversAndForgedRejected` |
-| 6 | Offline persistence + delivery on next session | a message to an offline peer is delivered when it next comes online | offline recipients' messages persist in SQLite (`delivered=0`); flushed on register/next drain; unacked redeliver on reconnect | `TestParity_OfflinePersistenceThenDrain` |
-| 7 | Push-wake (cc) | an inbound message wakes an idle Claude session and creates a turn | the cc adapter is the `claude/channel` MCP server; a broker `deliver` maps to exactly one `notifications/claude/channel` JSON-RPC notification (`{content, meta:{from,source,msg_id}}`) — the in-process automatable proxy for push-wake | `TestParity_CCPushWakeNotification` (in-process proxy) + real interactive `claude` session confirmation: see [`docs/manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md) (Post-Completion, not automatable) |
+| # | Parity row | cc2cc behavior | peerbus v2 mechanism | Proving test(s) |
+|---|------------|----------------|----------------------|-----------------|
+| 1 | Auto-register / unique name | each Claude session auto-claims a unique peer name on launch | the cc adapter mints `<adjective>-<noun>-<3 base36>` and creates the session with `create_only`, rotating on `session_exists`; a session is `<login>/<name>`, so logins never collide; a second adapter on the same session takes over its stream and the first is told (`replaced`) | `TestParity_AutoRegisterUniqueName`, `TestParity_SessionTakeover` |
+| 2 | Peer discovery | a session can list the other live peers | `session/list`, exposed as the `bus_peers` MCP tool, with `attached` per peer | `TestParity_PeerDiscovery` |
+| 3 | Direct message | session A messages session B by name | `send` with kind `direct` into the inbox log of `<login>/<session>`; durable, signed end to end when a secret is set | `TestParityMatrix` (`direct`, every pair) |
+| 4 | Broadcast | a session fans a message out to all other sessions | one append to the broadcast log that every session reads; the sender is excluded, a session that joins later gets no backfill | `TestParity_BroadcastFanOutSenderExcluded`, `TestParityMatrix` (`broadcast`), `TestScenarioBroadcast` |
+| 5 | HMAC signing / trust | messages are HMAC-SHA256 signed; recipients reject forged ones | HMAC over the exact payload bytes; the receiver classifies the tier itself (`signed`, `attested`, `invalid`); `invalid` is dropped before any surface | `TestScenarioSignedAndAttested`, `TestScenarioForgedSignatureDropped`, `TestScenarioForgedFromRejected` |
+| 6 | Offline persistence + delivery on next session | a message to an offline peer is delivered when it next comes online | messages are durable in the inbox log; the next pull or stream attach reads them | `TestScenarioOfflineDirectDelivered`, `TestScenarioBrokerRestart` |
+| 7 | Push-wake (cc) | an inbound message wakes an idle Claude session and creates a turn | the cc adapter is the `claude/channel` server; each surfaced message is exactly one `notifications/claude/channel` with the framed content and identifier-safe meta | `TestParity_PushWakeNotification` (in-process proxy) and the live check in [`manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md) |
 
-## Additional integration coverage (delivery-model correctness)
+## Additional coverage (delivery-model correctness)
 
 | Property | Why it matters | Proving test |
 |----------|----------------|--------------|
-| Bad-token register rejected | token auth gate; a peer name is bindable only under a valid token | `TestParity_BadTokenRegisterRejected` |
-| Dedupe on redelivery | at-least-once + reconnect ⇒ duplicate redelivery is expected; the shared consumer dedupe must surface each id to the host exactly once | `TestParity_DedupeOnRedelivery` |
+| Bad token rejected | the token is the gate to every session | `TestParity_BadTokenRejected` |
+| Revoked token | refused on the next call, its open stream closed | `TestScenarioRevokedToken` |
+| Dedupe on redelivery | a lost ack makes the broker send a record again; it must not show twice | `TestScenarioLostAckIsDeduped` |
+| Late joiner / `from end` / hand-over | topics replay, a new session continues where another stopped | `TestScenarioLateJoinerReplaysFromStart`, `TestScenarioFromEndSkipsHistory`, `TestScenarioSessionHandover` |
+| Rewind | `from start` on a read topic shows it again, also when another client asks (stream surfaces) | `TestScenarioRewind` |
+| Header and control-character safety | a body cannot forge a header or reach the terminal | `TestScenarioHeaderImitation`, `TestScenarioControlCharacters` |
+| Rate limit, paging, retention | loop backstop, byte-budget pages, pruning | `TestScenarioRateLimit`, `TestScenarioPagedBacklog`, `TestScenarioRetention` |
 
 ## Push-wake: in-process proxy vs. real session
 
-The `claude/channel` push-wake cannot be unit-tested without a real
-interactive `claude --dangerously-load-development-channels` session (no
-non-interactive agent can launch one). `TestParity_CCPushWakeNotification`
-asserts the **automatable proxy**: a broker `deliver` to a `cc` adapter
-produces exactly one well-formed `notifications/claude/channel` notification
-with the correct `content` + `meta`. That notification *is* the wire signal
-Claude Code consumes to wake an idle session. The final go/no-go for the cc
-adapter — confirming the notification actually creates a turn in a live idle
-session and that `bus.*` replies work — is the manual checklist in
-[`docs/manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md)
-(Post-Completion, documented, not automated).
+The `claude/channel` push-wake cannot be unit-tested without a real interactive
+`claude --dangerously-load-development-channels` session. `TestParity_PushWakeNotification`
+asserts the automatable proxy: a message for a `cc` adapter produces exactly one
+well-formed `notifications/claude/channel` notification with the right `content`
+and `meta`. The final check, that the notification creates a turn in a live idle
+session and that the `bus_*` replies work, is the manual checklist in
+[`manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md) (Post-Completion,
+not automated).

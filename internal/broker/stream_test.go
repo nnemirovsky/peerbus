@@ -1480,3 +1480,47 @@ func TestEventWriter(t *testing.T) {
 		}
 	})
 }
+
+// TestStream_SubscribeRacingAttachSendsOnce: a session that attaches its
+// stream at the moment it subscribes from the start reads each record of the
+// topic once. A stream read that landed between the write of the cursor and
+// the reset made the stream read again from a cursor the client's acks had
+// moved, and send a record a second time.
+func TestStream_SubscribeRacingAttachSendsOnce(t *testing.T) {
+	tb := twoPeers(t)
+	history := tb.appendMessages(t, topicLog("quiet"), "bob/desk", 3)
+	for i := range 25 {
+		// the sentinels of the earlier rounds are part of the topic now
+		session := fmt.Sprintf("racer%d", i)
+		tb.ensureSession(t, "alice", session)
+		subscribed := make(chan string, 1)
+		go func() {
+			tb.mustSubscribe(t, "alice", session, "quiet", "start")
+			subscribed <- tb.sendText(t, "bob", "desk", "quiet", "sentinel").ID
+		}()
+		s := tb.attachAs(t, "alice", session)
+		s.expect(t, wire.EventHello)
+		var sentinel string
+		var got []string
+		for sentinel == "" || !slices.Contains(got, sentinel) {
+			if sentinel == "" && len(got) > len(history) {
+				// the sentinel is behind the history: it is the next id
+				// the goroutine reports
+				sentinel = <-subscribed
+				continue
+			}
+			ev := s.nextEvent(t)
+			if ev.name != wire.EventMessage {
+				continue
+			}
+			msg := decodeRecord(t, ev.data)
+			got = append(got, msg.ID)
+			tb.mustAck(t, "alice", session, wire.AckEntry{Log: msg.Log, Seq: msg.Seq})
+		}
+		if !slices.Equal(got[:len(got)-1], history) {
+			t.Fatalf("round %d: the stream sent %v, want the history %v once, then the sentinel", i, got, history)
+		}
+		s.cancel()
+		history = append(history, sentinel)
+	}
+}

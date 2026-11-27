@@ -152,6 +152,10 @@ func (s *Service) Subscribe(caller Caller, req wire.SubscribeRequest) (wire.Subs
 	if err != nil {
 		return wire.SubscribeReply{}, err
 	}
+	// The stream of the session must not read the store between the write of
+	// the cursor and the reset that tells it about the write.
+	release := s.hub.holdPlacement(key)
+	defer release()
 	sub, created, err := s.store.Subscribe(key.Login, key.Name, ref, from, true)
 	if errors.Is(err, store.ErrUnknownSession) {
 		// The caller's own session was found a moment ago, so the missing one
@@ -203,6 +207,8 @@ func (s *Service) Unsubscribe(caller Caller, req wire.UnsubscribeRequest) (wire.
 	if err != nil {
 		return wire.Empty{}, fmt.Errorf("unsubscribe: %w", err)
 	}
+	release := s.hub.holdPlacement(key)
+	defer release()
 	if err := s.store.Unsubscribe(key.Login, key.Name, ref); err != nil {
 		return wire.Empty{}, fmt.Errorf("unsubscribe: %w", err)
 	}

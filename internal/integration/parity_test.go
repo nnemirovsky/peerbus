@@ -1,0 +1,375 @@
+package integration
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/adapter"
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/channel"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// checkFrame fails the test unless the message is framed the way every
+// surface frames it: one header, the fixed notice, then only prefixed lines.
+func checkFrame(t testing.TB, r Received) {
+	t.Helper()
+	lines := strings.Split(r.Framed, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("%s: framed text has %d lines, want a header, the notice and a body: %q", r.ID, len(lines), r.Framed)
+	}
+	if !strings.HasPrefix(lines[0], framing.HeaderPrefix+" ") {
+		t.Fatalf("the first line is not a header: %q", lines[0])
+	}
+	if lines[1] != framing.Notice {
+		t.Fatalf("the second line is not the notice: %q", lines[1])
+	}
+	headers := 0
+	for i, line := range lines {
+		if strings.HasPrefix(line, framing.HeaderPrefix) {
+			headers++
+		}
+		if i >= 2 && !strings.HasPrefix(line, "|") {
+			t.Fatalf("body line %d does not start with the prefix: %q", i-2, line)
+		}
+	}
+	if headers != 1 {
+		t.Fatalf("framed text has %d header lines, want exactly one: %q", headers, r.Framed)
+	}
+}
+
+// kindCase is one kind of message of the matrix: how the receiver is
+// prepared, how the sender sends and what the receiver must show.
+type kindCase struct {
+	name    string
+	prepare func(t testing.TB, r Driver)
+	send    func(s, r Driver, body any) error
+	topic   string
+}
+
+const matrixTopic = "conflict/widgets/12+15"
+
+var matrixKinds = []kindCase{
+	{
+		name:    "topic",
+		prepare: func(t testing.TB, r Driver) { mustSubscribe(t, r, matrixTopic, "") },
+		send:    func(s, _ Driver, body any) error { return s.Post(matrixTopic, body) },
+		topic:   matrixTopic,
+	},
+	{
+		name: "direct",
+		send: func(s, r Driver, body any) error { return s.Direct(r.Self(), body) },
+	},
+	{
+		name: "broadcast",
+		send: func(s, _ Driver, body any) error { return s.Broadcast(body) },
+	},
+}
+
+// mustSubscribe subscribes d to a topic or fails the test.
+func mustSubscribe(t testing.TB, d Driver, topic, from string) {
+	t.Helper()
+	if err := d.Subscribe(topic, from); err != nil {
+		t.Fatalf("%s subscribes to %s: %v", d.Self(), topic, err)
+	}
+}
+
+// TestParityMatrix sends every kind of message from every surface to every
+// surface (16 ordered pairs, with and without a shared HMAC secret) and
+// checks that the receiver shows it exactly once with the same sender, kind,
+// topic, body and tier, framed the same way.
+func TestParityMatrix(t *testing.T) {
+	signings := []struct {
+		name   string
+		secret string
+		tier   trust.Tier
+	}{
+		{"unsigned", "", trust.TierAttested},
+		{"hmac", secretA, trust.TierSigned},
+	}
+	for _, sf := range receivers {
+		for _, rf := range receivers {
+			for _, sg := range signings {
+				for _, k := range matrixKinds {
+					t.Run(sf.name+"->"+rf.name+"/"+sg.name+"/"+k.name, func(t *testing.T) {
+						f := newFixture(t)
+						r := rf.start(t, f.b, driverConfig{login: "bob", session: "recv", secret: sg.secret})
+						s := sf.start(t, f.b, driverConfig{login: "alice", session: "send", secret: sg.secret})
+						if k.prepare != nil {
+							k.prepare(t, r)
+						}
+						body := "hello from " + sf.name + " to " + rf.name
+						if err := k.send(s, r, text(body)); err != nil {
+							t.Fatalf("send: %v", err)
+						}
+
+						got := r.Receive(testTimeout)
+						if len(got) != 1 {
+							t.Fatalf("receiver shows %d messages, want 1: %+v", len(got), got)
+						}
+						m := got[0]
+						checkFrame(t, m)
+						if m.From != "alice/send" {
+							t.Errorf("from = %q, want alice/send", m.From)
+						}
+						if m.Kind != k.name {
+							t.Errorf("kind = %q, want %q", m.Kind, k.name)
+						}
+						if m.Topic != k.topic {
+							t.Errorf("topic = %q, want %q", m.Topic, k.topic)
+						}
+						if m.Tier != string(sg.tier) {
+							t.Errorf("tier = %q, want %q", m.Tier, sg.tier)
+						}
+						if m.Body() != body {
+							t.Errorf("body = %q, want %q", m.Body(), body)
+						}
+						if m.ID == "" {
+							t.Error("the message has no id")
+						}
+						wantBodies(t, "a second read", r.Receive(testTimeout))
+						if own := s.Receive(testTimeout); len(own) != 0 {
+							t.Fatalf("the sender shows its own message: %+v", own)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The tests below carry the cc2cc parity rows of docs/cc2cc-parity.md onto
+// the v2 mechanisms. Direct messages, HMAC trust, offline delivery and
+// deduplication are proved for every surface by the matrix and by the
+// scenarios; the rows that need more than that are here.
+
+// mintedName is the shape of a session name the cc adapter mints.
+var metaKey = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+var mintedName = regexp.MustCompile(`^[a-z]+-[a-z]+-[a-z0-9]{3}$`)
+
+// startUnnamedCC runs a cc adapter that has no session name, completes the
+// handshake and returns the peer name it announces.
+func startUnnamedCC(t testing.TB, b *brokertest.Broker, login string) string {
+	t.Helper()
+	selves := make(chan string, 4)
+	cfg := adapter.Config{Client: client.New(b.URL(), b.Token(login)), Login: login}
+	h := startMCPHost(t, adapter.ModeCC, cfg, func(method string, params json.RawMessage) {
+		var p channel.PushParams
+		if method == channel.PushMethod && json.Unmarshal(params, &p) == nil &&
+			p.Meta[channel.MetaKind] == channel.KindSystem && p.Meta[channel.MetaEvent] == "" {
+			selves <- p.Meta[channel.MetaSelf]
+		}
+	})
+	h.handshake()
+	select {
+	case self := <-selves:
+		return self
+	case <-time.After(testTimeout):
+		t.Fatal("the cc adapter never announced its name")
+		return ""
+	}
+}
+
+// TestParity_AutoRegisterUniqueName: every cc adapter that starts without a
+// name claims a unique one and shows up to the others.
+func TestParity_AutoRegisterUniqueName(t *testing.T) {
+	f := newFixture(t)
+	first := startUnnamedCC(t, f.b, "alice")
+	second := startUnnamedCC(t, f.b, "alice")
+	third := startUnnamedCC(t, f.b, "bob")
+	names := map[string]bool{first: true, second: true, third: true}
+	if len(names) != 3 {
+		t.Fatalf("the adapters share a name: %q %q %q", first, second, third)
+	}
+	for _, self := range []string{first, second, third} {
+		_, session, ok := strings.Cut(self, "/")
+		if !ok || !mintedName.MatchString(session) {
+			t.Fatalf("%q is not a minted peer name", self)
+		}
+	}
+	list, err := f.client("alice").SessionList(context.Background(), wire.SessionListRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]bool{}
+	for _, p := range list.Sessions {
+		listed[p.Name] = true
+	}
+	for self := range names {
+		if !listed[self] {
+			t.Fatalf("%s is not in the session list %v", self, listed)
+		}
+	}
+}
+
+// TestParity_SessionTakeover: a second adapter that claims the session of a
+// running one takes over its stream, the first is told, and only the second
+// receives from then on. The same session name under another login is another
+// peer.
+func TestParity_SessionTakeover(t *testing.T) {
+	f := newFixture(t)
+	alice := sender(t, f)
+	first := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
+	waitAttached(t, f.client("alice"), "bob/desk", true)
+	second := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
+	eventually(t, "the first adapter to be told", func() bool {
+		for _, n := range first.systemNotices() {
+			if n[channel.MetaEvent] == channel.EventReplaced {
+				return true
+			}
+		}
+		return false
+	})
+	if err := alice.Direct("bob/desk", text("for the new holder")); err != nil {
+		t.Fatal(err)
+	}
+	wantBodies(t, "the second adapter", second.Receive(testTimeout), "for the new holder")
+	wantBodies(t, "the first adapter", first.Receive(testTimeout))
+
+	other := apiFactory.start(t, f.b, driverConfig{login: "alice", session: "desk"})
+	if other.Self() == second.Self() {
+		t.Fatal("two logins share a peer name")
+	}
+}
+
+// TestParity_PeerDiscovery: a session lists the other live peers, with
+// whether a connection follows each of them.
+func TestParity_PeerDiscovery(t *testing.T) {
+	f := newFixture(t)
+	startCCDriver(t, f.b, driverConfig{login: "alice", session: "pushy"})
+	waitAttached(t, f.client("alice"), "alice/pushy", true)
+	f.ensure("bob", "idle")
+	me := startGeneric(t, f.b, driverConfig{login: "bob", session: "me"}).(*genericDriver)
+
+	r := me.host.call("bus_peers", map[string]any{})
+	if r.isError {
+		t.Fatalf("bus_peers: %s", r.text)
+	}
+	var out struct {
+		Self  string          `json:"self"`
+		Peers []wire.PeerInfo `json:"peers"`
+	}
+	if err := json.Unmarshal(r.data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Self != "bob/me" {
+		t.Fatalf("self = %q, want bob/me", out.Self)
+	}
+	attached := map[string]bool{}
+	for _, p := range out.Peers {
+		attached[p.Name] = p.Attached
+	}
+	want := map[string]bool{"alice/pushy": true, "bob/idle": false}
+	if len(attached) != len(want) {
+		t.Fatalf("peers = %v, want %v (and not the session itself)", attached, want)
+	}
+	for name, a := range want {
+		if got, ok := attached[name]; !ok || got != a {
+			t.Fatalf("peers = %v, want %v", attached, want)
+		}
+	}
+}
+
+// TestParity_BroadcastFanOutSenderExcluded: a broadcast reaches every other
+// session once and signed, and not its sender.
+func TestParity_BroadcastFanOutSenderExcluded(t *testing.T) {
+	f := newFixture(t)
+	cfg := func(login, session string) driverConfig {
+		return driverConfig{login: login, session: session, secret: secretA}
+	}
+	sendr := genericFactory.start(t, f.b, cfg("alice", "sender"))
+	others := []Driver{
+		ccFactory.start(t, f.b, cfg("bob", "one")),
+		genericFactory.start(t, f.b, cfg("bob", "two")),
+		apiFactory.start(t, f.b, cfg("alice", "three")),
+	}
+	if err := sendr.Broadcast(text("to everyone")); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range others {
+		got := o.Receive(testTimeout)
+		wantBodies(t, o.Self(), got, "to everyone")
+		if got[0].Tier != string(trust.TierSigned) || got[0].Kind != "broadcast" {
+			t.Fatalf("%s got %+v, want a signed broadcast", o.Self(), got[0])
+		}
+		wantBodies(t, o.Self()+" again", o.Receive(testTimeout))
+	}
+	wantBodies(t, "the sender", sendr.Receive(testTimeout))
+}
+
+// TestParity_PushWakeNotification: a message for a cc adapter becomes exactly
+// one well-formed notifications/claude/channel push: the framed content and
+// identifier-safe meta. This is the automatable proxy for the push that wakes
+// an idle Claude session; the live check is docs/manual-e2e-claude-channel.md.
+func TestParity_PushWakeNotification(t *testing.T) {
+	f := newFixture(t)
+	cc := startCCDriver(t, f.b, driverConfig{login: "bob", session: "idle"})
+	alice := sender(t, f)
+	if err := alice.Direct("bob/idle", text("wake up")); err != nil {
+		t.Fatal(err)
+	}
+	wantBodies(t, "the message", cc.Receive(testTimeout), "wake up")
+
+	pushes := cc.rawPushes()
+	if len(pushes) != 1 {
+		t.Fatalf("%d pushes, want exactly 1: %+v", len(pushes), pushes)
+	}
+	p := pushes[0]
+	if !strings.Contains(p.Content, "| wake up") || !strings.HasPrefix(p.Content, framing.HeaderPrefix) {
+		t.Fatalf("content is not the framed message: %q", p.Content)
+	}
+	for key, want := range map[string]string{
+		channel.MetaFrom: "alice/s1", channel.MetaKind: "direct", channel.MetaTier: "attested",
+	} {
+		if p.Meta[key] != want {
+			t.Errorf("meta %s = %q, want %q", key, p.Meta[key], want)
+		}
+	}
+	if p.Meta[channel.MetaMsgID] == "" || p.Meta[channel.MetaSource] == "" {
+		t.Errorf("meta lacks the id or the source: %v", p.Meta)
+	}
+	for key := range p.Meta {
+		if !metaKey.MatchString(key) {
+			t.Errorf("meta key %q is not an identifier", key)
+		}
+	}
+}
+
+// TestParity_BadTokenRejected: a token the broker does not know opens
+// nothing: not a session, not an adapter.
+func TestParity_BadTokenRejected(t *testing.T) {
+	f := newFixture(t)
+	bad := client.New(f.b.URL(), "not-a-token-of-this-broker-0123456789")
+	_, err := bad.SessionEnsure(context.Background(), wire.SessionEnsureRequest{Session: "x"})
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Code != wire.CodeUnauthorized {
+		t.Fatalf("ensure with a bad token returned %v, want %s", err, wire.CodeUnauthorized)
+	}
+
+	ctor, err := adapter.Resolve(adapter.ModeGeneric)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ctor(adapter.Config{
+		Client: bad, Session: "x", Login: "alice",
+		Stdin: strings.NewReader(""), Stdout: &strings.Builder{}, Log: testLog{t}.logger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	err = m.Run(ctx)
+	if !errors.As(err, &we) || we.Code != wire.CodeUnauthorized {
+		t.Fatalf("an adapter with a bad token ended with %v, want %s", err, wire.CodeUnauthorized)
+	}
+}
