@@ -54,8 +54,26 @@ func (s *Service) Handler() http.Handler {
 			func(_ context.Context, caller Caller, _ wire.Empty) (wire.Empty, error) {
 				return wire.Empty{}, s.Logout(caller)
 			}),
+		wire.PathSessionEnsure: operation(s, s.SessionEnsure),
+		wire.PathSessionList:   operation(s, s.SessionList),
+		wire.PathSessionDelete: operation(s, s.SessionDelete),
+		wire.PathTopicEnsure:   operation(s, s.TopicEnsure),
+		wire.PathTopicList:     operation(s, s.TopicList),
+		wire.PathTopicInfo:     operation(s, s.TopicInfo),
+		wire.PathSubscribe:     operation(s, s.Subscribe),
+		wire.PathUnsubscribe:   operation(s, s.Unsubscribe),
+		wire.PathSubscriptions: operation(s, s.Subscriptions),
 	}
 	return a
+}
+
+// operation returns the HTTP handler of an operation that needs a token,
+// takes the caller and a request and does not look at the context of the
+// HTTP request: the shape of most methods of a Service.
+func operation[Req, Resp any](s *Service, op func(Caller, Req) (Resp, error)) http.Handler {
+	return handle(s, true, func(_ context.Context, caller Caller, req Req) (Resp, error) {
+		return op(caller, req)
+	})
 }
 
 // ServeHTTP dispatches a request to the handler of its path.

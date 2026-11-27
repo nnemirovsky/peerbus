@@ -10,7 +10,9 @@ import (
 const (
 	auditLogin         = "login"
 	auditTokenRevoke   = "token_revoke"
+	auditSessionCreate = "session_create"
 	auditSessionDelete = "session_delete"
+	auditTopicCreate   = "topic_create"
 )
 
 // The reasons of a token_revoke and of a session_delete event.
@@ -23,6 +25,8 @@ const (
 	// reasonProviderChanged: the login was admitted again under another
 	// identity provider.
 	reasonProviderChanged = "provider_changed"
+	// reasonRequested: the owner of a session asked for its deletion.
+	reasonRequested = "requested"
 )
 
 // The fields of each kind of audit event. An event is hashed into the audit
@@ -42,11 +46,25 @@ type tokenRevokeEvent struct {
 	Reason string `json:"reason"`
 }
 
+// sessionCreateEvent records that a session was created. Session is its peer
+// name.
+type sessionCreateEvent struct {
+	Session string `json:"session"`
+}
+
 // sessionDeleteEvent records that a session was deleted. Session is its peer
 // name.
 type sessionDeleteEvent struct {
 	Session string `json:"session"`
 	Reason  string `json:"reason"`
+}
+
+// topicCreateEvent records that a topic came into being, wherever that
+// happened. By is the peer name of the session that subscribed or posted, or
+// the login of the caller that created the topic without a session.
+type topicCreateEvent struct {
+	Topic string `json:"topic"`
+	By    string `json:"by"`
 }
 
 // auditEvent appends one event to the audit log through the broker's single
