@@ -655,7 +655,8 @@ The payload text in `data:` is cut here for the page.
   check. A failure produces `event: error` and closes the stream. A
   revocation by any path therefore takes effect within one keep-alive
   interval.
-- Every write has a deadline of 30 seconds. A client that stops reading is
+- Every event is written under a deadline: 30 seconds, plus 30 seconds per
+  MiB of the event, the time a reply has. A client that stops reading is
   dropped.
 
 ### What the client does
@@ -678,8 +679,12 @@ The payload text in `data:` is cut here for the page.
 - **Never ack past a record that was not consumed.** If consuming a record
   fails, stop reading, close the stream and attach again. Do not process the
   records behind it.
-- Treat a stream with no event and no ping for three keep-alive intervals as
-  dead and attach again. Before `hello` has told the interval, the limit is 60
+- Treat a stream on which nothing arrived for three keep-alive intervals as
+  dead and attach again. Whatever arrives counts, not only the end of an
+  event or of a ping: the broker sends no ping while it writes one event, and
+  a large record takes longer over a slow connection than the limit. A client
+  that waits for the end of the line cuts the stream in the middle of such a
+  record on every attach. Before `hello` has told the interval, the limit is 60
   seconds, counted from the moment the request is sent. A broker or proxy that
   accepts the request and never answers is dead in the same way, and so is
   one that answers with the header of a refusal and never sends its body: a
@@ -815,7 +820,7 @@ Fixed (constants in the broker):
 | request body | within 30 s plus 30 s per MiB of its `Content-Length`; otherwise `bad_request` and the connection is closed |
 | body of the two `auth/device` calls | 4096 bytes |
 | reply | must be taken within 30 s plus 30 s per MiB of the reply; otherwise the connection is dropped |
-| write to an event stream | 30 s per write |
+| event of a stream | must be taken within 30 s plus 30 s per MiB of the event; otherwise the stream is closed |
 | idle keep-alive connection | closed after 2 minutes |
 | page of unread records (a `pull` reply, one backlog query of a stream) | 500 records and 1 MiB of payload and signature bytes, at least one record |
 | device-flow starts | 30 per minute for the whole broker |
@@ -830,7 +835,8 @@ minutes, so that it closes an idle connection before the broker does.
   buckets are in memory and a restart refills them.
 - **Only `more` says whether a `pull` returned everything.** A page can end
   early on the byte budget or on the record limit. The fixed limits above
-  (time for a body and a reply, the idle timeout, the 4096-byte body of the
+  (time for a body, a reply and an event, the idle timeout, the 4096-byte
+  body of the
   unauthenticated calls, the byte budget of a page) are not configurable.
 - **A stale ack is told by what the broker delivered, not by what it says.**
   An ack from before a rewind is not applied until the replay has handed its

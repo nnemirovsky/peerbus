@@ -417,8 +417,9 @@ arrive in a later release.
   loops and not a quota: more sessions or more topics raise the ceiling. It is
   kept in memory, so a restart resets it.
 - The broker has fixed limits that are not configurable: 10 s for a request
-  header, 30 s plus 30 s per MiB for a request body or a reply, an idle
-  connection closed after 2 minutes, and 4096 bytes for the body of the two
+  header, 30 s plus 30 s per MiB for a request body, a reply or an event of
+  a stream, an idle connection closed after 2 minutes, and 4096 bytes for the
+  body of the two
   unauthenticated device-flow calls. A page of unread records holds 100
   records unless the request asks for another number, 500 at most, and ends
   at 1 MiB whatever the number. Only the `more` member of a `pull` reply says

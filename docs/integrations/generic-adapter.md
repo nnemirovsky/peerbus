@@ -169,17 +169,16 @@ the next drain returns it again: the host withdrew the `bus_drain` call with
 `notifications/cancelled` (while the drain ran, so no answer is written, or
 after the answer went out, because a host that has cancelled a request
 ignores its answer), or the answer could not be written to the host's pipe.
-A cancellation that arrives after the host has drained again, or has moved a
-cursor with `bus_subscribe`, changes nothing: by then the batch counts as
-received. A host that gives a drain up without saying so (a timeout with no
-`notifications/cancelled`) cannot be told from one that got the answer, so
-send the notification.
+A cancellation that arrives after the host has drained again changes nothing:
+by then the batch counts as received. A host that gives a drain up without
+saying so (a timeout with no `notifications/cancelled`) cannot be told from
+one that got the answer, so send the notification.
 
 While the adapter runs it keeps the ids of the batches it could not ack yet,
 so a repeat that follows a failed ack is not returned twice. An ack the broker
 will never take (the session was removed, or the broker says a log is shorter
-than the ack) is dropped with a line on stderr, so it cannot block later
-calls.
+than the ack) is dropped with a line on stderr, so it is not sent again with
+every drain.
 
 An ack names a log and a `seq`, and the adapter can hold one for a while. Two
 things can happen to its log in between, and neither loses a message. When
@@ -188,18 +187,26 @@ goes on numbering after the old one, so the old ack points below everything
 that arrives there. When a cursor is moved back by somebody else, the broker
 does not apply the old ack until it has delivered the replay.
 
-Before `bus_subscribe` with an explicit `from`, and before `bus_unsubscribe`,
-the adapter sends the pending ack first, exactly as the next drain would. An
-ack sets a cursor to the larger of its old value and the acked `seq`, so a
-late ack would undo a rewind. If that ack fails, the tool call fails and
-nothing is changed on the broker. Afterwards the next drain returns the whole
-replay.
+`bus_subscribe` with an explicit `from` and `bus_unsubscribe` move a cursor,
+and they ack nothing either. A host that makes one of these calls while it
+works through a batch has not come back for more, so the batch stays unacked
+in every log, and a host that dies after the call finds it again at the next
+start. For the topic of the call the adapter drops what it holds: the ack of
+that topic from before the move is not sent, and the next drain returns what
+the new cursor asks for, the whole replay after `from: start`. A call that
+failed on the way to the broker counts as a move, because the broker may have
+carried it out; when it had not, the messages of that topic that were pending
+are returned once more.
 
 A rewind made by another process on a session that a generic adapter drains
 (for example `peerbus subscribe TOPIC --from start` next to it) is replayed
 as well. The ack of the last batch goes out with the next drain, the broker
 does not apply it because it is one for a delivery from before the rewind,
-and that drain returns the replay.
+and that drain returns the replay. One case is left open: when that ack
+fails and the pull of the same drain works, the adapter takes the replay for
+a repeat of the batch it could not ack and does not return it. Rewind again,
+or make the rewind through `bus_subscribe` of the adapter, which does not
+depend on the ack.
 
 ## Trust
 

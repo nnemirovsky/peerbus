@@ -169,14 +169,16 @@ credentials file.
   ack is confirmed the id is forgotten (`Receiver.Forget`), so a rewind
   (`subscribe` with `from`) is surfaced again. At `caught-up` the follower
   empties the cache (`Receiver.ForgetAll`). The cache is a plain set and never
-  evicts: an evicted id is a redelivery shown twice. The generic adapter keeps
-  the pending batch and flushes it before `bus_subscribe` with `from` and
-  before `bus_unsubscribe`.
+  evicts: an evicted id is a redelivery shown twice.
 - **The generic adapter acks a batch on the next drain and at no other time.**
   It acks nothing when it ends (stdin closed, a signal): a host that crashed
   in the middle of a batch closes the pipe like one that exits in good order.
   The batch comes again at the next start. A duplicate is acceptable, a loss
-  is not. Do not add an ack on shutdown.
+  is not. Do not add an ack on shutdown, or before a cursor move:
+  `bus_subscribe` with `from` and `bus_unsubscribe` ack nothing. They note the
+  topic (`genericBus.cursorMoved`), and the next drain drops the pending ack
+  and the cached ids of that topic before anything else, so the replay is not
+  taken for a redelivery when the ack of the old batch fails.
 - **A drain whose result did not reach the host is taken back.** What a drain
   returns is pending at once, so the MCP server tells the bus when the reply
   of a `bus_drain` was not written or the host withdrew the call, before the
@@ -256,7 +258,10 @@ credentials file.
   `broker.WithPageBytes` / `brokertest.WithPageBytes`.
 - **Deadlines live in the HTTP layer.** The read deadline of a request body is
   set in `api.ServeHTTP` before the path is looked at, and the write deadline
-  in `api.writeJSON`; both scale with size. A handler adds none of its own.
+  in `api.writeJSON` and, for an event of a stream, in `eventWriter.send`; all
+  three scale with size (`transferTimeout`). A handler adds none of its own.
+  The client's stream watchdog counts every part of a line that arrives
+  (`EventStream.readLine`), or a large record over a slow line looks idle.
   `Service` holds no HTTP code but its three entry points (`Handler`, `Serve`,
   `ListenAndServe`).
 - **Moving a cursor and reading the stream are ordered by one lock.** Code that
