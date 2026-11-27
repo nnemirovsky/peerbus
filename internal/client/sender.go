@@ -16,9 +16,11 @@ const (
 	// sendRetries is how many times a failed send is repeated after the
 	// first attempt.
 	sendRetries = 3
-	// defaultRetryDelay is the pause before the first retry; it doubles for
-	// each further one.
+	// defaultRetryDelay is the longest pause before the first retry; it
+	// doubles for each further one, up to maxRetryDelay. Every pause is
+	// jittered (Backoff).
 	defaultRetryDelay = 200 * time.Millisecond
+	maxRetryDelay     = 5 * time.Second
 )
 
 // Sender posts messages as one session. It builds the payload itself, signs
@@ -38,7 +40,8 @@ type Sender struct {
 	Signer trust.Signer
 	// Clock is the source of the payload timestamp. Nil means time.Now.
 	Clock func() time.Time
-	// RetryDelay is the pause before the first retry. Zero means 200 ms.
+	// RetryDelay is the longest pause before the first retry. Zero means
+	// 200 ms.
 	RetryDelay time.Duration
 }
 
@@ -46,8 +49,9 @@ type Sender struct {
 // wire.BroadcastTo) with body, which must be a JSON value (nil sends null).
 //
 // A network error or a 5xx reply is retried up to three times with the same
-// payload bytes. Every other error, a rate_limited one included, is returned
-// at once.
+// payload bytes, after a jittered pause that doubles (Backoff): the senders
+// that failed together when a broker restarted do not come back together.
+// Every other error, a rate_limited one included, is returned at once.
 func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.RawMessage) (wire.SendReply, error) {
 	now := time.Now
 	if s.Clock != nil {
@@ -74,19 +78,15 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 		req.Sig = &sig
 	}
 
-	delay := s.RetryDelay
-	if delay <= 0 {
-		delay = defaultRetryDelay
-	}
+	backoff := NewBackoff(s.RetryDelay, 0, defaultRetryDelay, maxRetryDelay)
 	for attempt := 0; ; attempt++ {
 		reply, err := s.Client.Send(ctx, req)
 		if err == nil || attempt >= sendRetries || ctx.Err() != nil || !Retryable(err) {
 			return reply, err
 		}
-		if Sleep(ctx, delay) != nil {
+		if Sleep(ctx, backoff.Next()) != nil {
 			return wire.SendReply{}, err
 		}
-		delay *= 2
 	}
 }
 

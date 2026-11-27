@@ -262,6 +262,49 @@ func TestSenderRetries(t *testing.T) {
 	}
 }
 
+// TestSenderRetryPauseIsJittered: the pause before a retry is not the same
+// for every sender. Without jitter every sender that failed when a broker
+// restarted comes back at the same moment. A pause that is not jittered is
+// never shorter than RetryDelay, so one that is proves the jitter.
+func TestSenderRetryPauseIsJittered(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	var mu sync.Mutex
+	var arrived []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		arrived = append(arrived, time.Now())
+		first := len(arrived)%2 == 1
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if first {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(wire.ErrorReply{Error: wire.Internal("boom")})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(wire.SendReply{ID: "x", Seq: 1})
+	}))
+	t.Cleanup(srv.Close)
+
+	s := &client.Sender{Client: client.New(srv.URL, "t"), Session: "desk", Peer: "bob/desk", RetryDelay: delay}
+	var pauses []time.Duration
+	for range 20 {
+		if _, err := s.Send(testContext(t), wire.KindBroadcast, wire.BroadcastTo, nil); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		mu.Lock()
+		pause := arrived[len(arrived)-1].Sub(arrived[len(arrived)-2])
+		mu.Unlock()
+		if pause < delay/2 {
+			t.Fatalf("the retry came after %v, sooner than half of RetryDelay (%v)", pause, delay)
+		}
+		if pause < delay {
+			return
+		}
+		pauses = append(pauses, pause)
+	}
+	t.Fatalf("no retry came sooner than RetryDelay (%v): the pause is not jittered: %v", delay, pauses)
+}
+
 // TestSenderStopsOnCancel does not retry once the context is done.
 func TestSenderStopsOnCancel(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
