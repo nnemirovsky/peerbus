@@ -33,10 +33,14 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/wire` — protocol types: names and their validators, the payload
   (`BuildPayload`, `ParsePayload`), the message record, request and reply
   types of every operation, the error codes and their HTTP statuses.
+- `internal/version` — the build version (`Version`, stamped with `-ldflags
+  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile).
 - `internal/hmac` — HMAC-SHA256 sign/verify over bytes; `MinSecretLen = 32`.
 - `internal/trust` — `Classify` (the tier rules), signers and verifiers.
 - `internal/framing` — the delivery header, notice and prefixed body, channel
-  content and meta, the MCP `Instructions` text.
+  content and meta (the `Meta*` keys), the MCP `Instructions` text, and
+  `framing.JSON`, the one encoder for JSON that leaves the process with a
+  sender's string in it.
 - `internal/store` — SQLite (`modernc.org/sqlite`, WAL, no cgo): schema v2,
   identities, tokens, sessions, logs, messages, subscriptions and cursors,
   retention, the explicit v1 migration (`Migrate`, `OpenAudit`).
@@ -52,18 +56,23 @@ before changing behaviour. Do not duplicate the protocol here.
   clock.
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`,
   `Receiver` (classify, drop invalid, dedupe).
-- `internal/cli` — the client commands, config files and the config lock.
+- `internal/cli` — the client commands, config files and the config lock;
+  `cli.Dial`, the start-up every client process shares.
 - `internal/mcp` — stdio MCP server and the `bus_*` tools.
-- `internal/channel` — the `claude/channel` capability for the cc adapter.
-- `internal/adapter` — the cc and generic modes and the mode registry.
+- `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
+- `internal/channel` — the `claude/channel` capability for the cc adapter and
+  the adapter's own notices.
+- `internal/adapter` — the cc and generic modes, the mode registry, and the
+  start-up both modes share (`connect.go`).
 - `internal/integration` — in-process cross-surface parity tests.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
 Import graph (no cycles): `wire` ← `trust` ← `framing`; `wire`, `trust` ←
-`client`; `store`, `identity`, `audit`, `wire` ← `broker`; `mcp`, `framing` ←
-`channel`; `client`, `channel`, `mcp`, `framing` ← `adapter`; `client`,
-`framing` ← `cli`; `cli`, `adapter`, `broker` ← `cmd/peerbus`. `broker` never
-imports `client`.
+`client`; `store`, `identity`, `audit`, `wire` ← `broker`; `framing` ← `mcp`;
+`mcp`, `framing` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
+`adapter`; `client`, `framing` ← `cli`; `cli`, `adapter`, `broker` ←
+`cmd/peerbus`. `broker` never imports `client`. `mcptest` is imported by tests
+only.
 
 ## Build / test / run
 
@@ -115,9 +124,13 @@ when it is set. `token` and `audit verify` read `--db`, not `PEERBUS_DB`.
 
 Client env: `PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
 `PEERBUS_HMAC_SECRET` (at least 32 bytes), `PEERBUS_SESSION`. `PEERBUS_NAME`
-(v1) is an exit-2 error in an adapter. Adapters fail fast (exit 2) on a
-missing broker address, token or (generic) session, a short HMAC secret, a
-missing or unknown `--adapter`.
+(v1) is an exit-2 error in an adapter; the CLI commands do not read it.
+Adapters fail fast (exit 2) on a missing broker address, token or (generic)
+session, a short HMAC secret, a missing or unknown `--adapter`. They do not
+need the broker at start: a mode serves MCP at once and connects next to it,
+with retries, and exits 1 only on an answer that will not change (a refused
+token). There is no token flag: a token comes from `PEERBUS_TOKEN` or the
+credentials file.
 
 ## Load-bearing invariants — do NOT break
 
@@ -140,9 +153,15 @@ missing or unknown `--adapter`.
 - **The seen-id cache holds an id only while its ack is outstanding.** When the
   ack is confirmed the id is forgotten (`Receiver.Forget`), so a rewind
   (`subscribe` with `from`) is surfaced again. At `caught-up` the follower
-  empties the cache (`Receiver.ForgetAll`). The generic adapter keeps the
-  pending batch and flushes it before `bus_subscribe` with `from` and before
-  `bus_unsubscribe`.
+  empties the cache (`Receiver.ForgetAll`). The cache is a plain set and never
+  evicts: an evicted id is a redelivery shown twice. The generic adapter keeps
+  the pending batch and flushes it before `bus_subscribe` with `from` and
+  before `bus_unsubscribe`.
+- **The generic adapter acks a batch on the next drain and at no other time.**
+  It acks nothing when it ends (stdin closed, a signal): a host that crashed
+  in the middle of a batch closes the pipe like one that exits in good order.
+  The batch comes again at the next start. A duplicate is acceptable, a loss
+  is not. Do not add an ack on shutdown.
 - **One stream per session, attached to the hub before its backlog is read.**
   Streams re-check the token and the policy on every keep-alive.
 - **Single audit writer.** One broker-owned `audit.Appender`. No second process
@@ -163,15 +182,33 @@ missing or unknown `--adapter`.
   (`trust.Classify`), including the check that a direct message names the
   receiving session.
 - **Body lines are prefixed and escaped.** Every body line starts with `| `;
-  line breaks of every Unicode kind become `\n`; other control characters and
-  invalid UTF-8 become U+FFFD, so no control character of a body reaches a
-  surface. Inside the channel tag the body is also escaped (`&`, `<`, `>`).
+  line breaks of every Unicode kind become `\n`; a tab stays; other control
+  characters and invalid UTF-8 become U+FFFD, so no control character of a
+  body but the tab reaches a surface. Inside the channel tag the body is also
+  escaped (`&`, `<`, `>`). JSON that carries a sender's string out of the
+  process (`pull --json`, every line of the MCP server) goes through
+  `framing.JSON`, which escapes DEL and the C1 controls.
+- **`source` is a label the sender chose.** Only `from` (bound to the
+  authenticated login) and the tier say who sent a message. Nothing keys a
+  rule on `source`, and in the channel meta it is `msg_source`, because Claude
+  Code sets the `source` attribute of the tag itself.
+- **A client works as the login the broker names** (`whoami`), not the one in
+  the credentials file: the adapters and the commands that send or receive.
+  A stale stored login would drop every direct message as addressed to
+  somebody else, and ack it.
 - **The cc adapter pushes nothing before `notifications/initialized`**, and
-  counts a push as consumed only when the write to stdout succeeded.
+  counts a push as consumed only when the write to stdout succeeded. That is
+  all it can know: a Claude Code session that did not load the server as a
+  channel drops the push silently and the message is acked all the same. This
+  is an open limit (README, "Known limits"); whether to attach only on an
+  explicit opt-in is undecided, so do not change when the adapter attaches or
+  acks without that decision.
 - **A stored token is sent only to the broker that issued it** (`cli.sameBroker`).
   `logout` revokes the stored token only and never touches `PEERBUS_TOKEN`.
-- **Config files change only through `cli.UpdateCredentials` /
-  `cli.UpdateBindings`**, under the lock of the config directory.
+- **`credentials.json` and `sessions.json` change only through
+  `cli.UpdateCredentials` / `cli.UpdateBindings`**, under the lock of the
+  config directory. `pending-login.json` (a device-flow login between
+  `--start` and `--finish`) is written and removed without it.
 - **Login reuse is handled inside the store call** that records the new holder
   (`UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors and inbox
   of the former holder are deleted in the same transaction.
@@ -200,8 +237,21 @@ missing or unknown `--adapter`.
   the rename on windows (a reader can hold the file for an instant). The `e2e`
   suite needs POSIX signals and exits 0 on windows.
 - **Argument errors of an MCP tool are in-band** `isError` results, not
-  JSON-RPC errors. With `WithoutDrain` (cc adapter) `bus_drain` is an unknown
-  tool, not an inert one.
+  JSON-RPC errors. `bus_drain` exists only for a bus that implements
+  `mcp.Drainer`; for any other (the cc adapter) it is an unknown tool, not an
+  inert one.
+- **The MCP server reads while a tool runs.** A `tools/call` runs on its own
+  goroutine, after the calls before it, so the read loop answers `ping` and
+  takes `notifications/cancelled`. `Serve` looks at its context in one place,
+  next to the read, and returns without waiting for the read: closing
+  `os.Stdin` does not interrupt a blocked read of a pipe.
+- **An adapter is not connected when `initialize` is answered.** The mode
+  reaches the broker next to serving MCP. A test that needs the session to
+  exist calls a tool first (`bus_peers` waits for the connection); the test
+  hosts have a `connect` helper for that.
+- **A test of "ends on its context" must reach the blocked read first.**
+  Cancel only after a round trip has shown the server is up, with a stdin
+  that is not a Closer, or the test passes on an early return.
 
 ## Testing conventions
 
@@ -214,7 +264,12 @@ missing or unknown `--adapter`.
   global**. A test that `Register`s a mode restores state with
   `unregisterMode(name)` in `t.Cleanup`.
 - No `time.Sleep` as synchronisation; every test that waits has a timeout.
-- The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`).
+- MCP hosts in tests are `internal/mcptest` (handshake in two steps, every
+  wait bounded, a write to a server that has ended fails instead of hanging).
+- The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`). With
+  `-race` its `TestMain` builds the binary with the race detector too.
+- A test must be able to fail: when you fix or add one for a behaviour, break
+  the behaviour once and see the test fail.
 
 ## Commit convention
 

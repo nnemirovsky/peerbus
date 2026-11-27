@@ -15,13 +15,13 @@ body, tier and framing, and that the message shows exactly once.
 
 | # | Parity row | cc2cc behavior | peerbus v2 mechanism | Proving test(s) |
 |---|------------|----------------|----------------------|-----------------|
-| 1 | Auto-register / unique name | each Claude session auto-claims a unique peer name on launch | the cc adapter mints `<adjective>-<noun>-<3 base36>` and creates the session with `create_only`, rotating on `session_exists`; a session is `<login>/<name>`, so logins never collide; a second adapter on the same session takes over its stream and the first is told (`replaced`) | `TestParity_AutoRegisterUniqueName`, `TestParity_SessionTakeover` |
-| 2 | Peer discovery | a session can list the other live peers | `session/list`, exposed as the `bus_peers` MCP tool, with `attached` per peer | `TestParity_PeerDiscovery` |
+| 1 | Auto-register / unique name | each Claude session auto-claims a unique peer name on launch | the cc adapter mints `<adjective>-<noun>-<3 base36>` and creates the session with `create_only`, rotating on `session_exists`; a session is `<login>/<name>`, so logins never collide; a second adapter on the same session takes over its stream and the first is told (`replaced`); a minted session is removed when its adapter ends | `TestParity_AutoRegisterUniqueName`, `TestParity_SessionTakeover` |
+| 2 | Peer discovery | a session can list the other live peers | `session/list`, exposed as the `bus_peers` MCP tool, with `attached` per peer; the tool lists the sessions that are attached or were seen in the last 24 hours | `TestParity_PeerDiscovery` |
 | 3 | Direct message | session A messages session B by name | `send` with kind `direct` into the inbox log of `<login>/<session>`; durable, signed end to end when a secret is set | `TestParityMatrix` (`direct`, every pair) |
 | 4 | Broadcast | a session fans a message out to all other sessions | one append to the broadcast log that every session reads; the sender is excluded, a session that joins later gets no backfill | `TestParity_BroadcastFanOutSenderExcluded`, `TestParityMatrix` (`broadcast`), `TestScenarioBroadcast` |
 | 5 | HMAC signing / trust | messages are HMAC-SHA256 signed; recipients reject forged ones | HMAC over the exact payload bytes; the receiver classifies the tier itself (`signed`, `attested`, `invalid`); `invalid` is dropped before any surface | `TestScenarioSignedAndAttested`, `TestScenarioForgedSignatureDropped`, `TestScenarioForgedFromRejected` |
 | 6 | Offline persistence + delivery on next session | a message to an offline peer is delivered when it next comes online | messages are durable in the inbox log; the next pull or stream attach reads them | `TestScenarioOfflineDirectDelivered`, `TestScenarioBrokerRestart` |
-| 7 | Push-wake (cc) | an inbound message wakes an idle Claude session and creates a turn | the cc adapter is the `claude/channel` server; each surfaced message is exactly one `notifications/claude/channel` with the framed content and identifier-safe meta | `TestParity_PushWakeNotification` (in-process proxy) and the live check in [`manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md) |
+| 7 | Push-wake (cc) | an inbound message wakes an idle Claude session and creates a turn | the cc adapter is the `claude/channel` server; each surfaced message is exactly one `notifications/claude/channel` with the framed content and identifier-safe meta; nothing is pushed or acked before the host has sent `notifications/initialized`, and a body cannot close the `<channel>` tag | `TestParity_PushWakeNotification`, `TestParity_NothingBeforeInitialized`, `TestParity_ChannelTagEscaping` (in-process proxies) and the live check in [`manual-e2e-claude-channel.md`](manual-e2e-claude-channel.md) |
 
 ## Additional coverage (delivery-model correctness)
 
@@ -31,7 +31,7 @@ body, tier and framing, and that the message shows exactly once.
 | Revoked token | refused on the next call, its open stream closed | `TestScenarioRevokedToken` |
 | Dedupe on redelivery | a lost ack makes the broker send a record again; it must not show twice | `TestScenarioLostAckIsDeduped` |
 | Late joiner / `from end` / hand-over | topics replay, a new session continues where another stopped | `TestScenarioLateJoinerReplaysFromStart`, `TestScenarioFromEndSkipsHistory`, `TestScenarioSessionHandover` |
-| Rewind | `from start` on a read topic shows it again, also when another client asks (stream surfaces) | `TestScenarioRewind` |
+| Rewind | `from start` on a read topic shows it again, also when another client asks (stream surfaces), whether the records had arrived as backlog or live | `TestScenarioRewind` |
 | Header and control-character safety | a body cannot forge a header or reach the terminal | `TestScenarioHeaderImitation`, `TestScenarioControlCharacters` |
 | Rate limit, paging, retention | loop backstop, byte-budget pages, pruning | `TestScenarioRateLimit`, `TestScenarioPagedBacklog`, `TestScenarioRetention` |
 

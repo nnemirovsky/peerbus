@@ -25,9 +25,25 @@ durable object and topics keep what was posted.
 
 ### 1. Stop the broker and copy the database
 
+Stop the broker, then copy the database together with the `-wal` and `-shm`
+files SQLite may have left next to it. Where the database lives depends on how
+the broker runs.
+
+With `deploy/compose.yml` it is in the named volume `peerbus-data`, mounted at
+`/data` in the container, and not in the working directory:
+
 ```sh
-docker compose -f deploy/compose.yml stop        # or stop the s6 service
-cp peerbus.db peerbus.db.v1                      # keep a copy of the v1 database, and of its -wal and -shm files
+docker compose -f deploy/compose.yml stop
+docker compose -f deploy/compose.yml cp peerbus-broker:/data ./peerbus-data.v1
+```
+
+Under s6, or as a plain process, it is the file `PEERBUS_DB` or `--db` names
+(`/var/lib/peerbus/peerbus.db` in the s6 example, `peerbus.db` in the working
+directory by default):
+
+```sh
+mkdir peerbus-data.v1
+cp -p /var/lib/peerbus/peerbus.db* peerbus-data.v1/    # the database, its -wal and its -shm
 ```
 
 Unacknowledged v1 messages are not carried over. Let consumers drain them
@@ -141,6 +157,12 @@ For every machine that runs a client or an adapter:
    `bus.send` to `bus_send`, `bus.broadcast` to `bus_broadcast`, `bus.peers`
    to `bus_peers`, `bus.drain` to `bus_drain`. `bus_peers` returns
    `{self, peers}` where each peer has `name`, `attached` and `last_seen_at`.
+   `bus_drain` returns `{messages, more}` and acknowledges a batch only when
+   the host drains again, so the batch of the last drain before a restart is
+   returned once more. In a Claude channel the sender's `source` label is the
+   attribute `msg_source`; a rule that looked at `source` to tell peer
+   messages apart has to look at `from` and `tier` instead, which are the
+   only fields the broker stands behind.
 
 ### 6. Check
 
@@ -150,10 +172,16 @@ peerbus send --broadcast "v2 is up"
 ```
 
 `peerbus status` shows the broker, protocol `v2`, your identity, the session
-and whether you sign.
+and whether you sign. `send` needs a session of its own: run it in a directory
+that `peerbus session use NAME` has bound, or name one for the command
+(`PEERBUS_SESSION=check peerbus send --broadcast "v2 is up"`). A
+`PEERBUS_SESSION` that is set only in the `env` block of an adapter's MCP
+config does not reach your shell, and `send` then exits 2 with "no session is
+set".
 
 ## Rolling back
 
-Stop the v2 broker, restore `peerbus.db.v1` and its journal files, and start
+Stop the v2 broker, put the copy of step 1 back (the database with its `-wal`
+and `-shm` files, into the volume or the directory it came from), and start
 the v1 binary with the v1 environment. Messages posted under v2 are gone with
 the v2 database. A database already converted cannot be read by v1.

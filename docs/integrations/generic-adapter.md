@@ -58,7 +58,22 @@ bytes, and when `PEERBUS_NAME` (v1) is set. A stored token is sent only to the
 broker it was issued for; for another `PEERBUS_URL` set `PEERBUS_TOKEN`.
 
 The session is created on the broker if it is absent. Your peer name is
-`<login>/<session>`, for example `alice/hermes-prod`.
+`<login>/<session>`, for example `alice/hermes-prod`. The login is the one the
+broker knows the token as, whatever a stored credentials file says.
+
+**Start-up.** The adapter answers the MCP handshake at once and connects to
+the broker next to it. While the broker cannot be reached it keeps trying
+(first after a fraction of a second, then at most every 30 s), so a broker
+that restarts while the host starts does not leave the agent without the bus.
+A tool call made in that time waits up to 15 s for the connection and then
+fails with a message that says the broker has not been reached; call again
+later. An answer of the broker that will not change (a token it refuses) ends
+the adapter with exit code 1.
+
+**A session that was removed.** If the session is deleted on the broker while
+the adapter runs (`peerbus session rm`, or it ran out), the next tool call
+makes it again and goes through. Its subscriptions and unread messages went
+with the old session; the adapter logs that on stderr. Subscribe again.
 
 ## Tools
 
@@ -70,11 +85,36 @@ The session is created on the broker if it is absent. Your peer name is
 | `bus_subscribe` | `topic`, `from?` | subscribe; `from` is `start`, `end`, `seq:N` or `session:NAME`; omitted keeps an existing position and starts a new one at the start |
 | `bus_unsubscribe` | `topic` | stop receiving a topic; a later subscribe starts over |
 | `bus_topics` | `prefix?` | list topics |
-| `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` and `last_seen_at` |
+| `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` and `last_seen_at`. Only sessions that are attached or were seen in the last 24 hours are listed, as `peerbus peers` lists them |
 | `bus_drain` | none | return the messages that arrived since the last drain |
 
 `body` is any JSON value. A tool failure is an MCP result with `isError: true`
 and the reason as text, so the model can react.
+
+A new subscription reads the topic from its first retained message: on a busy
+topic the next drains return the whole retained history. Pass `"from": "end"`
+to `bus_subscribe` to get only what is posted from then on.
+
+What each tool returns (the `structuredContent` of the result; the text
+content is the same JSON):
+
+| Tool | Result |
+| --- | --- |
+| `bus_send` | `{"sent": true, "to": "<what you passed>"}` |
+| `bus_broadcast` | `{"broadcast": true}` |
+| `bus_publish` | `{"published": true, "topic": "<topic>"}` |
+| `bus_subscribe` | `{"subscribed": true, "topic": "<topic>"}` |
+| `bus_unsubscribe` | `{"unsubscribed": true, "topic": "<topic>"}` |
+| `bus_topics` | `{"topics": [{"name", "created_at", "created_by", "head", "last_activity_at"}]}` |
+| `bus_peers` | `{"self": "<login>/<session>", "peers": [{"name", "attached", "last_seen_at"}]}` |
+| `bus_drain` | `{"messages": [...], "more": false}`, see [bus_drain](#bus_drain) |
+
+The server reads its input while a tool call runs: it answers `ping` and
+honours `notifications/cancelled` for a call that is still under way (the call
+is ended and gets no reply). Tool calls run one after another, in the order
+they arrived. No line the server writes holds a raw control character: DEL
+and the C1 controls of a body are written as `\u00XX` escapes, in the line and
+in the text content.
 
 A real exchange (the host side is shortened):
 
@@ -95,20 +135,37 @@ The server sends the peerbus rules text in the MCP `instructions` field.
 
 1. acknowledges what the previous drain returned (the host came back, so that
    batch counts as consumed);
-2. pulls unread records, paging until the broker says `more: false`;
+2. pulls unread records page by page, until the broker says nothing is left or
+   the drain has reached its limit: 500 records, or 1 MiB of payload;
 3. checks the tier of each record, drops `invalid` ones (they are acked and
    logged to stderr), and suppresses duplicates;
-4. returns the rest.
+4. returns `{"messages": [...], "more": <bool>}`. `more` is `true` when the
+   drain stopped at its limit, or a pull failed after some records had been
+   read, and further messages wait for the next drain.
 
 Each returned message has `id`, `from`, `source`, `kind`, `topic` (topic
 messages), `ts`, `tier` (`signed` or `attested`), `tier_note`, `body` (the
 sender's JSON) and `text` (the framed text an agent should read: a header
-line, a notice line and the body with every line prefixed by `| `).
+line, a notice line and the body with every line prefixed by `| `). `from` is
+the sender the broker authenticated. `source` is a label the sender chose and
+proves nothing.
 
-Because the ack for a batch goes out only on the next drain, a crash between
-"returned" and "acked" delivers the batch again instead of losing it. The
-adapter keeps the ids of that batch, so a repeat that follows a failed ack is
-not returned twice. A clean shutdown (stdin closed) sends the pending ack.
+**The ack for a batch goes out on the next drain and at no other time.** The
+host coming back for more is the only sign that it has dealt with what it was
+given. The end of the adapter is no such sign: a host that crashes or is
+killed in the middle of a batch closes the pipe exactly as one that exits in
+good order does, so the adapter acks nothing when it ends, whichever way it
+ends. The batch of the last drain is returned again by the next adapter on
+the session. Delivery is at-least-once: plan for a batch that arrives twice
+(remember the ids you have handled, or make handling a message twice
+harmless), and drain once more before you stop if you want the last batch
+acked.
+
+While the adapter runs it keeps the ids of the batches it could not ack yet,
+so a repeat that follows a failed ack is not returned twice. An ack the broker
+will never take (the session was removed, or a log was removed and made again
+and is shorter than the ack) is dropped with a line on stderr, so it cannot
+block later calls.
 
 Before `bus_subscribe` with an explicit `from`, and before `bus_unsubscribe`,
 the adapter sends the pending ack first, exactly as the next drain would. An
