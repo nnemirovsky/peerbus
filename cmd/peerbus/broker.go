@@ -110,12 +110,12 @@ func (b *assembledBroker) close() { _ = b.store.Close() }
 //
 //   - it converts a v1 database (store.Migrate is the one place that does),
 //     which drops the v1 message queue and keeps the audit log;
-//   - it opens the store;
+//   - it opens the store and records the conversion in the audit log, through
+//     the single audit writer the service gets afterwards;
 //   - it builds the identity provider the configuration selects. For the
 //     static provider it makes the token rows match the configuration, which
 //     takes a configured login over from a holder another provider admitted;
-//   - it builds the service with the single audit writer, and records the
-//     conversion and the hand-overs in the audit log.
+//   - it builds the service and records the hand-overs in the audit log.
 func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, error) {
 	migration, err := store.Migrate(cfg.DBPath)
 	if err != nil {
@@ -129,17 +129,23 @@ func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, erro
 	if err != nil {
 		return nil, fmt.Errorf("open the database %q: %w", cfg.DBPath, err)
 	}
+	// The conversion is recorded at once, before anything that can still
+	// fail: the next start would find a v2 database and record nothing.
+	appender := audit.NewAppender(st)
+	if err := broker.AuditMigration(appender, migration); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
 	provider, handovers, err := buildProvider(cfg, st, log)
 	if err != nil {
 		_ = st.Close()
 		return nil, err
 	}
-	svc, err := broker.NewService(cfg, st, provider, audit.NewAppender(st), broker.WithLogger(log))
+	svc, err := broker.NewService(cfg, st, provider, appender, broker.WithLogger(log))
 	if err != nil {
 		_ = st.Close()
 		return nil, err
 	}
-	svc.AuditMigration(migration)
 	svc.AuditHandovers(handovers)
 	log.Info("broker ready", "database", cfg.DBPath, "provider", provider.Name())
 	return &assembledBroker{store: st, svc: svc}, nil

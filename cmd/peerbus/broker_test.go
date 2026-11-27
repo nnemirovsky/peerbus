@@ -488,6 +488,43 @@ func TestAssembledBroker_GitHub(t *testing.T) {
 	}
 }
 
+// TestAssembledBroker_MigrationIsAuditedThoughTheStartFails: the conversion
+// of a v1 database cannot be undone, and the next start finds nothing to
+// convert. So the migrate event is in the audit log as soon as the database
+// is converted, also when what comes after it (here: the identity provider)
+// makes the start fail, and a later start adds no second one.
+func TestAssembledBroker_MigrationIsAuditedThoughTheStartFails(t *testing.T) {
+	db := buildV1(t)
+	wantAudit := append(slices.Clone(v1AuditEvents), `{"event":"migrate","from":1,"to":2,"dropped_messages":3}`)
+
+	setBrokerEnv(t, map[string]string{
+		broker.EnvGitHubClientID:     "client-id",
+		broker.EnvGitHubAllowedUsers: "alice",
+		broker.EnvGitHubURL:          "ftp://github.example", // the provider refuses it
+	})
+	cfg, err := broker.LoadConfig(broker.Config{DBPath: db})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if _, err := assembleBroker(cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
+		t.Fatalf("assembleBroker = %v, want it to fail at the provider", err)
+	}
+	st, err := store.OpenAudit(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := auditEvents(t, st)
+	_ = st.Close()
+	if !slices.Equal(got, wantAudit) {
+		t.Fatalf("audit events after the failed start = %v, want the migrate event at the end: %v", got, wantAudit)
+	}
+
+	b, _ := assemble(t, db, map[string]string{broker.EnvStaticTokens: "alice:" + staticToken("alice")})
+	if got := auditEvents(t, b.store); !slices.Equal(got, wantAudit) {
+		t.Fatalf("audit events after the next start = %v, want %v", got, wantAudit)
+	}
+}
+
 // TestAssembledBroker_MigratesV1: `serve` converts a v1 database when it
 // starts. The v1 queue is gone, the audit chain is kept and gets the migrate
 // event, and it still verifies. The next start finds nothing to convert.

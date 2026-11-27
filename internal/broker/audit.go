@@ -2,7 +2,9 @@ package broker
 
 import (
 	"encoding/json"
+	"fmt"
 
+	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/store"
 )
 
@@ -193,21 +195,33 @@ func (s *Service) auditHandover(h store.Handover, provider string) string {
 	return reason
 }
 
-// AuditMigration records in the audit log that the database was converted
-// from an older schema before this service was built. A result that reports
-// no conversion records nothing.
+// AuditMigration records in the audit log, through appender, that the
+// database was converted from an older schema. A result that reports no
+// conversion records nothing.
 //
-// The conversion runs before the store is open, so the process that starts
-// the broker reports it here, through the one audit writer.
-func (s *Service) AuditMigration(res store.MigrationResult) {
+// The conversion runs before the store is open and nothing can undo it, so
+// the process that starts the broker calls this as soon as the store is
+// open, before it builds anything that can still fail (the identity
+// provider, the service): a start that failed after the conversion would
+// otherwise leave a converted database whose audit log never says so, because
+// the next start finds nothing to convert. appender is the one audit writer
+// the service gets afterwards.
+func AuditMigration(appender *audit.Appender, res store.MigrationResult) error {
 	if !res.Migrated() {
-		return
+		return nil
 	}
-	s.auditEvent(auditMigrate, migrateEvent{
+	event, err := encodeAuditEvent(auditMigrate, migrateEvent{
 		From:            res.FromVersion,
 		To:              store.SchemaVersion,
 		DroppedMessages: res.DroppedMessages,
 	})
+	if err != nil {
+		return fmt.Errorf("encode the migrate audit event: %w", err)
+	}
+	if _, err := appender.Append(event); err != nil {
+		return fmt.Errorf("append the migrate audit event: %w", err)
+	}
+	return nil
 }
 
 // AuditHandovers records the hand-overs that happened before this service

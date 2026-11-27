@@ -80,9 +80,11 @@ peerbus: token: "old.db" is a v1 database, which holds no login tokens: start th
 
 `peerbus audit verify` works on a v1 database and changes nothing. `serve`
 converts it in one transaction: it drops the `peers`, `messages` and
-`sender_seq` tables, creates the v2 tables, sets `user_version = 2` and
-appends a `migrate` audit event. The log says how many queued messages were
-discarded:
+`sender_seq` tables, creates the v2 tables and sets `user_version = 2`. Right
+after that, and before it does anything else, it appends a `migrate` event to
+the audit log, so the event is there even if the start then fails for another
+reason (a mistake in the provider configuration, say). The log says how many
+queued messages were discarded:
 
 ```
 level=WARN msg="the v1 database was converted: its message queue is gone, its audit log is kept" path=old.db dropped_messages=0
