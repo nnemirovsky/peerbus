@@ -13,6 +13,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/broker"
+	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -49,21 +50,21 @@ func serveUntil(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return cli.ExitUsage
 	}
 	if fs.NArg() != 0 {
 		fs.Usage()
-		return 2
+		return cli.ExitUsage
 	}
 	if *showVersion {
 		_, _ = fmt.Fprintln(stdout, version.String())
-		return 0
+		return cli.ExitOK
 	}
 
 	cfg, err := broker.LoadConfig(broker.Config{DBPath: *dbPath})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: %v\n", err)
-		return 2
+		return cli.ExitUsage
 	}
 	if w := brokerSecretWarning(os.Getenv); w != "" {
 		_, _ = fmt.Fprintln(stderr, w)
@@ -73,7 +74,7 @@ func serveUntil(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	b, err := assembleBroker(cfg, log)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: serve: %v\n", err)
-		return 1
+		return cli.ExitFailed
 	}
 	defer b.close()
 
@@ -90,10 +91,10 @@ func serveUntil(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	<-idle
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: serve: %v\n", err)
-		return 1
+		return cli.ExitFailed
 	}
 	_, _ = fmt.Fprintln(stdout, "peerbus: shut down cleanly")
-	return 0
+	return cli.ExitOK
 }
 
 // assembledBroker is a broker that is built and does not serve yet: the open
@@ -201,22 +202,8 @@ func brokerAuditVerify(args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() {
 		_, _ = fmt.Fprintf(stderr, "usage: peerbus audit verify [--db PATH]\n")
 	}
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	rest := fs.Args()
-	if len(rest) == 0 || rest[0] != "verify" {
-		fs.Usage()
-		return 2
-	}
-	// The flag package stops at the first positional argument, so the flags
-	// written after the verb need a second pass.
-	if err := fs.Parse(rest[1:]); err != nil {
-		return 2
-	}
-	if fs.NArg() != 0 {
-		fs.Usage()
-		return 2
+	if _, ok := parseVerb(fs, args, "verify"); !ok {
+		return cli.ExitUsage
 	}
 
 	// OpenAudit reads a database of any schema version and changes nothing: it
@@ -224,21 +211,21 @@ func brokerAuditVerify(args []string, stdout, stderr io.Writer) int {
 	st, err := store.OpenAudit(*dbPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: open store %q: %v\n", *dbPath, err)
-		return 2
+		return cli.ExitUsage
 	}
 	defer func() { _ = st.Close() }()
 
 	brk, err := audit.Verify(st)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: audit verify: %v\n", err)
-		return 2
+		return cli.ExitUsage
 	}
 	if brk != nil {
 		_, _ = fmt.Fprintf(stdout, "audit chain BROKEN: %s\n", brk.Error())
-		return 1
+		return cli.ExitFailed
 	}
 	_, _ = fmt.Fprintln(stdout, "audit chain OK")
-	return 0
+	return cli.ExitOK
 }
 
 // brokerSecretWarning returns a warning when the end-to-end HMAC secret is in

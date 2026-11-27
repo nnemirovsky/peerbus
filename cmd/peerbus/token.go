@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/broker"
+	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -40,55 +41,45 @@ func tokenRun(args []string, stdout, stderr io.Writer) int {
 	loginFlag := fs.String("login", "", "the login whose tokens are listed or revoked")
 	dbPath := fs.String("db", defaultDBPath, "path to the broker's SQLite store")
 	fs.Usage = func() { _, _ = fmt.Fprint(stderr, tokenUsage) }
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	rest := fs.Args()
-	if len(rest) == 0 || (rest[0] != "list" && rest[0] != "revoke") {
-		fs.Usage()
-		return 2
-	}
-	verb := rest[0]
-	// The flag package stops at the first positional argument, so the flags
-	// written after the verb need a second pass.
-	if err := fs.Parse(rest[1:]); err != nil {
-		return 2
-	}
-	if fs.NArg() != 0 {
-		fs.Usage()
-		return 2
+	verb, ok := parseVerb(fs, args, "list", "revoke")
+	if !ok {
+		return cli.ExitUsage
 	}
 	if *loginFlag == "" {
 		_, _ = fmt.Fprintln(stderr, "peerbus: token: --login is required")
 		fs.Usage()
-		return 2
+		return cli.ExitUsage
 	}
 	if err := wire.ValidateLogin(*loginFlag); err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: token: --login: %v\n", err)
-		return 2
+		return cli.ExitUsage
 	}
 	login := wire.NormalizeLogin(*loginFlag)
 
 	st, err := openBrokerStore(*dbPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
-		return 1
+		return tokenFailed(stderr, err)
 	}
 	defer func() { _ = st.Close() }()
 
 	id, err := st.GetIdentity(login)
 	if errors.Is(err, store.ErrUnknownIdentity) {
 		_, _ = fmt.Fprintf(stderr, "peerbus: token: the login %q has never logged in to this broker\n", login)
-		return 1
+		return cli.ExitFailed
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
-		return 1
+		return tokenFailed(stderr, err)
 	}
 	if verb == "list" {
 		return tokenList(st, id, stdout, stderr)
 	}
 	return tokenRevoke(st, id, stdout, stderr)
+}
+
+// tokenFailed reports why a token command failed and returns its exit code.
+func tokenFailed(stderr io.Writer, err error) int {
+	_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
+	return cli.ExitFailed
 }
 
 // openBrokerStore opens the database of a broker that exists already. A
@@ -114,13 +105,12 @@ func openBrokerStore(path string) (*store.Store, error) {
 func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int {
 	tokens, err := st.ListTokens(id.Login)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
-		return 1
+		return tokenFailed(stderr, err)
 	}
 	_, _ = fmt.Fprintf(stdout, "login %s, provider %s, admitted via %s\n", id.Login, id.Provider, id.Via)
 	if len(tokens) == 0 {
 		_, _ = fmt.Fprintln(stdout, "no tokens")
-		return 0
+		return cli.ExitOK
 	}
 	now := time.Now()
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
@@ -141,10 +131,9 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 			shortHash(token.Hash), token.Label, token.Created.Format(time.RFC3339), expires, state)
 	}
 	if err := tw.Flush(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
-		return 1
+		return tokenFailed(stderr, err)
 	}
-	return 0
+	return cli.ExitOK
 }
 
 // shortHash returns the start of a token hash, enough to tell two rows
@@ -164,8 +153,7 @@ func shortHash(hash string) string {
 func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) int {
 	revoked, static, err := st.RevokeTokensFor(id.Login)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: token: %v\n", err)
-		return 1
+		return tokenFailed(stderr, err)
 	}
 	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", revoked, id.Login)
 	if revoked > 0 {
@@ -173,13 +161,13 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 			"and ends their event streams within one keep-alive interval")
 	}
 	if static == 0 {
-		return 0
+		return cli.ExitOK
 	}
 	_, _ = fmt.Fprintf(stderr, "peerbus: token: %d static token(s) of %s were not revoked: "+
 		"they are controlled by %s. Remove the login from that list and restart the broker.\n",
 		static, id.Login, broker.EnvStaticTokens)
 	if revoked == 0 {
-		return 1
+		return cli.ExitFailed
 	}
-	return 0
+	return cli.ExitOK
 }

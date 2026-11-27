@@ -32,10 +32,12 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"github.com/nnemirovsky/peerbus/internal/cli"
@@ -67,17 +69,17 @@ func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Write
 		switch args[0] {
 		case "--version", "-version":
 			_, _ = fmt.Fprintln(stdout, version.String())
-			return 0
+			return cli.ExitOK
 		case "help", "-h", "--help":
 			printUsage(stdout)
-			return 0
+			return cli.ExitOK
 		}
 	}
 
 	if len(args) == 0 {
 		_, _ = fmt.Fprintln(stderr, "peerbus: a subcommand is required")
 		printUsage(stderr)
-		return 2
+		return cli.ExitUsage
 	}
 
 	switch args[0] {
@@ -99,8 +101,35 @@ func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Write
 		}
 		_, _ = fmt.Fprintf(stderr, "peerbus: unknown command %q\n", args[0])
 		printUsage(stderr)
-		return 2
+		return cli.ExitUsage
 	}
+}
+
+// parseVerb parses the arguments of a command that takes one verb and its
+// flags on either side of it, so `audit verify --db PATH` and
+// `audit --db PATH verify` are the same. It returns the verb, which is one of
+// verbs. ok is false when the arguments are not that: an unknown flag, a
+// missing or unknown verb, an argument too many. The flag set has said so on
+// its output by then.
+func parseVerb(fs *flag.FlagSet, args []string, verbs ...string) (verb string, ok bool) {
+	if err := fs.Parse(args); err != nil {
+		return "", false
+	}
+	rest := fs.Args()
+	if len(rest) == 0 || !slices.Contains(verbs, rest[0]) {
+		fs.Usage()
+		return "", false
+	}
+	// The flag package stops at the first positional argument, so the flags
+	// written after the verb need a second pass.
+	if err := fs.Parse(rest[1:]); err != nil {
+		return "", false
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return "", false
+	}
+	return rest[0], true
 }
 
 // printUsage emits the top-level usage block listing every subcommand. Kept
