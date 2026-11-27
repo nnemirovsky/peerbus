@@ -25,8 +25,8 @@ import (
 // DefaultTimeout bounds a wait when Options.Timeout is not set.
 const DefaultTimeout = 10 * time.Second
 
-// endGrace is how long a request still waits for its answer once the server
-// has ended: the answer may have been written just before.
+// endGrace is how long a request still waits for its answer, and a write for
+// its end, once the server has ended: either may have happened just before.
 const endGrace = time.Second
 
 // ProtocolVersion is the MCP revision the host asks for.
@@ -154,10 +154,22 @@ func (h *Host) Send(v map[string]any) {
 		_, err := h.stdin.Write(append(raw, '\n'))
 		done <- err
 	}()
-	select {
-	case err := <-done:
+	fail := func(err error) {
+		h.t.Helper()
 		if err != nil {
 			h.t.Fatalf("write to %s: %v%s", h.opts.Name, err, h.detail())
+		}
+	}
+	select {
+	case err := <-done:
+		fail(err)
+	case <-h.opts.Ended: // a nil channel never fires
+		// the write may have gone through just before the server ended
+		select {
+		case err := <-done:
+			fail(err)
+		case <-time.After(endGrace):
+			h.t.Fatalf("%s has ended and does not read its input any more%s", h.opts.Name, h.detail())
 		}
 	case <-time.After(h.opts.Timeout):
 		h.t.Fatalf("%s does not read its input (it has ended, or it is stuck)%s", h.opts.Name, h.detail())

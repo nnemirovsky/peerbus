@@ -182,13 +182,30 @@ func TestHostFailsInsteadOfHanging(t *testing.T) {
 		}
 	})
 
-	t.Run("the server ended", func(t *testing.T) {
+	t.Run("the server ended and took the request with it", func(t *testing.T) {
 		ended := make(chan struct{})
-		close(ended)
+		// the write goes through, as into the buffer of a pipe, and then the
+		// server is gone
+		w := writerFunc(func(p []byte) (int, error) {
+			close(ended)
+			return len(p), nil
+		})
 		msg := expectFatal(t, func(tb testing.TB) {
-			mcptest.New(tb, io.Discard, mcptest.Options{Ended: ended}).Request("ping", nil)
+			mcptest.New(tb, w, mcptest.Options{Ended: ended}).Request("ping", nil)
 		})
 		if !strings.Contains(msg, "ended before it answered") {
+			t.Fatalf("failure = %q", msg)
+		}
+	})
+
+	t.Run("the server ended and nobody reads its input", func(t *testing.T) {
+		ended := make(chan struct{})
+		close(ended)
+		_, inW := io.Pipe() // no reader: a write blocks
+		msg := expectFatal(t, func(tb testing.TB) {
+			mcptest.New(tb, inW, mcptest.Options{Ended: ended}).Notify("notifications/initialized")
+		})
+		if !strings.Contains(msg, "has ended and does not read its input") {
 			t.Fatalf("failure = %q", msg)
 		}
 	})
@@ -213,6 +230,11 @@ func TestHostFailsInsteadOfHanging(t *testing.T) {
 		}
 	})
 }
+
+// writerFunc is a function as an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 // answering is a server input that answers whatever is written to it with one
 // fixed line, after running before (when set).

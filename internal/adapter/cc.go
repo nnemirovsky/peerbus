@@ -2,7 +2,6 @@ package adapter
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -165,16 +164,22 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 		if err == nil || ctx.Err() != nil {
 			return // replaced (announced by OnReplaced), or the adapter ends
 		}
-		if isCode(err, wire.CodeUnknownSession) && m.recreate(ctx, session) {
+		if isCode(err, wire.CodeUnknownSession) {
 			// The session was removed on the broker (session rm, or it ran
 			// out). The adapter is configured to be that session, so it
 			// makes it again and follows on; what it was subscribed to is
 			// gone, and the Claude session is told.
-			f.Receiver.ForgetAll()
-			if err := srv.AnnounceRecreated(self); err != nil {
-				log.Warn("could not announce the new session", "error", err)
+			if err = m.recreate(ctx, session); err == nil {
+				f.Receiver.ForgetAll()
+				if err := srv.AnnounceRecreated(self); err != nil {
+					log.Warn("could not announce the new session", "error", err)
+				}
+				continue
 			}
-			continue
+			if ctx.Err() != nil {
+				return
+			}
+			// it cannot be made again: that is why delivery ends
 		}
 		log.Error("the stream ended, no more messages are pushed", "error", err)
 		if err := srv.AnnounceStopped(self, err.Error()); err != nil {
@@ -185,17 +190,12 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 }
 
 // recreate makes the session again after the broker said it is gone, trying
-// again while the broker cannot be reached. It reports whether the session
-// is there.
-func (m *ccMode) recreate(ctx context.Context, session string) bool {
-	err := m.cfg.retry(ctx, m.link, func(ctx context.Context) error {
+// again while the broker cannot be reached.
+func (m *ccMode) recreate(ctx context.Context, session string) error {
+	return m.cfg.retry(ctx, m.link, func(ctx context.Context) error {
 		_, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: session})
 		return err
 	})
-	if err != nil && !errors.Is(err, context.Canceled) {
-		m.cfg.logger().Warn("could not create the session again", "session", session, "error", err)
-	}
-	return err == nil
 }
 
 // removeMinted deletes the session when its name was minted by this run and
