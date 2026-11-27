@@ -1614,6 +1614,9 @@ func TestDrainThatDidNotReachTheHostIsTakenBack(t *testing.T) {
 		<-held.entered
 		h.raw("[" + drainMember(7) + "]\n")
 		h.cancelNote(7)
+		// The ping is answered by the read loop, which has taken the
+		// cancellation by then; the batch still waits behind the publish.
+		h.pinged()
 		close(held.release)
 		h.readResponse() // the publish
 		// The batch holds nothing to answer: the next line is the ping's.
