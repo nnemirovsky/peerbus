@@ -72,7 +72,7 @@ func runCLI(t *testing.T, env *cliEnv, args ...string) result {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	env.stderr = &stderr
-	code := Run(args, Env{
+	code := RunContext(context.Background(), args, Env{
 		Stdin:  strings.NewReader(env.stdin),
 		Stdout: &stdout,
 		Stderr: &stderr,

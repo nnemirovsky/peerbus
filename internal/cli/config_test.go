@@ -70,10 +70,10 @@ func TestResolvePrecedence(t *testing.T) {
 		},
 		{
 			name:  "flag beats env and file",
-			flags: Flags{URL: "http://flag", Token: "tflag"},
+			flags: Flags{URL: "http://flag"},
 			env:   map[string]string{EnvURL: "http://env", EnvToken: "tenv"},
 			creds: Credentials{URL: "http://file", Token: "tfile"},
-			want:  Resolved{URL: "http://flag", URLFrom: SourceFlag, Token: "tflag", TokenFrom: SourceFlag},
+			want:  Resolved{URL: "http://flag", URLFrom: SourceFlag, Token: "tenv", TokenFrom: SourceEnv},
 		},
 		{
 			name:  "login is only taken with the token of the file",

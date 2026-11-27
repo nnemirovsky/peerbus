@@ -11,6 +11,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
@@ -37,18 +38,18 @@ type Mode interface {
 type Config struct {
 	// Client is the broker client, carrying the caller's token.
 	Client *client.Client
-	// Session is the caller's own session name (without the login).
+	// Session is the caller's own session name (without the login). The cc
+	// mode mints one when it is empty.
 	Session string
-	// Login is the caller's login, which makes the peer name
-	// "<login>/<session>".
+	// Login is the login the credentials file names for the token, or
+	// empty. A mode asks the broker who the caller is when it starts and
+	// works under that login; this one is only compared with it, and a
+	// difference is logged.
 	Login string
 	// Signer signs outgoing messages. Nil sends them unsigned.
 	Signer trust.Signer
 	// Verifiers check the signatures of incoming messages.
 	Verifiers []trust.Verifier
-	// DedupeSize bounds the seen-id cache. Zero means
-	// client.DefaultDedupeSize.
-	DedupeSize int
 	// Stdin and Stdout carry the MCP traffic. Nil means os.Stdin and
 	// os.Stdout.
 	Stdin  io.Reader
@@ -56,32 +57,39 @@ type Config struct {
 	// Log receives the adapter's diagnostics. It must not be stdout, which
 	// is the MCP channel. Nil means slog.Default.
 	Log *slog.Logger
+
+	// What follows are knobs for tests; zero means the default.
+
+	// retryMin and retryMax bound the pause between two tries to reach the
+	// broker while the adapter starts.
+	retryMin, retryMax time.Duration
+	// connectWait is how long a tool call waits for the adapter to reach
+	// the broker before it reports that it has not.
+	connectWait time.Duration
+	// drainRecords and drainBytes end a drain: it reads no further page
+	// once it has examined that many records or that many payload bytes.
+	drainRecords int
+	drainBytes   int
 }
 
-// validate checks what every mode needs and returns the caller's peer name.
-func (c Config) validate() (peer string, err error) {
-	login, err := c.validateLogin()
-	if err != nil {
-		return "", err
-	}
-	if err := wire.ValidateSessionName(c.Session); err != nil {
-		return "", fmt.Errorf("adapter: %w", err)
-	}
-	return wire.PeerName(login, c.Session), nil
-}
-
-// validateLogin checks the client and the login, and returns the login in its
-// canonical form. A mode that may pick its own session name uses it instead
-// of validate.
-func (c Config) validateLogin() (login string, err error) {
+// validate checks what a mode can check before it has talked to the broker:
+// that there is a client, and that a session name and a login, where given,
+// are well formed.
+func (c Config) validate() error {
 	if c.Client == nil {
-		return "", errors.New("adapter: no broker client")
+		return errors.New("adapter: no broker client")
 	}
-	login = wire.NormalizeLogin(c.Login)
-	if err := wire.ValidateLogin(login); err != nil {
-		return "", fmt.Errorf("adapter: %w", err)
+	if c.Session != "" {
+		if err := wire.ValidateSessionName(c.Session); err != nil {
+			return fmt.Errorf("adapter: %w", err)
+		}
 	}
-	return login, nil
+	if c.Login != "" {
+		if err := wire.ValidateLogin(c.Login); err != nil {
+			return fmt.Errorf("adapter: %w", err)
+		}
+	}
+	return nil
 }
 
 // stdio returns the MCP streams, defaulting to the process's.

@@ -16,7 +16,7 @@ import (
 func startGeneric(t testing.TB, b *brokertest.Broker, login, session string) *host {
 	t.Helper()
 	h := startHost(t, newGeneric, cfgFor(t, b, login, session))
-	h.handshake()
+	h.Handshake()
 	return h
 }
 
@@ -28,10 +28,10 @@ func TestBus_EveryToolEndToEnd(t *testing.T) {
 	alice := startGeneric(t, b, "alice", "work")
 	bob := startGeneric(t, b, "bob", "work")
 
-	alice.mustCall("bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"})
-	bob.mustCall("bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": map[string]any{"text": "taking the parser change"}})
-	bob.mustCall("bus_send", map[string]any{"to": "Alice/work", "body": "direct hello"})
-	bob.mustCall("bus_broadcast", map[string]any{"body": map[string]any{"text": "to everybody"}})
+	alice.MustCall("bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"})
+	bob.MustCall("bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": map[string]any{"text": "taking the parser change"}})
+	bob.MustCall("bus_send", map[string]any{"to": "Alice/work", "body": "direct hello"})
+	bob.MustCall("bus_broadcast", map[string]any{"body": map[string]any{"text": "to everybody"}})
 
 	got := alice.drain()
 	if len(got) != 3 {
@@ -59,11 +59,11 @@ func TestBus_EveryToolEndToEnd(t *testing.T) {
 		t.Errorf("a second drain returned %d messages, want 0", len(again))
 	}
 
-	topics := alice.mustCall("bus_topics", map[string]any{"prefix": "conflict/"})
+	topics := alice.MustCall("bus_topics", map[string]any{"prefix": "conflict/"})
 	if !strings.Contains(topics.Text, `"conflict/widgets/12+15"`) {
 		t.Errorf("bus_topics = %s", topics.Text)
 	}
-	if none := alice.mustCall("bus_topics", map[string]any{"prefix": "nothing/"}); !strings.Contains(none.Text, `"topics":[]`) {
+	if none := alice.MustCall("bus_topics", map[string]any{"prefix": "nothing/"}); !strings.Contains(none.Text, `"topics":[]`) {
 		t.Errorf("bus_topics with an unmatched prefix = %s", none.Text)
 	}
 
@@ -71,7 +71,7 @@ func TestBus_EveryToolEndToEnd(t *testing.T) {
 		Self  string
 		Peers []wire.PeerInfo
 	}
-	if err := json.Unmarshal(alice.mustCall("bus_peers", map[string]any{}).Data, &peers); err != nil {
+	if err := json.Unmarshal(alice.MustCall("bus_peers", map[string]any{}).Data, &peers); err != nil {
 		t.Fatal(err)
 	}
 	if peers.Self != "alice/work" {
@@ -81,8 +81,8 @@ func TestBus_EveryToolEndToEnd(t *testing.T) {
 		t.Errorf("peers = %+v, want only bob/work, not attached (self filtered out)", peers.Peers)
 	}
 
-	alice.mustCall("bus_unsubscribe", map[string]any{"topic": "conflict/widgets/12+15"})
-	bob.mustCall("bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": "after unsubscribe"})
+	alice.MustCall("bus_unsubscribe", map[string]any{"topic": "conflict/widgets/12+15"})
+	bob.MustCall("bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": "after unsubscribe"})
 	if after := alice.drain(); len(after) != 0 {
 		t.Errorf("a message of an unsubscribed topic was drained: %+v", after)
 	}
@@ -108,12 +108,12 @@ func TestBus_ToolErrors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if r := alice.call(tc.tool, tc.args); !r.IsError {
+			if r := alice.Call(tc.tool, tc.args); !r.IsError {
 				t.Fatalf("%s %v succeeded: %s", tc.tool, tc.args, r.Text)
 			}
 		})
 	}
-	if topics := alice.mustCall("bus_topics", map[string]any{}); strings.Contains(topics.Text, "bad topic") {
+	if topics := alice.MustCall("bus_topics", map[string]any{}); strings.Contains(topics.Text, "bad topic") {
 		t.Errorf("an invalid topic was created: %s", topics.Text)
 	}
 }
@@ -124,15 +124,15 @@ func TestBus_ToolErrors(t *testing.T) {
 func TestBus_SignedSends(t *testing.T) {
 	b := brokertest.New(t)
 	sender := startHost(t, newGeneric, withSecret(t, cfgFor(t, b, "alice", "work"), testSecret))
-	sender.handshake()
+	sender.Handshake()
 	withKey := startHost(t, newGeneric, withSecret(t, cfgFor(t, b, "bob", "keyed"), testSecret))
-	withKey.handshake()
+	withKey.Handshake()
 	withoutKey := startGeneric(t, b, "bob", "plain")
 	for _, h := range []*host{withKey, withoutKey} {
-		h.mustCall("bus_subscribe", map[string]any{"topic": "signed/topic"})
+		h.MustCall("bus_subscribe", map[string]any{"topic": "signed/topic"})
 	}
 
-	sender.mustCall("bus_publish", map[string]any{"topic": "signed/topic", "body": "signed hello"})
+	sender.MustCall("bus_publish", map[string]any{"topic": "signed/topic", "body": "signed hello"})
 
 	got := withKey.drain()
 	if len(got) != 1 || got[0].Tier != "signed" {
@@ -170,7 +170,7 @@ func TestBus_NeverAttached(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startGeneric(t, b, "bob", "work")
 	post(t, b, "alice", "work", "t1", "x")
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	bob.drain()
 
 	c := client.New(b.URL(), b.Token("alice"))
@@ -203,7 +203,6 @@ func TestNewGeneric_RejectsBadConfig(t *testing.T) {
 		{"no client", func(c *Config) { c.Client = nil }},
 		{"no session", func(c *Config) { c.Session = "" }},
 		{"uppercase session", func(c *Config) { c.Session = "Work" }},
-		{"no login", func(c *Config) { c.Login = "" }},
 		{"login with a slash", func(c *Config) { c.Login = "a/b" }},
 	}
 	for _, tc := range tests {
@@ -217,5 +216,11 @@ func TestNewGeneric_RejectsBadConfig(t *testing.T) {
 	}
 	if _, err := newGeneric(good); err != nil {
 		t.Fatalf("newGeneric(good): %v", err)
+	}
+	// without a stored login the mode asks the broker when it starts
+	noLogin := good
+	noLogin.Login = ""
+	if _, err := newGeneric(noLogin); err != nil {
+		t.Fatalf("newGeneric without a stored login: %v", err)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/mcptest"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -207,7 +208,7 @@ func startAPI(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 		t: t, c: c, cfg: cfg,
 		sender: &client.Sender{Client: c, Session: cfg.session, Peer: cfg.self(), Signer: signer},
 		rcv: &client.Receiver{
-			Self: cfg.self(), Verifiers: verifiers, Dedupe: client.NewDedupe(0),
+			Self: cfg.self(), Verifiers: verifiers, Dedupe: client.NewDedupe(),
 			Log: testLog{t}.logger(),
 		},
 	}
@@ -498,32 +499,16 @@ func (d *cliFollowDriver) Receive(time.Duration) []Received {
 
 // ---- MCP host: the adapters ----------------------------------------------
 
-// rpcMessage is one JSON-RPC message from an adapter.
-type rpcMessage struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
-// mcpHost is a minimal MCP host: it speaks JSON-RPC over pipes to an adapter
-// that runs in a goroutine and hands every notification to onNote, in
-// order, before it reads the next message.
+// mcpHost is a minimal MCP host (internal/mcptest) on pipes to an adapter
+// that runs in a goroutine. It hands every notification to onNote, in order,
+// before it reads the next message.
 type mcpHost struct {
+	*mcptest.Host
 	t      testing.TB
 	stdin  *io.PipeWriter
 	cancel context.CancelFunc
 	done   chan error
 	once   sync.Once
-	onNote func(method string, params json.RawMessage)
-
-	mu      sync.Mutex
-	nextID  int
-	waiting map[string]chan rpcMessage
 }
 
 // startMCPHost runs the adapter built from cfg and stops it with the test.
@@ -542,112 +527,36 @@ func startMCPHost(t testing.TB, mode string, cfg adapter.Config, onNote func(str
 		t.Fatalf("build the %s adapter: %v", mode, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &mcpHost{
-		t: t, stdin: inW, cancel: cancel, done: make(chan error, 1),
-		onNote: onNote, waiting: make(map[string]chan rpcMessage),
+	h := &mcpHost{t: t, stdin: inW, cancel: cancel, done: make(chan error, 1)}
+	ended := make(chan struct{})
+	opts := mcptest.Options{Name: "the " + mode + " adapter", Timeout: testTimeout, Ended: ended}
+	if onNote != nil {
+		opts.OnNote = func(m mcptest.Message) { onNote(m.Method, m.Params) }
 	}
+	h.Host = mcptest.New(t, inW, opts)
 	go func() {
 		h.done <- m.Run(ctx)
+		close(ended)
 		_ = outW.Close()
 	}()
-	go h.read(outR)
+	go h.Follow(outR)
 	t.Cleanup(h.stop)
 	return h
 }
 
-func (h *mcpHost) read(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(nil, 16<<20)
-	for sc.Scan() {
-		var m rpcMessage
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			h.t.Errorf("the adapter wrote something that is not JSON: %q", sc.Text())
-			continue
-		}
-		if len(m.ID) > 0 && m.Method == "" {
-			h.mu.Lock()
-			ch := h.waiting[string(m.ID)]
-			delete(h.waiting, string(m.ID))
-			h.mu.Unlock()
-			if ch != nil {
-				ch <- m
-			}
-			continue
-		}
-		if h.onNote != nil {
-			h.onNote(m.Method, m.Params)
-		}
-	}
-}
-
-func (h *mcpHost) write(v map[string]any) {
+// connect completes the handshake and waits until the adapter has reached the
+// broker: it serves MCP before that, and its session exists only once it has.
+// It returns the peer name the adapter works as.
+func (h *mcpHost) connect() string {
 	h.t.Helper()
-	raw, err := json.Marshal(v)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if _, err := h.stdin.Write(append(raw, '\n')); err != nil {
-		h.t.Fatalf("write to the adapter: %v", err)
-	}
-}
-
-// request sends one request and waits for its response.
-func (h *mcpHost) request(method string, params any) rpcMessage {
-	h.t.Helper()
-	h.mu.Lock()
-	h.nextID++
-	id := h.nextID
-	ch := make(chan rpcMessage, 1)
-	key, _ := json.Marshal(id)
-	h.waiting[string(key)] = ch
-	h.mu.Unlock()
-	h.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-	select {
-	case m := <-ch:
-		return m
-	case <-time.After(testTimeout):
-		h.t.Fatalf("no response to %s", method)
-		return rpcMessage{}
-	}
-}
-
-// handshake runs initialize and notifications/initialized.
-func (h *mcpHost) handshake() {
-	h.t.Helper()
-	res := h.request("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	if res.Error != nil {
-		h.t.Fatalf("initialize: %s", res.Error.Message)
-	}
-	h.write(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
-}
-
-// toolResult is the decoded result of a tools/call.
-type toolResult struct {
-	isError bool
-	text    string
-	data    json.RawMessage
-}
-
-// call calls a tool and returns its result.
-func (h *mcpHost) call(tool string, args any) toolResult {
-	h.t.Helper()
-	res := h.request("tools/call", map[string]any{"name": tool, "arguments": args})
-	if res.Error != nil {
-		h.t.Fatalf("%s: JSON-RPC error %d %s", tool, res.Error.Code, res.Error.Message)
-	}
+	h.Handshake()
 	var out struct {
-		IsError    bool                    `json:"isError"`
-		Content    []struct{ Text string } `json:"content"`
-		Structured json.RawMessage         `json:"structuredContent"`
+		Self string `json:"self"`
 	}
-	if err := json.Unmarshal(res.Result, &out); err != nil {
-		h.t.Fatalf("%s: decode the result: %v", tool, err)
+	if err := json.Unmarshal(h.MustCall("bus_peers", map[string]any{}).Data, &out); err != nil || out.Self == "" {
+		h.t.Fatalf("bus_peers names no peer: %v", err)
 	}
-	r := toolResult{isError: out.IsError, data: out.Structured}
-	if len(out.Content) > 0 {
-		r.text = out.Content[0].Text
-	}
-	return r
+	return out.Self
 }
 
 // stop ends the adapter and waits for it. It is safe to call twice.
@@ -676,9 +585,9 @@ func (d *toolDriver) Name() string { return d.name }
 func (d *toolDriver) Self() string { return d.cfg.self() }
 
 func (d *toolDriver) tool(name string, args any) error {
-	r := d.host.call(name, args)
-	if r.isError {
-		return errors.New(r.text)
+	r := d.host.Call(name, args)
+	if r.IsError {
+		return errors.New(r.Text)
 	}
 	return nil
 }
@@ -723,17 +632,16 @@ type genericDriver struct{ toolDriver }
 func startGeneric(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 	t.Helper()
 	h := startMCPHost(t, adapter.ModeGeneric, adapterConfig(t, b, cfg), nil)
-	h.handshake()
+	if self := h.connect(); self != cfg.self() {
+		t.Fatalf("the generic adapter works as %q, want %q", self, cfg.self())
+	}
 	return &genericDriver{toolDriver{t: t, name: "generic", cfg: cfg, host: h}}
 }
 
 // Receive calls bus_drain. The ack of the batch is sent by the next drain.
 func (d *genericDriver) Receive(time.Duration) []Received {
 	d.t.Helper()
-	r := d.host.call("bus_drain", map[string]any{})
-	if r.isError {
-		d.t.Fatalf("bus_drain failed: %s", r.text)
-	}
+	r := d.host.MustCall("bus_drain", map[string]any{})
 	var out struct {
 		Messages []struct {
 			ID       string `json:"id"`
@@ -745,7 +653,7 @@ func (d *genericDriver) Receive(time.Duration) []Received {
 			Text     string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal(r.data, &out); err != nil {
+	if err := json.Unmarshal(r.Data, &out); err != nil {
 		d.t.Fatalf("decode the drain: %v", err)
 	}
 	var rs []Received
@@ -782,7 +690,9 @@ func startCCDriver(t testing.TB, b *brokertest.Broker, cfg driverConfig) *ccDriv
 	d := &ccDriver{gathered: &collector{}, admin: client.New(b.URL(), b.Token(cfg.login))}
 	d.t, d.name, d.cfg = t, "cc", cfg
 	d.host = startMCPHost(t, adapter.ModeCC, adapterConfig(t, b, cfg), d.onNote)
-	d.host.handshake()
+	if self := d.host.connect(); self != cfg.self() {
+		t.Fatalf("the cc adapter works as %q, want %q", self, cfg.self())
+	}
 	return d
 }
 
@@ -797,7 +707,7 @@ func (d *ccDriver) onNote(method string, params json.RawMessage) {
 		d.t.Errorf("a push is not well formed: %v", err)
 		return
 	}
-	if p.Meta[channel.MetaKind] == channel.KindSystem {
+	if p.Meta[framing.MetaKind] == channel.KindSystem {
 		d.mu.Lock()
 		d.notices = append(d.notices, p.Meta)
 		d.mu.Unlock()
@@ -807,8 +717,8 @@ func (d *ccDriver) onNote(method string, params json.RawMessage) {
 	d.pushes = append(d.pushes, p)
 	d.mu.Unlock()
 	r := Received{
-		ID: p.Meta[channel.MetaMsgID], From: p.Meta[channel.MetaFrom], Kind: p.Meta[channel.MetaKind],
-		Topic: p.Meta[channel.MetaTopic], Tier: p.Meta[channel.MetaTier], Framed: p.Content, escaped: true,
+		ID: p.Meta[framing.MetaMsgID], From: p.Meta[framing.MetaFrom], Kind: p.Meta[framing.MetaKind],
+		Topic: p.Meta[framing.MetaTopic], Tier: p.Meta[framing.MetaTier], Framed: p.Content, escaped: true,
 	}
 	if m := ccHeaderTier.FindStringSubmatch(r.Header()); m != nil && r.Tier != string(trust.TierSigned) {
 		r.Note = m[2]
@@ -823,7 +733,7 @@ func (d *ccDriver) Receive(time.Duration) []Received {
 	waitDrained(d.t, d.admin, d.cfg.session)
 	// the response to a request comes after every notification written
 	// before it, and the host handled those first
-	d.host.request("ping", nil)
+	d.host.Request("ping", nil)
 	return d.gathered.take()
 }
 

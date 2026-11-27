@@ -40,13 +40,9 @@ func sendTarget(topic, to string, broadcast bool) (wire.Kind, string, error) {
 		}
 		return wire.KindTopic, topic, nil
 	case to != "":
-		login, session, ok := strings.Cut(to, "/")
-		if !ok {
-			return "", "", usagef("--to needs LOGIN/SESSION, got %q", to)
-		}
-		peer := wire.NormalizeLogin(login) + "/" + session
-		if err := wire.ValidatePeer(peer); err != nil {
-			return "", "", usagef("%v", err)
+		peer, err := wire.CanonicalPeer(to)
+		if err != nil {
+			return "", "", usagef("--to needs LOGIN/SESSION: %v", err)
 		}
 		return wire.KindDirect, peer, nil
 	}

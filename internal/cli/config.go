@@ -146,10 +146,10 @@ func (b Bindings) Lookup(dir string) (session, boundDir string, ok bool) {
 }
 
 // Flags holds the values given on the command line. An empty field means
-// the flag was not given.
+// the flag was not given. No command takes a token as a flag: it would sit in
+// the process list and in the shell history.
 type Flags struct {
 	URL     string
-	Token   string
 	Session string
 }
 
@@ -179,8 +179,8 @@ type Resolved struct {
 	SessionFrom string
 }
 
-// Resolve works out the configuration. URL and token: flag, then
-// PEERBUS_URL / PEERBUS_TOKEN, then credentials.json. HMAC secret:
+// Resolve works out the configuration. URL: flag, then PEERBUS_URL, then
+// credentials.json. Token: PEERBUS_TOKEN, then credentials.json. HMAC secret:
 // PEERBUS_HMAC_SECRET, then credentials.json. Session: flag, then
 // PEERBUS_SESSION, then the binding of the nearest bound ancestor of cwd.
 //
@@ -221,7 +221,7 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 	if !sameBroker(r.URL, creds.URL) {
 		stored.value = "" // issued by another broker: not a candidate here
 	}
-	r.Token, r.TokenFrom = pick(candidate{flags.Token, SourceFlag}, candidate{getenv(EnvToken), SourceEnv}, stored)
+	r.Token, r.TokenFrom = pick(candidate{getenv(EnvToken), SourceEnv}, stored)
 	r.HMACSecret, r.HMACFrom = pick(candidate{getenv(EnvHMACSecret), SourceEnv}, candidate{creds.HMACSecret, SourceFile})
 	switch {
 	case r.TokenFrom == SourceFile:

@@ -10,8 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/broker"
@@ -26,19 +24,13 @@ const defaultDBPath = broker.DefaultDBPath
 // envHMACSecret names the end-to-end signing secret. Only clients hold it.
 const envHMACSecret = "PEERBUS_HMAC_SECRET"
 
-// brokerServe implements the `serve` subcommand: it runs the broker until
-// the process is interrupted (Ctrl-C) or told to terminate.
+// serveUntil implements the `serve` subcommand: it runs the broker until ctx
+// is done. ctx is the signal context of main, the same one every other
+// command runs under, so the first SIGINT or SIGTERM starts the shutdown and
+// a second one, sent while the shutdown hangs, ends the process.
 //
 // Exit codes: 0 after a clean shutdown, 1 when the broker could not start or
 // failed while serving, 2 for a usage or configuration error.
-func brokerServe(args []string, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return serveUntil(ctx, args, stdout, stderr)
-}
-
-// serveUntil is `serve` without the signal handling: it runs the broker
-// until ctx is done.
 //
 // The configuration comes from the PEERBUS_* environment (see
 // broker.LoadConfig); --db is the base of the database path and PEERBUS_DB

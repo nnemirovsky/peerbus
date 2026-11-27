@@ -2,8 +2,8 @@
 // (`claude/channel`) for the peerbus cc adapter (--adapter=cc).
 //
 // Every wire shape here mirrors the authoritative schema in
-// CHANNELS_SCHEMA.md (Claude Code v2.1.80+, channels-reference); the typed
-// mirror is in handshake_notes.go and is round-trip tested.
+// CHANNELS_SCHEMA.md (Claude Code v2.1.80+, channels-reference), summarized
+// in docs/spikes/claude-channel-handshake.md.
 //
 // What this is: a stdio MCP server that is, additionally, a claude/channel.
 // It advertises capabilities.experimental["claude/channel"]={} (which
@@ -26,11 +26,13 @@
 // caller acknowledges a message only when its push reached the host.
 //
 // After each (re)connect the cc adapter announces `connected as
-// <login>/<session>` (AnnounceSelf), and on a takeover of its session it
-// pushes one notice and stops following (AnnounceReplaced). Both are gated by
-// the caller on Initialized(): Claude Code silently drops notifications that
-// arrive before the client has sent notifications/initialized
-// (CHANNELS_SCHEMA.md §3).
+// <login>/<session>` (AnnounceSelf). When delivery ends it says so with one
+// notice: another connection took the session over (AnnounceReplaced), the
+// broker refuses the caller (AnnounceStopped), or the session was removed on
+// the broker and made again (AnnounceRecreated). All are gated by the caller
+// on Initialized(): Claude Code silently drops notifications that arrive
+// before the client has sent notifications/initialized (CHANNELS_SCHEMA.md
+// §3).
 //
 // Outbound (reply path): standard MCP tools/list and tools/call exposing the
 // bus_* tools, served by the same internal/mcp tool plumbing over the same
@@ -46,58 +48,82 @@ package channel
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"io"
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/trust"
-	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// OutboundBus is the broker-facing reply surface the bus_* tools delegate
-// to: mcp.Bus without Drain. internal/adapter implements it over the shared
-// broker client; the channel layer never touches the broker, signatures or
-// the seen-id cache itself.
-type OutboundBus interface {
-	Send(ctx context.Context, to string, body json.RawMessage) error
-	Broadcast(ctx context.Context, body json.RawMessage) error
-	Publish(ctx context.Context, topic string, body json.RawMessage) error
-	Subscribe(ctx context.Context, topic, from string) error
-	Unsubscribe(ctx context.Context, topic string) error
-	Topics(ctx context.Context, prefix string) ([]wire.TopicInfo, error)
-	Peers(ctx context.Context) (self string, peers []wire.PeerInfo, err error)
+// PushMethod is the JSON-RPC notification method the server emits to
+// push-wake an idle session (CHANNELS_SCHEMA.md §3).
+const PushMethod = "notifications/claude/channel"
+
+// The meta keys of the adapter's own notices, next to framing.MetaKind. The
+// keys of a delivered message are in internal/framing (framing.ChannelMeta).
+// Every key is an identifier (letters, digits, underscore): Claude Code
+// silently drops any other.
+const (
+	MetaSelf  = "self"
+	MetaEvent = "event"
+)
+
+// KindSystem is the framing.MetaKind of a notice from the adapter itself, as
+// opposed to a message (whose kind is direct, topic or broadcast).
+const KindSystem = "system"
+
+// The MetaEvent values of the notices that say delivery has ended or was
+// interrupted.
+const (
+	// EventReplaced: another connection took over the session.
+	EventReplaced = "replaced"
+	// EventStopped: the broker refuses the caller; nothing is delivered any
+	// more.
+	EventStopped = "stopped"
+	// EventRecreated: the session was removed on the broker and the adapter
+	// made it again, without its subscriptions.
+	EventRecreated = "recreated"
+)
+
+// PushParams is the `params` of a `notifications/claude/channel` push
+// (CHANNELS_SCHEMA.md §3):
+//
+//   - Content (required): the event body, delivered as the text content of
+//     the injected <channel> XML tag.
+//   - Meta (optional): each key/value becomes an XML attribute on the
+//     <channel> tag. All values are strings. Keys must be valid identifiers
+//     (letters, digits, underscores only); keys with hyphens or special
+//     characters are silently dropped by Claude Code.
+type PushParams struct {
+	Content string            `json:"content"`
+	Meta    map[string]string `json:"meta,omitempty"`
 }
 
 // Server is the cc-adapter MCP server: the internal/mcp JSON-RPC core
 // configured as a claude/channel (experimental capability and Notify push
-// path), with the bus_* tools delegating to an OutboundBus.
+// path), with the bus_* tools delegating to an mcp.Bus.
 type Server struct {
 	mcp *mcp.Server
 }
 
-// busAdapter bridges an OutboundBus to mcp.Bus. Drain is never reached: the
-// cc adapter is push-driven and builds its server with mcp.WithoutDrain, so
-// bus_drain is neither advertised nor callable.
-type busAdapter struct{ OutboundBus }
-
-func (busAdapter) Drain(context.Context) ([]mcp.InboundMessage, error) { return nil, nil }
+// pushOnly is a bus without Drain, whatever the bus it wraps can do: the cc
+// adapter pushes, so bus_drain is neither listed nor callable on it.
+type pushOnly struct{ mcp.Bus }
 
 // NewServer builds the cc-adapter MCP server reading framed JSON-RPC from in
 // and writing newline-delimited JSON-RPC to w. It advertises the
 // claude/channel experimental capability and the standard tools capability
-// and serves the bus_* tools (without bus_drain) over ob. Extra options (for
+// and serves the bus_* tools (without bus_drain) over bus. Extra options (for
 // example mcp.WithInstructions) are applied after the defaults.
-func NewServer(ob OutboundBus, in io.Reader, w io.Writer, opts ...mcp.ServerOption) *Server {
+func NewServer(bus mcp.Bus, in io.Reader, w io.Writer, opts ...mcp.ServerOption) *Server {
 	all := append([]mcp.ServerOption{
 		mcp.WithServerName("peerbus-cc-adapter"),
-		mcp.WithoutDrain(),
 		// CHANNELS_SCHEMA.md §1: the experimental["claude/channel"] value is
 		// always {} (not claude/channel/permission, see the package doc).
 		mcp.WithChannelCapability(),
 	}, opts...)
-	return &Server{mcp: mcp.NewServer(busAdapter{ob}, in, w, all...)}
+	return &Server{mcp: mcp.NewServer(pushOnly{bus}, in, w, all...)}
 }
 
 // Serve runs the JSON-RPC read/dispatch loop until ctx is cancelled or stdin
@@ -115,37 +141,49 @@ func (s *Server) Deliver(msg trust.Surfaced) error {
 	})
 }
 
-// AnnounceSelf pushes one system notification telling the session which peer
-// name this adapter is connected as. meta.kind is "system" so the consuming
-// agent can tell it from a message.
+// notice pushes one system notification from the adapter itself. meta.kind is
+// "system", so the consuming agent can tell it from a message.
 //
 // CALLER CONTRACT: this is the unconditional push primitive. The cc adapter
-// must gate the call on Initialized(): Claude Code silently drops
+// must gate every notice on Initialized(): Claude Code silently drops
 // notifications received before the client signals notifications/initialized
 // (CHANNELS_SCHEMA.md §3).
-func (s *Server) AnnounceSelf(self string) error {
-	return s.mcp.Notify(PushMethod, PushParams{
-		Content: fmt.Sprintf("\U0001F4E1 connected as %s", self),
-		Meta: map[string]string{
-			MetaKind: KindSystem,
-			MetaSelf: self,
-		},
-	})
+func (s *Server) notice(self, event, content string) error {
+	meta := map[string]string{framing.MetaKind: KindSystem, MetaSelf: self}
+	if event != "" {
+		meta[MetaEvent] = event
+	}
+	return s.mcp.Notify(PushMethod, PushParams{Content: content, Meta: meta})
 }
 
-// AnnounceReplaced pushes one system notification telling the session that
-// another connection took over this adapter's session, so no more messages
-// arrive here; the bus tools keep working. The same CALLER CONTRACT as
-// AnnounceSelf applies.
+// AnnounceSelf tells the session which peer name this adapter is connected
+// as.
+func (s *Server) AnnounceSelf(self string) error {
+	return s.notice(self, "", fmt.Sprintf("\U0001F4E1 connected as %s", self))
+}
+
+// AnnounceReplaced tells the session that another connection took over this
+// adapter's session, so no more messages arrive here; the bus tools keep
+// working.
 func (s *Server) AnnounceReplaced(self string) error {
-	return s.mcp.Notify(PushMethod, PushParams{
-		Content: fmt.Sprintf("\U000026A0 another connection took over session %s: peerbus no longer delivers messages here; the bus tools still work", self),
-		Meta: map[string]string{
-			MetaKind:  KindSystem,
-			MetaSelf:  self,
-			MetaEvent: EventReplaced,
-		},
-	})
+	return s.notice(self, EventReplaced, fmt.Sprintf(
+		"\U000026A0 another connection took over session %s: peerbus no longer delivers messages here; the bus tools still work", self))
+}
+
+// AnnounceStopped tells the session that the broker refuses this adapter
+// (the login was revoked, expired or is no longer allowed), so nothing is
+// delivered any more and the tools fail too. reason is the broker's answer.
+func (s *Server) AnnounceStopped(self, reason string) error {
+	return s.notice(self, EventStopped, fmt.Sprintf(
+		"\U000026A0 peerbus stopped delivering messages to session %s: %s. Log in again (`peerbus login`) and restart this session to receive messages", self, reason))
+}
+
+// AnnounceRecreated tells the session that its session was removed on the
+// broker and that the adapter made it again: what it was subscribed to and
+// what was unread are gone.
+func (s *Server) AnnounceRecreated(self string) error {
+	return s.notice(self, EventRecreated, fmt.Sprintf(
+		"\U000026A0 session %s was removed on the broker and was created again: its subscriptions and unread messages are gone, subscribe again to the topics you follow", self))
 }
 
 // Initialized returns a channel that is closed once the MCP client has sent

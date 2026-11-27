@@ -55,16 +55,11 @@ func main() {
 	os.Exit(code)
 }
 
-// dispatch routes the top-level args to the matching subcommand handler.
-// Split out of main so the routing is testable; each subcommand handler
-// (brokerServe, tokenRun, brokerAuditVerify, adapterRun) is also
-// independently testable.
-func dispatch(args []string, stdout, stderr io.Writer) int {
-	return dispatchContext(context.Background(), args, stdout, stderr)
-}
-
-// dispatchContext is dispatch with a context that a signal cancels, for the
-// commands that run until they are interrupted.
+// dispatchContext routes the top-level args to the matching subcommand
+// handler. It is split out of main so the routing is testable; each handler
+// (serveUntil, tokenRun, brokerAuditVerify, adapterRun) is testable on its
+// own as well. ctx is the context a signal cancels: every command that runs
+// until it is interrupted, the broker included, ends with it.
 func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// Top-level --version MUST work BEFORE subcommand parsing so
 	// `peerbus --version` is answerable without a subcommand.
@@ -87,7 +82,7 @@ func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Write
 
 	switch args[0] {
 	case "serve":
-		return brokerServe(args[1:], stdout, stderr)
+		return serveUntil(ctx, args[1:], stdout, stderr)
 	case "token":
 		return tokenRun(args[1:], stdout, stderr)
 	case "audit":

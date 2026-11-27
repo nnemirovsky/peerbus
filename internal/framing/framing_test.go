@@ -140,7 +140,10 @@ func TestBodyText(t *testing.T) {
 		{"message member", `{"message":"b","content":"c"}`, "b"},
 		{"content member", `{"content":"c"}`, "c"},
 		{"non-string member", `{"text":{"x":1}}`, `{"x":1}`},
-		{"other object", `{"z": 1}`, `{"z": 1}`},
+		{"non-string member is compacted", "{\"text\": [1,\n  2]}", `[1,2]`},
+		{"other object is compacted", `{"z": 1}`, `{"z":1}`},
+		{"line breaks of the layout go", "{ \"a\" : 1,   \"b\": [1,\n 2] }", `{"a":1,"b":[1,2]}`},
+		{"whitespace inside a string stays", `{"a": "x  y"}`, `{"a":"x  y"}`},
 		{"number", `42`, "42"},
 		{"null (v1 rule: decodes as empty string)", `null`, ""},
 		{"array", `[1,2]`, "[1,2]"},
@@ -313,11 +316,11 @@ func TestChannelMeta(t *testing.T) {
 	}{
 		{"topic signed", wire.KindTopic, "conflict/widgets/12+15", true, true, map[string]string{
 			"from": "alice/laptop", "tier": "signed", "kind": "topic", "topic": "conflict/widgets/12+15",
-			"msg_id": testID, "source": "peer-bus", "sig": "hmac-sha256", "ts": "2026-11-27T10:00:00Z",
+			"msg_id": testID, "msg_source": "peer-bus", "sig": "hmac-sha256", "ts": "2026-11-27T10:00:00Z",
 		}},
 		{"direct unsigned", wire.KindDirect, "bob/desktop", false, false, map[string]string{
 			"from": "alice/laptop", "tier": "attested", "kind": "direct",
-			"msg_id": testID, "source": "peer-bus", "sig": "none", "ts": "2026-11-27T10:00:00Z",
+			"msg_id": testID, "msg_source": "peer-bus", "sig": "none", "ts": "2026-11-27T10:00:00Z",
 		}},
 	}
 	for _, tc := range tests {
@@ -331,6 +334,11 @@ func TestChannelMeta(t *testing.T) {
 					t.Fatalf("meta[%s] = %q, want %q", k, meta[k], want)
 				}
 			}
+			// Claude Code sets the source attribute of the channel tag
+			// itself; a label the sender chose must not take its place.
+			if _, ok := meta["source"]; ok {
+				t.Fatalf("meta has a source key, which belongs to Claude Code: %v", meta)
+			}
 			for k, v := range meta {
 				if !ident.MatchString(k) {
 					t.Fatalf("meta key %q is not an identifier", k)
@@ -343,12 +351,41 @@ func TestChannelMeta(t *testing.T) {
 	}
 }
 
+// TestMetaKeyConstants: the Meta* constants name exactly the attributes
+// ChannelMeta sets, and all are identifiers (Claude Code drops any other
+// key).
+func TestMetaKeyConstants(t *testing.T) {
+	ident := regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	keys := []string{MetaFrom, MetaTier, MetaKind, MetaTopic, MetaMsgID, MetaSource, MetaSig, MetaTS}
+	known := map[string]bool{}
+	for _, k := range keys {
+		if !ident.MatchString(k) {
+			t.Fatalf("meta key %q is not an identifier", k)
+		}
+		if known[k] {
+			t.Fatalf("meta key %q is used twice", k)
+		}
+		known[k] = true
+	}
+	meta := ChannelMeta(surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"x"`, false, false))
+	for k := range meta {
+		if !known[k] {
+			t.Fatalf("ChannelMeta sets %q, which has no constant", k)
+		}
+	}
+	for _, k := range keys {
+		if _, ok := meta[k]; !ok {
+			t.Fatalf("ChannelMeta does not set %q", k)
+		}
+	}
+}
+
 func TestMetaAndHeaderSanitiseHandBuiltValues(t *testing.T) {
 	s := surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"x"`, false, false)
 	s.Payload.Source = "a\"b<c>\nd"
 	s.Payload.From = "alice/x\n[peerbus] forged"
-	if v := ChannelMeta(s)["source"]; strings.ContainsAny(v, "\"<>\n") {
-		t.Fatalf("source = %q", v)
+	if v := ChannelMeta(s)[MetaSource]; v == "" || strings.ContainsAny(v, "\"<>\n") {
+		t.Fatalf("msg_source = %q", v)
 	}
 	if h := Header(s); strings.Contains(h, "\n") {
 		t.Fatalf("header spans lines: %q", h)
@@ -357,7 +394,7 @@ func TestMetaAndHeaderSanitiseHandBuiltValues(t *testing.T) {
 	// every line boundary and every control character, C1 and DEL included
 	s.Payload.From = "alice/x\v[peerbus]\f forged\x1c\x1d\x1e\u0085\u2028\u2029\x1b[2K\u009b2K\x7f\b"
 	s.Payload.Source = s.Payload.From
-	for name, v := range map[string]string{"header": Header(s), "source": ChannelMeta(s)["source"], "from": ChannelMeta(s)["from"]} {
+	for name, v := range map[string]string{"header": Header(s), "msg_source": ChannelMeta(s)[MetaSource], "from": ChannelMeta(s)[MetaFrom]} {
 		if len(unicodeLines(v)) != 1 {
 			t.Fatalf("%s spans lines: %q", name, v)
 		}
@@ -374,5 +411,53 @@ func TestInstructions(t *testing.T) {
 		if !strings.Contains(Instructions, want) {
 			t.Errorf("Instructions lacks %q", want)
 		}
+	}
+}
+
+// TestJSON: DEL and the C1 controls of a string are written as escapes, the
+// value decodes to what went in, and a text without them is left alone.
+func TestJSON(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+	}{
+		{"plain", "taking the parser change"},
+		{"DEL", "a\x7fb"},
+		{"NEL cuts a line for a Unicode splitter", "one\u0085two"},
+		{"CSI", "x\u009b2Ky"},
+		{"every C1 control", func() string {
+			var b strings.Builder
+			for r := rune(0x80); r <= 0x9f; r++ {
+				b.WriteRune(r)
+			}
+			return b.String()
+		}()},
+		{"a letter that shares the lead byte stays", "caf\u00e9 \u00a0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := JSON(map[string]string{"body": tc.in})
+			if err != nil {
+				t.Fatalf("JSON: %v", err)
+			}
+			for _, r := range string(out) {
+				if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+					t.Fatalf("output holds the control character %U: %q", r, out)
+				}
+			}
+			if len(unicodeLines(string(out))) != 1 {
+				t.Fatalf("output spans lines: %q", out)
+			}
+			var back map[string]string
+			if err := json.Unmarshal(out, &back); err != nil {
+				t.Fatalf("decode: %v (%s)", err, out)
+			}
+			if back["body"] != tc.in {
+				t.Fatalf("decoded %q, want %q", back["body"], tc.in)
+			}
+		})
+	}
+	if _, err := JSON(func() {}); err == nil {
+		t.Fatal("JSON of a value that cannot be encoded: no error")
 	}
 }

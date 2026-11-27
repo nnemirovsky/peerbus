@@ -221,37 +221,67 @@ func TestScenarioLostAckIsDeduped(t *testing.T) {
 // TestScenarioRewind: "from start" on a topic the session has read and acked
 // shows the messages again. A stream-based surface shows them again also
 // when another client of the session asks for the rewind.
+//
+// The messages are read in two ways before the rewind. Posted before the
+// session subscribes, they reach a stream-based surface as its backlog.
+// Posted after it has read a first message, they reach it live, behind the
+// end of the backlog, and that is the case which needs the surface to forget
+// an id once its ack is confirmed: nothing else empties the seen-id cache of
+// a stream that stays attached.
 func TestScenarioRewind(t *testing.T) {
-	setup := func(t *testing.T, rf factory) (Driver, *fixture) {
-		f := newFixture(t)
-		alice := sender(t, f)
-		postAll(t, alice, scenarioTopic, "m1", "m2")
-		r := bobSession(t, f, rf, "s")
-		mustSubscribe(t, r, scenarioTopic, "start")
-		wantBodies(t, "the first read", r.Receive(testTimeout), "m1", "m2")
-		wantBodies(t, "the second read", r.Receive(testTimeout))
-		return r, f
-	}
-	t.Run("the surface subscribes", func(t *testing.T) {
-		forEachReceiver(t, func(t *testing.T, rf factory) {
-			r, _ := setup(t, rf)
+	arrivals := []struct {
+		name  string
+		setup func(t *testing.T, rf factory) (r Driver, f *fixture, all []string)
+	}{
+		{"read as backlog", func(t *testing.T, rf factory) (Driver, *fixture, []string) {
+			f := newFixture(t)
+			alice := sender(t, f)
+			postAll(t, alice, scenarioTopic, "m1", "m2")
+			r := bobSession(t, f, rf, "s")
 			mustSubscribe(t, r, scenarioTopic, "start")
-			wantBodies(t, "the replay", r.Receive(testTimeout), "m1", "m2")
-			wantBodies(t, "after the replay", r.Receive(testTimeout))
+			wantBodies(t, "the first read", r.Receive(testTimeout), "m1", "m2")
+			return r, f, []string{"m1", "m2"}
+		}},
+		{"read live", func(t *testing.T, rf factory) (Driver, *fixture, []string) {
+			f := newFixture(t)
+			alice := sender(t, f)
+			r := bobSession(t, f, rf, "s")
+			mustSubscribe(t, r, scenarioTopic, "start")
+			// once the surface has shown and acked a first message, a
+			// stream is through its backlog: what follows arrives live
+			postAll(t, alice, scenarioTopic, "m0")
+			wantBodies(t, "the first message", r.Receive(testTimeout), "m0")
+			postAll(t, alice, scenarioTopic, "m1", "m2")
+			wantBodies(t, "the live messages", r.Receive(testTimeout), "m1", "m2")
+			return r, f, []string{"m0", "m1", "m2"}
+		}},
+	}
+	for _, arrival := range arrivals {
+		t.Run(arrival.name, func(t *testing.T) {
+			t.Run("the surface subscribes", func(t *testing.T) {
+				forEachReceiver(t, func(t *testing.T, rf factory) {
+					r, _, all := arrival.setup(t, rf)
+					wantBodies(t, "the second read", r.Receive(testTimeout))
+					mustSubscribe(t, r, scenarioTopic, "start")
+					wantBodies(t, "the replay", r.Receive(testTimeout), all...)
+					wantBodies(t, "after the replay", r.Receive(testTimeout))
+				})
+			})
+			t.Run("another client subscribes", func(t *testing.T) {
+				forEachStream(t, func(t *testing.T, rf factory) {
+					r, f, all := arrival.setup(t, rf)
+					wantBodies(t, "the second read", r.Receive(testTimeout))
+					other := f.client("bob")
+					_, err := other.Subscribe(context.Background(), wire.SubscribeRequest{Session: "s", Topic: scenarioTopic, From: "start"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantBodies(t, "the replay", r.Receive(testTimeout), all...)
+					wantBodies(t, "after the replay", r.Receive(testTimeout))
+				})
+			})
 		})
-	})
-	t.Run("another client subscribes", func(t *testing.T) {
-		forEachStream(t, func(t *testing.T, rf factory) {
-			r, f := setup(t, rf)
-			other := f.client("bob")
-			_, err := other.Subscribe(context.Background(), wire.SubscribeRequest{Session: "s", Topic: scenarioTopic, From: "start"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantBodies(t, "the replay", r.Receive(testTimeout), "m1", "m2")
-			wantBodies(t, "after the replay", r.Receive(testTimeout))
-		})
-	})
+	}
 }
 
 // TestScenarioSignedAndAttested: a message signed with the shared secret is
@@ -343,6 +373,13 @@ func TestScenarioForgedFromRejected(t *testing.T) {
 		{wire.KindDirect, "bob/target"},
 		{wire.KindBroadcast, wire.BroadcastTo},
 	}
+	// The payload text is written by hand: the reference encoder refuses a
+	// name that is not canonical itself, and the point here is what the
+	// broker answers to a client that sends one anyway.
+	rawPayload := func(from, to string, kind wire.Kind) string {
+		return fmt.Sprintf(`{"protocol_version":"v2","id":%q,"from":%q,"to":%q,"kind":%q,"ts":%q,"source":"peer-bus","body":{"text":"forged"}}`,
+			wire.NewMessageID(), from, to, kind, time.Now().UTC().Format(time.RFC3339))
+	}
 	for _, from := range []struct{ name, peer, code string }{
 		{"another login", "bob/target", wire.CodeSenderMismatch},
 		{"another session of the login", "alice/other", wire.CodeSenderMismatch},
@@ -350,20 +387,7 @@ func TestScenarioForgedFromRejected(t *testing.T) {
 	} {
 		for _, tg := range targets {
 			t.Run(from.name+"/"+string(tg.kind), func(t *testing.T) {
-				payload, err := wire.BuildPayload(wire.Payload{
-					ID: wire.NewMessageID(), From: from.peer, To: tg.to, Kind: tg.kind,
-					TS: time.Now().UTC().Format(time.RFC3339), Source: client.DefaultSource,
-					Body: marshal(t, text("forged")),
-				})
-				if err != nil {
-					// the payload builder refuses a non-canonical name
-					// itself, which is as good a refusal
-					if from.code == wire.CodeInvalidName {
-						return
-					}
-					t.Fatal(err)
-				}
-				_, err = c.Send(context.Background(), wire.SendRequest{Session: "s1", Payload: string(payload)})
+				_, err := c.Send(context.Background(), wire.SendRequest{Session: "s1", Payload: rawPayload(from.peer, tg.to, tg.kind)})
 				var we *wire.Error
 				if !errors.As(err, &we) || we.Code != from.code {
 					t.Fatalf("send error = %v, want code %s", err, from.code)
@@ -371,7 +395,12 @@ func TestScenarioForgedFromRejected(t *testing.T) {
 			})
 		}
 	}
-	wantBodies(t, "what bob received", bob.Receive(testTimeout))
+	// the same text with the real sender is taken, so what was refused above
+	// was refused for its sender and for nothing else
+	if _, err := c.Send(context.Background(), wire.SendRequest{Session: "s1", Payload: rawPayload("alice/s1", scenarioTopic, wire.KindTopic)}); err != nil {
+		t.Fatalf("the hand-written payload with the real sender was refused: %v", err)
+	}
+	wantBodies(t, "what bob received", bob.Receive(testTimeout), "forged")
 }
 
 // TestScenarioHeaderImitation: a body that looks like a header and a notice
@@ -619,18 +648,24 @@ func TestScenarioRevokedToken(t *testing.T) {
 			t.Fatalf("first event %T, want hello", ev)
 		}
 		revoke(t, f)
+		// The broker ends the stream with an error event that names the
+		// reason. Anything else that ends the wait (the deadline of this
+		// test, a stream that just breaks) is a failure: a client is told
+		// by that event not to attach again.
 		for {
 			ev, err := stream.Next()
 			if err != nil {
-				return // the stream was closed
+				t.Fatalf("the stream ended with %v before the broker sent its error event", err)
 			}
-			if e, ok := ev.(client.Error); ok {
-				var we *wire.Error
-				if !errors.As(e.Err, &we) || we.Code != wire.CodeUnauthorized {
-					t.Fatalf("the stream ended with %v, want %s", e.Err, wire.CodeUnauthorized)
-				}
-				return
+			e, ok := ev.(client.Error)
+			if !ok {
+				continue
 			}
+			var we *wire.Error
+			if !errors.As(e.Err, &we) || we.Code != wire.CodeUnauthorized {
+				t.Fatalf("the stream ended with %v, want %s", e.Err, wire.CodeUnauthorized)
+			}
+			return
 		}
 	})
 	t.Run("attached surfaces", func(t *testing.T) {

@@ -212,20 +212,27 @@ func postAll(t testing.TB, d Driver, topic string, bodies ...string) {
 	}
 }
 
+// attached reports whether the session peer has a stream attached, in the
+// listing the client sees. A session that is not listed has none.
+func attached(t testing.TB, c *client.Client, peer string) bool {
+	t.Helper()
+	list, err := c.SessionList(context.Background(), wire.SessionListRequest{})
+	if err != nil {
+		t.Fatalf("session list: %v", err)
+	}
+	for _, p := range list.Sessions {
+		if p.Name == peer {
+			return p.Attached
+		}
+	}
+	return false
+}
+
 // waitAttached waits until the session peer shows the given attached state
 // in the listing the client sees.
 func waitAttached(t testing.TB, c *client.Client, peer string, want bool) {
 	t.Helper()
 	eventually(t, fmt.Sprintf("%s to be attached=%v", peer, want), func() bool {
-		list, err := c.SessionList(context.Background(), wire.SessionListRequest{})
-		if err != nil {
-			t.Fatalf("session list: %v", err)
-		}
-		for _, p := range list.Sessions {
-			if p.Name == peer {
-				return p.Attached == want
-			}
-		}
-		return false
+		return attached(t, c, peer) == want
 	})
 }

@@ -24,18 +24,13 @@ type pullRecord struct {
 	Text     string     `json:"text"`
 }
 
-// printer writes surfaced messages to stdout, flushing after each one.
+// printer writes surfaced messages to stdout, each with one Write, so a
+// message is on the pipe as soon as it was printed.
 type printer struct {
 	w      io.Writer
 	asJSON bool
 	n      int
 }
-
-// flusher is what a buffered writer offers; plain files have nothing to
-// flush.
-type flusher interface{ Flush() error }
-
-type voidFlusher interface{ Flush() }
 
 func (p *printer) print(s trust.Surfaced) error {
 	var out []byte
@@ -52,16 +47,8 @@ func (p *printer) print(s trust.Surfaced) error {
 		}
 	}
 	p.n++
-	if _, err := p.w.Write(out); err != nil {
-		return err
-	}
-	switch f := p.w.(type) {
-	case flusher:
-		return f.Flush()
-	case voidFlusher:
-		f.Flush()
-	}
-	return nil
+	_, err := p.w.Write(out)
+	return err
 }
 
 // pull implements `peerbus pull`.
@@ -112,13 +99,15 @@ func (a *app) pull(ctx context.Context, args []string) error {
 // before the page is acked, so nothing unprinted is acked. Without ack the
 // pages advance by `after` floors and no cursor moves.
 func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiver, out *printer, limit int, ack bool) (dropped int, err error) {
-	var floors []wire.PullFloor
+	// seen is how far each log was read without acking; the next page
+	// starts above it
+	var seen []wire.AckEntry
 	for {
 		want := 0
 		if limit > 0 {
 			want = min(limit-out.n, maxPullPage)
 		}
-		reply, err := c.client.Pull(ctx, wire.PullRequest{Session: session, Limit: want, After: floors})
+		reply, err := c.client.Pull(ctx, wire.PullRequest{Session: session, Limit: want, After: client.Floors(seen)})
 		if err != nil {
 			return dropped, apiFail(err, "cannot pull")
 		}
@@ -135,7 +124,7 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 			case s.Tier == trust.TierInvalid:
 				dropped++
 			}
-			acks = raise(acks, msg.Log, msg.Seq)
+			acks = client.RaiseAck(acks, msg.Log, msg.Seq)
 		}
 		if ack {
 			if len(acks) > 0 {
@@ -147,34 +136,13 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 			rcv.Forget(ids...)
 		} else {
 			for _, e := range acks {
-				floors = raiseFloor(floors, e.Log, e.Seq)
+				seen = client.RaiseAck(seen, e.Log, e.Seq)
 			}
 		}
 		if !reply.More || len(reply.Messages) == 0 || (limit > 0 && out.n >= limit) {
 			return dropped, nil
 		}
 	}
-}
-
-// raise keeps the highest seq per log, in the order the logs first appear.
-func raise(acks []wire.AckEntry, log wire.LogRef, seq int64) []wire.AckEntry {
-	for i := range acks {
-		if acks[i].Log == log {
-			acks[i].Seq = max(acks[i].Seq, seq)
-			return acks
-		}
-	}
-	return append(acks, wire.AckEntry{Log: log, Seq: seq})
-}
-
-func raiseFloor(floors []wire.PullFloor, log wire.LogRef, seq int64) []wire.PullFloor {
-	for i := range floors {
-		if floors[i].Log == log {
-			floors[i].Seq = max(floors[i].Seq, seq)
-			return floors
-		}
-	}
-	return append(floors, wire.PullFloor{Log: log, Seq: seq})
 }
 
 // pullFollow stays on the event stream until interrupted. A write error on

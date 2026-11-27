@@ -8,7 +8,9 @@
 package framing
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -95,10 +97,21 @@ func BodyText(body json.RawMessage) string {
 			if err := json.Unmarshal(raw, &str); err == nil {
 				return str
 			}
-			return string(raw)
+			return compact(raw)
 		}
 	}
-	return string(body)
+	return compact(body)
+}
+
+// compact returns a JSON text without the whitespace between its tokens, so
+// the layout a sender chose (line breaks, indentation) does not shape what a
+// reader sees. A text that is not JSON is returned as it is.
+func compact(raw json.RawMessage) string {
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		return string(raw)
+	}
+	return b.String()
 }
 
 // Replacement stands in for a control character that was removed from a body.
@@ -188,10 +201,32 @@ func ChannelContent(s trust.Surfaced) string {
 	return Header(s) + "\n" + Notice + "\n" + BodyLines(body)
 }
 
+// The meta keys of a delivered message on the Claude channel. Every key is an
+// identifier (letters, digits, underscore): Claude Code silently drops any
+// other.
+//
+// MetaSource is msg_source, not source: Claude Code sets a source attribute
+// on the channel tag itself, from the name of the MCP server, and a label a
+// sender chose must never stand in for the attribute that names the channel.
+const (
+	MetaFrom   = "from"
+	MetaTier   = "tier"
+	MetaKind   = "kind"
+	MetaTopic  = "topic"
+	MetaMsgID  = "msg_id"
+	MetaSource = "msg_source"
+	MetaSig    = "sig"
+	MetaTS     = "ts"
+)
+
 // ChannelMeta returns the attributes of the Claude channel notification:
-// from, tier, kind, topic (topic messages only), msg_id, source, sig (the
+// from, tier, kind, topic (topic messages only), msg_id, msg_source, sig (the
 // algorithm, or none) and ts. Keys are identifiers and values hold no quotes,
 // angle brackets or line breaks.
+//
+// Only from (which the broker binds to the authenticated login) and tier say
+// anything about the sender. msg_source is the payload's source member, a
+// label the sender picked.
 func ChannelMeta(s trust.Surfaced) map[string]string {
 	p := s.Payload
 	sig := s.SigAlg
@@ -199,16 +234,16 @@ func ChannelMeta(s trust.Surfaced) map[string]string {
 		sig = "none"
 	}
 	meta := map[string]string{
-		"from":   attr(p.From),
-		"tier":   attr(string(s.Tier)),
-		"kind":   attr(string(p.Kind)),
-		"msg_id": attr(s.Message.ID),
-		"source": attr(p.Source),
-		"sig":    attr(sig),
-		"ts":     attr(p.TS),
+		MetaFrom:   attr(p.From),
+		MetaTier:   attr(string(s.Tier)),
+		MetaKind:   attr(string(p.Kind)),
+		MetaMsgID:  attr(s.Message.ID),
+		MetaSource: attr(p.Source),
+		MetaSig:    attr(sig),
+		MetaTS:     attr(p.TS),
 	}
 	if p.Kind == wire.KindTopic {
-		meta["topic"] = attr(p.To)
+		meta[MetaTopic] = attr(p.To)
 	}
 	return meta
 }
@@ -235,4 +270,44 @@ func attr(v string) string {
 		}
 		return r
 	}, field(v))
+}
+
+// JSON encodes v as JSON that is safe to write to a surface: besides what
+// encoding/json escapes on its own (the C0 controls, U+2028 and U+2029), DEL
+// and the C1 controls are written as \u00XX escapes. A string taken from a
+// peer (a payload, a body) can hold them, and written raw they would reach a
+// terminal as control characters, or, for NEL, cut a line in two for a
+// consumer that splits by Unicode rules. The decoded value is unchanged, so a
+// signature over a payload carried this way still verifies.
+func JSON(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return EscapeControls(raw), nil
+}
+
+// EscapeControls rewrites DEL and the C1 controls inside a JSON text as
+// \u00XX escapes. In valid JSON those characters occur only inside strings,
+// where the escape means the same character.
+func EscapeControls(raw []byte) []byte {
+	if bytes.IndexByte(raw, 0x7f) < 0 && bytes.IndexByte(raw, 0xc2) < 0 {
+		return raw
+	}
+	out := make([]byte, 0, len(raw)+16)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == 0x7f:
+			out = append(out, `\u007f`...)
+		case c == 0xc2 && i+1 < len(raw) && raw[i+1] >= 0x80 && raw[i+1] <= 0x9f:
+			// U+0080..U+009F is encoded as C2 80..C2 9F: the second byte
+			// is the code point.
+			out = fmt.Appendf(out, `\u%04x`, raw[i+1])
+			i++
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }

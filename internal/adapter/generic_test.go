@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/mcptest"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -44,7 +48,7 @@ func postN(t testing.TB, b *brokertest.Broker, topic string, n int) {
 func TestGeneric_DrainReturnsEachMessageOnce(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startGeneric(t, b, "bob", "work")
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	postN(t, b, "t1", 3)
 
 	first := bob.drain()
@@ -79,7 +83,7 @@ func TestGeneric_ManyPagesInOneDrain(t *testing.T) {
 			opts := append([]brokertest.Option{brokertest.WithConfig(func(c *broker.Config) { c.RateLimit = -1 })}, tc.opts...)
 			b := brokertest.New(t, opts...)
 			bob := startGeneric(t, b, "bob", "work")
-			bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 			postN(t, b, "t1", tc.n)
 
 			got := bob.drain()
@@ -116,8 +120,8 @@ func TestGeneric_FailedAckLosesNothingAndRepeatsNothing(t *testing.T) {
 	cfg.Client.BaseURL = proxy.srv.URL
 	var mode *genericMode
 	bob := startHost(t, captureGeneric(&mode), cfg)
-	bob.handshake()
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	postN(t, b, "t1", 2)
 
 	first := bob.drain()
@@ -148,14 +152,17 @@ func TestGeneric_FailedAckLosesNothingAndRepeatsNothing(t *testing.T) {
 	if n := mode.bus.rcv.Dedupe.Len(); n != 0 {
 		t.Fatalf("seen-id cache holds %d ids after a confirmed ack, want 0", n)
 	}
+	if n := len(mode.bus.pendingIDs); n != 0 {
+		t.Fatalf("%d ids are still pending after a confirmed ack, want 0", n)
+	}
 }
 
-// TestGeneric_AckComesWithTheNextDrainOrShutdown: a batch is acked by the next
-// drain or by a clean shutdown, not before.
-func TestGeneric_AckComesWithTheNextDrainOrShutdown(t *testing.T) {
+// TestGeneric_AckComesWithTheNextDrainOnly: a batch is acked by the next
+// drain, not before.
+func TestGeneric_AckComesWithTheNextDrainOnly(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startGeneric(t, b, "bob", "work")
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	postN(t, b, "t1", 2)
 
 	if got := bob.drain(); len(got) != 2 {
@@ -168,19 +175,55 @@ func TestGeneric_AckComesWithTheNextDrainOrShutdown(t *testing.T) {
 	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
 		t.Fatalf("cursor = %d after the next drain, want 2", c)
 	}
+}
 
-	postN(t, b, "t1", 1)
-	if got := bob.drain(); len(got) != 1 {
-		t.Fatalf("drain = %d messages, want 1", len(got))
+// TestGeneric_ShutdownAcksNothing: the adapter cannot tell a host that exits
+// in good order from one that crashed in the middle of a batch: both close
+// the pipe. So the end of the adapter acks nothing, whichever way it ends,
+// and the next start returns the batch again. The host here drains once and
+// goes away without coming back for more.
+func TestGeneric_ShutdownAcksNothing(t *testing.T) {
+	ends := map[string]func(t *testing.T, h *host){
+		"the host closes stdin": func(t *testing.T, h *host) {
+			if err := h.closeStdin(); err != nil {
+				t.Fatalf("Run after the end of input: %v", err)
+			}
+		},
+		"the adapter is told to stop": func(t *testing.T, h *host) {
+			h.cancel()
+			select {
+			case err := <-h.done:
+				h.done <- err
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run = %v, want context.Canceled", err)
+				}
+			case <-time.After(testTimeout):
+				t.Fatal("Run did not return")
+			}
+		},
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
-		t.Fatalf("cursor = %d before shutdown, want 2", c)
-	}
-	if err := bob.closeStdin(); err != nil {
-		t.Fatalf("Run after a clean end of input: %v", err)
-	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 3 {
-		t.Fatalf("cursor = %d after a clean shutdown, want 3 (flushed)", c)
+	for name, end := range ends {
+		t.Run(name, func(t *testing.T) {
+			b := brokertest.New(t)
+			bob := startGeneric(t, b, "bob", "work")
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+			postN(t, b, "t1", 2)
+			first := bob.drain()
+			if len(first) != 2 {
+				t.Fatalf("drain = %d messages, want 2", len(first))
+			}
+
+			end(t, bob)
+			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+				t.Fatalf("cursor = %d after the adapter ended, want 0: the batch was acked although the host never came back for more", c)
+			}
+
+			revived := startGeneric(t, b, "bob", "work")
+			again := revived.drain()
+			if len(again) != 2 || again[0].ID != first[0].ID || again[1].ID != first[1].ID {
+				t.Fatalf("the next adapter drained %+v, want the same two messages again", again)
+			}
+		})
 	}
 }
 
@@ -195,18 +238,18 @@ func TestGeneric_CrashRedelivers(t *testing.T) {
 	}
 	crashed := m.(*genericMode)
 	ctx := context.Background()
-	if _, err := cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "work"}); err != nil {
+	if err := crashed.connect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := crashed.bus.Subscribe(ctx, "t1", ""); err != nil {
 		t.Fatal(err)
 	}
 	postN(t, b, "t1", 2)
-	first, err := crashed.bus.Drain(ctx)
+	first, _, err := crashed.bus.Drain(ctx)
 	if err != nil || len(first) != 2 {
 		t.Fatalf("drain = %d messages, %v; want 2", len(first), err)
 	}
-	// the process is gone: no flush
+	// the process is gone
 
 	revived := startGeneric(t, b, "bob", "work")
 	if got := revived.drain(); len(got) != 2 {
@@ -219,8 +262,8 @@ func TestGeneric_CrashRedelivers(t *testing.T) {
 func TestGeneric_DrainDropsTamperedMessage(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startHost(t, newGeneric, withSecret(t, cfgFor(t, b, "bob", "work"), testSecret))
-	bob.handshake()
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 
 	forger, err := newSigner(otherSecret)
 	if err != nil {
@@ -263,8 +306,8 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 			b := brokertest.New(t)
 			var mode *genericMode
 			bob := startHost(t, captureGeneric(&mode), cfgFor(t, b, "bob", "work"))
-			bob.handshake()
-			bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+			bob.Handshake()
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 			postN(t, b, "t1", 3)
 			if got := bob.drain(); len(got) != 3 {
 				t.Fatalf("first drain = %d, want 3", len(got))
@@ -273,7 +316,7 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 				bob.drain()
 			}
 
-			bob.mustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
 			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
 				t.Fatalf("cursor = %d after the rewind, want 0", c)
 			}
@@ -297,14 +340,14 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 func TestGeneric_UnsubscribeThenSubscribeStartsOver(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startGeneric(t, b, "bob", "work")
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	postN(t, b, "t1", 2)
 	if got := bob.drain(); len(got) != 2 {
 		t.Fatalf("drain = %d, want 2", len(got))
 	}
 
-	bob.mustCall("bus_unsubscribe", map[string]any{"topic": "t1"})
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_unsubscribe", map[string]any{"topic": "t1"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	if got := bob.drain(); len(got) != 2 {
 		t.Fatalf("drain after resubscribing = %d messages, want the history (2)", len(got))
 	}
@@ -318,18 +361,18 @@ func TestGeneric_FailedFlushBlocksTheCursorMove(t *testing.T) {
 	cfg := cfgFor(t, b, "bob", "work")
 	cfg.Client.BaseURL = proxy.srv.URL
 	bob := startHost(t, newGeneric, cfg)
-	bob.handshake()
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	postN(t, b, "t1", 2)
 	if got := bob.drain(); len(got) != 2 {
 		t.Fatalf("drain = %d, want 2", len(got))
 	}
 
 	proxy.fail.Store(true)
-	if r := bob.call("bus_subscribe", map[string]any{"topic": "t1", "from": "end"}); !r.IsError {
+	if r := bob.Call("bus_subscribe", map[string]any{"topic": "t1", "from": "end"}); !r.IsError {
 		t.Fatalf("subscribe with from succeeded although the flush failed: %s", r.Text)
 	}
-	if r := bob.call("bus_unsubscribe", map[string]any{"topic": "t1"}); !r.IsError {
+	if r := bob.Call("bus_unsubscribe", map[string]any{"topic": "t1"}); !r.IsError {
 		t.Fatalf("unsubscribe succeeded although the flush failed: %s", r.Text)
 	}
 	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
@@ -337,61 +380,112 @@ func TestGeneric_FailedFlushBlocksTheCursorMove(t *testing.T) {
 	}
 
 	proxy.fail.Store(false)
-	bob.mustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "end"})
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "end"})
 	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
 		t.Fatalf("cursor = %d once the flush works, want 2", c)
 	}
 }
 
-// blockedReader is a stdin that never delivers a byte and is not a Closer, as
-// the pipe of a host that keeps it open.
-type blockedReader struct {
-	release chan struct{}
-	once    sync.Once
+// heldStdin is the stdin of a host that keeps the pipe open: it delivers what
+// the test writes and then blocks in Read for good. It is not a Closer, so
+// nothing but the context can end a server that reads it.
+type heldStdin struct {
+	lines chan []byte
+	// idle gets the number of lines delivered so far each time a Read finds
+	// nothing and blocks.
+	idle chan int
+	n    int
+	once sync.Once
+	done chan struct{}
 }
 
-func (r *blockedReader) Read([]byte) (int, error) {
-	<-r.release
-	return 0, errors.New("released")
+func newHeldStdin(t testing.TB) *heldStdin {
+	r := &heldStdin{lines: make(chan []byte, 16), idle: make(chan int, 64), done: make(chan struct{})}
+	t.Cleanup(func() { r.once.Do(func() { close(r.done) }) })
+	return r
 }
 
-func (r *blockedReader) unblock() { r.once.Do(func() { close(r.release) }) }
+// Read is called by one goroutine, the server's reader.
+func (r *heldStdin) Read(p []byte) (int, error) {
+	select {
+	case l := <-r.lines:
+		r.n++
+		return copy(p, l), nil
+	default:
+	}
+	r.idle <- r.n
+	select {
+	case l := <-r.lines:
+		r.n++
+		return copy(p, l), nil
+	case <-r.done:
+		return 0, errors.New("the test ended")
+	}
+}
+
+// Write hands one line to the adapter.
+func (r *heldStdin) Write(p []byte) (int, error) {
+	r.lines <- append([]byte(nil), p...)
+	return len(p), nil
+}
+
+// waitBlocked waits until the server has taken n lines and sits in a Read
+// that will not return.
+func (r *heldStdin) waitBlocked(t testing.TB, n int) {
+	t.Helper()
+	deadline := time.After(testTimeout)
+	for {
+		select {
+		case got := <-r.idle:
+			if got == n {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("the adapter never went back to read stdin after %d lines", n)
+		}
+	}
+}
 
 // TestGeneric_StdinOpenEndsWhenContextIsCancelled: Run returns as soon as its
-// context ends, while the read of stdin is still blocked, and the pending acks
-// were flushed on the way out.
+// context ends although the read of stdin is blocked and will stay so, as
+// with a host that keeps the pipe open: a signal must end the adapter without
+// waiting for that read. The context is cancelled only after a round trip has
+// shown that the server is up, and after it went back into the read.
 func TestGeneric_StdinOpenEndsWhenContextIsCancelled(t *testing.T) {
 	b := brokertest.New(t)
 	post(t, b, "alice", "src", "t1", "one")
 	cfg := cfgFor(t, b, "bob", "work")
-	in := &blockedReader{release: make(chan struct{})}
-	t.Cleanup(in.unblock)
-	pr, pw := io.Pipe()
-	go func() { _, _ = io.Copy(io.Discard, pr) }()
-	t.Cleanup(func() { _ = pw.Close() })
-	cfg.Stdin, cfg.Stdout = in, pw
-	var mode *genericMode
-	m, err := captureGeneric(&mode)(cfg)
+	in := newHeldStdin(t)
+	outR, outW := io.Pipe()
+	t.Cleanup(func() { _ = outW.Close() })
+	cfg.Stdin, cfg.Stdout = in, outW
+	m, err := newGeneric(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// the batch a previous drain returned and did not ack yet
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "work"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := mode.bus.Subscribe(ctx, "t1", ""); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := mode.bus.Drain(ctx); err != nil || len(got) != 1 {
-		t.Fatalf("drain = %d messages, %v; want 1", len(got), err)
-	}
-
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx) }()
-	cancel() // Run flushes on every way out, however far it had got
+	h := mcptest.New(t, in, mcptest.Options{Timeout: testTimeout})
+	go h.Follow(outR)
+	h.Handshake()
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	r := h.MustCall("bus_drain", map[string]any{})
+	if !strings.Contains(r.Text, "| one") {
+		t.Fatalf("drain = %s, want the one message", r.Text)
+	}
+	// initialize, initialized and two calls were read; the next read is the
+	// one that never returns
+	in.waitBlocked(t, 4)
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned %v before its context ended", err)
+	default:
+	}
+
+	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
@@ -400,7 +494,257 @@ func TestGeneric_StdinOpenEndsWhenContextIsCancelled(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("Run did not return after its context was cancelled with stdin open")
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 1 {
-		t.Fatalf("cursor = %d after the cancelled Run, want 1 (flushed)", c)
+	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+		t.Fatalf("cursor = %d after the cancelled Run, want 0: a shutdown acks nothing", c)
 	}
+}
+
+// TestGeneric_DrainIsBounded: a drain stops at its limit of records or of
+// payload bytes and says that more is waiting, so a first drain after
+// subscribing to a busy topic does not return a whole retention window at
+// once. Draining on returns the rest, each message once, in order.
+func TestGeneric_DrainIsBounded(t *testing.T) {
+	const total = 12
+	tests := []struct {
+		name string
+		edit func(*Config)
+		opts []brokertest.Option
+		// perDrain is how many messages a drain that is cut short holds; 0
+		// leaves it to the page size of the broker
+		perDrain int
+	}{
+		{name: "records", edit: func(c *Config) { c.drainRecords = 5 }, perDrain: 5},
+		{
+			// a page of the broker holds a few of these messages, and one
+			// page is past the byte limit of the drain
+			name: "bytes",
+			edit: func(c *Config) { c.drainBytes = 300 },
+			opts: []brokertest.Option{brokertest.WithPageBytes(700)},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t, tc.opts...)
+			cfg := cfgFor(t, b, "bob", "work")
+			tc.edit(&cfg)
+			bob := startHost(t, newGeneric, cfg)
+			bob.Handshake()
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+			postN(t, b, "t1", total)
+
+			seen, drains := 0, 0
+			for more := true; more; drains++ {
+				if drains > total {
+					t.Fatal("the drains never came to an end")
+				}
+				var got []drained
+				got, more = bob.drainMore()
+				if len(got) == 0 || (more && tc.perDrain > 0 && len(got) != tc.perDrain) {
+					t.Fatalf("drain %d returned %d messages (more %v), want %d", drains+1, len(got), more, tc.perDrain)
+				}
+				for _, m := range got {
+					seen++
+					if want := fmt.Sprintf("| message %03d", seen); !strings.Contains(m.Text, want) {
+						t.Fatalf("drain %d returned %q, want %q next (order, nothing twice)", drains+1, m.Text, want)
+					}
+				}
+				if more == (seen == total) {
+					t.Fatalf("drain %d: more = %v with %d of %d messages returned", drains+1, more, seen, total)
+				}
+			}
+			if drains < 3 {
+				t.Fatalf("%d messages came in %d drain(s), want the limit to cut them into at least 3", total, drains)
+			}
+			if got, more := bob.drainMore(); len(got) != 0 || more {
+				t.Fatalf("a drain after the last = %d messages, more %v; want nothing", len(got), more)
+			}
+			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != total {
+				t.Fatalf("cursor = %d, want the head (%d)", c, total)
+			}
+		})
+	}
+}
+
+// TestGeneric_PullFailure: a pull that fails on the first page is a tool
+// error and loses nothing. One that fails after a page was read hands that
+// page over: its records are pending already, so returning the error instead
+// would let the next drain ack them without the host ever having seen them.
+func TestGeneric_PullFailure(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithPageBytes(700)) // 2 messages per page
+	var failPull atomic.Int32                             // fail the pull with this number, counted from 1
+	var pulls atomic.Int32
+	proxy := newFaultProxy(t, b, func(r *http.Request) bool {
+		return r.URL.Path == wire.PathPull && pulls.Add(1) == failPull.Load()
+	})
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Client.BaseURL = proxy.srv.URL
+	bob := startHost(t, newGeneric, cfg)
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	postN(t, b, "t1", 6)
+
+	// the first page fails: an error, nothing handed over, nothing pending
+	failPull.Store(1)
+	if r := bob.Call("bus_drain", map[string]any{}); !r.IsError || !strings.Contains(r.Text, "pull") {
+		t.Fatalf("a drain whose first pull failed = %+v, want a tool error", r)
+	}
+
+	// the second page fails: page one is handed over, and more is waiting
+	pulls.Store(0)
+	failPull.Store(2)
+	first, more := bob.drainMore()
+	if len(first) == 0 || len(first) >= 6 || !more {
+		t.Fatalf("a drain whose second pull failed = %d messages, more %v; want page one and more", len(first), more)
+	}
+	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+		t.Fatalf("cursor = %d after the partial drain, want 0", c)
+	}
+
+	// the next drain acks page one and returns the rest, nothing twice
+	failPull.Store(0)
+	rest, more := bob.drainMore()
+	if len(first)+len(rest) != 6 || more {
+		t.Fatalf("the next drain = %d messages after %d, more %v; want the rest of the 6", len(rest), len(first), more)
+	}
+	for i, m := range append(first, rest...) {
+		if want := fmt.Sprintf("| message %03d", i+1); !strings.Contains(m.Text, want) {
+			t.Fatalf("message %d is %q, want %q (each once, in order)", i, m.Text, want)
+		}
+	}
+	bob.drain()
+	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 6 {
+		t.Fatalf("cursor = %d at the end, want the head (6)", c)
+	}
+}
+
+// TestGeneric_DropsDirectMessageForAnotherPeer: a direct record that names
+// another peer as its recipient is invalid for this session. It is not
+// returned, it is acked like a consumed one, and the adapter's other messages
+// still arrive.
+func TestGeneric_DropsDirectMessageForAnotherPeer(t *testing.T) {
+	b := brokertest.New(t)
+	proxy := newReplayProxy(t, b, "bob/work", "carol/desk")
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Client.BaseURL = proxy.srv.URL
+	bob := startHost(t, newGeneric, cfg)
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", "for carol only", nil)
+	post(t, b, "alice", "src", "t1", "for everybody")
+
+	got := bob.drain()
+	if len(got) != 1 || !strings.Contains(got[0].Text, "| for everybody") {
+		t.Fatalf("drain = %+v, want only the topic message: the direct one names another peer", got)
+	}
+	bob.drain() // acks the batch, the dropped record included
+	if !proxy.acked(inboxLog("carol/desk")) {
+		t.Fatalf("the dropped record was not acked; acks seen: %v", proxy.acks())
+	}
+}
+
+// TestGeneric_AckRefusedForGoodIsDropped: an ack the broker will never take
+// must not stay pending, or every later drain would send it again and every
+// subscribe with from and unsubscribe would fail until the adapter restarts.
+func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
+	t.Run("the session was removed", func(t *testing.T) {
+		b := brokertest.New(t)
+		var mode *genericMode
+		bob := startHost(t, captureGeneric(&mode), cfgFor(t, b, "bob", "work"))
+		bob.Handshake()
+		bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+		postN(t, b, "t1", 2)
+		if got := bob.drain(); len(got) != 2 {
+			t.Fatalf("drain = %d messages, want 2", len(got))
+		}
+
+		c := client.New(b.URL(), b.Token("bob"))
+		if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// the session is made again by the first call that needs it, and
+		// the ack of the old batch, which nobody can take any more, is gone
+		bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
+		if n := len(mode.bus.pendingAcks) + len(mode.bus.pendingIDs) + mode.bus.rcv.Dedupe.Len(); n != 0 {
+			t.Fatalf("%d acks and ids are still pending for a session that was removed", n)
+		}
+		if got := bob.drain(); len(got) != 2 {
+			t.Fatalf("drain on the new session = %d messages, want the topic from its start (2)", len(got))
+		}
+	})
+
+	t.Run("one log is shorter than its ack", func(t *testing.T) {
+		b := brokertest.New(t)
+		// the ack for the topic bad/t1 is refused as if its log had been
+		// made again; the one for t2 is good and must still be applied
+		proxy := newFaultProxy(t, b, func(*http.Request) bool { return false })
+		cfg := cfgFor(t, b, "bob", "work")
+		cfg.Client.BaseURL = proxy.srv.URL
+		var mode *genericMode
+		bob := startHost(t, captureGeneric(&mode), cfg)
+		bob.Handshake()
+		for _, topic := range []string{"t1", "t2"} {
+			bob.MustCall("bus_subscribe", map[string]any{"topic": topic})
+			postN(t, b, topic, 2)
+		}
+		if got := bob.drain(); len(got) != 4 {
+			t.Fatalf("drain = %d messages, want 4", len(got))
+		}
+		// move the pending ack of t1 beyond the head of its log
+		mode.bus.mu.Lock()
+		for i := range mode.bus.pendingAcks {
+			if mode.bus.pendingAcks[i].Log == topicLog("t1") {
+				mode.bus.pendingAcks[i].Seq = 99
+			}
+		}
+		mode.bus.mu.Unlock()
+
+		if got := bob.drain(); len(got) != 2 {
+			t.Fatalf("drain = %d messages, want the 2 of t1 again: their ack was refused and dropped", len(got))
+		}
+		if c := cursorOf(t, b, "bob", "work", topicLog("t2")); c != 2 {
+			t.Fatalf("cursor of t2 = %d, want 2: the good ack next to the refused one must be applied", c)
+		}
+		bob.MustCall("bus_unsubscribe", map[string]any{"topic": "t2"})
+	})
+}
+
+// TestGeneric_RemovedSessionIsMadeAgain: a session that was removed on the
+// broker does not leave the adapter failing every call until somebody
+// restarts it. The next call makes the session again and goes through.
+func TestGeneric_RemovedSessionIsMadeAgain(t *testing.T) {
+	calls := map[string]func(h *host) mcptest.ToolResult{
+		"bus_drain": func(h *host) mcptest.ToolResult { return h.Call("bus_drain", map[string]any{}) },
+		"bus_publish": func(h *host) mcptest.ToolResult {
+			return h.Call("bus_publish", map[string]any{"topic": "t1", "body": "x"})
+		},
+		"bus_broadcast": func(h *host) mcptest.ToolResult { return h.Call("bus_broadcast", map[string]any{"body": "x"}) },
+		"bus_subscribe": func(h *host) mcptest.ToolResult { return h.Call("bus_subscribe", map[string]any{"topic": "t1"}) },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			b := brokertest.New(t)
+			bob := startGeneric(t, b, "bob", "work")
+			bob.drain()
+			c := client.New(b.URL(), b.Token("bob"))
+			if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			if r := call(bob); r.IsError {
+				t.Fatalf("%s after the session was removed: %s", name, r.Text)
+			}
+			if _, err := c.Subscriptions(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
+				t.Fatalf("the session was not made again: %v", err)
+			}
+		})
+	}
+
+	t.Run("an unknown session named in from is not papered over", func(t *testing.T) {
+		b := brokertest.New(t)
+		bob := startGeneric(t, b, "bob", "work")
+		r := bob.Call("bus_subscribe", map[string]any{"topic": "t1", "from": "session:nowhere"})
+		if !r.IsError || !strings.Contains(r.Text, "nowhere") {
+			t.Fatalf("subscribe from a session that does not exist = %+v, want the broker's error", r)
+		}
+	})
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/channel"
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -24,14 +26,14 @@ type pushed struct {
 }
 
 // system reports whether the push is a notice of the adapter itself.
-func (p pushed) system() bool { return p.Meta[channel.MetaKind] == channel.KindSystem }
+func (p pushed) system() bool { return p.Meta[framing.MetaKind] == channel.KindSystem }
 
 // startCC starts a cc adapter for login/session on b and completes the MCP
 // handshake.
 func startCC(t testing.TB, b *brokertest.Broker, login, session string) *host {
 	t.Helper()
 	h := startHost(t, newCC, cfgFor(t, b, login, session))
-	h.handshake()
+	h.Handshake()
 	return h
 }
 
@@ -143,7 +145,7 @@ func inboxLog(peer string) wire.LogRef { return wire.LogRef{Kind: wire.KindDirec
 func TestCC_AdvertisesChannelCapability(t *testing.T) {
 	b := brokertest.New(t)
 	h := startHost(t, newCC, cfgFor(t, b, "bob", "work"))
-	res := h.request("initialize", map[string]any{"protocolVersion": "2025-06-18"})
+	res := h.Initialize()
 	var out struct {
 		Capabilities struct {
 			Experimental map[string]json.RawMessage `json:"experimental"`
@@ -154,8 +156,8 @@ func TestCC_AdvertisesChannelCapability(t *testing.T) {
 	if err := json.Unmarshal(res.Result, &out); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := out.Capabilities.Experimental[channel.ChannelCapabilityKey]; !ok {
-		t.Errorf("experimental = %v, want %q", out.Capabilities.Experimental, channel.ChannelCapabilityKey)
+	if _, ok := out.Capabilities.Experimental["claude/channel"]; !ok {
+		t.Errorf("experimental = %v, want claude/channel", out.Capabilities.Experimental)
 	}
 	if out.Capabilities.Tools == nil {
 		t.Error("no tools capability")
@@ -163,7 +165,7 @@ func TestCC_AdvertisesChannelCapability(t *testing.T) {
 	if out.Instructions == "" {
 		t.Error("no instructions")
 	}
-	tools := h.request("tools/list", map[string]any{})
+	tools := h.Request("tools/list", map[string]any{})
 	if strings.Contains(string(tools.Result), "bus_drain") {
 		t.Errorf("tools/list advertises bus_drain: %s", tools.Result)
 	}
@@ -184,7 +186,7 @@ func TestCC_BacklogWaitsForInitialized(t *testing.T) {
 
 	h := startHost(t, newCC, cfgFor(t, b, "bob", "work"))
 	// the round trip proves Run is serving and has not been told initialized
-	if res := h.request("initialize", map[string]any{"protocolVersion": "2025-06-18"}); res.Error != nil {
+	if res := h.Initialize(); res.Error != nil {
 		t.Fatal(res.Error.Message)
 	}
 	for _, l := range []wire.LogRef{topicLog("t1"), inboxLog("bob/work"), broadcastLog} {
@@ -197,7 +199,7 @@ func TestCC_BacklogWaitsForInitialized(t *testing.T) {
 		t.Fatal("the stream is attached before initialized")
 	}
 
-	h.notify("notifications/initialized")
+	h.Initialized()
 	seen := map[string]int{}
 	for range 3 {
 		p := h.nextMessage()
@@ -247,7 +249,7 @@ func TestCC_LiveMessages(t *testing.T) {
 	if s := h.nextSystem(); !strings.Contains(s.Content, "connected as bob/work") {
 		t.Fatalf("announce = %q", s.Content)
 	}
-	h.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 
 	tests := []struct {
 		name, kind, topic string
@@ -284,7 +286,7 @@ func TestCC_LiveMessages(t *testing.T) {
 			if p.Meta["from"] != "alice/src" || p.Meta["kind"] != tc.kind || p.Meta["tier"] != "attested" || p.Meta["topic"] != tc.topic {
 				t.Errorf("meta = %v", p.Meta)
 			}
-			for _, k := range []string{"msg_id", "source", "sig", "ts"} {
+			for _, k := range []string{"msg_id", "msg_source", "sig", "ts"} {
 				if _, ok := p.Meta[k]; !ok {
 					t.Errorf("meta has no %q: %v", k, p.Meta)
 				}
@@ -299,9 +301,9 @@ func TestCC_LiveMessages(t *testing.T) {
 func TestCC_InvalidMessageIsNotPushed(t *testing.T) {
 	b := brokertest.New(t)
 	h := startHost(t, newCC, withSecret(t, cfgFor(t, b, "bob", "work"), testSecret))
-	h.handshake()
+	h.Handshake()
 	h.nextSystem()
-	h.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 
 	forged, err := newSigner(otherSecret)
 	if err != nil {
@@ -345,9 +347,9 @@ func TestCC_FailedWriteLeavesMessageUnacked(t *testing.T) {
 		fw.w = w
 		return fw
 	})
-	h.handshake()
+	h.Handshake()
 	h.nextSystem()
-	h.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 
 	fw.fail.Store(true)
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "stuck"})
@@ -378,7 +380,7 @@ func TestCC_BrokerRestartDoesNotDuplicate(t *testing.T) {
 	b := brokertest.New(t)
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	h.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "before"})
 	if p := h.nextMessage(); !strings.Contains(p.Content, "before") {
 		t.Fatalf("push = %q", p.Content)
@@ -404,7 +406,7 @@ func TestCC_SubscribePushesHistory(t *testing.T) {
 	post(t, b, "alice", "src", "hist", map[string]any{"text": "old two"})
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	h.mustCall("bus_subscribe", map[string]any{"topic": "hist"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "hist"})
 	for _, want := range []string{"old one", "old two"} {
 		if p := h.nextMessage(); !strings.Contains(p.Content, want) {
 			t.Fatalf("push = %q, want %q", p.Content, want)
@@ -419,7 +421,7 @@ func TestCC_RewindIsPushedAgain(t *testing.T) {
 	b := brokertest.New(t)
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	h.mustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "one"})
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "two"})
 	h.nextMessage()
@@ -428,7 +430,7 @@ func TestCC_RewindIsPushedAgain(t *testing.T) {
 
 	rewinds := map[string]func(){
 		"own bus_subscribe": func() {
-			h.mustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
+			h.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
 		},
 		"another client": func() {
 			c := client.New(b.URL(), b.Token("bob"))
@@ -481,7 +483,12 @@ func TestCC_NameRotation(t *testing.T) {
 		b := brokertest.New(t)
 		ensureSession(t, b, "bob", "taken-one-aaa")
 		calls := setNames("taken-one-aaa")
-		mode, err := newCC(cfgFor(t, b, "bob", ""))
+		cfg := cfgFor(t, b, "bob", "")
+		// a host that is still there: what ends Run is the failed start
+		stdin, hold := io.Pipe()
+		t.Cleanup(func() { _ = hold.Close() })
+		cfg.Stdin, cfg.Stdout = stdin, io.Discard
+		mode, err := newCC(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -523,10 +530,10 @@ func TestCC_SecondAdapterTriggersTakeoverNotice(t *testing.T) {
 	if s.Meta[channel.MetaEvent] != channel.EventReplaced || !strings.Contains(s.Content, "took over") {
 		t.Fatalf("notice = %+v, want the takeover notice", s)
 	}
-	first.mustCall("bus_topics", map[string]any{})
+	first.MustCall("bus_topics", map[string]any{})
 	// the first adapter stays quiet from here on, the second one is live
 	post(t, b, "alice", "src", "t9", map[string]any{"text": "x"})
-	second.mustCall("bus_subscribe", map[string]any{"topic": "t9"})
+	second.MustCall("bus_subscribe", map[string]any{"topic": "t9"})
 	if p := second.nextMessage(); !strings.Contains(p.Content, "x") {
 		t.Fatalf("push = %q", p.Content)
 	}
@@ -578,7 +585,8 @@ func TestNewCC_RejectsBadConfig(t *testing.T) {
 		{"good", func(*Config) {}, true},
 		{"no session mints one", func(c *Config) { c.Session = "" }, true},
 		{"bad session", func(c *Config) { c.Session = "Bad Name" }, false},
-		{"no login", func(c *Config) { c.Login = "" }, false},
+		{"no stored login: the broker is asked", func(c *Config) { c.Login = "" }, true},
+		{"bad login", func(c *Config) { c.Login = "a/b" }, false},
 		{"no client", func(c *Config) { c.Client = nil }, false},
 	}
 	for _, tc := range tests {
@@ -588,6 +596,182 @@ func TestNewCC_RejectsBadConfig(t *testing.T) {
 			_, err := newCC(cfg)
 			if (err == nil) != tc.ok {
 				t.Fatalf("newCC error = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+}
+
+// TestCC_DropsDirectMessageForAnotherPeer: a direct record that names another
+// peer as its recipient is invalid for this session: nothing is pushed for
+// it, it is acked like a consumed one, and what else arrives is pushed.
+func TestCC_DropsDirectMessageForAnotherPeer(t *testing.T) {
+	b := brokertest.New(t)
+	proxy := newReplayProxy(t, b, "bob/work", "carol/desk")
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Client.BaseURL = proxy.srv.URL
+	h := startHost(t, newCC, cfg)
+	h.Handshake()
+	h.nextSystem()
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", map[string]any{"text": "for carol only"}, nil)
+	deadline := time.Now().Add(testTimeout)
+	for !proxy.acked(inboxLog("carol/desk")) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the record for another peer was never acked; acks seen: %v", proxy.acks())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	post(t, b, "alice", "src", "t1", map[string]any{"text": "for everybody"})
+	if p := h.nextMessage(); !strings.Contains(p.Content, "for everybody") {
+		t.Fatalf("push = %q, want the topic message: the direct one names another peer", p.Content)
+	}
+	h.noMoreNow()
+}
+
+// TestCC_LostAckIsNotPushedTwice: while the ack of a pushed message does not
+// get through, the broker sends the message again on every attach. The
+// adapter pushes it once all the same, and once the ack gets through nothing
+// of it is left.
+func TestCC_LostAckIsNotPushedTwice(t *testing.T) {
+	b := brokertest.New(t)
+	proxy := newBrokenAcks(t, b)
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Client.BaseURL = proxy.srv.URL
+	h := startHost(t, newCC, cfg)
+	h.Handshake()
+	h.nextSystem()
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+
+	proxy.fail.Store(true)
+	post(t, b, "alice", "src", "t1", map[string]any{"text": "once only"})
+	if p := h.nextMessage(); !strings.Contains(p.Content, "once only") {
+		t.Fatalf("push = %q", p.Content)
+	}
+	// the failed ack ends the stream; every new attach announces itself and
+	// gets the message again, which must not be pushed again
+	for range 2 {
+		if s := h.nextSystem(); !strings.Contains(s.Content, "connected as bob/work") {
+			t.Fatalf("notice = %q, want the announcement of a new attach", s.Content)
+		}
+	}
+	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+		t.Fatalf("cursor = %d while acks fail, want 0", c)
+	}
+
+	proxy.fail.Store(false)
+	waitCursor(t, b, "bob", "work", topicLog("t1"), 1)
+	post(t, b, "alice", "src", "t1", map[string]any{"text": "fence"})
+	if p := h.nextMessage(); !strings.Contains(p.Content, "fence") {
+		t.Fatalf("the next message pushed is %q, want the fence: the first one was pushed twice", p.Content)
+	}
+}
+
+// TestCC_RefusedLoginTellsTheSession: when the broker stops serving the
+// adapter for good (the token was revoked), the Claude session is told with
+// a notice. Without one it would simply go quiet.
+func TestCC_RefusedLoginTellsTheSession(t *testing.T) {
+	b := brokertest.New(t,
+		brokertest.WithGitHub(identity.Policy{AllowedUsers: []string{"alice", "bob"}}),
+		brokertest.WithKeepAlive(20*time.Millisecond))
+	b.GitHub().AddUser("alice", 1)
+	b.GitHub().AddUser("bob", 2)
+	h := startCC(t, b, "bob", "work")
+	h.nextSystem()
+	waitAttached(t, b, "bob/work", true)
+
+	if revoked, _, err := b.Store().RevokeTokensFor("bob"); err != nil || revoked == 0 {
+		t.Fatalf("revoke the tokens of bob: revoked %d, %v", revoked, err)
+	}
+	s := h.nextSystem()
+	if s.Meta[channel.MetaEvent] != channel.EventStopped {
+		t.Fatalf("notice = %+v, want event %q", s, channel.EventStopped)
+	}
+	for _, want := range []string{"bob/work", "stopped delivering", wire.CodeUnauthorized} {
+		if !strings.Contains(s.Content, want) {
+			t.Fatalf("notice %q does not say %q", s.Content, want)
+		}
+	}
+	waitAttached(t, b, "bob/work", false)
+}
+
+// TestCC_RemovedSessionIsMadeAgainAndFollowed: a session that is removed on
+// the broker while the adapter follows it is made again, the Claude session
+// is told that its subscriptions are gone, and delivery goes on.
+func TestCC_RemovedSessionIsMadeAgainAndFollowed(t *testing.T) {
+	b := brokertest.New(t)
+	h := startCC(t, b, "bob", "work")
+	h.nextSystem()
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	waitAttached(t, b, "bob/work", true)
+
+	c := client.New(b.URL(), b.Token("bob"))
+	if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	s := h.nextSystem()
+	if s.Meta[channel.MetaEvent] != channel.EventRecreated || !strings.Contains(s.Content, "subscribe again") {
+		t.Fatalf("notice = %+v, want the one about the session made again", s)
+	}
+	if s := h.nextSystem(); !strings.Contains(s.Content, "connected as bob/work") {
+		t.Fatalf("notice = %q, want the announcement of the new attach", s.Content)
+	}
+	waitAttached(t, b, "bob/work", true)
+
+	// the subscription went with the old session
+	post(t, b, "alice", "src", "t1", map[string]any{"text": "unheard"})
+	h.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "end"})
+	post(t, b, "alice", "src", "t1", map[string]any{"text": "heard"})
+	if p := h.nextMessage(); !strings.Contains(p.Content, "heard") || strings.Contains(p.Content, "unheard") {
+		t.Fatalf("push = %q, want only the message after the new subscription", p.Content)
+	}
+}
+
+// sessionExists reports whether the broker lists the peer.
+func sessionExists(t testing.TB, b *brokertest.Broker, peer string) bool {
+	t.Helper()
+	list, err := client.New(b.URL(), b.Token("alice")).SessionList(context.Background(), wire.SessionListRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list.Sessions {
+		if p.Name == peer {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCC_MintedSessionGoesWithTheAdapter: a session whose name the adapter
+// minted is removed when the adapter ends, so it does not sit in every peer
+// list for the session TTL. A session the user named is theirs and stays.
+func TestCC_MintedSessionGoesWithTheAdapter(t *testing.T) {
+	old := mintName
+	mintName = func() string { return "minted-name-abc" }
+	t.Cleanup(func() { mintName = old })
+
+	tests := []struct {
+		name, session, peer string
+		stays               bool
+	}{
+		{"minted", "", "bob/minted-name-abc", false},
+		{"configured", "work", "bob/work", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			h := startCC(t, b, "bob", tc.session)
+			if s := h.nextSystem(); !strings.Contains(s.Content, "connected as "+tc.peer) {
+				t.Fatalf("announce = %q", s.Content)
+			}
+			if !sessionExists(t, b, tc.peer) {
+				t.Fatalf("%s is not on the broker while the adapter runs", tc.peer)
+			}
+			if err := h.closeStdin(); err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			if got := sessionExists(t, b, tc.peer); got != tc.stays {
+				t.Fatalf("%s on the broker after the adapter ended = %v, want %v", tc.peer, got, tc.stays)
 			}
 		})
 	}

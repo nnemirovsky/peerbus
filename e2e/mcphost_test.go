@@ -6,23 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"syscall"
 	"testing"
-	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/channel"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/mcptest"
 )
-
-// rpcMessage is one JSON-RPC message from an adapter.
-type rpcMessage struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
 
 // push is one notifications/claude/channel notification.
 type push struct {
@@ -30,26 +20,18 @@ type push struct {
 	Meta    map[string]string `json:"meta"`
 }
 
-// toolResult is the decoded result of a tools/call.
-type toolResult struct {
-	isError bool
-	text    string
-	data    json.RawMessage
-}
-
-// mcpHost is a minimal MCP host: it spawns `peerbus adapter`, speaks
-// JSON-RPC over its stdio, and collects the channel pushes. It is as much of
-// a host as the adapters need, and it behaves like Claude Code in the one
-// respect that matters here: it sends notifications/initialized only when the
-// test tells it to.
+// mcpHost is a minimal MCP host (internal/mcptest) around a `peerbus adapter`
+// process: it speaks JSON-RPC over the stdio of the process and collects the
+// channel pushes. The two steps of the handshake are separate, so a test
+// decides when the adapter is told notifications/initialized, as Claude Code
+// does.
 type mcpHost struct {
+	*mcptest.Host
 	t    testing.TB
 	name string
 	p    *proc
 
 	mu      sync.Mutex
-	nextID  int
-	waiting map[string]chan rpcMessage
 	pushes  []push // messages
 	notices []push // notices of the adapter itself (meta.kind = system)
 }
@@ -59,32 +41,51 @@ type mcpHost struct {
 // that talks to it. The handshake is not done yet.
 func (u *user) startAdapter(mode string) *mcpHost {
 	u.t.Helper()
-	h := &mcpHost{t: u.t, name: "adapter " + mode + " (" + u.login + ")", waiting: make(map[string]chan rpcMessage)}
+	h := &mcpHost{t: u.t, name: "adapter " + mode + " (" + u.login + ")"}
+	// The host is there before the process is, so that the goroutine which
+	// reads the adapter's stdout finds it; it reaches the process through h.p.
+	ended := make(chan struct{})
+	h.Host = mcptest.New(u.t, writerFunc(func(b []byte) (int, error) { return h.p.stdin.Write(b) }), mcptest.Options{
+		Name:    h.name,
+		Timeout: waitTimeout,
+		Ended:   ended,
+		Detail:  func() string { return h.p.stderr.String() },
+		OnNote:  h.onNote,
+	})
 	s := u.spec("adapter", "--adapter="+mode)
 	s.openStdin = true
-	s.onStdout = h.onLine
+	s.onStdout = func(line string) { h.Line([]byte(line)) }
 	h.p = start(u.t, h.name, s)
+	go func() {
+		<-h.p.done
+		close(ended)
+	}()
 	u.t.Cleanup(h.closeStdin)
 	return h
 }
 
-// onLine handles one line the adapter wrote to stdout.
-func (h *mcpHost) onLine(line string) {
-	var m rpcMessage
-	if err := json.Unmarshal([]byte(line), &m); err != nil {
-		h.t.Errorf("%s wrote something that is not JSON-RPC: %q", h.name, line)
-		return
+// writerFunc is a function as an io.Writer.
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// connect completes the handshake and waits until the adapter has reached the
+// broker and works as the user's session: it serves MCP before that, and the
+// session exists only once it has.
+func (h *mcpHost) connect(u *user) {
+	h.t.Helper()
+	h.Handshake()
+	var out struct {
+		Self string `json:"self"`
 	}
-	if len(m.ID) > 0 && m.Method == "" {
-		h.mu.Lock()
-		ch := h.waiting[string(m.ID)]
-		delete(h.waiting, string(m.ID))
-		h.mu.Unlock()
-		if ch != nil {
-			ch <- m
-		}
-		return
+	if err := json.Unmarshal(h.MustCall("bus_peers", map[string]any{}).Data, &out); err != nil || out.Self != u.peer() {
+		h.t.Fatalf("%s works as %q (%v), want %q", h.name, out.Self, err, u.peer())
 	}
+}
+
+// onNote files one notification of the adapter: a push of a message or a
+// notice of its own.
+func (h *mcpHost) onNote(m mcptest.Message) {
 	if m.Method != channel.PushMethod {
 		h.t.Errorf("%s sent an unexpected notification %q", h.name, m.Method)
 		return
@@ -96,89 +97,11 @@ func (h *mcpHost) onLine(line string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if p.Meta[channel.MetaKind] == channel.KindSystem {
+	if p.Meta[framing.MetaKind] == channel.KindSystem {
 		h.notices = append(h.notices, p)
 		return
 	}
 	h.pushes = append(h.pushes, p)
-}
-
-// send writes one JSON-RPC message to the adapter.
-func (h *mcpHost) send(v map[string]any) {
-	h.t.Helper()
-	raw, err := json.Marshal(v)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if _, err := h.p.stdin.Write(append(raw, '\n')); err != nil {
-		h.t.Fatalf("write to %s: %v", h.name, err)
-	}
-}
-
-// request sends one request and waits for its response.
-func (h *mcpHost) request(method string, params any) rpcMessage {
-	h.t.Helper()
-	h.mu.Lock()
-	h.nextID++
-	id := h.nextID
-	ch := make(chan rpcMessage, 1)
-	key, _ := json.Marshal(id)
-	h.waiting[string(key)] = ch
-	h.mu.Unlock()
-	h.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-	select {
-	case m := <-ch:
-		return m
-	case <-h.p.done:
-		h.t.Fatalf("%s ended before it answered %s (exit %d):\n%s", h.name, method, h.p.exitCode(), h.p.stderr.String())
-	case <-time.After(waitTimeout):
-		h.t.Fatalf("%s gave no response to %s:\n%s", h.name, method, h.p.stderr.String())
-	}
-	return rpcMessage{}
-}
-
-// handshake runs initialize and then notifications/initialized.
-func (h *mcpHost) handshake() {
-	h.t.Helper()
-	res := h.request("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	if res.Error != nil {
-		h.t.Fatalf("%s: initialize: %s", h.name, res.Error.Message)
-	}
-	h.send(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
-}
-
-// call calls a tool and returns its result; a JSON-RPC error fails the test.
-func (h *mcpHost) call(tool string, args any) toolResult {
-	h.t.Helper()
-	res := h.request("tools/call", map[string]any{"name": tool, "arguments": args})
-	if res.Error != nil {
-		h.t.Fatalf("%s: %s: JSON-RPC error %d %s", h.name, tool, res.Error.Code, res.Error.Message)
-	}
-	var out struct {
-		IsError bool `json:"isError"`
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Structured json.RawMessage `json:"structuredContent"`
-	}
-	if err := json.Unmarshal(res.Result, &out); err != nil {
-		h.t.Fatalf("%s: %s: decode the result: %v", h.name, tool, err)
-	}
-	r := toolResult{isError: out.IsError, data: out.Structured}
-	if len(out.Content) > 0 {
-		r.text = out.Content[0].Text
-	}
-	return r
-}
-
-// mustCall calls a tool and fails the test when it reports an error.
-func (h *mcpHost) mustCall(tool string, args any) toolResult {
-	h.t.Helper()
-	r := h.call(tool, args)
-	if r.isError {
-		h.t.Fatalf("%s: %s failed: %s", h.name, tool, r.text)
-	}
-	return r
 }
 
 // messages returns the pushes received so far, as shown messages.
@@ -188,8 +111,8 @@ func (h *mcpHost) messages() []shown {
 	out := make([]shown, len(h.pushes))
 	for i, p := range h.pushes {
 		out[i] = shown{
-			from: p.Meta[channel.MetaFrom], kind: p.Meta[channel.MetaKind], topic: p.Meta[channel.MetaTopic],
-			tier: p.Meta[channel.MetaTier], text: p.Content,
+			from: p.Meta[framing.MetaFrom], kind: p.Meta[framing.MetaKind], topic: p.Meta[framing.MetaTopic],
+			tier: p.Meta[framing.MetaTier], text: p.Content,
 		}
 	}
 	return out
@@ -222,7 +145,7 @@ func (h *mcpHost) waitNotice() {
 // drain calls bus_drain once and returns the messages it handed over.
 func (h *mcpHost) drain() []shown {
 	h.t.Helper()
-	r := h.mustCall("bus_drain", map[string]any{})
+	r := h.MustCall("bus_drain", map[string]any{})
 	var out struct {
 		Messages []struct {
 			From     string `json:"from"`
@@ -233,8 +156,8 @@ func (h *mcpHost) drain() []shown {
 			Text     string `json:"text"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal(r.data, &out); err != nil {
-		h.t.Fatalf("%s: decode bus_drain: %v (%s)", h.name, err, r.text)
+	if err := json.Unmarshal(r.Data, &out); err != nil {
+		h.t.Fatalf("%s: decode bus_drain: %v (%s)", h.name, err, r.Text)
 	}
 	var got []shown
 	for _, m := range out.Messages {
@@ -270,4 +193,21 @@ func (h *mcpHost) stop() {
 	if code := h.p.wait(stopTimeout); code != 0 {
 		h.t.Fatalf("%s exited %d, want 0:\n%s", h.name, code, h.p.stderr.String())
 	}
+}
+
+// terminate sends SIGTERM to the adapter while its stdin is still open, as a
+// host does that ends a server without closing the pipe first, and returns
+// the exit code.
+func (h *mcpHost) terminate() int {
+	h.t.Helper()
+	h.p.signal(syscall.SIGTERM)
+	return h.p.wait(stopTimeout)
+}
+
+// rawPushes returns the pushes of messages received so far, as they were
+// written.
+func (h *mcpHost) rawPushes() []push {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]push(nil), h.pushes...)
 }

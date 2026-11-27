@@ -121,6 +121,21 @@ func ValidatePeer(peer string) error {
 	return err
 }
 
+// CanonicalPeer turns what a person or an agent typed as a recipient,
+// "<login>/<session>", into the peer name the wire format wants: the login
+// part in lower case. Everything else about the name is checked as it is.
+func CanonicalPeer(to string) (string, error) {
+	login, session, ok := strings.Cut(to, "/")
+	if !ok {
+		return "", invalid("peer name", to, "<login>/<session>")
+	}
+	peer := NormalizeLogin(login) + "/" + session
+	if err := ValidatePeer(peer); err != nil {
+		return "", err
+	}
+	return peer, nil
+}
+
 // ValidateTopic checks a topic name: [A-Za-z0-9][A-Za-z0-9._+/-]{0,199},
 // case-sensitive.
 func ValidateTopic(topic string) error {

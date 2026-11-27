@@ -110,12 +110,21 @@ type proc struct {
 
 // baseEnv is the environment of every subprocess: the test process's own,
 // without any PEERBUS_ variable, so a developer's setup cannot leak in.
+//
+// A binary built with the race detector (see TestMain) ends at the first
+// race it finds, with exit code 66, so the test that drives the process
+// fails instead of finishing over a report nobody reads. The detector's
+// pause of one second at every exit is cut short: this suite runs hundreds
+// of short commands.
 func baseEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "PEERBUS_") {
 			env = append(env, kv)
 		}
+	}
+	if raceEnabled {
+		env = append(env, "GORACE=halt_on_error=1 atexit_sleep_ms=10")
 	}
 	return env
 }
@@ -670,6 +679,15 @@ func (u *user) pull() []shown {
 	return parsePulled(u.t, u.must("pull", "--json").stdout)
 }
 
+// unread returns what is unread for the user's session, without acking it:
+// `peerbus pull --no-ack --json`. Nothing is unread once every consumer of
+// the session has acked what it showed, and from then on the broker has
+// nothing to send a second time.
+func (u *user) unread() []shown {
+	u.t.Helper()
+	return parsePulled(u.t, u.must("pull", "--no-ack", "--json").stdout)
+}
+
 // follower is a `peerbus pull --follow --json` process and what it printed.
 type follower struct {
 	t testing.TB
@@ -715,6 +733,17 @@ func (f *follower) waitCount(n int) []shown {
 		}
 		return len(f.messages()) >= n
 	})
+	return f.messages()
+}
+
+// settled waits until the follow has printed n messages and acked every one
+// of them, and returns everything it printed. The broker sends a record
+// again only while its ack is missing, so what is printed by then is all
+// there will be: a message shown twice is in it.
+func (f *follower) settled(u *user, n int) []shown {
+	f.t.Helper()
+	f.waitCount(n)
+	eventually(f.t, "the follow to ack what it printed", func() bool { return len(u.unread()) == 0 })
 	return f.messages()
 }
 

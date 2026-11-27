@@ -175,3 +175,31 @@ func TestInvalidNameErrorIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// TestCanonicalPeer: what somebody typed as a recipient becomes the peer name
+// the wire format wants, with the login part in lower case; everything else
+// about the name is checked as it is.
+func TestCanonicalPeer(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"alice/laptop", "alice/laptop", true},
+		{"Alice/laptop", "alice/laptop", true},
+		{"ALICE-B/work.1", "alice-b/work.1", true},
+		{"alice", "", false},          // no session
+		{"alice/Laptop", "", false},   // a session name is lower case as it is
+		{"alice/bad name", "", false}, // a space
+		{"/laptop", "", false},        // no login
+		{"alice/", "", false},         // an empty session
+		{"", "", false},
+	} {
+		got, err := CanonicalPeer(tc.in)
+		if (err == nil) != tc.ok || got != tc.want {
+			t.Errorf("CanonicalPeer(%q) = %q, %v; want %q, ok=%v", tc.in, got, err, tc.want, tc.ok)
+		}
+		if err != nil && !errors.Is(err, ErrInvalidName) {
+			t.Errorf("CanonicalPeer(%q) error %v is not ErrInvalidName", tc.in, err)
+		}
+	}
+}

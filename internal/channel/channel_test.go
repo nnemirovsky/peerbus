@@ -20,7 +20,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// ── fake OutboundBus: records what the tools ask for ──
+// ── fake bus: records what the tools ask for ──
 
 type fakeBus struct {
 	mu    sync.Mutex
@@ -83,7 +83,7 @@ type harness struct {
 }
 
 // newHarness starts the server and completes the initialize handshake.
-func newHarness(t *testing.T, bus channel.OutboundBus) *harness {
+func newHarness(t *testing.T, bus mcp.Bus) *harness {
 	t.Helper()
 	h := startHarness(t, bus)
 	h.initialize()
@@ -91,7 +91,7 @@ func newHarness(t *testing.T, bus channel.OutboundBus) *harness {
 }
 
 // startHarness starts the server and leaves the handshake to the test.
-func startHarness(t *testing.T, bus channel.OutboundBus) *harness {
+func startHarness(t *testing.T, bus mcp.Bus) *harness {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -287,38 +287,52 @@ func TestInitializedSignal(t *testing.T) {
 	}
 }
 
+// drainingBus is a bus that can drain, as the one of the generic adapter.
+type drainingBus struct{ *fakeBus }
+
+func (drainingBus) Drain(context.Context) ([]mcp.InboundMessage, bool, error) {
+	return []mcp.InboundMessage{{ID: "drained"}}, false, nil
+}
+
 // TestToolsListNoDrain: cc advertises the seven underscore tools and not
 // bus_drain (it is push-driven, not host-drained), and a call to bus_drain is
-// an unknown-tool error.
+// an unknown-tool error. That holds whatever the bus underneath can do.
 func TestToolsListNoDrain(t *testing.T) {
-	h := newHarness(t, &fakeBus{self: "alice/cc-tools"})
-	resp := h.sendReq("tools/list", nil)
-	var r struct {
-		Result struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(resp, &r); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	var got []string
-	for _, tl := range r.Result.Tools {
-		got = append(got, tl.Name)
-	}
-	slices.Sort(got)
-	want := []string{
-		"bus_broadcast", "bus_peers", "bus_publish", "bus_send",
-		"bus_subscribe", "bus_topics", "bus_unsubscribe",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("tools/list = %v, want %v", got, want)
-	}
+	for name, bus := range map[string]mcp.Bus{
+		"a bus without Drain": &fakeBus{self: "alice/cc-tools"},
+		"a bus with Drain":    drainingBus{&fakeBus{self: "alice/cc-tools"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, bus)
+			resp := h.sendReq("tools/list", nil)
+			var r struct {
+				Result struct {
+					Tools []struct {
+						Name string `json:"name"`
+					} `json:"tools"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(resp, &r); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			var got []string
+			for _, tl := range r.Result.Tools {
+				got = append(got, tl.Name)
+			}
+			slices.Sort(got)
+			want := []string{
+				"bus_broadcast", "bus_peers", "bus_publish", "bus_send",
+				"bus_subscribe", "bus_topics", "bus_unsubscribe",
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("tools/list = %v, want %v", got, want)
+			}
 
-	_, _, rpcErr := h.callTool("bus_drain", nil)
-	if rpcErr == nil {
-		t.Fatalf("bus_drain must be an unknown-tool error for cc")
+			_, _, rpcErr := h.callTool("bus_drain", nil)
+			if code, _ := rpcErr["code"].(float64); rpcErr == nil || int(code) != -32601 {
+				t.Fatalf("bus_drain = %v, want the unknown-tool error -32601", rpcErr)
+			}
+		})
 	}
 }
 
@@ -356,7 +370,7 @@ func TestDeliverPushesFramedEscapedContent(t *testing.T) {
 	}
 	wantMeta := map[string]string{
 		"from": "alice/laptop", "tier": "signed", "kind": "topic", "topic": "team/widgets",
-		"msg_id": "7f3c9a1e52b84d06a1c2e3f405162738", "source": "peerbus", "sig": "hmac-sha256",
+		"msg_id": "7f3c9a1e52b84d06a1c2e3f405162738", "msg_source": "peerbus", "sig": "hmac-sha256",
 		"ts": "2026-11-27T10:00:00Z",
 	}
 	if len(pf.Params.Meta) != len(wantMeta) {
@@ -366,6 +380,11 @@ func TestDeliverPushesFramedEscapedContent(t *testing.T) {
 		if pf.Params.Meta[k] != want {
 			t.Fatalf("meta.%s = %q, want %q", k, pf.Params.Meta[k], want)
 		}
+	}
+	// Claude Code sets the source attribute of the tag from the server name;
+	// the sender's label goes under a key of its own.
+	if _, ok := pf.Params.Meta["source"]; ok {
+		t.Fatalf("meta has a source key: %v", pf.Params.Meta)
 	}
 }
 
@@ -399,7 +418,8 @@ func TestDeliverMetaKeysAreIdentifiers(t *testing.T) {
 			t.Fatalf("unsigned message sig = %q, want none", pf.Params.Meta["sig"])
 		}
 	}
-	for _, announce := range []func(string) error{h.srv.AnnounceSelf, h.srv.AnnounceReplaced} {
+	stopped := func(self string) error { return h.srv.AnnounceStopped(self, "unauthorized") }
+	for _, announce := range []func(string) error{h.srv.AnnounceSelf, h.srv.AnnounceReplaced, stopped, h.srv.AnnounceRecreated} {
 		if err := announce("bob/cc-keys"); err != nil {
 			t.Fatalf("announce: %v", err)
 		}
@@ -433,6 +453,12 @@ func TestDeliverReturnsTheWriteError(t *testing.T) {
 	}
 	if err := srv.AnnounceReplaced("bob/cc"); err == nil {
 		t.Fatalf("AnnounceReplaced on a failing writer returned nil")
+	}
+	if err := srv.AnnounceStopped("bob/cc", "unauthorized"); err == nil {
+		t.Fatalf("AnnounceStopped on a failing writer returned nil")
+	}
+	if err := srv.AnnounceRecreated("bob/cc"); err == nil {
+		t.Fatalf("AnnounceRecreated on a failing writer returned nil")
 	}
 }
 
@@ -584,5 +610,79 @@ func TestAnnounceReplaced(t *testing.T) {
 		if pf.Params.Meta[k] != want {
 			t.Fatalf("meta.%s = %q, want %q", k, pf.Params.Meta[k], want)
 		}
+	}
+}
+
+// TestEndOfDeliveryNotices: the notices that say delivery ended or was
+// interrupted are one push each, kind=system with their own event, and tell
+// the session what happened and what to do.
+func TestEndOfDeliveryNotices(t *testing.T) {
+	cases := []struct {
+		name     string
+		announce func(s *channel.Server) error
+		event    string
+		contains []string
+	}{
+		{
+			name: "stopped",
+			announce: func(s *channel.Server) error {
+				return s.AnnounceStopped("alice/cc", "unauthorized: the token was revoked")
+			},
+			event:    "stopped",
+			contains: []string{"alice/cc", "stopped delivering", "the token was revoked", "peerbus login"},
+		},
+		{
+			name:     "recreated",
+			announce: func(s *channel.Server) error { return s.AnnounceRecreated("alice/cc") },
+			event:    "recreated",
+			contains: []string{"alice/cc", "removed on the broker", "created again", "subscribe again"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, &fakeBus{self: "alice/cc"})
+			if err := tc.announce(h.srv); err != nil {
+				t.Fatalf("announce: %v", err)
+			}
+			var pf pushFrame
+			if err := json.Unmarshal(h.readFrame(), &pf); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if pf.Method != "notifications/claude/channel" || pf.ID != nil {
+				t.Fatalf("frame = %+v, want a claude/channel notification", pf)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(pf.Params.Content, want) {
+					t.Fatalf("content = %q, want it to contain %q", pf.Params.Content, want)
+				}
+			}
+			wantMeta := map[string]string{"kind": "system", "self": "alice/cc", "event": tc.event}
+			if len(pf.Params.Meta) != len(wantMeta) {
+				t.Fatalf("meta = %v, want %v", pf.Params.Meta, wantMeta)
+			}
+			for k, want := range wantMeta {
+				if pf.Params.Meta[k] != want {
+					t.Fatalf("meta.%s = %q, want %q", k, pf.Params.Meta[k], want)
+				}
+			}
+		})
+	}
+}
+
+// TestSystemMetaKeysDoNotShadowMessageKeys: the keys of the adapter's notices
+// are identifiers and none of them is a key a delivered message uses for
+// something else.
+func TestSystemMetaKeysDoNotShadowMessageKeys(t *testing.T) {
+	message := framing.ChannelMeta(surfaced(wire.KindTopic, "team/widgets", trust.TierAttested, "", `"x"`))
+	for _, k := range []string{channel.MetaSelf, channel.MetaEvent} {
+		if !metaKey.MatchString(k) {
+			t.Fatalf("meta key %q is not an identifier", k)
+		}
+		if _, ok := message[k]; ok {
+			t.Fatalf("the notice key %q is also a key of a delivered message", k)
+		}
+	}
+	if message[framing.MetaKind] == channel.KindSystem {
+		t.Fatalf("a message has the kind of a system notice: %v", message)
 	}
 }

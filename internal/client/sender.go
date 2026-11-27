@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	// DefaultSource is the payload `source` a Sender stamps when Source is
-	// empty.
+	// DefaultSource is the payload `source` a Sender stamps: a label that
+	// says the message came through this client library. A receiver must not
+	// read anything into it, any sender can write any label.
 	DefaultSource = "peer-bus"
 	// sendRetries is how many times a failed send is repeated after the
 	// first attempt.
@@ -39,8 +40,6 @@ type Sender struct {
 	Peer string
 	// Signer signs the payload bytes. Nil sends unsigned messages.
 	Signer trust.Signer
-	// Source is the payload `source`. Empty means DefaultSource.
-	Source string
 	// Now is the clock for the payload timestamp. Nil means time.Now.
 	Now func() time.Time
 	// RetryDelay is the pause before the first retry. Zero means 200 ms.
@@ -58,17 +57,13 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 	if s.Now != nil {
 		now = s.Now
 	}
-	source := s.Source
-	if source == "" {
-		source = DefaultSource
-	}
 	payload, err := wire.BuildPayload(wire.Payload{
 		ID:     wire.NewMessageID(),
 		From:   s.Peer,
 		To:     to,
 		Kind:   kind,
 		TS:     now().UTC().Format(time.RFC3339),
-		Source: source,
+		Source: DefaultSource,
 		Body:   body,
 	})
 	if err != nil {
@@ -89,7 +84,7 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 	}
 	for attempt := 0; ; attempt++ {
 		reply, err := s.Client.Send(ctx, req)
-		if err == nil || attempt >= sendRetries || ctx.Err() != nil || !retryable(err) {
+		if err == nil || attempt >= sendRetries || ctx.Err() != nil || !Retryable(err) {
 			return reply, err
 		}
 		select {
@@ -101,9 +96,11 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 	}
 }
 
-// retryable reports whether a failed call is worth repeating: the broker
-// could not be reached or it answered with a server error.
-func retryable(err error) bool {
+// Retryable reports whether a failed call is worth repeating: the broker
+// could not be reached or it answered with a server error. Every other
+// answer of the broker (a refused token, a bad request) stays what it is
+// however often it is asked.
+func Retryable(err error) bool {
 	var transport *transportError
 	if errors.As(err, &transport) {
 		return true

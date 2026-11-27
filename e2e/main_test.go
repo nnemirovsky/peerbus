@@ -46,7 +46,15 @@ func runMain(m *testing.M) int {
 	bin := filepath.Join(dir, "peerbus")
 	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
 	defer cancel()
-	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/peerbus")
+	// With the race detector on for the tests the binary is built with it as
+	// well, so that `make e2e` checks the broker, the CLI and the adapters
+	// for data races and not only the harness: a process that finds one
+	// exits 66, which no test takes for a clean exit.
+	args := []string{"build"}
+	if raceEnabled {
+		args = append(args, "-race")
+	}
+	build := exec.CommandContext(ctx, "go", append(args, "-o", bin, "./cmd/peerbus")...)
 	build.Dir = ".." // go test runs in e2e/, the module root is one up
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
 	if err := build.Run(); err != nil {

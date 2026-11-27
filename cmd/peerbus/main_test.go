@@ -2,9 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"strings"
 	"testing"
 )
+
+// dispatch runs a command that needs no signal: one that ends by itself.
+func dispatch(args []string, stdout, stderr io.Writer) int {
+	return dispatchContext(context.Background(), args, stdout, stderr)
+}
 
 // TestTopLevelVersion: `peerbus --version` prints the version and exits 0,
 // WITHOUT requiring a subcommand.

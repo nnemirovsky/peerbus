@@ -282,3 +282,108 @@ func TestReadInput(t *testing.T) {
 		t.Fatalf("readInput with an ended context = %v, want errInterrupted", err)
 	}
 }
+
+// TestMessagingWorksAsTheLoginTheBrokerNames: the login stored next to a
+// token can be out of date (a static token that was given to another login,
+// an edited file). A command that sends or receives works as who the broker
+// says the token is and says so: with the stored name as its own, every send
+// would be refused as a sender mismatch, and every direct message would be
+// dropped as addressed to somebody else and acked, which loses it.
+func TestMessagingWorksAsTheLoginTheBrokerNames(t *testing.T) {
+	b := brokertest.New(t)
+	alice := userWithSession(t, b, "alice", "laptop")
+	bob := userWithSession(t, b, "bob", "desk")
+
+	// bob's file names another login for his token
+	creds, err := LoadCredentials(bob.configDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds.Login = "carol"
+	if err := SaveCredentials(bob.configDir(), creds); err != nil {
+		t.Fatal(err)
+	}
+
+	sentID(t, alice, "--to", "bob/desk", "a direct message")
+	pulled := runCLI(t, bob, "pull").wantCode(t, 0)
+	if !strings.Contains(pulled.stdout, "| a direct message") {
+		t.Fatalf("pull printed %q, want the direct message to bob/desk", pulled.stdout)
+	}
+	if strings.Contains(pulled.stderr, "dropped") {
+		t.Fatalf("the direct message was dropped as invalid:\n%s", pulled.stderr)
+	}
+	for _, want := range []string{"note:", "carol", "bob", "peerbus login"} {
+		if !strings.Contains(pulled.stderr, want) {
+			t.Fatalf("stderr = %q, want a note naming the stale login (%q)", pulled.stderr, want)
+		}
+	}
+
+	sent := runCLI(t, bob, "send", "--to", "alice/laptop", "an answer").wantCode(t, 0)
+	if !strings.Contains(sent.stderr, "note:") {
+		t.Fatalf("send stderr = %q, want the note", sent.stderr)
+	}
+	back := runCLI(t, alice, "pull").wantCode(t, 0)
+	if !strings.Contains(back.stdout, "from bob/desk") || !strings.Contains(back.stdout, "| an answer") {
+		t.Fatalf("alice pulled %q, want the answer from bob/desk", back.stdout)
+	}
+
+	// a stored login that is right is not commented on
+	quiet := runCLI(t, alice, "send", "--to", "bob/desk", "again").wantCode(t, 0)
+	if strings.Contains(quiet.stderr, "note:") {
+		t.Fatalf("stderr = %q, want no note for a login that matches", quiet.stderr)
+	}
+}
+
+// TestDial: the configuration every client process starts from. A missing
+// address or token is a usage error that says what to do, and with a secret
+// configured the signer and the verifier are there.
+func TestDial(t *testing.T) {
+	dir := t.TempDir()
+	base := map[string]string{EnvConfigDir: dir}
+	with := func(extra map[string]string) func(string) string {
+		vars := map[string]string{}
+		for k, v := range base {
+			vars[k] = v
+		}
+		for k, v := range extra {
+			vars[k] = v
+		}
+		return func(k string) string { return vars[k] }
+	}
+	a := &app{env: Env{Stderr: &bytes.Buffer{}}}
+
+	for _, tc := range []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{"no address", map[string]string{EnvToken: "t"}, "no broker address"},
+		{"no token", map[string]string{EnvURL: "http://broker.example"}, "not logged in"},
+		{"a short secret", map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: "short"}, "shorter than 32 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Dial(Flags{}, with(tc.vars), "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || a.report(err) != ExitUsage {
+				t.Fatalf("Dial = %v, want a usage error holding %q", err, tc.want)
+			}
+		})
+	}
+
+	d, err := Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvSession: "work"}), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Client == nil || d.Client.BaseURL != "http://broker.example" || d.Client.Token != "t" || d.Session != "work" {
+		t.Fatalf("Dial = %+v", d)
+	}
+	if d.Signer != nil || len(d.Verifiers) != 0 {
+		t.Fatalf("without a secret there is a signer or a verifier: %+v", d)
+	}
+	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Signer == nil || len(d.Verifiers) != 1 {
+		t.Fatalf("with a secret: signer %v, %d verifiers; want both", d.Signer, len(d.Verifiers))
+	}
+}

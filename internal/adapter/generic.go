@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/framing"
@@ -14,15 +13,27 @@ import (
 )
 
 // Generic adapter (--adapter=generic): a plain stdio MCP server with no push.
-// The host calls bus_drain on its own schedule. The ack of a batch is sent by
-// the next drain (or a clean shutdown), never at once, so a crash between
-// "returned" and "acked" re-delivers instead of losing.
+// The host calls bus_drain on its own schedule.
+//
+// A batch is acked by the next drain and by nothing else: the host coming
+// back for more is the only sign that it has dealt with what it was given.
+// The end of the adapter is no such sign. A host that crashes or is killed
+// in the middle of a batch closes the pipe just as one that exits in good
+// order does, so an ack at shutdown would lose that batch. The batch of the
+// last drain therefore stays unacked and the next start returns it again:
+// delivery is at-least-once, a duplicate is acceptable and a loss is not.
 
 // ModeGeneric is the --adapter token of the generic adapter.
 const ModeGeneric = "generic"
 
-// flushTimeout bounds the ack a shutdown sends.
-const flushTimeout = 5 * time.Second
+const (
+	// defaultDrainRecords and defaultDrainBytes end a drain: once it has
+	// examined that many records or that many payload bytes it reads no
+	// further page and reports that more is waiting. A page is at most
+	// 1 MiB on the broker, so a drain holds at most twice defaultDrainBytes.
+	defaultDrainRecords = 500
+	defaultDrainBytes   = 1 << 20
+)
 
 func init() { Register(ModeGeneric, newGeneric) }
 
@@ -32,92 +43,146 @@ type genericBus struct {
 	rcv *client.Receiver
 	log *slog.Logger
 
+	maxRecords, maxBytes int
+
 	// mu guards the pending batch and serialises drains and flushes.
 	mu sync.Mutex
 	// pendingAcks are the cumulative acks (highest seq per log) of the
 	// batches returned and not acked yet; pendingIDs are the ids of every
-	// record examined for them, which sit in the seen-id cache until the
-	// ack is confirmed.
+	// record examined for them, with the log of each, which sit in the
+	// seen-id cache until the ack of that log is settled.
 	pendingAcks []wire.AckEntry
-	pendingIDs  map[string]struct{}
+	pendingIDs  map[string]wire.LogRef
 }
 
 // flush sends the acks left pending and, when the broker confirmed them,
 // forgets the ids of the batch and clears both. On failure both stay pending.
-func (b *genericBus) flush(ctx context.Context) error {
+func (b *genericBus) flush(ctx context.Context, session string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.flushLocked(ctx)
+	return b.flushLocked(ctx, session)
 }
 
-func (b *genericBus) flushLocked(ctx context.Context) error {
-	if len(b.pendingAcks) > 0 {
-		if _, err := b.client.Ack(ctx, wire.AckRequest{Session: b.session, Acks: b.pendingAcks}); err != nil {
-			return err
+// settle drops what is pending for one log, or for every log when log is nil.
+func (b *genericBus) settle(log *wire.LogRef) {
+	for id, l := range b.pendingIDs {
+		if log == nil || l == *log {
+			b.rcv.Forget(id)
+			delete(b.pendingIDs, id)
 		}
 	}
-	for id := range b.pendingIDs {
-		b.rcv.Forget(id)
+	if log == nil {
+		b.pendingAcks = nil
+		return
 	}
-	b.pendingAcks, b.pendingIDs = nil, nil
-	return nil
-}
-
-// mergeAck keeps the highest seq per log.
-func mergeAck(acks []wire.AckEntry, e wire.AckEntry) []wire.AckEntry {
-	for i := range acks {
-		if acks[i].Log == e.Log {
-			acks[i].Seq = max(acks[i].Seq, e.Seq)
-			return acks
+	kept := b.pendingAcks[:0]
+	for _, e := range b.pendingAcks {
+		if e.Log != *log {
+			kept = append(kept, e)
 		}
 	}
-	return append(acks, e)
+	b.pendingAcks = kept
 }
 
-// raiseFloor keeps the highest floor per log.
-func raiseFloor(floors []wire.PullFloor, e wire.AckEntry) []wire.PullFloor {
-	for i := range floors {
-		if floors[i].Log == e.Log {
-			floors[i].Seq = max(floors[i].Seq, e.Seq)
-			return floors
-		}
+// flushLocked is flush under b.mu.
+//
+// An ack the broker will never take is given up, or it would stay pending for
+// ever and block every later subscribe with from and every unsubscribe: the
+// session is gone and its cursors with it (unknown_session), or one entry
+// points beyond the head of its log (bad_request), which is what is left of
+// an ack for a log that was removed and made again. In the second case the
+// other entries are still good, so they are sent one by one.
+func (b *genericBus) flushLocked(ctx context.Context, session string) error {
+	if len(b.pendingAcks) == 0 {
+		b.settle(nil)
+		return nil
 	}
-	return append(floors, wire.PullFloor(e))
+	_, err := b.client.Ack(ctx, wire.AckRequest{Session: session, Acks: b.pendingAcks})
+	switch {
+	case err == nil:
+		b.settle(nil)
+		return nil
+	case isCode(err, wire.CodeUnknownSession):
+		b.log.Warn("the session is gone on the broker; the acks of the last batch are dropped", "error", err)
+		b.settle(nil)
+		return nil
+	case !isCode(err, wire.CodeBadRequest):
+		return err
+	}
+	var failed error
+	for _, e := range append([]wire.AckEntry(nil), b.pendingAcks...) {
+		_, err := b.client.Ack(ctx, wire.AckRequest{Session: session, Acks: []wire.AckEntry{e}})
+		switch {
+		case err == nil:
+		case isCode(err, wire.CodeBadRequest), isCode(err, wire.CodeUnknownSession):
+			b.log.Warn("the broker refuses an ack for good; it is dropped", "log", e.Log, "seq", e.Seq, "error", err)
+		default:
+			if failed == nil {
+				failed = err
+			}
+			continue
+		}
+		b.settle(&e.Log)
+	}
+	return failed
 }
 
-// Drain acks the previous batch, then returns every unread message once. A
+// Drain acks the previous batch, then returns unread messages, each once. A
 // failed ack is not fatal: the batch stays pending, the pull returns the same
 // records again and the seen-id cache drops them as duplicates.
-func (b *genericBus) Drain(ctx context.Context) ([]mcp.InboundMessage, error) {
+//
+// A drain is bounded: it stops reading pages once it has examined maxRecords
+// records or maxBytes of payload, and more then says that further messages
+// wait for the next drain. So a first drain after subscribing to a busy topic
+// does not put a whole retention window into the host's memory and context.
+func (b *genericBus) Drain(ctx context.Context) (msgs []mcp.InboundMessage, more bool, err error) {
+	err = b.withSession(ctx, func(session string) error {
+		msgs, more, err = b.drain(ctx, session)
+		return err
+	})
+	return msgs, more, err
+}
+
+func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMessage, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.flushLocked(ctx); err != nil {
+	if err := b.flushLocked(ctx, session); err != nil {
 		b.log.Warn("could not acknowledge the previous batch, it stays pending", "error", err)
 	}
 
 	var out []mcp.InboundMessage
-	var floors []wire.PullFloor
+	// read is how far this drain has read each log; the next page starts
+	// above it
+	var read []wire.AckEntry
+	records, bytes := 0, 0
 	for {
-		reply, err := b.client.Pull(ctx, wire.PullRequest{Session: b.session, After: floors})
+		reply, err := b.client.Pull(ctx, wire.PullRequest{
+			Session: session,
+			Limit:   min(b.maxRecords-records, maxPullPage),
+			After:   client.Floors(read),
+		})
 		if err != nil {
-			if len(out) > 0 {
-				// what was examined is pending; hand it over rather than
-				// lose it, the next drain reads on from the cursor
+			if records > 0 {
+				// What was examined is pending already: hand it over
+				// rather than lose it to the ack of the next drain, which
+				// reads on from where this one stopped.
 				b.log.Warn("pull failed after a partial drain", "error", err)
-				return out, nil
+				return out, true, nil
 			}
-			return nil, fmt.Errorf("pull: %w", err)
+			return nil, false, fmt.Errorf("pull: %w", err)
 		}
 		surfaced, acks := b.rcv.Filter(reply.Messages)
 		if b.pendingIDs == nil {
-			b.pendingIDs = make(map[string]struct{})
+			b.pendingIDs = make(map[string]wire.LogRef)
 		}
 		for _, m := range reply.Messages {
-			b.pendingIDs[m.ID] = struct{}{}
+			b.pendingIDs[m.ID] = m.Log
+			bytes += len(m.Payload)
 		}
+		records += len(reply.Messages)
 		for _, e := range acks {
-			b.pendingAcks = mergeAck(b.pendingAcks, e)
-			floors = raiseFloor(floors, e)
+			b.pendingAcks = client.RaiseAck(b.pendingAcks, e.Log, e.Seq)
+			read = client.RaiseAck(read, e.Log, e.Seq)
 		}
 		for _, s := range surfaced {
 			out = append(out, inbound(s))
@@ -125,81 +190,113 @@ func (b *genericBus) Drain(ctx context.Context) ([]mcp.InboundMessage, error) {
 		// a page can end early on the byte budget: only More says whether
 		// anything is left
 		if !reply.More || len(reply.Messages) == 0 {
-			return out, nil
+			return out, false, nil
+		}
+		if records >= b.maxRecords || bytes >= b.maxBytes {
+			return out, true, nil
 		}
 	}
+}
+
+// maxPullPage is the largest page the broker serves.
+const maxPullPage = 500
+
+// Subscribe subscribes the session to a topic. An explicit from moves the
+// cursor, so the pending batch is flushed first: an ack sets a cursor to
+// max(cursor, seq), and one that went out after a rewind would move the
+// cursor forward again and undo it. The host came back, so the batch counts
+// as consumed. When the flush fails the call fails and the broker is not
+// asked to subscribe.
+func (b *genericBus) Subscribe(ctx context.Context, topic, from string) error {
+	if from != "" {
+		if err := b.beforeCursorMove(ctx); err != nil {
+			return err
+		}
+	}
+	return b.apiBus.Subscribe(ctx, topic, from)
+}
+
+// Unsubscribe removes the subscription to a topic, after the flush Subscribe
+// describes: a later subscribe starts over, and a pending ack must not move
+// its cursor.
+func (b *genericBus) Unsubscribe(ctx context.Context, topic string) error {
+	if err := b.beforeCursorMove(ctx); err != nil {
+		return err
+	}
+	return b.apiBus.Unsubscribe(ctx, topic)
+}
+
+func (b *genericBus) beforeCursorMove(ctx context.Context) error {
+	session, err := b.session(ctx)
+	if err != nil {
+		return err
+	}
+	if err := b.flush(ctx, session); err != nil {
+		return fmt.Errorf("could not acknowledge the messages already returned, so the cursor was not moved: %w", err)
+	}
+	return nil
 }
 
 // genericMode is the running generic adapter.
 type genericMode struct {
 	cfg  Config
+	link *link
 	bus  *genericBus
-	self string
 }
 
 func newGeneric(cfg Config) (Mode, error) {
-	self, err := cfg.validate()
-	if err != nil {
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Session == "" {
+		return nil, fmt.Errorf("adapter: the %s mode needs a session", ModeGeneric)
+	}
+	l := newLink()
 	bus := &genericBus{
-		apiBus: newAPIBus(cfg, self),
+		apiBus: newAPIBus(cfg, l),
 		rcv: &client.Receiver{
-			Self:      self,
 			Verifiers: cfg.Verifiers,
-			Dedupe:    client.NewDedupe(cfg.DedupeSize),
+			Dedupe:    client.NewDedupe(),
 			Log:       cfg.logger(),
 		},
-		log: cfg.logger(),
+		log:        cfg.logger(),
+		maxRecords: cfg.drainRecords,
+		maxBytes:   cfg.drainBytes,
 	}
-	bus.beforeCursorMove = bus.flush
-	return &genericMode{cfg: cfg, bus: bus, self: self}, nil
+	if bus.maxRecords <= 0 {
+		bus.maxRecords = defaultDrainRecords
+	}
+	if bus.maxBytes <= 0 {
+		bus.maxBytes = defaultDrainBytes
+	}
+	return &genericMode{cfg: cfg, link: l, bus: bus}, nil
 }
 
 // Name returns "generic".
 func (m *genericMode) Name() string { return ModeGeneric }
 
-// Run ensures the session and serves MCP over stdio until the host closes the
-// pipe or ctx ends. It does not wait for a read of stdin to return after ctx
-// ends, so a host that keeps the pipe open cannot hold the process. Pending
-// acks are flushed on the way out, with a context of their own.
-func (m *genericMode) Run(ctx context.Context) error {
-	// whatever way Run ends, the acks of the last batch go out
-	defer m.flushOnClose()
-	if _, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: m.cfg.Session}); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("ensure the session: %w", err)
-	}
-	in, out := m.cfg.stdio()
-	srv := mcp.NewServer(m.bus, in, out,
-		mcp.WithServerName("peerbus-generic-adapter"),
-		mcp.WithInstructions(framing.Instructions),
-		mcp.OnClose(m.flushOnClose))
-	return serve(ctx, srv)
-}
-
-// flushOnClose sends the pending acks with a context of its own: it runs
-// after the one of Run may have ended.
-func (m *genericMode) flushOnClose() {
-	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
-	defer cancel()
-	if err := m.bus.flush(ctx); err != nil {
-		m.cfg.logger().Warn("could not acknowledge the last batch on shutdown, it will be delivered again", "error", err)
-	}
-}
-
-// serve runs srv.Serve in its own goroutine and returns when it does, or as
-// soon as ctx ends: a read of stdin that never returns, as with a host that
-// keeps the pipe open, must not hold the process.
-func serve(ctx context.Context, srv interface{ Serve(context.Context) error }) error {
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx) }()
-	select {
-	case err := <-done:
+// connect reaches the broker and ensures the session; from then on the tools
+// work.
+func (m *genericMode) connect(ctx context.Context) error {
+	session, self, err := m.cfg.connect(ctx, m.link, func(ctx context.Context) (string, error) {
+		_, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: m.cfg.Session})
+		return m.cfg.Session, err
+	})
+	if err != nil {
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	// a direct record addressed to anybody else is invalid
+	m.bus.rcv.Self = self
+	m.link.up(session, self)
+	return nil
+}
+
+// Run serves MCP over stdio until the host closes the pipe or ctx ends, and
+// connects to the broker next to it. It does not wait for a read of stdin to
+// return after ctx ends, so a host that keeps the pipe open cannot hold the
+// process. Nothing is acked on the way out: see the comment at the top.
+func (m *genericMode) Run(ctx context.Context) error {
+	in, out := m.cfg.stdio()
+	srv := mcp.NewServer(m.bus, in, out, mcp.WithInstructions(framing.Instructions))
+	return serveConnected(ctx, m.connect, srv.Serve)
 }

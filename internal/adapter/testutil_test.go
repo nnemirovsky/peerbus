@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/mcptest"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -59,6 +61,9 @@ func withSecret(t testing.TB, cfg Config, secret string) Config {
 	return cfg
 }
 
+// logTo returns a logger that writes to w.
+func logTo(w io.Writer) *slog.Logger { return slog.New(slog.NewTextHandler(w, nil)) }
+
 // testWriter sends the lines of a logger to the test log.
 type testWriter struct{ t testing.TB }
 
@@ -68,31 +73,16 @@ func (w testWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// rpcMessage is one JSON-RPC message from the adapter.
-type rpcMessage struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
 // host is a fake MCP host: it speaks JSON-RPC over pipes to a mode running in
 // a goroutine, and collects the notifications the mode pushes.
 type host struct {
+	*mcptest.Host
 	t      testing.TB
 	stdin  *io.PipeWriter
 	cancel context.CancelFunc
 	done   chan error
 	once   sync.Once
-
-	mu      sync.Mutex
-	nextID  int
-	waiting map[string]chan rpcMessage
-	notes   chan rpcMessage
+	notes  chan mcptest.Message
 }
 
 // startHost builds the mode for cfg through newMode, runs it against pipes and
@@ -117,123 +107,21 @@ func startHostWith(t testing.TB, newMode Constructor, cfg Config, wrapOut func(i
 		t.Fatalf("build the mode: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &host{
-		t: t, stdin: inW, cancel: cancel, done: make(chan error, 1),
-		waiting: make(map[string]chan rpcMessage), notes: make(chan rpcMessage, 256),
-	}
+	h := &host{t: t, stdin: inW, cancel: cancel, done: make(chan error, 1), notes: make(chan mcptest.Message, 256)}
+	ended := make(chan struct{})
+	h.Host = mcptest.New(t, inW, mcptest.Options{
+		Timeout: testTimeout,
+		Ended:   ended,
+		OnNote:  func(m mcptest.Message) { h.notes <- m },
+	})
 	go func() {
 		h.done <- mode.Run(ctx)
+		close(ended)
 		_ = outW.Close()
 	}()
-	go h.read(outR)
+	go h.Follow(outR)
 	t.Cleanup(h.stop)
 	return h
-}
-
-// read dispatches what the adapter writes: responses to the caller waiting
-// for the id, everything else to the notification queue.
-func (h *host) read(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(nil, 16<<20)
-	for sc.Scan() {
-		var m rpcMessage
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			h.t.Errorf("the adapter wrote something that is not JSON: %q", sc.Text())
-			continue
-		}
-		if len(m.ID) > 0 && m.Method == "" {
-			h.mu.Lock()
-			ch := h.waiting[string(m.ID)]
-			delete(h.waiting, string(m.ID))
-			h.mu.Unlock()
-			if ch != nil {
-				ch <- m
-			}
-			continue
-		}
-		h.notes <- m
-	}
-}
-
-// request sends one request and waits for its response.
-func (h *host) request(method string, params any) rpcMessage {
-	h.t.Helper()
-	h.mu.Lock()
-	h.nextID++
-	id := h.nextID
-	ch := make(chan rpcMessage, 1)
-	key, _ := json.Marshal(id)
-	h.waiting[string(key)] = ch
-	h.mu.Unlock()
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-	if _, err := h.stdin.Write(append(req, '\n')); err != nil {
-		h.t.Fatalf("write %s: %v", method, err)
-	}
-	select {
-	case m := <-ch:
-		return m
-	case <-time.After(testTimeout):
-		h.t.Fatalf("no response to %s", method)
-		return rpcMessage{}
-	}
-}
-
-// notify sends a notification of the host.
-func (h *host) notify(method string) {
-	h.t.Helper()
-	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method})
-	if _, err := h.stdin.Write(append(req, '\n')); err != nil {
-		h.t.Fatalf("write %s: %v", method, err)
-	}
-}
-
-// handshake runs initialize and notifications/initialized.
-func (h *host) handshake() {
-	h.t.Helper()
-	res := h.request("initialize", map[string]any{"protocolVersion": "2025-06-18"})
-	if res.Error != nil {
-		h.t.Fatalf("initialize: %s", res.Error.Message)
-	}
-	h.notify("notifications/initialized")
-}
-
-// toolResult is the decoded result of a tools/call.
-type toolResult struct {
-	IsError bool
-	Text    string
-	Data    json.RawMessage
-}
-
-// call calls a tool and decodes the result.
-func (h *host) call(tool string, args any) toolResult {
-	h.t.Helper()
-	res := h.request("tools/call", map[string]any{"name": tool, "arguments": args})
-	if res.Error != nil {
-		h.t.Fatalf("%s: JSON-RPC error %d %s", tool, res.Error.Code, res.Error.Message)
-	}
-	var out struct {
-		IsError    bool                    `json:"isError"`
-		Content    []struct{ Text string } `json:"content"`
-		Structured json.RawMessage         `json:"structuredContent"`
-	}
-	if err := json.Unmarshal(res.Result, &out); err != nil {
-		h.t.Fatalf("%s: decode the result: %v", tool, err)
-	}
-	r := toolResult{IsError: out.IsError, Data: out.Structured}
-	if len(out.Content) > 0 {
-		r.Text = out.Content[0].Text
-	}
-	return r
-}
-
-// mustCall is call that fails the test on a tool error.
-func (h *host) mustCall(tool string, args any) toolResult {
-	h.t.Helper()
-	r := h.call(tool, args)
-	if r.IsError {
-		h.t.Fatalf("%s failed: %s", tool, r.Text)
-	}
-	return r
 }
 
 // drained is one message of a bus_drain result, as much of it as the tests
@@ -252,12 +140,26 @@ type drained struct {
 // drain calls bus_drain and returns the messages.
 func (h *host) drain() []drained {
 	h.t.Helper()
-	r := h.mustCall("bus_drain", map[string]any{})
-	var out struct{ Messages []drained }
+	msgs, _ := h.drainMore()
+	return msgs
+}
+
+// drainMore calls bus_drain and returns the messages and whether the adapter
+// says more are waiting.
+func (h *host) drainMore() ([]drained, bool) {
+	h.t.Helper()
+	r := h.MustCall("bus_drain", map[string]any{})
+	var out struct {
+		Messages []drained
+		More     *bool
+	}
 	if err := json.Unmarshal(r.Data, &out); err != nil {
 		h.t.Fatalf("decode the drain: %v", err)
 	}
-	return out.Messages
+	if out.More == nil {
+		h.t.Fatalf("the drain result has no more member: %s", r.Data)
+	}
+	return out.Messages, *out.More
 }
 
 // stop cancels the mode and waits for Run to return. It is safe to call more
@@ -314,25 +216,24 @@ func post(t testing.TB, b *brokertest.Broker, login, session, topic string, body
 	return sendAs(t, b, login, session, wire.KindTopic, topic, body, nil)
 }
 
-// brokenAcks is a proxy in front of a test broker that fails the ack calls
-// while fail is set, and passes everything else through.
-type brokenAcks struct {
-	srv  *httptest.Server
-	fail atomic.Bool
+// faultProxy is a proxy in front of a test broker that answers a request with
+// 502 when fail says so, and passes everything else through.
+type faultProxy struct {
+	srv *httptest.Server
 }
 
-// newBrokenAcks starts the proxy for b; it stops with the test.
-func newBrokenAcks(t testing.TB, b *brokertest.Broker) *brokenAcks {
+// newFaultProxy starts the proxy for b; it stops with the test.
+func newFaultProxy(t testing.TB, b *brokertest.Broker, fail func(r *http.Request) bool) *faultProxy {
 	t.Helper()
 	target, err := url.Parse(b.URL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	p := &brokenAcks{}
+	p := &faultProxy{}
 	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p.fail.Load() && r.URL.Path == wire.PathAck {
-			http.Error(w, "ack refused by the test", http.StatusBadGateway)
+		if fail(r) {
+			http.Error(w, "refused by the test", http.StatusBadGateway)
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -340,6 +241,115 @@ func newBrokenAcks(t testing.TB, b *brokertest.Broker) *brokenAcks {
 	t.Cleanup(p.srv.Close)
 	return p
 }
+
+// brokenAcks is a faultProxy that fails the ack calls while fail is set.
+type brokenAcks struct {
+	*faultProxy
+	fail atomic.Bool
+}
+
+// newBrokenAcks starts the proxy for b; it stops with the test.
+func newBrokenAcks(t testing.TB, b *brokertest.Broker) *brokenAcks {
+	t.Helper()
+	p := &brokenAcks{}
+	p.faultProxy = newFaultProxy(t, b, func(r *http.Request) bool {
+		return p.fail.Load() && r.URL.Path == wire.PathAck
+	})
+	return p
+}
+
+// replayProxy is a proxy in front of a test broker that plays a broker which
+// replays direct messages into a session they were not sent to: in every
+// record it hands out (a pull reply, a message event of a stream) it rewrites
+// the peer name from to the name to. The record that arrives is consistent in
+// itself (payload, log and attestation agree); only its recipient is somebody
+// else. The acks the adapter sends are recorded.
+type replayProxy struct {
+	srv *httptest.Server
+
+	mu   sync.Mutex
+	seen []wire.AckEntry
+}
+
+// newReplayProxy starts the proxy for b; it stops with the test.
+func newReplayProxy(t testing.TB, b *brokertest.Broker, from, to string) *replayProxy {
+	t.Helper()
+	target, err := url.Parse(b.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &replayProxy{}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1 // a stream is passed on event by event
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		switch resp.Request.URL.Path {
+		case wire.PathPull, wire.PathStream:
+			resp.Header.Del("Content-Length")
+			resp.ContentLength = -1
+			resp.Body = &rewritingBody{src: bufio.NewReader(resp.Body), closer: resp.Body, from: []byte(from), to: []byte(to)}
+		}
+		return nil
+	}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.PathAck {
+			body, _ := io.ReadAll(r.Body)
+			var req wire.AckRequest
+			if json.Unmarshal(body, &req) == nil {
+				p.mu.Lock()
+				p.seen = append(p.seen, req.Acks...)
+				p.mu.Unlock()
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+// acks returns every ack entry the adapter has sent.
+func (p *replayProxy) acks() []wire.AckEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]wire.AckEntry(nil), p.seen...)
+}
+
+// acked reports whether an ack for log was sent.
+func (p *replayProxy) acked(log wire.LogRef) bool {
+	for _, e := range p.acks() {
+		if e.Log == log {
+			return true
+		}
+	}
+	return false
+}
+
+// rewritingBody passes a body on line by line and, in the lines that hold a
+// record, replaces from by to.
+type rewritingBody struct {
+	src      *bufio.Reader
+	closer   io.Closer
+	from, to []byte
+	pending  []byte
+}
+
+func (b *rewritingBody) Read(p []byte) (int, error) {
+	if len(b.pending) == 0 {
+		line, err := b.src.ReadBytes('\n')
+		if len(line) == 0 {
+			return 0, err
+		}
+		if bytes.Contains(line, []byte(`"payload"`)) {
+			line = bytes.ReplaceAll(line, b.from, b.to)
+		}
+		b.pending = line
+	}
+	n := copy(p, b.pending)
+	b.pending = b.pending[n:]
+	return n, nil
+}
+
+func (b *rewritingBody) Close() error { return b.closer.Close() }
 
 // cursorOf returns the cursor of the session's subscription to a log.
 func cursorOf(t testing.TB, b *brokertest.Broker, login, session string, log wire.LogRef) int64 {

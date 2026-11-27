@@ -81,17 +81,37 @@ func (r *Receiver) ForgetAll() {
 // the seen-id cache until the caller, having sent those acks, calls Forget
 // for them.
 func (r *Receiver) Filter(msgs []wire.Message) (surface []trust.Surfaced, acks []wire.AckEntry) {
-	index := make(map[wire.LogRef]int)
 	for _, msg := range msgs {
 		if s, ok := r.Examine(msg); ok {
 			surface = append(surface, s)
 		}
-		if i, ok := index[msg.Log]; ok {
-			acks[i].Seq = max(acks[i].Seq, msg.Seq)
-			continue
-		}
-		index[msg.Log] = len(acks)
-		acks = append(acks, wire.AckEntry{Log: msg.Log, Seq: msg.Seq})
+		acks = RaiseAck(acks, msg.Log, msg.Seq)
 	}
 	return surface, acks
+}
+
+// RaiseAck returns acks with the entry of log raised to at least seq, added
+// at the end when the log has none yet. Acks are cumulative per log, so the
+// highest seq of a log is all a consumer has to keep.
+func RaiseAck(acks []wire.AckEntry, log wire.LogRef, seq int64) []wire.AckEntry {
+	for i := range acks {
+		if acks[i].Log == log {
+			acks[i].Seq = max(acks[i].Seq, seq)
+			return acks
+		}
+	}
+	return append(acks, wire.AckEntry{Log: log, Seq: seq})
+}
+
+// Floors returns the `after` floors of a pull that skip what acks cover: the
+// same positions, as a request that moves no cursor.
+func Floors(acks []wire.AckEntry) []wire.PullFloor {
+	if len(acks) == 0 {
+		return nil
+	}
+	floors := make([]wire.PullFloor, len(acks))
+	for i, a := range acks {
+		floors[i] = wire.PullFloor(a)
+	}
+	return floors
 }

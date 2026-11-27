@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -187,14 +186,9 @@ func Usage(w io.Writer) {
 	}
 }
 
-// Run runs one command and returns the exit code: 0 success, 1 a failed
-// operation, 2 a usage or configuration error.
-func Run(args []string, env Env) int {
-	return RunContext(context.Background(), args, env)
-}
-
-// RunContext is Run with a context that ends a long-running command (a
-// login that waits, a follow).
+// RunContext runs one command and returns the exit code: 0 success, 1 a
+// failed operation, 2 a usage or configuration error. ctx ends a command that
+// waits (a login, a follow, a read of stdin).
 func RunContext(ctx context.Context, args []string, env Env) int {
 	if env.Stdout == nil {
 		env.Stdout = io.Discard
@@ -292,6 +286,60 @@ func (a *app) resolve(flags Flags) (Resolved, error) {
 	return Resolve(flags, a.getenv, a.env.Cwd)
 }
 
+// Dialed is what a client process has before it talks to the broker: the
+// resolved configuration, a client that carries the token, and the signer and
+// the verifiers of the HMAC secret when one is configured.
+type Dialed struct {
+	Resolved
+	// Client is the broker client, with the token.
+	Client *client.Client
+	// Signer signs outgoing messages; nil without a secret.
+	Signer trust.Signer
+	// Verifiers check incoming signatures; none without a secret.
+	Verifiers []trust.Verifier
+}
+
+// Dial resolves the configuration of a client process (the commands of this
+// package and the adapters share it) and builds what the process works with.
+// It needs a broker address and a token and says how to get them when one is
+// missing. Every error it returns is a usage or configuration error: the
+// process exits 2 with it.
+func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
+	r, err := Resolve(flags, getenv, cwd)
+	if err != nil {
+		return Dialed{Resolved: r}, err
+	}
+	if r.URL == "" {
+		return Dialed{Resolved: r}, usagef("no broker address: run `peerbus login --url URL` or set %s", EnvURL)
+	}
+	if r.Token == "" {
+		return Dialed{Resolved: r}, usagef("%s", r.NoTokenHint())
+	}
+	d := Dialed{Resolved: r, Client: client.New(r.URL, r.Token)}
+	if d.Signer, d.Verifiers, err = hmacKeys(r.HMACSecret); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+// hmacKeys returns the HMAC signer and verifier for a secret, and neither for
+// an empty one. A secret that is too short is a configuration error, never a
+// silently unsigned message.
+func hmacKeys(secret string) (trust.Signer, []trust.Verifier, error) {
+	if secret == "" {
+		return nil, nil, nil
+	}
+	s, err := trust.NewHMACSigner([]byte(secret))
+	if err != nil {
+		return nil, nil, configErrorf(err, "the HMAC secret")
+	}
+	v, err := trust.NewHMACVerifier([]byte(secret))
+	if err != nil {
+		return nil, nil, configErrorf(err, "the HMAC secret")
+	}
+	return s, []trust.Verifier{v}, nil
+}
+
 // conn is a command's connection to the broker: the resolved configuration
 // and a client carrying the token.
 type conn struct {
@@ -303,17 +351,11 @@ type conn struct {
 // connect resolves the configuration and builds a client. It needs a
 // broker address and a token and says how to get them when one is missing.
 func (a *app) connect() (*conn, error) {
-	r, err := a.resolve(Flags{})
+	d, err := Dial(Flags{}, a.getenv, a.env.Cwd)
 	if err != nil {
 		return nil, err
 	}
-	if r.URL == "" {
-		return nil, usagef("no broker address: run `peerbus login --url URL` or set %s", EnvURL)
-	}
-	if r.Token == "" {
-		return nil, usagef("%s", r.NoTokenHint())
-	}
-	return &conn{a: a, r: r, client: client.New(r.URL, r.Token)}, nil
+	return &conn{a: a, r: d.Resolved, client: d.Client}, nil
 }
 
 // session returns the resolved session name, or a usage error with the hint
@@ -325,8 +367,9 @@ func (c *conn) session() (string, error) {
 	return c.r.Session, nil
 }
 
-// peer returns the caller's full peer name "<login>/<session>", asking the
-// broker for the login when the credentials file does not hold it.
+// peer returns the caller's full peer name "<login>/<session>" for display,
+// asking the broker for the login when the credentials file does not hold it.
+// A command that sends or receives messages uses messagingPeer.
 func (c *conn) peer(ctx context.Context) (string, error) {
 	session, err := c.session()
 	if err != nil {
@@ -339,26 +382,37 @@ func (c *conn) peer(ctx context.Context) (string, error) {
 	return wire.PeerName(login, session), nil
 }
 
-// signer returns the HMAC signer when a secret is configured, and nil
-// otherwise.
-func (c *conn) signer() (trust.Signer, error) {
-	if c.r.HMACSecret == "" {
-		return nil, nil
-	}
-	s, err := trust.NewHMACSigner([]byte(c.r.HMACSecret))
+// messagingPeer returns the peer name a command sends and receives as. The
+// login in it is always the broker's answer, not the stored one: with a
+// stored login that no longer matches the token (a static token that was
+// given to another login, an edited file) every send would be refused as a
+// sender mismatch, and every direct message would be dropped as addressed to
+// somebody else and acked, which loses it. A difference is noted on stderr.
+func (c *conn) messagingPeer(ctx context.Context) (string, error) {
+	session, err := c.session()
 	if err != nil {
-		return nil, configErrorf(err, "the HMAC secret")
+		return "", err
 	}
-	return s, nil
+	who, err := c.client.WhoAmI(ctx)
+	if err != nil {
+		return "", apiFail(err, "cannot tell who you are")
+	}
+	login := wire.NormalizeLogin(who.Login)
+	if stored := wire.NormalizeLogin(c.r.Login); stored != "" && stored != login {
+		_, _ = fmt.Fprintf(c.a.stderr(),
+			"%s: note: the stored login is %s, but the broker knows this token as %s; working as %s. Run `peerbus login` to store it.\n",
+			programName, stored, login, login)
+	}
+	return wire.PeerName(login, session), nil
 }
 
 // sender builds a Sender for the resolved session.
 func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
-	peer, err := c.peer(ctx)
+	signer, _, err := hmacKeys(c.r.HMACSecret)
 	if err != nil {
 		return nil, err
 	}
-	signer, err := c.signer()
+	peer, err := c.messagingPeer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -375,36 +429,31 @@ func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
 // caller's peer name and it verifies HMAC signatures when a secret is
 // configured.
 func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
-	peer, err := c.peer(ctx)
+	verifiers, err := c.verifiers()
 	if err != nil {
 		return nil, err
 	}
-	r := &client.Receiver{
-		Self:   peer,
-		Dedupe: client.NewDedupe(0),
-		Log:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
-	}
-	if r.Verifiers, err = c.verifiers(); err != nil {
+	peer, err := c.messagingPeer(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return r, nil
+	return &client.Receiver{
+		Self:      peer,
+		Verifiers: verifiers,
+		Dedupe:    client.NewDedupe(),
+		Log:       slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
+	}, nil
 }
 
 // verifiers returns the signature verifiers the configuration allows: the
 // HMAC one when a secret is set, none otherwise.
 func (c *conn) verifiers() ([]trust.Verifier, error) {
-	if c.r.HMACSecret == "" {
-		return nil, nil
-	}
-	v, err := trust.NewHMACVerifier([]byte(c.r.HMACSecret))
-	if err != nil {
-		return nil, configErrorf(err, "the HMAC secret")
-	}
-	return []trust.Verifier{v}, nil
+	_, v, err := hmacKeys(c.r.HMACSecret)
+	return v, err
 }
 
-// login returns the caller's login: the one in the credentials file, else
-// what the broker says.
+// login returns the caller's login for display: the one in the credentials
+// file, else what the broker says.
 func (c *conn) login(ctx context.Context) (string, error) {
 	if c.r.Login != "" {
 		return c.r.Login, nil
@@ -416,36 +465,15 @@ func (c *conn) login(ctx context.Context) (string, error) {
 	return who.Login, nil
 }
 
-// jsonLine encodes v as one line of JSON that is safe to print: besides what
-// encoding/json escapes on its own (the C0 controls, U+2028 and U+2029), DEL
-// and the C1 controls are written as \u00XX escapes. A string taken from a
-// peer (a payload, a body) can hold them, and printed raw they would reach a
-// terminal as control characters, or, for NEL, cut the line in two for a
-// consumer that splits by Unicode rules. The decoded value is unchanged.
+// jsonLine encodes v as one line of JSON that is safe to print: DEL and the
+// C1 controls of any string are written as escapes (framing.JSON), so the
+// line stays one line and holds no control character.
 func jsonLine(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
+	raw, err := framing.JSON(v)
 	if err != nil {
 		return nil, err
 	}
-	if bytes.IndexByte(raw, 0x7f) < 0 && bytes.IndexByte(raw, 0xc2) < 0 {
-		return append(raw, '\n'), nil
-	}
-	out := make([]byte, 0, len(raw)+16)
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		switch {
-		case c == 0x7f:
-			out = append(out, `\u007f`...)
-		case c == 0xc2 && i+1 < len(raw) && raw[i+1] >= 0x80 && raw[i+1] <= 0x9f:
-			// U+0080..U+009F is encoded as C2 80..C2 9F: the second byte
-			// is the code point.
-			out = fmt.Appendf(out, `\u%04x`, raw[i+1])
-			i++
-		default:
-			out = append(out, c)
-		}
-	}
-	return append(out, '\n'), nil
+	return append(raw, '\n'), nil
 }
 
 // errInterrupted is what readInput returns when the command was told to stop

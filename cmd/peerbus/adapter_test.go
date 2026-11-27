@@ -6,13 +6,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/cli"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // adapterEnv builds the Env of an adapter run from a map of variables.
@@ -122,7 +127,7 @@ func TestAdapterRunsAgainstABroker(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() { done <- adapterRun(context.Background(), []string{"--adapter=generic"}, env) }()
-	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_peers"}}`+"\n")
 	_ = inW.Close()
 
 	select {
@@ -133,48 +138,193 @@ func TestAdapterRunsAgainstABroker(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the adapter did not end after stdin closed")
 	}
-	if !strings.Contains(out.String(), `"id":1`) {
-		t.Fatalf("stdout = %q, want the answer to the ping", out.String())
+	if !strings.Contains(out.String(), `"id":1`) || !strings.Contains(out.String(), `alice/work`) {
+		t.Fatalf("stdout = %q, want the answer of bus_peers naming alice/work", out.String())
 	}
 }
 
-// TestAdapterEndsOnContextWithStdinOpen: the signal context of main ends the
-// adapter with exit 0 while the host still holds the pipe open.
-func TestAdapterEndsOnContextWithStdinOpen(t *testing.T) {
-	b := brokertest.New(t)
-	vars := map[string]string{
-		cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work",
-	}
-	inR, inW := io.Pipe()
-	defer func() { _ = inW.Close() }()
-	env, _, errb := adapterEnv(t, vars, inR)
+// heldStdin is the stdin of a host that keeps its end of the pipe open: Read
+// hands out the lines written to it and blocks for good otherwise. It is not
+// a Closer, so nothing but the context ends a server that reads it.
+type heldStdin struct {
+	lines chan string
+	done  chan struct{}
+}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan int, 1)
-	go func() { done <- adapterRun(ctx, []string{"--adapter=generic"}, env) }()
-	cancel()
+func newHeldStdin(t *testing.T) *heldStdin {
+	h := &heldStdin{lines: make(chan string, 8), done: make(chan struct{})}
+	t.Cleanup(func() { close(h.done) })
+	return h
+}
 
+func (h *heldStdin) Read(p []byte) (int, error) {
 	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+	case l := <-h.lines:
+		return copy(p, l), nil
+	case <-h.done:
+		return 0, io.EOF
+	}
+}
+
+// lineWriter is a stdout whose first line a test can wait for.
+type lineWriter struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	lines chan string
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	for {
+		line, err := w.buf.ReadString('\n')
+		if err != nil {
+			w.buf.WriteString(line) // an incomplete line waits for its end
+			return len(p), nil
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the adapter did not end when its context was cancelled")
+		w.lines <- line
+	}
+}
+
+// TestAdapterEndsOnContextWithStdinOpen: the signal context of main ends an
+// adapter with exit 0 while the host still holds the pipe open, in both
+// modes. The context is cancelled only after the adapter has answered a
+// request, so it is up and reading stdin; that read never returns, and what
+// ends the process is the context alone.
+func TestAdapterEndsOnContextWithStdinOpen(t *testing.T) {
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			b := brokertest.New(t)
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work",
+			}
+			in := newHeldStdin(t)
+			env, _, errb := adapterEnv(t, vars, in)
+			out := &lineWriter{lines: make(chan string, 16)}
+			env.Stdout = out
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan int, 1)
+			go func() { done <- adapterRun(ctx, []string{"--adapter=" + mode}, env) }()
+
+			in.lines <- `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_peers"}}` + "\n"
+			select {
+			case line := <-out.lines:
+				if !strings.Contains(line, `"id":7`) || !strings.Contains(line, "alice/work") {
+					t.Fatalf("first line = %q, want the answer of bus_peers", line)
+				}
+			case code := <-done:
+				t.Fatalf("the adapter ended with exit %d before it answered (stderr=%q)", code, errb.String())
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the adapter did not answer (stderr=%q)", errb.String())
+			}
+			select {
+			case code := <-done:
+				t.Fatalf("the adapter ended with exit %d although nothing told it to (stderr=%q)", code, errb.String())
+			default:
+			}
+
+			cancel()
+			select {
+			case code := <-done:
+				if code != 0 {
+					t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adapter did not end when its context was cancelled, with stdin open")
+			}
+		})
 	}
 }
 
 // TestAdapterBrokerRefusesTheToken: a token the broker does not know ends the
 // adapter with exit 1, not 2: the configuration is complete, the operation
-// failed.
+// failed. It does so in both modes, with the host still there, and says what
+// the broker answered.
 func TestAdapterBrokerRefusesTheToken(t *testing.T) {
-	b := brokertest.New(t)
-	vars := map[string]string{
-		cli.EnvURL: b.URL(), cli.EnvToken: "a-token-the-broker-has-never-issued-0123456789", cli.EnvSession: "work",
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			b := brokertest.New(t)
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: "a-token-the-broker-has-never-issued-0123456789", cli.EnvSession: "work",
+			}
+			env, _, errb := adapterEnv(t, vars, newHeldStdin(t))
+			done := make(chan int, 1)
+			go func() { done <- adapterRun(context.Background(), []string{"--adapter=" + mode}, env) }()
+			select {
+			case code := <-done:
+				if code != 1 {
+					t.Fatalf("exit %d, want 1 (stderr=%q)", code, errb.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adapter kept running with a token the broker refuses")
+			}
+			for _, want := range []string{"peerbus: adapter: ", "cannot tell who you are", "unauthorized"} {
+				if !strings.Contains(errb.String(), want) {
+					t.Fatalf("stderr = %q, want it to contain %q", errb.String(), want)
+				}
+			}
+		})
 	}
-	env, _, errb := adapterEnv(t, vars, strings.NewReader(""))
-	if code := adapterRun(context.Background(), []string{"--adapter=generic"}, env); code != 1 {
-		t.Fatalf("exit %d, want 1 (stderr=%q)", code, errb.String())
+}
+
+// TestAdapterSignsWhatItSends: with PEERBUS_HMAC_SECRET set the adapter
+// signs its messages, so a receiver that holds the secret sees the tier
+// signed. An adapter that only verified with the secret and sent unsigned
+// would pass every other check.
+func TestAdapterSignsWhatItSends(t *testing.T) {
+	secret := strings.Repeat("shared-secret-", 3)
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			b := brokertest.New(t)
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work",
+				cli.EnvHMACSecret: secret,
+			}
+			inR, inW := io.Pipe()
+			env, out, errb := adapterEnv(t, vars, inR)
+			done := make(chan int, 1)
+			go func() { done <- adapterRun(context.Background(), []string{"--adapter=" + mode}, env) }()
+			_, _ = io.WriteString(inW,
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_publish","arguments":{"topic":"signed/topic","body":"signed by the adapter"}}}`+"\n")
+			_ = inW.Close()
+			select {
+			case code := <-done:
+				if code != 0 {
+					t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adapter did not end after stdin closed")
+			}
+			if !strings.Contains(out.String(), `"published":true`) {
+				t.Fatalf("stdout = %q, want the publish to succeed", out.String())
+			}
+
+			// what the broker stored carries a signature that verifies with
+			// the secret
+			c := client.New(b.URL(), b.Token("bob"))
+			ctx := context.Background()
+			if _, err := c.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "reader"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Subscribe(ctx, wire.SubscribeRequest{Session: "reader", Topic: "signed/topic"}); err != nil {
+				t.Fatal(err)
+			}
+			page, err := c.Pull(ctx, wire.PullRequest{Session: "reader"})
+			if err != nil || len(page.Messages) != 1 {
+				t.Fatalf("pull = %d messages, %v; want the one the adapter sent", len(page.Messages), err)
+			}
+			verifier, err := trust.NewHMACVerifier([]byte(secret))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := trust.Classify(page.Messages[0], "bob/reader", verifier)
+			if res.Tier != trust.TierSigned {
+				t.Fatalf("the adapter's message is %s (%s), want signed: it was sent without a signature", res.Tier, res.Note)
+			}
+		})
 	}
 }
 
@@ -189,6 +339,7 @@ func TestAdapterCCRunsWithoutASession(t *testing.T) {
 	done := make(chan int, 1)
 	go func() { done <- adapterRun(context.Background(), []string{"--adapter=cc"}, env) }()
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bus_peers"}}`+"\n")
 	_ = inW.Close()
 
 	select {
@@ -202,28 +353,7 @@ func TestAdapterCCRunsWithoutASession(t *testing.T) {
 	if !strings.Contains(out.String(), "claude/channel") {
 		t.Fatalf("stdout = %q, want an initialize answer with the channel capability", out.String())
 	}
-}
-
-// TestAdapterCCEndsOnContextWithStdinOpen: the signal context of main ends the
-// cc adapter with exit 0 while the host still holds the pipe open.
-func TestAdapterCCEndsOnContextWithStdinOpen(t *testing.T) {
-	b := brokertest.New(t)
-	vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work"}
-	inR, inW := io.Pipe()
-	defer func() { _ = inW.Close() }()
-	env, _, errb := adapterEnv(t, vars, inR)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan int, 1)
-	go func() { done <- adapterRun(ctx, []string{"--adapter=cc"}, env) }()
-	cancel()
-
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the adapter did not end when its context was cancelled")
+	if !regexp.MustCompile(`"self":"alice/[a-z]+-[a-z]+-[a-z0-9]{3}"`).MatchString(out.String()) {
+		t.Fatalf("stdout = %q, want bus_peers to name a minted session of alice", out.String())
 	}
 }

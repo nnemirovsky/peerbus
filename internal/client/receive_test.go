@@ -52,7 +52,7 @@ func TestReceiverFilter(t *testing.T) {
 	r := &client.Receiver{
 		Self:      selfPeer,
 		Verifiers: []trust.Verifier{verifier},
-		Dedupe:    client.NewDedupe(16),
+		Dedupe:    client.NewDedupe(),
 		Log:       slog.New(slog.NewTextHandler(&logs, nil)),
 	}
 
@@ -106,7 +106,7 @@ func TestReceiverFilter(t *testing.T) {
 // was confirmed. After that the same record is new again, because the broker
 // sends it once more only when somebody rewinds the cursor on purpose.
 func TestReceiverForget(t *testing.T) {
-	r := &client.Receiver{Self: selfPeer, Dedupe: client.NewDedupe(16), Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	r := &client.Receiver{Self: selfPeer, Dedupe: client.NewDedupe(), Log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	id := func(n string) string { return strings.Repeat(n, 32) }
 	one := record(t, id("1"), 1, "bob/desk", wire.KindTopic, topicName, nil)
 	two := record(t, id("2"), 2, "bob/desk", wire.KindTopic, topicName, nil)
@@ -165,5 +165,30 @@ func TestReceiverFilterEmpty(t *testing.T) {
 	surface, acks := r.Filter(nil)
 	if len(surface) != 0 || len(acks) != 0 {
 		t.Errorf("empty batch gave %d, %d", len(surface), len(acks))
+	}
+}
+
+// TestRaiseAckAndFloors: the cumulative position per log, in the order the
+// logs first appear, and the same positions as the floors of a pull.
+func TestRaiseAckAndFloors(t *testing.T) {
+	topic := wire.LogRef{Kind: wire.KindTopic, Name: topicName}
+	inbox := wire.LogRef{Kind: wire.KindDirect, Name: selfPeer}
+	var acks []wire.AckEntry
+	for _, step := range []struct {
+		log wire.LogRef
+		seq int64
+	}{{topic, 3}, {inbox, 1}, {topic, 2}, {topic, 7}, {inbox, 4}} {
+		acks = client.RaiseAck(acks, step.log, step.seq)
+	}
+	want := []wire.AckEntry{{Log: topic, Seq: 7}, {Log: inbox, Seq: 4}}
+	if j, _ := json.Marshal(acks); string(j) != mustJSON(t, want) {
+		t.Fatalf("acks = %s, want %s", j, mustJSON(t, want))
+	}
+	floors := client.Floors(acks)
+	if len(floors) != 2 || floors[0] != (wire.PullFloor{Log: topic, Seq: 7}) || floors[1] != (wire.PullFloor{Log: inbox, Seq: 4}) {
+		t.Fatalf("floors = %+v, want the positions of the acks", floors)
+	}
+	if client.Floors(nil) != nil {
+		t.Fatal("no acks must give no floors, so the request leaves the member out")
 	}
 }

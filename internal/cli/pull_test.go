@@ -24,15 +24,15 @@ func unreadIDs(t *testing.T, b *brokertest.Broker, login, session string) []stri
 	t.Helper()
 	c := client.New(b.URL(), b.Token(login))
 	var ids []string
-	var floors []wire.PullFloor
+	var seen []wire.AckEntry
 	for {
-		reply, err := c.Pull(context.Background(), wire.PullRequest{Session: session, After: floors})
+		reply, err := c.Pull(context.Background(), wire.PullRequest{Session: session, After: client.Floors(seen)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, m := range reply.Messages {
 			ids = append(ids, m.ID)
-			floors = raiseFloor(floors, m.Log, m.Seq)
+			seen = client.RaiseAck(seen, m.Log, m.Seq)
 		}
 		if !reply.More || len(reply.Messages) == 0 {
 			return ids
@@ -166,7 +166,7 @@ func TestPullDoesNotAckWhatItCouldNotPrint(t *testing.T) {
 
 			out := &failAfter{takes: tt.takes}
 			var stderr strings.Builder
-			code := Run(tt.args, Env{
+			code := RunContext(context.Background(), tt.args, Env{
 				Stdin:  strings.NewReader(""),
 				Stdout: out,
 				Stderr: &stderr,
@@ -437,13 +437,12 @@ func TestPullUsageErrors(t *testing.T) {
 	}
 }
 
-// followOutput is a stdout that a test can wait on and that records its
-// flushes.
+// followOutput is a stdout that a test can wait on and that counts the
+// writes it got.
 type followOutput struct {
 	mu       sync.Mutex
 	buf      strings.Builder
 	writes   int
-	flushes  int
 	changed  chan struct{}
 	failWith error
 }
@@ -460,13 +459,6 @@ func (o *followOutput) Write(p []byte) (int, error) {
 	o.buf.Write(p)
 	o.changed <- struct{}{}
 	return len(p), nil
-}
-
-func (o *followOutput) Flush() error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.flushes++
-	return nil
 }
 
 func (o *followOutput) text() string {
@@ -520,7 +512,10 @@ func waitDone(t *testing.T, done <-chan result) result {
 	}
 }
 
-func TestFollowBacklogThenLiveAndFlushPerMessage(t *testing.T) {
+// TestFollowBacklogThenLiveAndOneWritePerMessage: the backlog comes before
+// what arrives live, and every message reaches stdout with one write of its
+// own, so nothing sits in a buffer while the command waits for the next.
+func TestFollowBacklogThenLiveAndOneWritePerMessage(t *testing.T) {
 	b := brokertest.New(t)
 	alice := userWithSession(t, b, "alice", "laptop")
 	bob := userWithSession(t, b, "bob", "desk")
@@ -540,10 +535,10 @@ func TestFollowBacklogThenLiveAndFlushPerMessage(t *testing.T) {
 		t.Fatalf("output:\n%s", text)
 	}
 	out.mu.Lock()
-	writes, flushes := out.writes, out.flushes
+	writes := out.writes
 	out.mu.Unlock()
-	if flushes != writes || writes != 2 {
-		t.Fatalf("writes %d, flushes %d, want 2 and 2", writes, flushes)
+	if writes != 2 {
+		t.Fatalf("stdout got %d writes for 2 messages, want one each", writes)
 	}
 }
 
