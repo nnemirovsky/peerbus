@@ -60,6 +60,10 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		"token revoke --login LOGIN [--db PATH]",
 		"audit verify [--db PATH]",
 		"adapter --adapter=<mode>",
+		"login [--url URL]",
+		"logout",
+		"status [--json]",
+		"hmac set|clear",
 		"--version",
 	} {
 		if !strings.Contains(out.String(), want) {
@@ -80,5 +84,35 @@ func TestUnknownCommandExits2(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "unknown command") {
 		t.Fatalf("stderr = %q, want unknown-command message", errb.String())
+	}
+}
+
+// TestClientCommandsAreDelegated: login, logout, status and hmac run in
+// internal/cli, with the exit codes and the one-line errors of that package.
+func TestClientCommandsAreDelegated(t *testing.T) {
+	t.Setenv("PEERBUS_CONFIG_DIR", t.TempDir())
+	t.Setenv("PEERBUS_URL", "")
+	t.Setenv("PEERBUS_TOKEN", "")
+	t.Setenv("PEERBUS_HMAC_SECRET", "")
+	t.Setenv("PEERBUS_SESSION", "")
+	tests := []struct {
+		args   []string
+		code   int
+		stdout string
+		stderr string
+	}{
+		{[]string{"status"}, 0, "no broker address", ""},
+		{[]string{"hmac"}, 2, "", "usage: peerbus hmac set|clear"},
+		{[]string{"logout"}, 0, "not logged in", ""},
+		{[]string{"login"}, 2, "", "no broker address"},
+	}
+	for _, tt := range tests {
+		var out, errb bytes.Buffer
+		if code := dispatch(tt.args, &out, &errb); code != tt.code {
+			t.Fatalf("%v exit %d, want %d (stderr=%q)", tt.args, code, tt.code, errb.String())
+		}
+		if !strings.Contains(out.String(), tt.stdout) || !strings.Contains(errb.String(), tt.stderr) {
+			t.Fatalf("%v stdout=%q stderr=%q, want %q and %q", tt.args, out.String(), errb.String(), tt.stdout, tt.stderr)
+		}
 	}
 }

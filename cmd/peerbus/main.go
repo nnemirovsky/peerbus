@@ -14,6 +14,9 @@
 //	                            report any break.
 //	adapter --adapter=<mode>    run an adapter. A stub that exits 2 until the
 //	                            v2 adapter modes are wired in.
+//	login, logout, status, hmac the client commands of internal/cli; every
+//	                            command that is not a server command goes
+//	                            there.
 //
 // Top-level flags:
 //
@@ -27,15 +30,22 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
+	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 func main() {
-	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := dispatchContext(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 // dispatch routes the top-level args to the matching subcommand handler.
@@ -43,6 +53,12 @@ func main() {
 // (brokerServe, tokenRun, brokerAuditVerify, adapterRun) is also
 // independently testable.
 func dispatch(args []string, stdout, stderr io.Writer) int {
+	return dispatchContext(context.Background(), args, stdout, stderr)
+}
+
+// dispatchContext is dispatch with a context that a signal cancels, for the
+// commands that run until they are interrupted.
+func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// Top-level --version MUST work BEFORE subcommand parsing so
 	// `peerbus --version` is answerable without a subcommand.
 	if len(args) > 0 {
@@ -72,6 +88,11 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "adapter":
 		return adapterRun(args[1:], stdout, stderr)
 	default:
+		if cli.Handles(args[0]) {
+			env := cli.DefaultEnv()
+			env.Stdout, env.Stderr = stdout, stderr
+			return cli.RunContext(ctx, args, env)
+		}
 		_, _ = fmt.Fprintf(stderr, "peerbus: unknown command %q\n", args[0])
 		printUsage(stderr)
 		return 2
@@ -84,6 +105,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "usage: peerbus <command> [flags]\n\n")
 	_, _ = fmt.Fprintf(w, "commands:\n")
+	cli.Usage(w)
 	_, _ = fmt.Fprintf(w, "  serve [--db PATH]            run the broker (configured by PEERBUS_* variables)\n")
 	_, _ = fmt.Fprintf(w, "  token list --login LOGIN [--db PATH]\n")
 	_, _ = fmt.Fprintf(w, "                               list the login tokens of a login (on the broker host)\n")

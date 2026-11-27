@@ -1,0 +1,268 @@
+package cli
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func getenvFrom(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
+}
+
+var secret32 = strings.Repeat("s", 32)
+
+// TestConfigDir: the variable wins, otherwise the user config directory.
+func TestConfigDir(t *testing.T) {
+	got, err := ConfigDir(getenvFrom(map[string]string{EnvConfigDir: "/x/y"}))
+	if err != nil || got != "/x/y" {
+		t.Fatalf("ConfigDir with the variable = %q, %v", got, err)
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		t.Skipf("no user config directory here: %v", err)
+	}
+	got, err = ConfigDir(getenvFrom(nil))
+	if err != nil || got != filepath.Join(base, "peerbus") {
+		t.Fatalf("ConfigDir default = %q, %v, want %q", got, err, filepath.Join(base, "peerbus"))
+	}
+}
+
+// TestResolvePrecedence: for each value the first source in the documented
+// order wins, and Resolved says which one it was.
+func TestResolvePrecedence(t *testing.T) {
+	proj := t.TempDir()
+	sub := filepath.Join(proj, "a", "b")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name  string
+		flags Flags
+		env   map[string]string
+		creds Credentials
+		bind  Bindings
+		want  Resolved
+	}{
+		{
+			name: "nothing set",
+			want: Resolved{},
+		},
+		{
+			name:  "file only",
+			creds: Credentials{URL: "http://file", Token: "tfile", Login: "alice", HMACSecret: secret32},
+			want: Resolved{
+				URL: "http://file", URLFrom: SourceFile, Token: "tfile", TokenFrom: SourceFile, Login: "alice",
+				HMACSecret: secret32, HMACFrom: SourceFile,
+			},
+		},
+		{
+			name:  "env beats file",
+			env:   map[string]string{EnvURL: "http://env", EnvToken: "tenv", EnvHMACSecret: secret32 + "-env"},
+			creds: Credentials{URL: "http://file", Token: "tfile", Login: "alice", HMACSecret: secret32},
+			want: Resolved{
+				URL: "http://env", URLFrom: SourceEnv, Token: "tenv", TokenFrom: SourceEnv,
+				HMACSecret: secret32 + "-env", HMACFrom: SourceEnv,
+			},
+		},
+		{
+			name:  "flag beats env and file",
+			flags: Flags{URL: "http://flag", Token: "tflag"},
+			env:   map[string]string{EnvURL: "http://env", EnvToken: "tenv"},
+			creds: Credentials{URL: "http://file", Token: "tfile"},
+			want:  Resolved{URL: "http://flag", URLFrom: SourceFlag, Token: "tflag", TokenFrom: SourceFlag},
+		},
+		{
+			name:  "login is only taken with the token of the file",
+			env:   map[string]string{EnvToken: "tenv"},
+			creds: Credentials{Token: "tfile", Login: "alice"},
+			want:  Resolved{Token: "tenv", TokenFrom: SourceEnv},
+		},
+		{
+			name: "session from the binding",
+			bind: Bindings{proj: "laptop"},
+			want: Resolved{Session: "laptop", SessionFrom: SourceBinding, BoundDir: proj},
+		},
+		{
+			name: "session from the environment beats the binding",
+			env:  map[string]string{EnvSession: "from-env"},
+			bind: Bindings{proj: "laptop"},
+			want: Resolved{Session: "from-env", SessionFrom: SourceEnv},
+		},
+		{
+			name:  "session flag beats the environment",
+			flags: Flags{Session: "from-flag"},
+			env:   map[string]string{EnvSession: "from-env"},
+			bind:  Bindings{proj: "laptop"},
+			want:  Resolved{Session: "from-flag", SessionFrom: SourceFlag},
+		},
+		{
+			name: "the nearest bound ancestor wins",
+			bind: Bindings{proj: "outer", filepath.Join(proj, "a"): "inner"},
+			want: Resolved{Session: "inner", SessionFrom: SourceBinding, BoundDir: filepath.Join(proj, "a")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "config")
+			vars := map[string]string{EnvConfigDir: cfg}
+			for k, v := range tt.env {
+				vars[k] = v
+			}
+			if tt.creds != (Credentials{}) {
+				if err := SaveCredentials(cfg, tt.creds); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.bind != nil {
+				if err := SaveBindings(cfg, tt.bind); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := Resolve(tt.flags, getenvFrom(vars), sub)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			tt.want.ConfigDir = cfg
+			if got != tt.want {
+				t.Fatalf("Resolve =\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestBindingsLookup: a binding applies to its directory and everything
+// below it, and only to those.
+func TestBindingsLookup(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	b := Bindings{root: "work", filepath.Join(root, "docs"): "docs-session"}
+	tests := []struct {
+		dir     string
+		session string
+		bound   string
+		ok      bool
+	}{
+		{root, "work", root, true},
+		{filepath.Join(root, "cmd", "x"), "work", root, true},
+		{filepath.Join(root, "docs"), "docs-session", filepath.Join(root, "docs"), true},
+		{filepath.Join(root, "docs", "deep"), "docs-session", filepath.Join(root, "docs"), true},
+		{filepath.Join(filepath.Dir(root), "other"), "", "", false},
+		{filepath.Dir(root), "", "", false},
+	}
+	for _, tt := range tests {
+		session, bound, ok := b.Lookup(tt.dir)
+		if session != tt.session || bound != tt.bound || ok != tt.ok {
+			t.Errorf("Lookup(%q) = %q, %q, %v, want %q, %q, %v", tt.dir, session, bound, ok, tt.session, tt.bound, tt.ok)
+		}
+	}
+}
+
+// TestFileModes: the config directory is private and so are its files.
+func TestFileModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes do not exist on windows")
+	}
+	cfg := filepath.Join(t.TempDir(), "nested", "config")
+	if err := SaveCredentials(cfg, Credentials{URL: "http://x", Token: "t"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveBindings(cfg, Bindings{"/a": "s"}); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]os.FileMode{
+		cfg:                                 0o700,
+		filepath.Join(cfg, credentialsFile): 0o600,
+		filepath.Join(cfg, bindingsFile):    0o600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", path, got, want)
+		}
+	}
+}
+
+// TestSaveReplacesAtomically: a save leaves exactly the target file, no
+// temporary file, and a second save replaces the first.
+func TestSaveReplacesAtomically(t *testing.T) {
+	cfg := t.TempDir()
+	for _, token := range []string{"first", "second"} {
+		if err := SaveCredentials(cfg, Credentials{Token: token}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != credentialsFile {
+		t.Fatalf("config directory holds %v, want only %s", entries, credentialsFile)
+	}
+	got, err := LoadCredentials(cfg)
+	if err != nil || got.Token != "second" {
+		t.Fatalf("LoadCredentials = %+v, %v", got, err)
+	}
+}
+
+// TestMissingFiles: no file is no configuration, not an error.
+func TestMissingFiles(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "absent")
+	creds, err := LoadCredentials(cfg)
+	if err != nil || creds != (Credentials{}) {
+		t.Fatalf("LoadCredentials = %+v, %v", creds, err)
+	}
+	b, err := LoadBindings(cfg)
+	if err != nil || len(b) != 0 {
+		t.Fatalf("LoadBindings = %v, %v", b, err)
+	}
+}
+
+// TestCorruptFiles: a file that is not valid JSON is reported with its path
+// and as a configuration error.
+func TestCorruptFiles(t *testing.T) {
+	for _, name := range []string{credentialsFile, bindingsFile} {
+		t.Run(name, func(t *testing.T) {
+			cfg := t.TempDir()
+			path := filepath.Join(cfg, name)
+			if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			vars := map[string]string{EnvConfigDir: cfg}
+			_, err := Resolve(Flags{}, getenvFrom(vars), t.TempDir())
+			var ce *ConfigError
+			if !errors.As(err, &ce) {
+				t.Fatalf("Resolve error = %v, want a *ConfigError", err)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Fatalf("the error %q does not name %s", err, path)
+			}
+		})
+	}
+}
+
+// TestShortHMACSecret: a secret shorter than the minimum is a configuration
+// error, from either source, and is not used.
+func TestShortHMACSecret(t *testing.T) {
+	cfg := t.TempDir()
+	if err := SaveCredentials(cfg, Credentials{HMACSecret: "short"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Resolve(Flags{}, getenvFrom(map[string]string{EnvConfigDir: cfg}), "")
+	var ce *ConfigError
+	if !errors.As(err, &ce) || !strings.Contains(err.Error(), "credentials file") {
+		t.Fatalf("Resolve error = %v, want a *ConfigError naming the credentials file", err)
+	}
+	if r.HMACSecret != "" || r.HMACFrom != "" {
+		t.Fatalf("the short secret was kept: %+v", r)
+	}
+
+	_, err = Resolve(Flags{}, getenvFrom(map[string]string{EnvConfigDir: t.TempDir(), EnvHMACSecret: "short"}), "")
+	if !errors.As(err, &ce) || !strings.Contains(err.Error(), "environment") {
+		t.Fatalf("Resolve error = %v, want a *ConfigError naming the environment", err)
+	}
+}

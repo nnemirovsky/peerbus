@@ -1,0 +1,357 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/hmac"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+const (
+	// maxSecretStdin bounds what a token or an HMAC secret read from stdin
+	// may weigh.
+	maxSecretStdin = 4096
+	// defaultFinishWait is how long `login --finish` polls by default.
+	defaultFinishWait = time.Minute
+	// minPollInterval is the shortest pause between two polls of a login.
+	minPollInterval = time.Second
+)
+
+// pendingLogin is the content of pending-login.json: a device-flow login
+// that `login --start` began and `login --finish` completes.
+type pendingLogin struct {
+	URL       string    `json:"url"`
+	Handle    string    `json:"handle"`
+	Interval  int       `json:"interval"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Outcomes of polling a login that are not a token.
+var (
+	errNotApproved  = errors.New("the login is not approved yet")
+	errLoginExpired = errors.New("the login code expired or was refused")
+	errLoginDenied  = errors.New("this login is not allowed on this broker")
+)
+
+// login implements `peerbus login`.
+func (a *app) login(ctx context.Context, args []string) error {
+	const usage = "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]"
+	fs := a.flagSet("login", usage)
+	urlFlag := fs.String("url", "", "broker address")
+	tokenStdin := fs.Bool("token-stdin", false, "read a login token from stdin instead of using the device flow")
+	start := fs.Bool("start", false, "begin a device-flow login and exit without waiting")
+	finish := fs.Bool("finish", false, "complete a login that --start began")
+	asJSON := fs.Bool("json", false, "with --start: print one JSON object")
+	wait := fs.Duration("wait", defaultFinishWait, "with --finish: how long to wait for the approval")
+	if err := parse(fs, args, 0); err != nil {
+		return err
+	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	switch {
+	case *start && *finish:
+		return usagef("--start and --finish cannot be combined")
+	case (*start || *finish) && *tokenStdin:
+		return usagef("--token-stdin cannot be combined with --start or --finish")
+	case *asJSON && !*start:
+		return usagef("--json belongs to --start")
+	case given["wait"] && !*finish:
+		return usagef("--wait belongs to --finish")
+	case *wait < 0:
+		return usagef("--wait must not be negative")
+	}
+
+	r, err := a.resolve(Flags{URL: *urlFlag})
+	if err != nil {
+		return err
+	}
+	if *finish {
+		return a.loginFinish(ctx, r, *wait)
+	}
+	if r.URL == "" {
+		return usagef("no broker address: pass --url or set %s", EnvURL)
+	}
+	c := client.New(r.URL, "")
+	info, err := c.Info(ctx)
+	if err != nil {
+		return failWrap(err, "cannot reach the broker at %s", r.URL)
+	}
+
+	if *tokenStdin || !info.Auth.DeviceFlow {
+		if *start {
+			return failf("this broker uses the %s provider, which has no device-flow login: "+
+				"use `peerbus login --token-stdin`", info.Auth.Provider)
+		}
+		return a.loginWithToken(ctx, r)
+	}
+
+	begun, err := c.DeviceStart(ctx)
+	if err != nil {
+		return failWrap(err, "cannot start the login")
+	}
+	expires := a.now().Add(time.Duration(begun.ExpiresIn) * time.Second)
+	if *start {
+		return a.loginStart(r, begun, expires, *asJSON)
+	}
+	_, _ = fmt.Fprintf(a.stderr(), "Open %s and enter the code %s\nWaiting for the approval (the code expires at %s)...\n",
+		begun.VerificationURI, begun.UserCode, expires.UTC().Format(time.RFC3339))
+	reply, err := a.pollLogin(ctx, c, begun.Handle, pollInterval(begun.Interval), expires, time.Time{}, true)
+	if err != nil {
+		return loginError(err)
+	}
+	return a.saveLogin(r, reply)
+}
+
+// loginWithToken logs in with a token read from stdin, after the broker
+// accepted it.
+func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
+	token, err := a.readSecret(maxSecretStdin)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return usagef("no token on stdin: pipe it in, for example `peerbus login --token-stdin < token-file`")
+	}
+	who, err := client.New(r.URL, token).WhoAmI(ctx)
+	if err != nil {
+		return failWrap(err, "the broker did not accept the token")
+	}
+	return a.saveLogin(r, wire.DevicePollReply{Token: token, Login: who.Login})
+}
+
+// saveLogin stores the token of a completed login, keeping the HMAC secret
+// and replacing everything else that identifies the login.
+func (a *app) saveLogin(r Resolved, reply wire.DevicePollReply) error {
+	creds, err := LoadCredentials(r.ConfigDir)
+	if err != nil {
+		return err
+	}
+	creds.URL, creds.Token, creds.Login = r.URL, reply.Token, reply.Login
+	if err := SaveCredentials(r.ConfigDir, creds); err != nil {
+		return failWrap(err, "cannot save the login")
+	}
+	_, _ = fmt.Fprintf(a.stdout(), "logged in to %s as %s\n", r.URL, reply.Login)
+	return nil
+}
+
+// loginStart records a begun device-flow login and tells the user how to
+// approve it.
+func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.Time, asJSON bool) error {
+	pending := pendingLogin{URL: r.URL, Handle: begun.Handle, Interval: begun.Interval, ExpiresAt: expires.UTC()}
+	if err := writeJSON(r.ConfigDir, pendingLoginFile, pending); err != nil {
+		return failWrap(err, "cannot save the pending login")
+	}
+	if asJSON {
+		out, err := json.Marshal(struct {
+			VerificationURI string    `json:"verification_uri"`
+			UserCode        string    `json:"user_code"`
+			ExpiresAt       time.Time `json:"expires_at"`
+			ExpiresIn       int       `json:"expires_in"`
+		}{begun.VerificationURI, begun.UserCode, expires.UTC(), begun.ExpiresIn})
+		if err != nil {
+			return failWrap(err, "cannot encode the reply")
+		}
+		_, err = fmt.Fprintf(a.stdout(), "%s\n", out)
+		return err
+	}
+	_, err := fmt.Fprintf(a.stdout(),
+		"Open %s and enter the code %s\nThe code expires at %s. Then run: peerbus login --finish\n",
+		begun.VerificationURI, begun.UserCode, expires.UTC().Format(time.RFC3339))
+	return err
+}
+
+// loginFinish completes a login that --start began.
+func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration) error {
+	var pending pendingLogin
+	path := filepath.Join(r.ConfigDir, pendingLoginFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return failf("no login is in progress: run `peerbus login --start` first")
+	}
+	if err != nil {
+		return configErrorf(err, "cannot read %s", path)
+	}
+	if err := json.Unmarshal(data, &pending); err != nil || pending.Handle == "" || pending.URL == "" {
+		return configErrorf(err, "%s is not valid: delete it and run `peerbus login --start` again", path)
+	}
+
+	c := client.New(pending.URL, "")
+	r.URL = pending.URL
+	reply, err := a.pollLogin(ctx, c, pending.Handle, pollInterval(pending.Interval),
+		pending.ExpiresAt, a.now().Add(wait), false)
+	switch {
+	case err == nil:
+		if err := a.saveLogin(r, reply); err != nil {
+			return err
+		}
+		return removeFile(r.ConfigDir, pendingLoginFile)
+	case errors.Is(err, errNotApproved):
+		return failf("not approved yet, run `peerbus login --finish` again")
+	case errors.Is(err, errLoginExpired), errors.Is(err, errLoginDenied):
+		if rmErr := removeFile(r.ConfigDir, pendingLoginFile); rmErr != nil {
+			return rmErr
+		}
+		return loginError(err)
+	}
+	return failWrap(err, "cannot complete the login")
+}
+
+// loginError words a login outcome for the user.
+func loginError(err error) error {
+	switch {
+	case errors.Is(err, errLoginExpired):
+		return failf("the login code expired or was refused: run `peerbus login` again")
+	case errors.Is(err, errLoginDenied):
+		return failf("this login is not allowed on this broker")
+	}
+	return failWrap(err, "cannot complete the login")
+}
+
+func pollInterval(seconds int) time.Duration {
+	return max(time.Duration(seconds)*time.Second, minPollInterval)
+}
+
+// pollLogin polls a device-flow login until it is approved. It returns
+// errLoginExpired when expires has passed or the broker no longer knows the
+// handle, errLoginDenied when the account is not allowed, and errNotApproved
+// when give (when set) passes while the login is still pending. With
+// sleepFirst it waits one interval before the first poll, as a client that
+// has just shown the code should.
+func (a *app) pollLogin(ctx context.Context, c *client.Client, handle string, interval time.Duration,
+	expires, give time.Time, sleepFirst bool,
+) (wire.DevicePollReply, error) {
+	first := true
+	for {
+		if !first || sleepFirst {
+			pause := interval
+			if !give.IsZero() {
+				pause = min(pause, max(give.Sub(a.now()), 0))
+			}
+			if err := a.sleep(ctx, pause); err != nil {
+				return wire.DevicePollReply{}, err
+			}
+		}
+		first = false
+		if !expires.IsZero() && !a.now().Before(expires) {
+			return wire.DevicePollReply{}, errLoginExpired
+		}
+		reply, err := c.DevicePoll(ctx, wire.DevicePollRequest{Handle: handle})
+		var we *wire.Error
+		switch {
+		case errors.As(err, &we) && we.Code == wire.CodeUnknownHandle:
+			return wire.DevicePollReply{}, errLoginExpired
+		case errors.As(err, &we) && we.Code == wire.CodeNotAllowed:
+			return wire.DevicePollReply{}, errLoginDenied
+		case err != nil:
+			return wire.DevicePollReply{}, err
+		case reply.Status == wire.DeviceStatusOK:
+			return reply, nil
+		}
+		if !give.IsZero() && !a.now().Before(give) {
+			return wire.DevicePollReply{}, errNotApproved
+		}
+	}
+}
+
+// logout implements `peerbus logout`: revoke the token on the broker, then
+// forget it locally even when the revoke failed.
+func (a *app) logout(ctx context.Context, args []string) error {
+	fs := a.flagSet("logout", "logout")
+	if err := parse(fs, args, 0); err != nil {
+		return err
+	}
+	r, err := a.resolve(Flags{})
+	if err != nil {
+		return err
+	}
+	if r.Token == "" {
+		_, _ = fmt.Fprintln(a.stdout(), "not logged in")
+		return nil
+	}
+
+	var revokeErr error
+	if r.URL != "" {
+		revokeErr = client.New(r.URL, r.Token).Logout(ctx)
+	} else {
+		revokeErr = errors.New("no broker address is known")
+	}
+	creds, err := LoadCredentials(r.ConfigDir)
+	if err != nil {
+		return err
+	}
+	creds.Token, creds.Login = "", ""
+	if err := SaveCredentials(r.ConfigDir, creds); err != nil {
+		return failWrap(err, "cannot update the credentials file")
+	}
+
+	var we *wire.Error
+	switch {
+	case revokeErr == nil:
+		_, _ = fmt.Fprintln(a.stdout(), "logged out")
+		return nil
+	case errors.As(revokeErr, &we) && we.Code == wire.CodeUnsupported:
+		_, _ = fmt.Fprintf(a.stdout(), "logged out locally: %s\n", we.Message)
+		return nil
+	case errors.As(revokeErr, &we) && we.Code == wire.CodeUnauthorized:
+		_, _ = fmt.Fprintln(a.stdout(), "logged out locally: the broker no longer accepted the token")
+		return nil
+	}
+	return failWrap(revokeErr, "the token was removed here but the broker could not revoke it")
+}
+
+// hmac implements `peerbus hmac set|clear`.
+func (a *app) hmac(_ context.Context, args []string) error {
+	const usage = "hmac set|clear"
+	fs := a.flagSet("hmac", usage)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return errSilentUsage
+	}
+	if fs.NArg() != 1 || (fs.Arg(0) != "set" && fs.Arg(0) != "clear") {
+		fs.Usage()
+		return errSilentUsage
+	}
+	// Resolve is not used: a short secret already stored is what `hmac set`
+	// is about to replace, so only an unusable config directory or a corrupt
+	// file stops the command.
+	dir, err := ConfigDir(a.getenv)
+	if err != nil {
+		return err
+	}
+	creds, err := LoadCredentials(dir)
+	if err != nil {
+		return err
+	}
+
+	if fs.Arg(0) == "clear" {
+		creds.HMACSecret = ""
+		if err := SaveCredentials(dir, creds); err != nil {
+			return failWrap(err, "cannot update the credentials file")
+		}
+		_, _ = fmt.Fprintln(a.stdout(), "the HMAC secret was removed: messages are sent unsigned")
+		return nil
+	}
+	secret, err := a.readSecret(maxSecretStdin)
+	if err != nil {
+		return err
+	}
+	if len(secret) < hmac.MinSecretLen {
+		return usagef("the HMAC secret must be at least %d bytes (read %d from stdin)", hmac.MinSecretLen, len(secret))
+	}
+	creds.HMACSecret = secret
+	if err := SaveCredentials(dir, creds); err != nil {
+		return failWrap(err, "cannot update the credentials file")
+	}
+	_, _ = fmt.Fprintln(a.stdout(), "the HMAC secret was stored: messages are signed with it")
+	return nil
+}
