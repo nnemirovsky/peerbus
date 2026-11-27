@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -938,6 +939,113 @@ func TestStream_StalledClient(t *testing.T) {
 	}
 }
 
+// TestStream_LargeRecordOverASlowLine: the deadline of an event grows with its
+// size, as the deadline of a reply does. The client here reads without a
+// pause in the flow, at a rate at which the record takes twice the write
+// timeout to cross. With one deadline for every size the broker cuts the
+// stream in the middle of the record, and does so again on every attach,
+// because the record that was not acked comes first again.
+func TestStream_LargeRecordOverASlowLine(t *testing.T) {
+	const (
+		writeTimeout = 250 * time.Millisecond
+		size         = 16 << 20
+		// crossing is the time the client takes at least to read the record:
+		// twice the write timeout, and an eighth of the time its size is
+		// given.
+		crossing = 2 * writeTimeout
+		// socketBuffer keeps what the two ends of the connection hold far
+		// below the size of the record, so the broker's write waits for the
+		// reader whatever the buffers of the system are.
+		socketBuffer = 64 << 10
+	)
+	tb := twoPeers(t, withoutAudit(), withConfig(func(c *Config) { c.writeTimeout = writeTimeout }))
+	tb.mustSubscribe(t, "alice", "laptop", "notes", "")
+	_, err := tb.store.Append(store.MessageRow{
+		ID: "large-0001", Log: topicLog("notes"), Sender: "bob/desk", Payload: bytes.Repeat([]byte("x"), size),
+	}, true)
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	srv := httptest.NewUnstartedServer(tb.svc.Handler())
+	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetWriteBuffer(socketBuffer)
+		}
+		return ctx
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	dialer := &net.Dialer{}
+	hc := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, addr)
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(socketBuffer)
+			}
+			return c, err
+		},
+	}}
+	t.Cleanup(hc.CloseIdleConnections)
+
+	ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
+	t.Cleanup(cancel)
+	target := srv.URL + wire.PathStream + "?" + wire.StreamSessionParam + "=laptop"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tb.token(t, "alice"))
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET stream: status %d", resp.StatusCode)
+	}
+
+	// The backlog ends with the caught-up event; tail holds the end of what
+	// was read, enough to find it across two reads.
+	end := []byte("event: " + wire.EventCaughtUp + "\n")
+	var (
+		total int
+		tail  []byte
+		buf   = make([]byte, 256<<10)
+		// owed is the pause that keeps to the rate for what was read and
+		// not paused for yet.
+		owed time.Duration
+	)
+	for !bytes.Contains(tail, end) {
+		n, err := resp.Body.Read(buf)
+		total += n
+		tail = append(tail, buf[:n]...)
+		if len(tail) > 2*len(end) {
+			tail = tail[len(tail)-2*len(end):]
+		}
+		if err != nil {
+			t.Fatalf("the stream ended after %d of %d bytes: %v\n%s", total, size, err, tb.log.String())
+		}
+		// Every read is paid for, so the record takes its time from its
+		// first byte, however long the broker needed before it wrote one.
+		// A pause that lasted longer than asked is taken off the next ones:
+		// the record must not take much longer than crossing either, on a
+		// system with a coarse clock or with small reads.
+		owed += time.Duration(int64(crossing) * int64(n) / size)
+		if owed >= 10*time.Millisecond {
+			began := time.Now()
+			time.Sleep(owed)
+			owed -= time.Since(began)
+		}
+	}
+	if total < size {
+		t.Errorf("the client read %d bytes, want the record of %d", total, size)
+	}
+	if strings.Contains(tb.log.String(), errStreamWrite.Error()) {
+		t.Errorf("a write of the stream failed:\n%s", tb.log.String())
+	}
+}
+
 // TestStream_Shutdown: a shutdown ends every stream, and no stream starts
 // afterwards.
 func TestStream_Shutdown(t *testing.T) {
@@ -1467,6 +1575,37 @@ func TestEventWriter(t *testing.T) {
 		}
 		if got := rec.Body.String(); got != ": ping\n\n" {
 			t.Errorf("written = %q", got)
+		}
+	})
+
+	t.Run("the deadline grows with the size of the event", func(t *testing.T) {
+		const timeout = 10 * time.Second
+		tests := []struct {
+			name string
+			send func(out *eventWriter) error
+			want time.Duration
+		}{
+			{"a ping", func(out *eventWriter) error { return out.ping() }, timeout},
+			{"a small event", func(out *eventWriter) error { return out.event(wire.EventCaughtUp, wire.Empty{}) }, timeout},
+			{"an event of two MiB", func(out *eventWriter) error {
+				return out.event(wire.EventMessage, strings.Repeat("x", 2<<20))
+			}, 3 * timeout},
+		}
+		for _, tt := range tests {
+			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			out := newEventWriter(w, timeout)
+			before := time.Now()
+			if err := tt.send(out); err != nil {
+				t.Fatalf("%s: %v", tt.name, err)
+			}
+			after := time.Now()
+			if len(w.write) != 1 || w.written != 1 {
+				t.Fatalf("%s: %d write deadlines, %d of them before the first byte, want one that is set before the write",
+					tt.name, len(w.write), w.written)
+			}
+			if got := w.write[0]; got.Before(before.Add(tt.want)) || got.After(after.Add(tt.want)) {
+				t.Errorf("%s: deadline = now + %s, want now + %s", tt.name, got.Sub(before), tt.want)
+			}
 		}
 	})
 

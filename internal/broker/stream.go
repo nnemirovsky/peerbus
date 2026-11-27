@@ -299,6 +299,12 @@ func (h *hub) shutdown() {
 // eventWriter writes server-sent events to one client. Every event is
 // flushed, and every write has a deadline, so a client that stops reading
 // does not hold its stream forever.
+//
+// The deadline of an event is the time of transferTimeout for its size, as
+// for a reply (writeJSON): timeout, and timeout again for every MiB. With one
+// deadline for every size, a record that does not cross the client's line in
+// that time is cut off in the middle, and it is the first record of the next
+// attach as well, so the stream of its session never gets past it.
 type eventWriter struct {
 	w       http.ResponseWriter
 	rc      *http.ResponseController
@@ -333,7 +339,8 @@ func (e *eventWriter) ping() error {
 	return e.send()
 }
 
-// send writes what is in the buffer and flushes it, under a fresh deadline.
+// send writes what is in the buffer and flushes it, under a fresh deadline
+// for that many bytes.
 func (e *eventWriter) send() error {
 	defer func() {
 		if e.buf.Cap() > keptBufferBytes {
@@ -342,7 +349,8 @@ func (e *eventWriter) send() error {
 		e.buf.Reset()
 	}()
 	// A writer without deadlines still streams, so that alone is no failure.
-	if err := e.rc.SetWriteDeadline(time.Now().Add(e.timeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	deadline := time.Now().Add(transferTimeout(e.timeout, e.buf.Len()))
+	if err := e.rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return fmt.Errorf("%w: %v", errStreamWrite, err)
 	}
 	if _, err := e.w.Write(e.buf.Bytes()); err != nil {
