@@ -102,7 +102,7 @@ exactly these eight members, all present. The sender builds it.
 | `to` | string | a topic name (kind `topic`), a peer name (kind `direct`) or `"*"` (kind `broadcast`) |
 | `kind` | string | `topic`, `direct` or `broadcast` |
 | `ts` | string | RFC 3339 time |
-| `source` | string | a source tag; may be empty. The broker-built form uses `peer-bus` when none is given |
+| `source` | string | a label the sender chooses; may be empty. The broker-built form uses `peer-bus` when none is given. It says nothing a receiver can rely on: see the note below |
 | `body` | any JSON value | the content |
 
 The broker rejects a payload with `invalid_payload` unless noted:
@@ -119,6 +119,12 @@ The broker rejects a payload with `invalid_payload` unless noted:
 - `from` that is not the authenticated `<login>/<session>`: `sender_mismatch`;
 - a payload longer than `max_message_bytes` from `GET /v2/info` (default
   262144): `too_large`. The limit counts payload bytes, not the request body.
+
+**`source` is not an identity.** Any sender can put any value there; the
+broker checks its character set and nothing else. What a receiver can rely on
+is `from`, which the broker binds to the authenticated login, and the tier of
+section 6. A rule keyed on `source` (escalation, filtering, trust) is a rule
+any peer can step around or walk into.
 
 The order of the members is a convention. The reference encoder writes them in
 the order above with `body` copied in raw. Nothing re-encodes a payload: the
@@ -138,6 +144,10 @@ signature is checked against those bytes.
 - The secret must be at least 32 bytes.
 - The broker accepts `hmac-sha256` only. Any other `alg` is
   `unsupported_sig`.
+- The broker checks the shape of `value` and nothing else: an empty value, one
+  that is not hex and one longer than 8192 characters are `bad_request`. So is
+  a `sig` next to the `message` form of `send`, which the broker builds and
+  nobody signed.
 - The broker never holds the secret, so it cannot check an HMAC. It stores
   the signature and records `sig_check: "unverified"`.
 
@@ -340,10 +350,12 @@ Request `{"handle":"<handle>"}`. Reply while the user has not approved:
 `{"status":"pending"}`. After approval:
 
 ```json
-{"status":"ok","token":"pbt_<43 characters>","login":"alice","expires_at":null}
+{"status":"ok","token":"pbt_<43 characters>","login":"alice"}
 ```
 
-`expires_at` is absent or `null` when the token never expires. Errors:
+`expires_at` (an RFC 3339 time) is present only for a token that expires; a
+token that never does has no such member here. (`auth/whoami` writes `null`
+in that case.) Errors:
 `not_allowed` (the account is not allowed on this broker) and
 `unknown_handle` (also after expiry or denial). Poll at least `interval`
 seconds apart.
@@ -465,9 +477,11 @@ is unsigned. Use it from `curl` and from clients that hold no secret.
 {"id":"e68e3659d1f1b770969ecaa1cfbc0944","log":{"kind":"topic","name":"conflict/widgets/12+15"},"seq":1}
 ```
 
-`message` members: `kind`, `to`, `body` (required), `id` and `source`
+`message` members: `kind` and `to` (required), `body`, `id` and `source`
 (optional). The broker fills in `from`, a fresh `ts`, a random `id` and the
-source `peer-bus` when they are absent.
+source `peer-bus` when they are absent. A `body` that is absent is sent as
+`null`. A `sig` next to `message` is `bad_request`: only a payload the client
+built can carry a signature.
 
 Rules:
 
@@ -507,8 +521,16 @@ A client must never take a page shorter than `limit` as the end.
 ```
 
 Sets each cursor to `max(cursor, seq)`. An ack is cumulative per log: it
-confirms every record up to `seq`. A `seq` beyond the log's head is
-`bad_request`.
+confirms every record up to `seq`.
+
+- `acked` is the number of entries that named a log the session reads. An
+  entry for any other log (a topic the session is not subscribed to, somebody
+  else's inbox) changes nothing, is not counted and is not an error: `acked`
+  can be lower than the number of entries sent.
+- A `seq` beyond the head of its log is `bad_request`. The entries are applied
+  in the order of the request, and the ones before the refused entry stay
+  applied; the ones after it are not. A client that gets `bad_request` for a
+  list can send the entries one by one to find the one that is refused.
 
 ### POST /v2/message/get
 
@@ -557,9 +579,17 @@ Events, in order:
 4. Live `event: message` events as records are appended to logs the session
    reads, or as the session subscribes.
 5. `: ping` comment lines every `keepalive_seconds`.
-6. `event: error`, data an error object as in section 7, right before the
-   broker closes a stream it will not serve any more: the token was revoked or
-   has expired, the identity is no longer allowed, or the session was deleted.
+6. `event: error`, right before the broker closes a stream it will not serve
+   any more: the token was revoked or has expired (`unauthorized`), the
+   identity is no longer allowed (`forbidden`), or the session was deleted or
+   ran out (`unknown_session`). The data is the error object itself, with
+   `code` and `message` at the top level. It is **not** wrapped in an `error`
+   member as the body of a failed call is (section 7):
+
+   ```
+   event: error
+   data: {"code":"unauthorized","message":"the token was revoked"}
+   ```
 
 A real capture:
 
@@ -622,8 +652,13 @@ The payload text in `data:` is cut here for the page.
   seconds, counted from the moment the request is sent. A broker or proxy that
   accepts the request and never answers is dead in the same way.
 - Do not reconnect after `replaced`, or after `error` with the code
-  `unauthorized` or `forbidden`. Reconnect with a growing, jittered pause
-  after anything else.
+  `unauthorized`, `forbidden` or `unknown_session`: the broker will not serve
+  this stream again until something outside the client changes (a new login,
+  the session made again with `session/ensure`). The same holds when the
+  attach request itself is refused with one of these codes (HTTP 401, 403 or
+  404 and the error body of section 7): a client that keeps attaching to a
+  deleted session gets 404 for ever. Reconnect with a growing, jittered pause
+  after anything else: silence, a dropped connection, any other error.
 - Bound what the stream can make you hold: one line, and the `data:` lines of
   one event together, must not exceed `6 * max_message_bytes + 65536` bytes,
   with `max_message_bytes` from `info` and capped at 64 MiB. Close the stream
@@ -635,7 +670,10 @@ The payload text in `data:` is cut here for the page.
   delivery. It stays until retention removes it.
 - **Dedupe by message id on the consumer; ack by `(log, seq)`**, never by id.
   Acks are cumulative, so a consumer handles each log in order and stops at
-  the first record it cannot consume.
+  the first record it cannot consume. The set of seen ids must not evict: an
+  id that is dropped while its ack is outstanding is shown a second time when
+  the record comes again. It stays small anyway, because an id leaves it when
+  its ack is confirmed.
 - **Replay after a rewind.** A `subscribe` with an explicit `from` that moves a
   cursor back makes the records after the new cursor unread again, for every
   consumer of that session.
@@ -748,7 +786,11 @@ minutes, so that it closes an idle connection before the broker does.
 - **No transport encryption.** Put the broker behind TLS, or on a private
   network. Tokens and message bodies cross the wire in clear otherwise.
 - **Bodies are not encrypted.** They are readable by the broker and in its
-  database.
+  database. The reference broker creates the database file readable by its
+  own user only.
+- **The audit log is never pruned.** It gains a row per post, per delivery
+  (redeliveries included) and per ack, and retention does not touch it.
+- **`source` is whatever the sender wrote.** See section 3.
 - **Signatures prove a shared secret, not a sender.** Every holder of the
   HMAC secret can sign as any sender. Per-sender signatures are planned for a
   later release.
@@ -783,5 +825,7 @@ A client that sends and receives:
 10. Acknowledge with `POST /v2/ack`, one entry per log with the highest `seq`
     you consumed. Never acknowledge past a record you did not consume.
 11. On a stream: reconnect on silence, on a dropped connection and on a broker
-    error. Stop on `replaced`, and on `error` with `unauthorized` or
-    `forbidden`.
+    error. Stop on `replaced`, and on `unauthorized`, `forbidden` or
+    `unknown_session`, whether the code comes in an `error` event (whose data
+    is the bare `{"code", "message"}` object) or as the answer to the attach
+    request.
