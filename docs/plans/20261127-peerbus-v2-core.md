@@ -485,12 +485,12 @@ Commit: `feat(trust): classify messages into signed, attested and invalid tiers`
 - Create: `internal/hmac/hmac.go`, `internal/hmac/hmac_test.go`
 - Create: `internal/trust/trust.go`, `internal/trust/trust_test.go`
 
-- [ ] `internal/hmac`: `MinSecretLen = 32`, `Sign(secret, payload []byte) (string, error)` (lowercase hex), `Verify(secret, payload []byte, hexMAC string) error` (constant-time; sentinels `ErrShortSecret`, `ErrBadHex`, `ErrVerify`)
-- [ ] `internal/trust`: `Tier` (`signed`, `attested`, `invalid`), `Signer` interface (`Sign(payload []byte) (wire.Sig, error)`), `Verifier` interface (`Alg() string`, `Verify(payload []byte, sig wire.Sig, from string) error`), `HMACSigner`/`HMACVerifier`, `type Result struct{Tier; SigAlg, Note string; Payload wire.Payload}`, and `type Surfaced struct{Message wire.Message; Result}` (the unit every surface renders)
-- [ ] `Classify(msg wire.Message, self string, verifiers ...Verifier) Result` implementing the four rules of "Trust tier" in order; an empty `self` skips the "direct message addressed to me" check
-- [ ] write tests for `hmac`: known-answer vector, short secret, bad hex, tampered payload, tampered MAC
-- [ ] write tests for `Classify`: each rule, including id mismatch, `from` mismatch with the attestation, `kind`/`to` not matching the log, a direct message whose `to` is another session (invalid with `self` set, not invalid with empty `self`), unsigned, signed with the right secret, signed with the wrong secret, signature present without a verifier, unknown algorithm, unparsable payload
-- [ ] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/hmac/... ./internal/trust/...` - must pass before task 4
+- [x] `internal/hmac`: `MinSecretLen = 32`, `Sign(secret, payload []byte) (string, error)` (lowercase hex), `Verify(secret, payload []byte, hexMAC string) error` (constant-time; sentinels `ErrShortSecret`, `ErrBadHex`, `ErrVerify`)
+- [x] `internal/trust`: `Tier` (`signed`, `attested`, `invalid`), `Signer` interface (`Sign(payload []byte) (wire.Sig, error)`), `Verifier` interface (`Alg() string`, `Verify(payload []byte, sig wire.Sig, from string) error`), `HMACSigner`/`HMACVerifier`, `type Result struct{Tier; SigAlg, Note string; Payload wire.Payload}`, and `type Surfaced struct{Message wire.Message; Result}` (the unit every surface renders) — `HMACSigner` and `HMACVerifier` come from `NewHMACSigner(secret)` / `NewHMACVerifier(secret)`, which reject a short secret and copy it; `NoteSigUnchecked` is the rule 4 note; an invalid result carries the reason in `Note`
+- [x] `Classify(msg wire.Message, self string, verifiers ...Verifier) Result` implementing the four rules of "Trust tier" in order; an empty `self` skips the "direct message addressed to me" check — with several verifiers for one algorithm one acceptance is enough
+- [x] write tests for `hmac`: known-answer vector, short secret, bad hex, tampered payload, tampered MAC
+- [x] write tests for `Classify`: each rule, including id mismatch, `from` mismatch with the attestation, `kind`/`to` not matching the log, a direct message whose `to` is another session (invalid with `self` set, not invalid with empty `self`), unsigned, signed with the right secret, signed with the wrong secret, signature present without a verifier, unknown algorithm, unparsable payload
+- [x] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/hmac/... ./internal/trust/...` - must pass before task 4
 
 ### Task 4: Store schema v2, explicit migration from v1, identities and tokens
 
