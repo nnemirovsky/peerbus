@@ -30,3 +30,9 @@ coverage.txt
 *.swp
 .idea/
 .vscode/
+
+# revmux run archives
+.revmux/tasks/
+
+# Private per-checkout notes
+CLAUDE.local.md
