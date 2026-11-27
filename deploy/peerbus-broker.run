@@ -21,11 +21,16 @@
 #
 # Install: place this file at /etc/s6/peerbus-broker/run (chmod +x) and put the
 # configuration in /etc/peerbus/broker.env, which is NOT committed. That file
-# must select exactly ONE identity provider:
+# is a list of plain NAME=value lines (no `export` needed: every variable it
+# sets is exported to the broker, see below) and must select exactly ONE
+# identity provider:
 #
 #   static:  PEERBUS_STATIC_TOKENS=alice:<token>,bob:<token>   (>= 32 chars each)
 #   github:  PEERBUS_GITHUB_CLIENT_ID=<oauth app client id>
 #            PEERBUS_GITHUB_ALLOWED_ORGS=example-org            (and/or ..._USERS)
+#
+# It can also set the tuning variables of the README (PEERBUS_RETENTION,
+# PEERBUS_SESSION_TTL, PEERBUS_RATE_LIMIT, ...).
 #
 # Both or neither, a token shorter than 32 characters, and the v1 variable
 # PEERBUS_TOKENS all make the broker exit with code 2; s6 keeps restarting it
@@ -38,10 +43,17 @@
 
 set -e
 
-# Source the configuration (and its secrets) out-of-band.
-if [ -r /etc/peerbus/broker.env ]; then
-    # shellcheck disable=SC1091
-    . /etc/peerbus/broker.env
+# Source the configuration (and its secrets) out-of-band. `set -a` exports
+# every variable the file assigns: a plain NAME=value line only sets a shell
+# variable, which the broker, a child process, would never see, and it would
+# exit with "no identity provider" on every start. PEERBUS_ENV_FILE names
+# another file, for a second instance or a test.
+env_file="${PEERBUS_ENV_FILE:-/etc/peerbus/broker.env}"
+if [ -r "$env_file" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file"
+    set +a
 fi
 
 # Bind a routable address so clients on other machines can reach the broker.

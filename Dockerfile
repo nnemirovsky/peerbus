@@ -25,8 +25,15 @@ WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
+# VERSION is stamped into the binary, as the release binaries have it: it is
+# what `peerbus --version` prints, what /v2/info reports as broker_version and
+# what `peerbus status` compares a client against. The release workflow passes
+# the tag's version; a local build without it reports 0.0.0-dev.
+ARG VERSION=0.0.0-dev
 # CGO disabled: modernc.org/sqlite is pure Go. -s -w strips the binary.
-RUN CGO_ENABLED=0 go build -ldflags '-s -w' -o /out/peerbus ./cmd/peerbus
+RUN CGO_ENABLED=0 go build \
+    -ldflags "-s -w -X github.com/nnemirovsky/peerbus/internal/version.Version=${VERSION}" \
+    -o /out/peerbus ./cmd/peerbus
 
 FROM gcr.io/distroless/static-debian12
 LABEL org.opencontainers.image.source="https://github.com/nnemirovsky/peerbus"

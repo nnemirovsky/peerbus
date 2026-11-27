@@ -26,8 +26,9 @@
 #   PEERBUS_GITHUB_CLIENT_ID plus PEERBUS_GITHUB_ALLOWED_ORGS and/or
 #                            PEERBUS_GITHUB_ALLOWED_USERS
 # Both or neither is a fatal configuration error, and so is the v1 variable
-# PEERBUS_TOKENS. The manifest below passes through whichever provider
-# variables are set in the environment of `docker compose`. Do NOT give the
+# PEERBUS_TOKENS. The manifest below passes through every broker variable that
+# is set in the environment of `docker compose`: the provider and the tuning
+# ones (retention, lifetimes, rate limit, message size). Do NOT give the
 # broker PEERBUS_HMAC_SECRET: only clients sign and verify, and a broker host
 # without the secret cannot forge a `signed` message.
 #
@@ -50,6 +51,10 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      # The version the binary reports (--version, broker_version). Set
+      # PEERBUS_VERSION when you build a release yourself.
+      args:
+        VERSION: "${PEERBUS_VERSION:-0.0.0-dev}"
     # The image's default CMD is already ["serve"]; this line is explicit so
     # operators reading the manifest see the role at a glance.
     command: ["serve"]
@@ -82,6 +87,20 @@ services:
       # Optional: lets the broker re-check org membership every hour and revoke
       # the tokens of someone who left.
       PEERBUS_GITHUB_ORG_TOKEN: "${PEERBUS_GITHUB_ORG_TOKEN:-}"
+      PEERBUS_GITHUB_RECHECK: "${PEERBUS_GITHUB_RECHECK:-}"
+      # GitHub Enterprise: the addresses of the instance and of its API.
+      PEERBUS_GITHUB_URL: "${PEERBUS_GITHUB_URL:-}"
+      PEERBUS_GITHUB_API_URL: "${PEERBUS_GITHUB_API_URL:-}"
+      #
+      # Tuning. Every broker variable of the README is passed through, so what
+      # you put into the .env file reaches the broker; one that is not set
+      # keeps its default (in parentheses).
+      PEERBUS_TOKEN_TTL: "${PEERBUS_TOKEN_TTL:-}"                  # (0: no expiry)
+      PEERBUS_RETENTION: "${PEERBUS_RETENTION:-}"                  # (720h)
+      PEERBUS_SESSION_TTL: "${PEERBUS_SESSION_TTL:-}"              # (720h)
+      PEERBUS_RATE_LIMIT: "${PEERBUS_RATE_LIMIT:-}"                # (30; 0 turns it off)
+      PEERBUS_RATE_WINDOW: "${PEERBUS_RATE_WINDOW:-}"              # (10m)
+      PEERBUS_MAX_MESSAGE_BYTES: "${PEERBUS_MAX_MESSAGE_BYTES:-}"  # (262144)
     volumes:
       # Named volume for the durable SQLite database (WAL files included).
       - peerbus-data:/data
