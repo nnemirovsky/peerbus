@@ -579,7 +579,7 @@ func TestLoginReuse_SubjectChanged(t *testing.T) {
 	oldToken := tb.login(t, "alice")
 	secondOldToken := tb.login(t, "alice")
 	for _, session := range []string{"laptop", "desk"} {
-		if _, _, err := tb.store.EnsureSession("alice", session, false); err != nil {
+		if _, _, err := tb.store.EnsureSession(store.SessionKey{Login: "alice", Name: session}, false); err != nil {
 			t.Fatalf("EnsureSession: %v", err)
 		}
 	}
@@ -595,7 +595,7 @@ func TestLoginReuse_SubjectChanged(t *testing.T) {
 		}
 	}
 	for _, session := range []string{"laptop", "desk"} {
-		if _, err := tb.store.GetSession("alice", session); !errors.Is(err, store.ErrUnknownSession) {
+		if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: session}); !errors.Is(err, store.ErrUnknownSession) {
 			t.Errorf("GetSession(alice, %s) = %v, want ErrUnknownSession", session, err)
 		}
 	}
@@ -636,10 +636,10 @@ func TestLoginReuse_SubjectChanged(t *testing.T) {
 func TestLoginReuse_ProviderChanged(t *testing.T) {
 	static := newTestBroker(t, withStatic("alice", "bob"))
 	staticToken := static.token(t, "alice")
-	if _, _, err := static.store.EnsureSession("alice", "laptop", false); err != nil {
+	if _, _, err := static.store.EnsureSession(store.SessionKey{Login: "alice", Name: "laptop"}, false); err != nil {
 		t.Fatalf("EnsureSession: %v", err)
 	}
-	if _, _, err := static.store.EnsureSession("bob", "laptop", false); err != nil {
+	if _, _, err := static.store.EnsureSession(store.SessionKey{Login: "bob", Name: "laptop"}, false); err != nil {
 		t.Fatalf("EnsureSession: %v", err)
 	}
 
@@ -660,10 +660,10 @@ func TestLoginReuse_ProviderChanged(t *testing.T) {
 	if _, err := tb.store.LookupToken(identity.HashToken(staticToken)); !errors.Is(err, store.ErrUnknownToken) {
 		t.Errorf("the static token survived the hand-over: %v", err)
 	}
-	if _, err := tb.store.GetSession("alice", "laptop"); !errors.Is(err, store.ErrUnknownSession) {
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); !errors.Is(err, store.ErrUnknownSession) {
 		t.Errorf("the session of the former holder survived: %v", err)
 	}
-	if _, err := tb.store.GetSession("bob", "laptop"); err != nil {
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "bob", Name: "laptop"}); err != nil {
 		t.Errorf("the session of another login is gone: %v", err)
 	}
 	if got := decodeReply[wire.WhoAmIReply](t, tb.whoami(t, newToken)); got.Provider != "github" {

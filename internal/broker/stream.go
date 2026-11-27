@@ -529,8 +529,7 @@ func (d *delivery) readUnread() ([]store.MessageRow, bool, error) {
 			delete(d.marks, logID)
 		}
 	}
-	key := d.st.key
-	return d.s.store.Unread(key.Login, key.Name, streamPageSize, d.s.cfg.pageBytes, d.marks)
+	return d.s.store.Unread(d.st.key, streamPageSize, d.s.cfg.pageBytes, d.marks)
 }
 
 // keepAlive does what is due once per keep-alive interval: it records that
@@ -542,7 +541,7 @@ func (d *delivery) readUnread() ([]store.MessageRow, bool, error) {
 // interval, whichever way that came about.
 func (d *delivery) keepAlive() error {
 	key := d.st.key
-	err := d.s.store.TouchSession(key.Login, key.Name)
+	err := d.s.store.TouchSession(key)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return unknownSession(key.Name)
 	}

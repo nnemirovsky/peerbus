@@ -89,7 +89,7 @@ func (s *Service) Pull(caller Caller, req wire.PullRequest) (wire.PullReply, err
 	if err != nil {
 		return wire.PullReply{}, err
 	}
-	rows, more, err := s.store.Unread(key.Login, key.Name, limit, s.cfg.pageBytes, after)
+	rows, more, err := s.store.Unread(key, limit, s.cfg.pageBytes, after)
 	if err != nil {
 		return wire.PullReply{}, fmt.Errorf("pull: %w", err)
 	}
@@ -152,7 +152,7 @@ func (s *Service) Ack(caller Caller, req wire.AckRequest) (wire.AckReply, error)
 	peer := key.Peer()
 	var reply wire.AckReply
 	for _, entry := range req.Acks {
-		applied, err := s.store.Ack(key.Login, key.Name, entry.Log, entry.Seq)
+		applied, err := s.store.Ack(key, entry.Log, entry.Seq)
 		if errors.Is(err, store.ErrBadSeq) {
 			return wire.AckReply{}, wire.BadRequest(fmt.Sprintf(
 				"acks: seq %d is beyond the head of the %s log %q", entry.Seq, entry.Log.Kind, entry.Log.Name))

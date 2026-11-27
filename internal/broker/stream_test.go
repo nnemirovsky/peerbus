@@ -713,7 +713,7 @@ func TestStream_ClosedOnKeepAlive(t *testing.T) {
 		{
 			name: "the session is deleted in the store",
 			after: func(t *testing.T, tb *testBroker, _ string) {
-				if err := tb.store.DeleteSession("alice", "laptop"); err != nil {
+				if err := tb.store.DeleteSession(store.SessionKey{Login: "alice", Name: "laptop"}); err != nil {
 					t.Fatalf("DeleteSession: %v", err)
 				}
 			},

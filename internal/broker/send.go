@@ -223,7 +223,7 @@ func (s *Service) checkRecipient(peer string) error {
 	if err != nil {
 		return unknownRecipient(peer)
 	}
-	_, err = s.store.GetSession(login, name)
+	_, err = s.store.GetSession(store.SessionKey{Login: login, Name: name})
 	if errors.Is(err, store.ErrUnknownSession) {
 		return unknownRecipient(peer)
 	}

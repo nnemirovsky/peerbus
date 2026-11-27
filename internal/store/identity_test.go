@@ -104,7 +104,7 @@ func TestUpsertIdentity(t *testing.T) {
 	if tok := mustLookup(t, s, "alice-device"); tok.Revoked() {
 		t.Fatalf("token of the same holder = %+v, want it untouched", tok)
 	}
-	if _, err := s.GetSession("alice", "laptop"); err != nil {
+	if _, err := s.GetSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("session of the same holder: %v", err)
 	}
 }
@@ -195,7 +195,7 @@ func TestUpsertIdentityHandover(t *testing.T) {
 				t.Fatalf("ListTokens(alice) = (%v, %v), want none", toks, err)
 			}
 			for _, name := range []string{"laptop", "desk"} {
-				if _, err := s.GetSession("alice", name); !errors.Is(err, ErrUnknownSession) {
+				if _, err := s.GetSession(SessionKey{"alice", name}); !errors.Is(err, ErrUnknownSession) {
 					t.Fatalf("GetSession(alice/%s): got %v, want ErrUnknownSession", name, err)
 				}
 			}
@@ -829,7 +829,7 @@ func TestSyncStaticTokensProviderChange(t *testing.T) {
 	// The static holder of the login gets none of the former holder's
 	// sessions, cursors or direct messages.
 	for _, name := range []string{"laptop", "desk"} {
-		if _, err := s.GetSession("alice", name); !errors.Is(err, ErrUnknownSession) {
+		if _, err := s.GetSession(SessionKey{"alice", name}); !errors.Is(err, ErrUnknownSession) {
 			t.Fatalf("GetSession(alice/%s): got %v, want ErrUnknownSession", name, err)
 		}
 	}
@@ -856,7 +856,7 @@ func TestSyncStaticTokensProviderChange(t *testing.T) {
 	if again := mustSync(t, s, map[string]string{"alice": "hash-a", "carol": "hash-c", "dave": "hash-d"}); len(again) != 0 {
 		t.Fatalf("second sync reported hand-overs: %+v", again)
 	}
-	if _, err := s.GetSession("alice", "laptop"); err != nil {
+	if _, err := s.GetSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("session of the static holder after the second sync: %v", err)
 	}
 }

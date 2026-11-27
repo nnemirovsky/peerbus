@@ -110,7 +110,7 @@ func mixedLogs(t *testing.T, tb *testBroker) []string {
 
 	// The store lists the subscriptions by log id, which is the order of a
 	// pull across logs.
-	subs, err := tb.store.Subscriptions("alice", "laptop")
+	subs, err := tb.store.Subscriptions(store.SessionKey{Login: "alice", Name: "laptop"})
 	if err != nil {
 		t.Fatalf("Subscriptions: %v", err)
 	}

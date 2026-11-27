@@ -105,11 +105,11 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"EnsureSession": func() error {
-			_, _, err := s.EnsureSession("alice", "laptop", false)
+			_, _, err := s.EnsureSession(SessionKey{"alice", "laptop"}, false)
 			return err
 		},
 		"GetSession": func() error {
-			_, err := s.GetSession("alice", "laptop")
+			_, err := s.GetSession(SessionKey{"alice", "laptop"})
 			return err
 		},
 		"ListSessions": func() error {
@@ -117,10 +117,10 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"TouchSession": func() error {
-			return s.TouchSession("alice", "laptop")
+			return s.TouchSession(SessionKey{"alice", "laptop"})
 		},
 		"DeleteSession": func() error {
-			return s.DeleteSession("alice", "laptop")
+			return s.DeleteSession(SessionKey{"alice", "laptop"})
 		},
 		"EnsureTopic": func() error {
 			_, _, err := s.EnsureTopic("notes", "alice/laptop")
@@ -145,14 +145,14 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"Subscribe": func() error {
-			_, _, err := s.Subscribe("alice", "laptop", topicRef("notes"), From{}, true)
+			_, _, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), From{}, true)
 			return err
 		},
 		"Unsubscribe": func() error {
-			return s.Unsubscribe("alice", "laptop", topicRef("notes"))
+			return s.Unsubscribe(SessionKey{"alice", "laptop"}, topicRef("notes"))
 		},
 		"Subscriptions": func() error {
-			_, err := s.Subscriptions("alice", "laptop")
+			_, err := s.Subscriptions(SessionKey{"alice", "laptop"})
 			return err
 		},
 		"Subscribers": func() error {
@@ -160,11 +160,11 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"Unread": func() error {
-			_, _, err := s.Unread("alice", "laptop", 10, anyBytes, nil)
+			_, _, err := s.Unread(SessionKey{"alice", "laptop"}, 10, anyBytes, nil)
 			return err
 		},
 		"Ack": func() error {
-			_, err := s.Ack("alice", "laptop", topicRef("notes"), 1)
+			_, err := s.Ack(SessionKey{"alice", "laptop"}, topicRef("notes"), 1)
 			return err
 		},
 		"PruneMessages": func() error {

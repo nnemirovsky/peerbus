@@ -308,7 +308,7 @@ func TestPruneTopicsSubscribed(t *testing.T) {
 	// The message ages out and bob's session expires. carol's does not, so
 	// the topic still has a subscriber.
 	clock.Advance(2 * ttl)
-	if err := s.TouchSession("carol", "desk"); err != nil {
+	if err := s.TouchSession(SessionKey{"carol", "desk"}); err != nil {
 		t.Fatalf("TouchSession: %v", err)
 	}
 	cutoff := clock.Now().Add(-ttl)
@@ -358,7 +358,7 @@ func TestPruneSessions(t *testing.T) {
 
 	// Messages are all recent: this test is about sessions, not message age.
 	clock.Advance(time.Hour)
-	if err := s.TouchSession("alice", "desk"); err != nil {
+	if err := s.TouchSession(SessionKey{"alice", "desk"}); err != nil {
 		t.Fatalf("TouchSession: %v", err)
 	}
 	mustAppend(t, s, "direct-0001", "bob/desk", inboxRef("alice/laptop"))
@@ -373,7 +373,7 @@ func TestPruneSessions(t *testing.T) {
 
 	for _, key := range []SessionKey{{Login: "alice", Name: "laptop"}, {Login: "bob", Name: "desk"}} {
 		t.Run("pruned "+key.Peer(), func(t *testing.T) {
-			if _, err := s.GetSession(key.Login, key.Name); !errors.Is(err, ErrUnknownSession) {
+			if _, err := s.GetSession(key); !errors.Is(err, ErrUnknownSession) {
 				t.Fatalf("GetSession: got %v, want ErrUnknownSession", err)
 			}
 			if _, err := s.GetLog(inboxRef(key.Peer())); !errors.Is(err, ErrUnknownLog) {
@@ -446,7 +446,7 @@ func TestPruneSessions(t *testing.T) {
 	}
 
 	// The name is free and a new session under it starts from nothing.
-	if _, created, err := s.EnsureSession("bob", "desk", true); err != nil || !created {
+	if _, created, err := s.EnsureSession(SessionKey{"bob", "desk"}, true); err != nil || !created {
 		t.Fatalf("EnsureSession after the prune = (created=%v, %v), want a new session", created, err)
 	}
 	if _, ok := subscriptionTo(t, s, "bob", "desk", topicRef("notes")); ok {
@@ -516,7 +516,7 @@ func TestPruneSessionsRollsBack(t *testing.T) {
 	}
 
 	for _, key := range []SessionKey{{Login: "alice", Name: "laptop"}, {Login: "bob", Name: "desk"}} {
-		if _, err := s.GetSession(key.Login, key.Name); err != nil {
+		if _, err := s.GetSession(key); err != nil {
 			t.Fatalf("GetSession(%s) after the failed sweep: %v", key.Peer(), err)
 		}
 	}

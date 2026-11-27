@@ -28,7 +28,7 @@ func postN(t *testing.T, s *Store, sender, topic string, n int) {
 
 func mustAck(t *testing.T, s *Store, login, session string, ref wire.LogRef, seq int64) {
 	t.Helper()
-	applied, err := s.Ack(login, session, ref, seq)
+	applied, err := s.Ack(SessionKey{login, session}, ref, seq)
 	if err != nil {
 		t.Fatalf("Ack(%s/%s, %s %q, %d): %v", login, session, ref.Kind, ref.Name, seq, err)
 	}
@@ -70,7 +70,7 @@ func TestSubscribeFrom(t *testing.T) {
 			mustAck(t, s, "alice", "old", topicRef("notes"), 2)
 			notes := mustLog(t, s, topicRef("notes"))
 
-			sub, created, err := s.Subscribe("alice", "laptop", topicRef("notes"), tc.from, true)
+			sub, created, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), tc.from, true)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Subscribe: got %v, want %v", err, tc.wantErr)
 			}
@@ -109,7 +109,7 @@ func TestSubscribeFromSessionAcrossOwners(t *testing.T) {
 	mustAck(t, s, "bob", "desk", topicRef("notes"), 4)
 
 	from := From{Mode: FromSession, Session: "desk"}
-	if _, _, err := s.Subscribe("alice", "laptop", topicRef("notes"), from, true); !errors.Is(err, ErrUnknownSession) {
+	if _, _, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), from, true); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("subscribe from another owner's session: got %v, want ErrUnknownSession", err)
 	}
 	if _, ok := subscriptionTo(t, s, "alice", "laptop", topicRef("notes")); ok {
@@ -175,14 +175,14 @@ func TestSubscribeCreatesTopic(t *testing.T) {
 	s := openTemp(t)
 	mustSession(t, s, "alice", "laptop")
 
-	if _, _, err := s.Subscribe("alice", "laptop", topicRef("notes"), From{}, false); !errors.Is(err, ErrUnknownLog) {
+	if _, _, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), From{}, false); !errors.Is(err, ErrUnknownLog) {
 		t.Fatalf("subscribe to a missing topic without create: got %v, want ErrUnknownLog", err)
 	}
 	if _, err := s.GetLog(topicRef("notes")); !errors.Is(err, ErrUnknownLog) {
 		t.Fatalf("topic after a refused subscribe: got %v, want ErrUnknownLog", err)
 	}
 
-	sub, created, err := s.Subscribe("alice", "laptop", topicRef("notes"), From{Mode: FromEnd}, true)
+	sub, created, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), From{Mode: FromEnd}, true)
 	if err != nil || !created {
 		t.Fatalf("Subscribe = (%+v, %v, %v), want a created topic", sub, created, err)
 	}
@@ -194,7 +194,7 @@ func TestSubscribeCreatesTopic(t *testing.T) {
 		t.Fatalf("subscription to a new topic = %+v, want %+v", sub, want)
 	}
 
-	if _, created, err := s.Subscribe("alice", "laptop", topicRef("notes"), From{}, false); err != nil || created {
+	if _, created, err := s.Subscribe(SessionKey{"alice", "laptop"}, topicRef("notes"), From{}, false); err != nil || created {
 		t.Fatalf("subscribe to the existing topic = (%v, %v), want no creation", created, err)
 	}
 }
@@ -222,7 +222,7 @@ func TestSubscribeRejects(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := s.Subscribe(tc.login, tc.session, tc.ref, tc.from, true)
+			_, _, err := s.Subscribe(SessionKey{tc.login, tc.session}, tc.ref, tc.from, true)
 			if err == nil {
 				t.Fatal("Subscribe: want an error, got nil")
 			}
@@ -254,11 +254,11 @@ func TestSubscribeBuiltin(t *testing.T) {
 	mustAppend(t, s, "bcast-0002", "alice/laptop", broadcastRef)
 	mustAppend(t, s, "direct-0001", "alice/laptop", inboxRef("bob/desk"))
 
-	sub, created, err := s.Subscribe("bob", "desk", inboxRef("bob/desk"), From{Mode: FromEnd}, false)
+	sub, created, err := s.Subscribe(SessionKey{"bob", "desk"}, inboxRef("bob/desk"), From{Mode: FromEnd}, false)
 	if err != nil || created || sub.Cursor != 1 || sub.Unread != 0 {
 		t.Fatalf("subscribe to the own inbox = (%+v, %v, %v), want the cursor at the head", sub, created, err)
 	}
-	sub, created, err = s.Subscribe("bob", "desk", broadcastRef, From{Mode: FromSeq, Seq: 1}, false)
+	sub, created, err = s.Subscribe(SessionKey{"bob", "desk"}, broadcastRef, From{Mode: FromSeq, Seq: 1}, false)
 	if err != nil || created || sub.Cursor != 1 || sub.Unread != 1 {
 		t.Fatalf("subscribe to the broadcast log = (%+v, %v, %v), want cursor 1", sub, created, err)
 	}
@@ -289,7 +289,7 @@ func TestSubscribeBumpsLastActivity(t *testing.T) {
 
 	// A refused subscribe is no activity.
 	clock.Advance(time.Hour)
-	if _, _, err := s.Subscribe("alice", "desk", topicRef("notes"), From{}, true); !errors.Is(err, ErrUnknownSession) {
+	if _, _, err := s.Subscribe(SessionKey{"alice", "desk"}, topicRef("notes"), From{}, true); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("Subscribe: got %v, want ErrUnknownSession", err)
 	}
 	if notes = mustLog(t, s, topicRef("notes")); !notes.LastActivity.Equal(testEpoch.Add(2 * time.Hour)) {
@@ -306,7 +306,7 @@ func TestUnsubscribe(t *testing.T) {
 	mustSubscribe(t, s, "bob", "desk", "notes", From{})
 	mustAck(t, s, "alice", "laptop", topicRef("notes"), 3)
 
-	if err := s.Unsubscribe("alice", "laptop", topicRef("notes")); err != nil {
+	if err := s.Unsubscribe(SessionKey{"alice", "laptop"}, topicRef("notes")); err != nil {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
 	if _, ok := subscriptionTo(t, s, "alice", "laptop", topicRef("notes")); ok {
@@ -340,7 +340,7 @@ func TestUnsubscribe(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := s.Unsubscribe("alice", tc.session, tc.ref); !errors.Is(err, tc.wantErr) {
+			if err := s.Unsubscribe(SessionKey{"alice", tc.session}, tc.ref); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Unsubscribe: got %v, want %v", err, tc.wantErr)
 			}
 			if subs := mustSubscriptions(t, s, "alice", "laptop"); len(subs) != 3 {
@@ -517,7 +517,7 @@ func TestUnread(t *testing.T) {
 	}
 
 	// A returned row is the whole message.
-	rows, _, err := s.Unread("alice", "laptop", 1, anyBytes, map[int64]int64{inbox: 1, mustLog(t, s, broadcastRef).ID: 1})
+	rows, _, err := s.Unread(SessionKey{"alice", "laptop"}, 1, anyBytes, map[int64]int64{inbox: 1, mustLog(t, s, broadcastRef).ID: 1})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("Unread = (%v, %v), want one row", rows, err)
 	}
@@ -527,10 +527,10 @@ func TestUnread(t *testing.T) {
 	}
 
 	for _, limit := range []int{0, -1} {
-		if _, _, err := s.Unread("alice", "laptop", limit, anyBytes, nil); err == nil {
+		if _, _, err := s.Unread(SessionKey{"alice", "laptop"}, limit, anyBytes, nil); err == nil {
 			t.Fatalf("Unread with limit %d: want an error, got nil", limit)
 		}
-		if _, _, err := s.Unread("alice", "laptop", 10, limit, nil); err == nil {
+		if _, _, err := s.Unread(SessionKey{"alice", "laptop"}, 10, limit, nil); err == nil {
 			t.Fatalf("Unread with a byte budget of %d: want an error, got nil", limit)
 		}
 	}
@@ -593,7 +593,7 @@ func TestUnreadByteBudget(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rows, more, err := s.Unread("alice", "laptop", tc.limit, tc.maxBytes, nil)
+			rows, more, err := s.Unread(SessionKey{"alice", "laptop"}, tc.limit, tc.maxBytes, nil)
 			if err != nil {
 				t.Fatalf("Unread: %v", err)
 			}
@@ -613,7 +613,7 @@ func TestUnreadByteBudget(t *testing.T) {
 				if page > len(all) {
 					t.Fatalf("paging does not end: %d pages for %d messages", page, len(all))
 				}
-				rows, more, err := s.Unread("alice", "laptop", 100, maxBytes, floors)
+				rows, more, err := s.Unread(SessionKey{"alice", "laptop"}, 100, maxBytes, floors)
 				if err != nil {
 					t.Fatalf("Unread: %v", err)
 				}
@@ -752,7 +752,7 @@ func TestAck(t *testing.T) {
 		{"another session's inbox", inboxRef("bob/desk"), 1, nil, false, 5},
 	}
 	for _, step := range steps {
-		applied, err := s.Ack("alice", "laptop", step.ref, step.seq)
+		applied, err := s.Ack(SessionKey{"alice", "laptop"}, step.ref, step.seq)
 		if !errors.Is(err, step.wantErr) {
 			t.Fatalf("%s: Ack: got %v, want %v", step.name, err, step.wantErr)
 		}
@@ -775,10 +775,10 @@ func TestAck(t *testing.T) {
 	if got, _ := mustUnread(t, s, "alice", "laptop", 10, nil); len(got) != 0 {
 		t.Fatalf("unread after acking everything = %v, want nothing", got)
 	}
-	if _, err := s.Ack("alice", "laptop", broadcastRef, 1); !errors.Is(err, ErrBadSeq) {
+	if _, err := s.Ack(SessionKey{"alice", "laptop"}, broadcastRef, 1); !errors.Is(err, ErrBadSeq) {
 		t.Fatalf("ack of an empty broadcast log: got %v, want ErrBadSeq", err)
 	}
-	if applied, err := s.Ack("alice", "phone", topicRef("notes"), 1); err != nil || applied {
+	if applied, err := s.Ack(SessionKey{"alice", "phone"}, topicRef("notes"), 1); err != nil || applied {
 		t.Fatalf("ack by a session that does not exist: got %v, %v, want a no-op", applied, err)
 	}
 }
@@ -834,7 +834,7 @@ func TestPersistence(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 
-	sess, err := s.GetSession("alice", "laptop")
+	sess, err := s.GetSession(SessionKey{"alice", "laptop"})
 	if err != nil {
 		t.Fatalf("GetSession after re-open: %v", err)
 	}
@@ -864,7 +864,7 @@ func TestPersistence(t *testing.T) {
 		t.Fatalf("re-sent message after re-open = %+v, want the duplicate of seq 1", res)
 	}
 	// A session ensured again is the same one, with its cursors.
-	if _, created, err := s.EnsureSession("alice", "laptop", false); err != nil || created {
+	if _, created, err := s.EnsureSession(SessionKey{"alice", "laptop"}, false); err != nil || created {
 		t.Fatalf("EnsureSession after re-open = (%v, %v), want the existing session", created, err)
 	}
 	if got := mustCursor(t, s, "alice", "laptop", topicRef("notes")); got != 2 {

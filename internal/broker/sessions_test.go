@@ -65,7 +65,7 @@ func eventsOf(events []string, kind string) []string {
 // lastSeen reads the last_seen of a session from the store.
 func (tb *testBroker) lastSeen(t *testing.T, login, session string) time.Time {
 	t.Helper()
-	sess, err := tb.store.GetSession(login, session)
+	sess, err := tb.store.GetSession(store.SessionKey{Login: login, Name: session})
 	if err != nil {
 		t.Fatalf("GetSession(%s, %s): %v", login, session, err)
 	}
@@ -379,10 +379,10 @@ func TestSessionDelete(t *testing.T) {
 	}
 
 	// The session is gone with its cursors, its inbox and what waited there.
-	if _, err := tb.store.GetSession("alice", "laptop"); !errors.Is(err, store.ErrUnknownSession) {
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); !errors.Is(err, store.ErrUnknownSession) {
 		t.Errorf("GetSession = %v, want ErrUnknownSession", err)
 	}
-	if subs, err := tb.store.Subscriptions("alice", "laptop"); err != nil || len(subs) != 0 {
+	if subs, err := tb.store.Subscriptions(store.SessionKey{Login: "alice", Name: "laptop"}); err != nil || len(subs) != 0 {
 		t.Errorf("subscriptions of the deleted session = %+v, %v", subs, err)
 	}
 	if _, err := tb.store.GetLog(inboxLog("alice/laptop")); !errors.Is(err, store.ErrUnknownLog) {
@@ -496,7 +496,7 @@ func TestSession_OtherLogin(t *testing.T) {
 		t.Errorf("bob's own session of that name = %+v, want it created", own)
 	}
 	decodeReply[wire.Empty](t, tb.post(t, wire.PathSessionDelete, bob, wire.SessionRequest{Session: "laptop"}))
-	if _, err := tb.store.GetSession("alice", "laptop"); err != nil {
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); err != nil {
 		t.Errorf("deleting bob's session removed alice's: %v", err)
 	}
 	wantDeleted := []string{`{"event":"session_delete","session":"bob/laptop","reason":"requested"}`}

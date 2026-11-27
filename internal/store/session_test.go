@@ -16,7 +16,7 @@ func inboxRef(peer string) wire.LogRef { return wire.LogRef{Kind: wire.KindDirec
 
 func mustSession(t *testing.T, s *Store, login, name string) Session {
 	t.Helper()
-	sess, _, err := s.EnsureSession(login, name, false)
+	sess, _, err := s.EnsureSession(SessionKey{login, name}, false)
 	if err != nil {
 		t.Fatalf("EnsureSession(%s/%s): %v", login, name, err)
 	}
@@ -36,7 +36,7 @@ func mustAppend(t *testing.T, s *Store, id, sender string, ref wire.LogRef) Appe
 
 func mustSubscribe(t *testing.T, s *Store, login, session, topic string, from From) Subscription {
 	t.Helper()
-	sub, _, err := s.Subscribe(login, session, topicRef(topic), from, true)
+	sub, _, err := s.Subscribe(SessionKey{login, session}, topicRef(topic), from, true)
 	if err != nil {
 		t.Fatalf("Subscribe(%s/%s to %q): %v", login, session, topic, err)
 	}
@@ -54,7 +54,7 @@ func mustLog(t *testing.T, s *Store, ref wire.LogRef) Log {
 
 func mustSubscriptions(t *testing.T, s *Store, login, session string) []Subscription {
 	t.Helper()
-	subs, err := s.Subscriptions(login, session)
+	subs, err := s.Subscriptions(SessionKey{login, session})
 	if err != nil {
 		t.Fatalf("Subscriptions(%s/%s): %v", login, session, err)
 	}
@@ -91,7 +91,7 @@ const anyBytes = 1 << 40
 // order, and the more flag. The page is bounded by limit only.
 func mustUnread(t *testing.T, s *Store, login, session string, limit int, after map[int64]int64) ([]string, bool) {
 	t.Helper()
-	rows, more, err := s.Unread(login, session, limit, anyBytes, after)
+	rows, more, err := s.Unread(SessionKey{login, session}, limit, anyBytes, after)
 	if err != nil {
 		t.Fatalf("Unread(%s/%s): %v", login, session, err)
 	}
@@ -105,7 +105,7 @@ func mustUnread(t *testing.T, s *Store, login, session string, limit int, after 
 func TestEnsureSession(t *testing.T) {
 	s, clock := openClocked(t)
 
-	first, created, err := s.EnsureSession("alice", "laptop", false)
+	first, created, err := s.EnsureSession(SessionKey{"alice", "laptop"}, false)
 	if err != nil || !created {
 		t.Fatalf("EnsureSession = (%+v, %v, %v), want a created session", first, created, err)
 	}
@@ -118,7 +118,7 @@ func TestEnsureSession(t *testing.T) {
 	}
 
 	clock.Advance(time.Hour)
-	second, created, err := s.EnsureSession("alice", "laptop", false)
+	second, created, err := s.EnsureSession(SessionKey{"alice", "laptop"}, false)
 	if err != nil || created {
 		t.Fatalf("second EnsureSession = (%+v, %v, %v), want the existing session", second, created, err)
 	}
@@ -128,10 +128,10 @@ func TestEnsureSession(t *testing.T) {
 	}
 
 	clock.Advance(time.Hour)
-	if _, _, err := s.EnsureSession("alice", "laptop", true); !errors.Is(err, ErrSessionExists) {
+	if _, _, err := s.EnsureSession(SessionKey{"alice", "laptop"}, true); !errors.Is(err, ErrSessionExists) {
 		t.Fatalf("create-only on an existing session: got %v, want ErrSessionExists", err)
 	}
-	got, err := s.GetSession("alice", "laptop")
+	got, err := s.GetSession(SessionKey{"alice", "laptop"})
 	if err != nil {
 		t.Fatalf("GetSession: %v", err)
 	}
@@ -139,12 +139,12 @@ func TestEnsureSession(t *testing.T) {
 		t.Fatalf("session after a refused create-only = %+v, want %+v (not touched)", got, want)
 	}
 
-	fresh, created, err := s.EnsureSession("alice", "desk", true)
+	fresh, created, err := s.EnsureSession(SessionKey{"alice", "desk"}, true)
 	if err != nil || !created {
 		t.Fatalf("create-only on a new name = (%+v, %v, %v), want a created session", fresh, created, err)
 	}
 	// The same name under another login is another session.
-	other, created, err := s.EnsureSession("bob", "laptop", true)
+	other, created, err := s.EnsureSession(SessionKey{"bob", "laptop"}, true)
 	if err != nil || !created || other.Login != "bob" {
 		t.Fatalf("EnsureSession(bob/laptop) = (%+v, %v, %v), want a created session", other, created, err)
 	}
@@ -164,7 +164,7 @@ func TestEnsureSessionRejects(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := s.EnsureSession(tc.login, tc.session, false); err == nil {
+			if _, _, err := s.EnsureSession(SessionKey{tc.login, tc.session}, false); err == nil {
 				t.Fatal("EnsureSession: want an error, got nil")
 			}
 		})
@@ -246,7 +246,7 @@ func TestGetSession(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := s.GetSession(tc.login, tc.session)
+			got, err := s.GetSession(SessionKey{tc.login, tc.session})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("GetSession: got %v, want %v", err, tc.wantErr)
 			}
@@ -262,10 +262,10 @@ func TestTouchSession(t *testing.T) {
 	mustSession(t, s, "alice", "laptop")
 
 	clock.Advance(3 * time.Hour)
-	if err := s.TouchSession("alice", "laptop"); err != nil {
+	if err := s.TouchSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("TouchSession: %v", err)
 	}
-	got, err := s.GetSession("alice", "laptop")
+	got, err := s.GetSession(SessionKey{"alice", "laptop"})
 	if err != nil {
 		t.Fatalf("GetSession: %v", err)
 	}
@@ -273,10 +273,10 @@ func TestTouchSession(t *testing.T) {
 	if got != want {
 		t.Fatalf("touched session = %+v, want %+v", got, want)
 	}
-	if err := s.TouchSession("alice", "desk"); !errors.Is(err, ErrUnknownSession) {
+	if err := s.TouchSession(SessionKey{"alice", "desk"}); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("TouchSession of an unknown session: got %v, want ErrUnknownSession", err)
 	}
-	if err := s.TouchSession("bob", "laptop"); !errors.Is(err, ErrUnknownSession) {
+	if err := s.TouchSession(SessionKey{"bob", "laptop"}); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("TouchSession under another login: got %v, want ErrUnknownSession", err)
 	}
 }
@@ -332,11 +332,11 @@ func TestDeleteSession(t *testing.T) {
 	mustAppend(t, s, "direct-0002", "bob/desk", inboxRef("alice/desk"))
 	mustAppend(t, s, "topic-0001", "alice/laptop", topicRef("notes"))
 
-	if err := s.DeleteSession("alice", "laptop"); err != nil {
+	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 
-	if _, err := s.GetSession("alice", "laptop"); !errors.Is(err, ErrUnknownSession) {
+	if _, err := s.GetSession(SessionKey{"alice", "laptop"}); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("GetSession after delete: got %v, want ErrUnknownSession", err)
 	}
 	if _, err := s.GetLog(inboxRef("alice/laptop")); !errors.Is(err, ErrUnknownLog) {
@@ -370,7 +370,7 @@ func TestDeleteSession(t *testing.T) {
 		t.Fatalf("unread of the other login = %v, want topic-0001", ids)
 	}
 
-	if err := s.DeleteSession("alice", "laptop"); !errors.Is(err, ErrUnknownSession) {
+	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("second DeleteSession: got %v, want ErrUnknownSession", err)
 	}
 	if _, err := s.Append(MessageRow{
@@ -380,7 +380,7 @@ func TestDeleteSession(t *testing.T) {
 	}
 
 	// The name can be taken again and starts from nothing.
-	if _, created, err := s.EnsureSession("alice", "laptop", true); err != nil || !created {
+	if _, created, err := s.EnsureSession(SessionKey{"alice", "laptop"}, true); err != nil || !created {
 		t.Fatalf("EnsureSession after delete = (%v, %v), want a created session", created, err)
 	}
 	if inbox := mustLog(t, s, inboxRef("alice/laptop")); inbox.Head != 0 {

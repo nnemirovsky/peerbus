@@ -82,8 +82,8 @@ func touchSession(q queryer, key SessionKey, now int64) (Session, error) {
 	return sess, err
 }
 
-// EnsureSession returns the session name of login, creating it when it is
-// absent. created reports whether this call created it.
+// EnsureSession returns the session of key, creating it when it is absent.
+// created reports whether this call created it.
 //
 // Creating a session is one transaction that also creates what every session
 // reads: its inbox log (kind direct, named after the peer) with a
@@ -94,14 +94,13 @@ func touchSession(q queryer, key SessionKey, now int64) (Session, error) {
 // An existing session is touched (LastSeen becomes the current time), unless
 // createOnly is set: then it is left alone and the call fails with
 // ErrSessionExists.
-func (s *Store) EnsureSession(login, name string, createOnly bool) (sess Session, created bool, err error) {
+func (s *Store) EnsureSession(key SessionKey, createOnly bool) (sess Session, created bool, err error) {
 	if err := s.ready(); err != nil {
 		return Session{}, false, err
 	}
-	if login == "" || name == "" {
+	if key.Login == "" || key.Name == "" {
 		return Session{}, false, fmt.Errorf("ensure session: login and name are required")
 	}
-	key := SessionKey{Login: login, Name: name}
 	now := toNanos(s.now())
 	err = withTx(s.db, func(tx *sql.Tx) error {
 		var err error
@@ -159,12 +158,12 @@ func createSession(tx *sql.Tx, key SessionKey, now int64) (Session, error) {
 	return sess, nil
 }
 
-// GetSession returns the session name of login, or ErrUnknownSession.
-func (s *Store) GetSession(login, name string) (Session, error) {
+// GetSession returns the session of key, or ErrUnknownSession.
+func (s *Store) GetSession(key SessionKey) (Session, error) {
 	if err := s.ready(); err != nil {
 		return Session{}, err
 	}
-	sess, err := lookupSession(s.db, SessionKey{Login: login, Name: name})
+	sess, err := lookupSession(s.db, key)
 	if errors.Is(err, ErrUnknownSession) {
 		return Session{}, ErrUnknownSession
 	}
@@ -189,13 +188,13 @@ func (s *Store) ListSessions(activeSince time.Time) ([]Session, error) {
 	return out, nil
 }
 
-// TouchSession records that the session name of login is in use: LastSeen
-// becomes the current time. ErrUnknownSession when it does not exist.
-func (s *Store) TouchSession(login, name string) error {
+// TouchSession records that the session of key is in use: LastSeen becomes
+// the current time. ErrUnknownSession when it does not exist.
+func (s *Store) TouchSession(key SessionKey) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	_, err := touchSession(s.db, SessionKey{Login: login, Name: name}, toNanos(s.now()))
+	_, err := touchSession(s.db, key, toNanos(s.now()))
 	if errors.Is(err, ErrUnknownSession) {
 		return ErrUnknownSession
 	}
@@ -205,14 +204,13 @@ func (s *Store) TouchSession(login, name string) error {
 	return nil
 }
 
-// DeleteSession deletes the session name of login together with everything
-// that belongs to it: its subscriptions and cursors, its inbox log and the
+// DeleteSession deletes the session of key together with everything that
+// belongs to it: its subscriptions and cursors, its inbox log and the
 // messages in that inbox. ErrUnknownSession when it does not exist.
-func (s *Store) DeleteSession(login, name string) error {
+func (s *Store) DeleteSession(key SessionKey) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	key := SessionKey{Login: login, Name: name}
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		if _, err := lookupSession(tx, key); err != nil {
 			return err

@@ -591,7 +591,7 @@ func TestAssembledBroker_StaticTakesLoginOver(t *testing.T) {
 		}
 	}
 	for _, session := range []struct{ login, name string }{{"alice", "desk"}, {"alice", "laptop"}, {"bob", "desk"}} {
-		if _, _, err := st.EnsureSession(session.login, session.name, false); err != nil {
+		if _, _, err := st.EnsureSession(store.SessionKey{Login: session.login, Name: session.name}, false); err != nil {
 			t.Fatalf("EnsureSession(%s/%s): %v", session.login, session.name, err)
 		}
 	}

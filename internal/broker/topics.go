@@ -148,7 +148,7 @@ func (s *Service) Subscribe(caller Caller, req wire.SubscribeRequest) (wire.Subs
 	// the cursor and the reset that tells it about the write.
 	release := s.hub.holdPlacement(key)
 	defer release()
-	sub, created, err := s.store.Subscribe(key.Login, key.Name, ref, from, true)
+	sub, created, err := s.store.Subscribe(key, ref, from, true)
 	if errors.Is(err, store.ErrUnknownSession) {
 		// The caller's own session was found a moment ago, so the missing one
 		// is the session the cursor comes from, unless the caller's was
@@ -201,7 +201,7 @@ func (s *Service) Unsubscribe(caller Caller, req wire.UnsubscribeRequest) (wire.
 	}
 	release := s.hub.holdPlacement(key)
 	defer release()
-	if err := s.store.Unsubscribe(key.Login, key.Name, ref); err != nil {
+	if err := s.store.Unsubscribe(key, ref); err != nil {
 		return wire.Empty{}, fmt.Errorf("unsubscribe: %w", err)
 	}
 	s.hub.subscriptionChanged(key, topic.ID, 0)
@@ -216,7 +216,7 @@ func (s *Service) Subscriptions(caller Caller, req wire.SessionRequest) (wire.Su
 	if err != nil {
 		return wire.SubscriptionsReply{}, err
 	}
-	subs, err := s.store.Subscriptions(key.Login, key.Name)
+	subs, err := s.store.Subscriptions(key)
 	if err != nil {
 		return wire.SubscriptionsReply{}, fmt.Errorf("subscriptions: %w", err)
 	}

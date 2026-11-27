@@ -39,14 +39,15 @@ func (s *Service) session(caller Caller, name string) (store.SessionKey, error) 
 	if err := wire.ValidateSessionName(name); err != nil {
 		return store.SessionKey{}, invalidName(err)
 	}
-	err := s.store.TouchSession(caller.Login, name)
+	key := store.SessionKey{Login: caller.Login, Name: name}
+	err := s.store.TouchSession(key)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return store.SessionKey{}, unknownSession(name)
 	}
 	if err != nil {
 		return store.SessionKey{}, fmt.Errorf("session: %w", err)
 	}
-	return store.SessionKey{Login: caller.Login, Name: name}, nil
+	return key, nil
 }
 
 // SessionEnsure returns the caller's session called req.Session, creating it
@@ -60,7 +61,8 @@ func (s *Service) SessionEnsure(caller Caller, req wire.SessionEnsureRequest) (w
 	if err := wire.ValidateSessionName(req.Session); err != nil {
 		return wire.SessionEnsureReply{}, invalidName(err)
 	}
-	sess, created, err := s.store.EnsureSession(caller.Login, req.Session, req.CreateOnly)
+	sess, created, err := s.store.EnsureSession(
+		store.SessionKey{Login: caller.Login, Name: req.Session}, req.CreateOnly)
 	if errors.Is(err, store.ErrSessionExists) {
 		return wire.SessionEnsureReply{}, wire.SessionExists(
 			fmt.Sprintf("you already have a session %q", req.Session))
@@ -120,14 +122,14 @@ func (s *Service) SessionDelete(caller Caller, req wire.SessionRequest) (wire.Em
 	if err := wire.ValidateSessionName(req.Session); err != nil {
 		return wire.Empty{}, invalidName(err)
 	}
-	err := s.store.DeleteSession(caller.Login, req.Session)
+	key := store.SessionKey{Login: caller.Login, Name: req.Session}
+	err := s.store.DeleteSession(key)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.Empty{}, unknownSession(req.Session)
 	}
 	if err != nil {
 		return wire.Empty{}, fmt.Errorf("session delete: %w", err)
 	}
-	key := store.SessionKey{Login: caller.Login, Name: req.Session}
 	s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: key.Peer(), Reason: reasonRequested})
 	s.log.Info("session deleted", "session", key.Peer(), "reason", reasonRequested)
 	s.hub.closeSession(key, unknownSession(key.Name))
