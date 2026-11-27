@@ -26,10 +26,12 @@ const (
 	// DefaultCallTimeout is how long a request-response call may take when
 	// Client.CallTimeout is not set.
 	DefaultCallTimeout = 30 * time.Second
-	// maxReplyBytes bounds the reply of a call. A page of records is at
-	// most 1 MiB of payload bytes, and escaping can grow that several
-	// times; this is generous without letting a broken server fill the
-	// memory.
+	// maxReplyBytes is the size a reply may have without the client asking
+	// how large a reply of this broker can be. It is far above every reply
+	// of a broker with the default limits: a page of records is at most
+	// 1 MiB of payload bytes, and escaping can grow that several times. A
+	// reply above it is still read when the broker is configured for
+	// messages that large: see replyLimit.
 	maxReplyBytes = 64 << 20
 	// maxErrorBytes bounds how much of a failed reply is read.
 	maxErrorBytes = 64 << 10
@@ -68,6 +70,9 @@ type Client struct {
 	// is three keep-alive intervals and 60 s before the hello event. It
 	// exists for tests.
 	StreamIdle time.Duration
+	// replyBytes overrides maxReplyBytes. It exists for tests, which cannot
+	// send a reply of 64 MiB to get past it.
+	replyBytes int
 }
 
 // New returns a Client for the broker at baseURL with the given token.
@@ -198,12 +203,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return c.replyError(resp)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes+1))
+	data, err := c.readReply(ctx, path, resp)
 	if err != nil {
-		return c.transportError("read the reply of "+path, err)
-	}
-	if len(data) > maxReplyBytes {
-		return &wire.Error{Status: resp.StatusCode, Code: wire.CodeInternal, Message: "the reply is too large"}
+		return err
 	}
 	if out == nil {
 		return nil
@@ -216,6 +218,65 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 		}
 	}
 	return nil
+}
+
+// readReply reads the body of a successful reply, as much of it as a reply of
+// this broker can be.
+//
+// Nearly every reply is far below maxReplyBytes and is read without another
+// thought. One that is larger can be right: a record comes alone when it is
+// larger than a page, and a broker can be configured for payloads of up to
+// 64 MiB, which grow when they travel as a JSON string. So before the client
+// gives such a reply up it asks the broker for its payload limit (info) and
+// reads on, up to what one record of that broker can take: the bound the
+// reader of the event stream uses (eventLimit). A fixed bound would refuse a
+// message the broker accepted, on every pull, for ever, with everything
+// behind it in the log.
+func (c *Client) readReply(ctx context.Context, path string, resp *http.Response) ([]byte, error) {
+	limit := maxReplyBytes
+	if c.replyBytes > 0 {
+		limit = c.replyBytes
+	}
+	read := func(room int) ([]byte, error) {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(room)+1))
+		if err != nil {
+			return nil, c.transportError("read the reply of "+path, err)
+		}
+		return data, nil
+	}
+	data, err := read(limit)
+	if err != nil || len(data) <= limit {
+		return data, err
+	}
+	tooLarge := func(detail string) error {
+		return &wire.Error{
+			Status:  resp.StatusCode,
+			Code:    wire.CodeInternal,
+			Message: fmt.Sprintf("the reply of %s is too large: more than %d bytes%s", path, limit, detail),
+		}
+	}
+	if path == wire.PathInfo {
+		// The one reply that cannot hold a record, and the one that is asked
+		// for here.
+		return nil, tooLarge("")
+	}
+	info, err := c.Info(ctx)
+	if err != nil {
+		return nil, tooLarge(c.redact(fmt.Sprintf(", and the broker did not say how large its messages can be: %v", err)))
+	}
+	larger := eventLimit(info.Limits.MaxMessageBytes)
+	if larger <= limit {
+		return nil, tooLarge(", which is more than a message of this broker can take")
+	}
+	limit = larger
+	rest, err := read(limit - len(data))
+	if err != nil {
+		return nil, err
+	}
+	if data = append(data, rest...); len(data) > limit {
+		return nil, tooLarge(", which is more than a message of this broker can take")
+	}
+	return data, nil
 }
 
 // replyError turns a non-2xx reply into a *wire.Error: the broker's own

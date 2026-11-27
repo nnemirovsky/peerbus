@@ -697,6 +697,14 @@ The payload text in `data:` is cut here for the page.
   one event together, must not exceed `6 * max_message_bytes + 65536` bytes,
   with `max_message_bytes` from `info` and capped at 64 MiB. Close the stream
   as broken past that.
+- Bound the reply of a call by the same number, never by a fixed one that is
+  smaller. A record that is larger than a page comes alone (`pull`,
+  `message/get`), and it can be as large as the broker's payload limit allows.
+  A client that refuses such a reply refuses it on every pull, and nothing
+  behind that record in its log is ever delivered. The reference client reads
+  a reply of up to 64 MiB without asking; for a larger one it reads
+  `max_message_bytes` from `info` and reads on up to
+  `6 * max_message_bytes + 65536` bytes.
 
 ## 11. Delivery semantics
 
