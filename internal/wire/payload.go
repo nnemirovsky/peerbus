@@ -220,7 +220,7 @@ func topLevelMembers(raw []byte) (map[string]json.RawMessage, error) {
 			return nil, fmt.Errorf("%w: member name is not a string", ErrInvalidPayload)
 		}
 		if !isPayloadMember(name) {
-			return nil, fmt.Errorf("%w: unknown member %s", ErrInvalidPayload, echo(name))
+			return nil, fmt.Errorf("%w: unknown member %s", ErrInvalidPayload, Echo(name))
 		}
 		if _, dup := members[name]; dup {
 			return nil, fmt.Errorf("%w: repeated member %q", ErrInvalidPayload, name)
@@ -254,7 +254,7 @@ func isPayloadMember(name string) bool {
 // ErrInvalidPayload.
 func (p Payload) validate() error {
 	if p.ProtocolVersion != ProtocolVersion {
-		return fmt.Errorf("%w: protocol_version %s, want %q", ErrInvalidPayload, echo(p.ProtocolVersion), ProtocolVersion)
+		return fmt.Errorf("%w: protocol_version %s, want %q", ErrInvalidPayload, Echo(p.ProtocolVersion), ProtocolVersion)
 	}
 	if err := ValidateMessageID(p.ID); err != nil {
 		return err
@@ -266,7 +266,7 @@ func (p Payload) validate() error {
 		return err
 	}
 	if _, err := time.Parse(time.RFC3339, p.TS); err != nil {
-		return fmt.Errorf("%w: ts %s is not RFC 3339", ErrInvalidPayload, echo(p.TS))
+		return fmt.Errorf("%w: ts %s is not RFC 3339", ErrInvalidPayload, Echo(p.TS))
 	}
 	return ValidateSource(p.Source)
 }
@@ -291,7 +291,7 @@ func validateTarget(kind Kind, to string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("%w: unknown kind %s", ErrInvalidPayload, echo(string(kind)))
+		return fmt.Errorf("%w: unknown kind %s", ErrInvalidPayload, Echo(string(kind)))
 	}
 }
 

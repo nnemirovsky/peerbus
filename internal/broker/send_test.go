@@ -429,7 +429,7 @@ func TestSend_Direct(t *testing.T) {
 	}
 
 	// Once the session is deleted its inbox is gone, the message with it.
-	if r := tb.post(t, wire.PathSessionDelete, tb.token(t, "bob"), wire.SessionDeleteRequest{Session: "desk"}); r.status != http.StatusOK {
+	if r := tb.post(t, wire.PathSessionDelete, tb.token(t, "bob"), wire.SessionRequest{Session: "desk"}); r.status != http.StatusOK {
 		t.Fatalf("session/delete = %d: %s", r.status, r.body)
 	}
 	wantError(t, tb.sendMessage(t, "alice", "laptop",
@@ -491,7 +491,7 @@ func TestSend_TouchesSession(t *testing.T) {
 func TestSend_SizeLimit(t *testing.T) {
 	tb := twoPeers(t)
 	limit := tb.svc.cfg.MaxMessageBytes
-	if limit != wire.MaxMessageBytesDefault {
+	if limit != wire.DefaultMaxMessageBytes {
 		t.Fatalf("limit = %d, want the default", limit)
 	}
 	// payloadOf returns a payload of exactly size bytes whose body is a
@@ -743,7 +743,7 @@ func TestSend_SameMessageAgain(t *testing.T) {
 	tb.clock.Advance(time.Second)
 	spaced := message
 	spaced.Body = json.RawMessage(" {\n\t\"text\" : \"one\",\n\t\"n\" : [ 1, 2 ]\n} ")
-	spaced.Source = defaultSource
+	spaced.Source = wire.DefaultSource
 	for name, m := range map[string]wire.SendMessage{"the same request": message, "another spelling of it": spaced} {
 		if again := decodeReply[wire.SendReply](t, tb.sendMessage(t, "alice", "laptop", m)); again != sent {
 			t.Errorf("%s, a second later = %+v, want %+v", name, again, sent)
@@ -1048,7 +1048,7 @@ func TestSameMessage(t *testing.T) {
 		Payload: []byte(rawPayload("same-message-0001", "alice/laptop", topicName, "topic", `{"text":"x"}`)),
 	}
 	built := func(edit func(*wire.Payload)) outgoing {
-		p := wire.Payload{ID: stored.ID, To: topicName, Kind: wire.KindTopic, Source: defaultSource, Body: json.RawMessage(`{ "text": "x" }`)}
+		p := wire.Payload{ID: stored.ID, To: topicName, Kind: wire.KindTopic, Source: wire.DefaultSource, Body: json.RawMessage(`{ "text": "x" }`)}
 		if edit != nil {
 			edit(&p)
 		}

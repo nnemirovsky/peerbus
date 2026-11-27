@@ -71,7 +71,7 @@ func (m *ccMode) ensureSession(ctx context.Context) (string, error) {
 		if err == nil {
 			return name, nil
 		}
-		if !isCode(err, wire.CodeSessionExists) {
+		if !wire.IsCode(err, wire.CodeSessionExists) {
 			return "", err
 		}
 	}
@@ -164,7 +164,7 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 		if err == nil || ctx.Err() != nil {
 			return // replaced (announced by OnReplaced), or the adapter ends
 		}
-		if isCode(err, wire.CodeUnknownSession) {
+		if wire.IsCode(err, wire.CodeUnknownSession) {
 			// The session was removed on the broker (session rm, or it ran
 			// out). The adapter is configured to be that session, so it
 			// makes it again and follows on; what it was subscribed to is
@@ -212,8 +212,8 @@ func (m *ccMode) removeMinted() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), followStopTimeout)
 	defer cancel()
-	err := m.cfg.Client.SessionDelete(ctx, wire.SessionDeleteRequest{Session: m.link.session})
-	if err != nil && !isCode(err, wire.CodeUnknownSession) {
+	err := m.cfg.Client.SessionDelete(ctx, wire.SessionRequest{Session: m.link.session})
+	if err != nil && !wire.IsCode(err, wire.CodeUnknownSession) {
 		m.cfg.logger().Warn("could not remove the session this run had minted; it stays until its TTL runs out",
 			"session", m.link.self, "err", err)
 	}

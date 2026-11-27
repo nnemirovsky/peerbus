@@ -51,6 +51,15 @@ type Verifier interface {
 	Verify(payload []byte, sig wire.Sig, from string) error
 }
 
+// cloneSecret returns a copy of a shared HMAC secret, or hmac.ErrShortSecret
+// and no copy for one shorter than hmac.MinSecretLen.
+func cloneSecret(secret []byte) ([]byte, error) {
+	if len(secret) < hmac.MinSecretLen {
+		return nil, hmac.ErrShortSecret
+	}
+	return bytes.Clone(secret), nil
+}
+
 // HMACSigner signs with HMAC-SHA256 under a shared secret. The zero value
 // holds no secret and fails every Sign with hmac.ErrShortSecret.
 type HMACSigner struct {
@@ -61,10 +70,8 @@ type HMACSigner struct {
 // hmac.MinSecretLen bytes (hmac.ErrShortSecret otherwise). The secret is
 // copied.
 func NewHMACSigner(secret []byte) (HMACSigner, error) {
-	if len(secret) < hmac.MinSecretLen {
-		return HMACSigner{}, hmac.ErrShortSecret
-	}
-	return HMACSigner{secret: bytes.Clone(secret)}, nil
+	key, err := cloneSecret(secret)
+	return HMACSigner{secret: key}, err
 }
 
 // Sign returns the hmac-sha256 signature of payload.
@@ -86,10 +93,8 @@ type HMACVerifier struct {
 // hmac.MinSecretLen bytes (hmac.ErrShortSecret otherwise). The secret is
 // copied.
 func NewHMACVerifier(secret []byte) (HMACVerifier, error) {
-	if len(secret) < hmac.MinSecretLen {
-		return HMACVerifier{}, hmac.ErrShortSecret
-	}
-	return HMACVerifier{secret: bytes.Clone(secret)}, nil
+	key, err := cloneSecret(secret)
+	return HMACVerifier{secret: key}, err
 }
 
 // Alg returns wire.AlgHMAC.
@@ -99,7 +104,7 @@ func (HMACVerifier) Alg() string { return wire.AlgHMAC }
 // sender's name plays no part.
 func (v HMACVerifier) Verify(payload []byte, sig wire.Sig, _ string) error {
 	if sig.Alg != wire.AlgHMAC {
-		return fmt.Errorf("%w: %s", ErrWrongAlg, echo(sig.Alg))
+		return fmt.Errorf("%w: %s", ErrWrongAlg, wire.Echo(sig.Alg))
 	}
 	return hmac.Verify(v.secret, payload, sig.Value)
 }
@@ -162,17 +167,17 @@ func Classify(msg wire.Message, self string, verifiers ...Verifier) Result {
 	}
 	res.Payload = p
 	if p.ID != msg.ID {
-		return invalid("payload id %q is not the record id %s", p.ID, echo(msg.ID))
+		return invalid("payload id %q is not the record id %s", p.ID, wire.Echo(msg.ID))
 	}
 	if p.From != msg.Attestation.From {
-		return invalid("payload sender %q is not the attested sender %s", p.From, echo(msg.Attestation.From))
+		return invalid("payload sender %q is not the attested sender %s", p.From, wire.Echo(msg.Attestation.From))
 	}
 	if want := wire.LogRefFor(p); want != msg.Log {
 		return invalid("payload belongs to log %s %q, the record is in log %s %s",
-			want.Kind, want.Name, echo(string(msg.Log.Kind)), echo(msg.Log.Name))
+			want.Kind, want.Name, wire.Echo(string(msg.Log.Kind)), wire.Echo(msg.Log.Name))
 	}
 	if self != "" && p.Kind == wire.KindDirect && p.To != self {
-		return invalid("direct message addressed to %q, received as %s", p.To, echo(self))
+		return invalid("direct message addressed to %q, received as %s", p.To, wire.Echo(self))
 	}
 
 	if msg.Sig == nil {
@@ -201,17 +206,4 @@ func Classify(msg wire.Message, self string, verifiers ...Verifier) Result {
 	res.Tier = TierAttested
 	res.Note = NoteSigUnchecked
 	return res
-}
-
-// maxEchoLen bounds how much of a value from the record a note repeats. The
-// record comes from the broker and only the parsed payload has been
-// validated, so the rest may be of any length.
-const maxEchoLen = 80
-
-// echo quotes a value for a note, cut to maxEchoLen bytes.
-func echo(s string) string {
-	if len(s) > maxEchoLen {
-		return fmt.Sprintf("%q…", s[:maxEchoLen])
-	}
-	return fmt.Sprintf("%q", s)
 }

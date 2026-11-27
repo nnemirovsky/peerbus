@@ -155,7 +155,7 @@ func TestConnect_RefusedForGoodEndsRun(t *testing.T) {
 			go func() { done <- m.Run(context.Background()) }()
 			select {
 			case err := <-done:
-				if err == nil || !strings.Contains(err.Error(), tc.want) || !isCode(err, wire.CodeUnauthorized) {
+				if err == nil || !strings.Contains(err.Error(), tc.want) || !wire.IsCode(err, wire.CodeUnauthorized) {
 					t.Fatalf("Run = %v, want %q with the broker's unauthorized", err, tc.want)
 				}
 			case <-time.After(testTimeout):

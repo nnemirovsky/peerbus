@@ -706,7 +706,7 @@ func TestCC_RemovedSessionIsMadeAgainAndFollowed(t *testing.T) {
 	waitAttached(t, b, "bob/work", true)
 
 	c := client.New(b.URL(), b.Token("bob"))
-	if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+	if err := c.SessionDelete(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
 		t.Fatal(err)
 	}
 	s := h.nextSystem()

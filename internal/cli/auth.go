@@ -243,11 +243,10 @@ func (a *app) pollLogin(ctx context.Context, c *client.Client, handle string, in
 			return wire.DevicePollReply{}, errLoginExpired
 		}
 		reply, err := c.DevicePoll(ctx, wire.DevicePollRequest{Handle: handle})
-		var we *wire.Error
 		switch {
-		case errors.As(err, &we) && we.Code == wire.CodeUnknownHandle:
+		case wire.IsCode(err, wire.CodeUnknownHandle):
 			return wire.DevicePollReply{}, errLoginExpired
-		case errors.As(err, &we) && we.Code == wire.CodeNotAllowed:
+		case wire.IsCode(err, wire.CodeNotAllowed):
 			return wire.DevicePollReply{}, errLoginDenied
 		case err != nil:
 			return wire.DevicePollReply{}, err
@@ -324,7 +323,7 @@ func (a *app) logout(ctx context.Context, args []string) error {
 	case errors.As(revokeErr, &we) && we.Code == wire.CodeUnsupported:
 		_, _ = fmt.Fprintf(a.stdout(), "logged out locally: %s\n", we.Message)
 		return nil
-	case errors.As(revokeErr, &we) && we.Code == wire.CodeUnauthorized:
+	case wire.IsCode(revokeErr, wire.CodeUnauthorized):
 		_, _ = fmt.Fprintln(a.stdout(), "logged out locally: the broker no longer accepted the token")
 		return nil
 	}

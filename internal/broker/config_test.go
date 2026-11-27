@@ -61,8 +61,8 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("LoadConfig(Config{}) =\n%+v\nwant\n%+v", cfg, want)
 	}
-	if cfg.MaxMessageBytes != wire.MaxMessageBytesDefault {
-		t.Errorf("MaxMessageBytes = %d, want wire.MaxMessageBytesDefault", cfg.MaxMessageBytes)
+	if cfg.MaxMessageBytes != wire.DefaultMaxMessageBytes {
+		t.Errorf("MaxMessageBytes = %d, want wire.DefaultMaxMessageBytes", cfg.MaxMessageBytes)
 	}
 	if name, err := cfg.Provider(); err != nil || name != identity.ProviderStatic {
 		t.Errorf("Provider() = %q, %v, want static", name, err)

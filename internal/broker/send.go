@@ -14,14 +14,8 @@ import (
 	"lukechampine.com/blake3"
 )
 
-const (
-	// defaultSource is the source of a message the broker builds for a
-	// caller that names none.
-	defaultSource = "peer-bus"
-	// maxSigValueLen is the longest signature value a send may carry, in
-	// bytes.
-	maxSigValueLen = 8192
-)
+// maxSigValueLen is the longest signature value a send may carry, in bytes.
+const maxSigValueLen = 8192
 
 // outgoing is a message that passed the checks of a send and waits to be
 // appended to its log.
@@ -154,7 +148,7 @@ func (s *Service) buildPayload(peer string, m wire.SendMessage) (outgoing, error
 		p.ID = wire.NewMessageID()
 	}
 	if p.Source == "" {
-		p.Source = defaultSource
+		p.Source = wire.DefaultSource
 	}
 	if len(bytes.TrimSpace(p.Body)) == 0 {
 		p.Body = json.RawMessage("null")
@@ -225,8 +219,11 @@ func checkSig(sig *wire.Sig) error {
 // checkRecipient refuses a direct message to a peer that has no session
 // with "unknown_recipient". The peer name was validated with the payload.
 func (s *Service) checkRecipient(peer string) error {
-	login, name, _ := strings.Cut(peer, "/")
-	_, err := s.store.GetSession(login, name)
+	login, name, err := wire.SplitPeer(peer)
+	if err != nil {
+		return unknownRecipient(peer)
+	}
+	_, err = s.store.GetSession(login, name)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return unknownRecipient(peer)
 	}
@@ -394,11 +391,5 @@ func mayRead(caller Caller, row store.MessageRow) bool {
 	if row.Log.Kind != wire.KindDirect {
 		return true
 	}
-	return loginOf(row.Sender) == caller.Login || loginOf(row.Log.Name) == caller.Login
-}
-
-// loginOf returns the login part of a peer name.
-func loginOf(peer string) string {
-	login, _, _ := strings.Cut(peer, "/")
-	return login
+	return wire.LoginOf(row.Sender) == caller.Login || wire.LoginOf(row.Log.Name) == caller.Login
 }

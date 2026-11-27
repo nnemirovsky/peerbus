@@ -29,6 +29,49 @@ const (
 	PathStream        = "/v2/stream"
 )
 
+// The values of the HTTP headers the API uses: the media type of every
+// request and reply body, the media type of the event stream, and the scheme
+// of the Authorization header that carries a login token.
+const (
+	ContentTypeJSON        = "application/json"
+	ContentTypeEventStream = "text/event-stream"
+	AuthScheme             = "Bearer"
+)
+
+// DefaultMaxMessageBytes is the default limit on the size of a payload.
+const DefaultMaxMessageBytes = 262144
+
+// MaxMessageBytesLimit is the largest payload limit a broker can be
+// configured with. It keeps BodyLimit, six times the payload limit, far from
+// the range of an int, and it is the most a client believes of the limit a
+// broker announces.
+const MaxMessageBytesLimit = 64 << 20
+
+// BodyLimit returns the limit on an HTTP request body for a broker whose
+// payload limit is maxMessage bytes. A payload travels as a JSON string and
+// escaping can grow it up to six times (one byte becomes \u00XX), and the
+// rest of the request needs some room too.
+func BodyLimit(maxMessage int) int { return 6*maxMessage + 65536 }
+
+// MaxPullLimit is the most records one pull returns. A request that asks for
+// more gets this many, and More in the reply says that some are left.
+const MaxPullLimit = 500
+
+// DefaultSource is the payload `source` of a message whose sender names
+// none: the label the client library stamps, and the one the broker fills in
+// when it builds a payload. A receiver must not read anything into it, any
+// sender can write any label.
+const DefaultSource = "peer-bus"
+
+// The forms of SubscribeRequest.From, next to the empty one: the two words,
+// and the prefixes of "seq:<n>" and "session:<name>".
+const (
+	FromStart         = "start"
+	FromEnd           = "end"
+	FromSeqPrefix     = "seq:"
+	FromSessionPrefix = "session:"
+)
+
 // StreamSessionParam is the query parameter of PathStream that names the
 // caller's session.
 const StreamSessionParam = "session"
@@ -165,11 +208,6 @@ type PeerInfo struct {
 	LastSeenAt time.Time `json:"last_seen_at"`
 }
 
-// SessionDeleteRequest is the request of session/delete.
-type SessionDeleteRequest struct {
-	Session string `json:"session"`
-}
-
 // TopicRequest is the request of topic/ensure and topic/info.
 type TopicRequest struct {
 	Topic string `json:"topic"`
@@ -235,8 +273,8 @@ type UnsubscribeRequest struct {
 	Topic   string `json:"topic"`
 }
 
-// SessionRequest is the request of subscriptions: it names the caller's
-// session and nothing else.
+// SessionRequest is the request of session/delete and of subscriptions: it
+// names the caller's session and nothing else.
 type SessionRequest struct {
 	Session string `json:"session"`
 }

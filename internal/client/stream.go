@@ -121,10 +121,10 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 		cancel()
 		return nil, fmt.Errorf("client: build the stream request: %w", err)
 	}
-	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept", wire.ContentTypeEventStream)
 	req.Header.Set("Cache-Control", "no-store")
 	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+		req.Header.Set("Authorization", wire.AuthScheme+" "+c.Token)
 	}
 	// The watchdog is armed before the request goes out, so that it also
 	// covers the wait for the reply.
@@ -162,7 +162,7 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 func eventLimit(maxMessage int) int {
 	switch {
 	case maxMessage <= 0:
-		maxMessage = wire.MaxMessageBytesDefault
+		maxMessage = wire.DefaultMaxMessageBytes
 	case maxMessage > wire.MaxMessageBytesLimit:
 		maxMessage = wire.MaxMessageBytesLimit
 	}

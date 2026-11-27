@@ -341,7 +341,7 @@ func TestHTTP_BodyInTime(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	for i := range 2 {
-		resp, err := tb.client.Post(srv.URL, jsonMediaType, strings.NewReader(`{}`))
+		resp, err := tb.client.Post(srv.URL, wire.ContentTypeJSON, strings.NewReader(`{}`))
 		if err != nil {
 			t.Fatalf("request %d: %v", i, err)
 		}
@@ -411,7 +411,7 @@ func TestHTTP_BodyReadDeadline(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 			r := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
-			r.Header.Set("Content-Type", jsonMediaType)
+			r.Header.Set("Content-Type", wire.ContentTypeJSON)
 			before := time.Now()
 			tb.svc.Handler().ServeHTTP(w, r)
 			after := time.Now()
@@ -515,7 +515,7 @@ func TestTransferTimeout(t *testing.T) {
 		{1023, base},
 		{openBodyLimit, base + base*4/1024},
 		{1 << 20, 2 * base},
-		{wire.BodyLimit(wire.MaxMessageBytesDefault), base + base*1600/1024},
+		{wire.BodyLimit(wire.DefaultMaxMessageBytes), base + base*1600/1024},
 		{wire.BodyLimit(MaxMessageBytesLimit), base + base*393280/1024},
 	}
 	for _, tt := range tests {

@@ -100,11 +100,11 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 	case err == nil:
 		b.settle(nil)
 		return nil
-	case isCode(err, wire.CodeUnknownSession):
+	case wire.IsCode(err, wire.CodeUnknownSession):
 		b.log.Warn("the session is gone on the broker; the acks of the last batch are dropped", "err", err)
 		b.settle(nil)
 		return nil
-	case !isCode(err, wire.CodeBadRequest):
+	case !wire.IsCode(err, wire.CodeBadRequest):
 		return err
 	}
 	var failed error
@@ -112,7 +112,7 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 		_, err := b.client.Ack(ctx, wire.AckRequest{Session: session, Acks: []wire.AckEntry{e}})
 		switch {
 		case err == nil:
-		case isCode(err, wire.CodeBadRequest), isCode(err, wire.CodeUnknownSession):
+		case wire.IsCode(err, wire.CodeBadRequest, wire.CodeUnknownSession):
 			b.log.Warn("the broker refuses an ack for good; it is dropped", "log", e.Log, "seq", e.Seq, "err", err)
 		default:
 			if failed == nil {
@@ -156,7 +156,7 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 	for {
 		reply, err := b.client.Pull(ctx, wire.PullRequest{
 			Session: session,
-			Limit:   min(b.maxRecords-records, maxPullPage),
+			Limit:   min(b.maxRecords-records, wire.MaxPullLimit),
 			After:   client.Floors(read),
 		})
 		if err != nil {
@@ -195,9 +195,6 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 		}
 	}
 }
-
-// maxPullPage is the largest page the broker serves.
-const maxPullPage = 500
 
 // Subscribe subscribes the session to a topic. An explicit from moves the
 // cursor, so the pending batch is flushed first: an ack sets a cursor to

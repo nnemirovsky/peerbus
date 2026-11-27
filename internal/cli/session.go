@@ -144,9 +144,10 @@ func (c *conn) ownSessions(ctx context.Context) ([]wire.PeerInfo, error) {
 	if err != nil {
 		return nil, apiFail(err, "cannot list the sessions")
 	}
+	login = wire.NormalizeLogin(login)
 	var own []wire.PeerInfo
 	for _, p := range list.Sessions {
-		if strings.HasPrefix(p.Name, wire.NormalizeLogin(login)+"/") {
+		if wire.LoginOf(p.Name) == login {
 			own = append(own, p)
 		}
 	}
@@ -207,7 +208,7 @@ func (a *app) sessionRm(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := c.client.SessionDelete(ctx, wire.SessionDeleteRequest{Session: name}); err != nil {
+	if err := c.client.SessionDelete(ctx, wire.SessionRequest{Session: name}); err != nil {
 		return apiFail(err, "cannot remove the session %s", name)
 	}
 	removed := 0

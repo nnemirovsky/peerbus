@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"math/rand/v2"
 	"time"
 
@@ -92,15 +91,7 @@ func (f *Follower) Run(ctx context.Context) error {
 
 // fatal reports whether an error from the broker ends the follower.
 func fatal(err error) bool {
-	var we *wire.Error
-	if !errors.As(err, &we) {
-		return false
-	}
-	switch we.Code {
-	case wire.CodeUnauthorized, wire.CodeForbidden, wire.CodeUnknownSession:
-		return true
-	}
-	return false
+	return wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden, wire.CodeUnknownSession)
 }
 
 // attach runs one stream until it ends. stop says Run must return err;

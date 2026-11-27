@@ -321,7 +321,7 @@ func TestSend_UnknownRecipientAtTheLimit(t *testing.T) {
 	}
 	wantError(t, tb.sendMessage(t, "alice", "laptop", direct), wire.CodeRateLimited)
 
-	if r := tb.post(t, wire.PathSessionDelete, tb.token(t, "bob"), wire.SessionDeleteRequest{Session: "desk"}); r.status != http.StatusOK {
+	if r := tb.post(t, wire.PathSessionDelete, tb.token(t, "bob"), wire.SessionRequest{Session: "desk"}); r.status != http.StatusOK {
 		t.Fatalf("session/delete = %d: %s", r.status, r.body)
 	}
 	wantError(t, tb.sendMessage(t, "alice", "laptop", direct), wire.CodeUnknownRecipient)

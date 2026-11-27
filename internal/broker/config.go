@@ -277,7 +277,7 @@ func (c Config) withDefaults() Config {
 		c.RateWindow = DefaultRateWindow
 	}
 	if c.MaxMessageBytes == 0 {
-		c.MaxMessageBytes = wire.MaxMessageBytesDefault
+		c.MaxMessageBytes = wire.DefaultMaxMessageBytes
 	}
 	if c.keepAlive == 0 {
 		c.keepAlive = defaultKeepAlive

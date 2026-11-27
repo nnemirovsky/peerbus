@@ -489,7 +489,7 @@ func scriptedStream(t *testing.T, keepalive int, attach func(n int, w http.Respo
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(wire.InfoReply{
 			ProtocolVersion: wire.ProtocolVersion, KeepaliveSeconds: keepalive,
-			Limits: wire.InfoLimits{MaxMessageBytes: wire.MaxMessageBytesDefault},
+			Limits: wire.InfoLimits{MaxMessageBytes: wire.DefaultMaxMessageBytes},
 		})
 	})
 	mux.HandleFunc(wire.PathAck, func(w http.ResponseWriter, _ *http.Request) {

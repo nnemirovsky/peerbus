@@ -10,14 +10,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// The forms of the "from" member of a subscribe request.
-const (
-	fromStart         = "start"
-	fromEnd           = "end"
-	fromSeqPrefix     = "seq:"
-	fromSessionPrefix = "session:"
-)
-
 // topicRef returns the log reference of the topic called name, or the error
 // "invalid_name" for a malformed name.
 func topicRef(name string) (wire.LogRef, error) {
@@ -108,18 +100,18 @@ func parseFrom(from string) (store.From, error) {
 	switch {
 	case from == "":
 		return store.From{Mode: store.FromKeep}, nil
-	case from == fromStart:
+	case from == wire.FromStart:
 		return store.From{Mode: store.FromStart}, nil
-	case from == fromEnd:
+	case from == wire.FromEnd:
 		return store.From{Mode: store.FromEnd}, nil
-	case strings.HasPrefix(from, fromSeqPrefix):
-		seq, err := strconv.ParseUint(strings.TrimPrefix(from, fromSeqPrefix), 10, 63)
+	case strings.HasPrefix(from, wire.FromSeqPrefix):
+		seq, err := strconv.ParseUint(strings.TrimPrefix(from, wire.FromSeqPrefix), 10, 63)
 		if err != nil {
 			return store.From{}, wire.BadRequest(`from: "seq:<n>" takes a decimal number that is not negative`)
 		}
 		return store.From{Mode: store.FromSeq, Seq: int64(seq)}, nil
-	case strings.HasPrefix(from, fromSessionPrefix):
-		name := strings.TrimPrefix(from, fromSessionPrefix)
+	case strings.HasPrefix(from, wire.FromSessionPrefix):
+		name := strings.TrimPrefix(from, wire.FromSessionPrefix)
 		if err := wire.ValidateSessionName(name); err != nil {
 			return store.From{}, invalidName(err)
 		}

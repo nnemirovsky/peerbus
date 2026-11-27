@@ -1,21 +1,9 @@
 package wire
 
-import "net/http"
-
-// MaxMessageBytesDefault is the default limit on the size of a payload.
-const MaxMessageBytesDefault = 262144
-
-// MaxMessageBytesLimit is the largest payload limit a broker can be
-// configured with. It keeps BodyLimit, six times the payload limit, far from
-// the range of an int, and it is the most a client believes of the limit a
-// broker announces.
-const MaxMessageBytesLimit = 64 << 20
-
-// BodyLimit returns the limit on an HTTP request body for a broker whose
-// payload limit is maxMessage bytes. A payload travels as a JSON string and
-// escaping can grow it up to six times (one byte becomes \u00XX), and the
-// rest of the request needs some room too.
-func BodyLimit(maxMessage int) int { return 6*maxMessage + 65536 }
+import (
+	"errors"
+	"net/http"
+)
 
 // The error codes of the API.
 const (
@@ -94,6 +82,20 @@ func (e *Error) Error() string {
 		return e.Code
 	}
 	return e.Code + ": " + e.Message
+}
+
+// IsCode reports whether err is, or wraps, an API error with one of codes.
+func IsCode(err error, codes ...string) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	for _, code := range codes {
+		if apiErr.Code == code {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrorReply is the body of every non-2xx reply.

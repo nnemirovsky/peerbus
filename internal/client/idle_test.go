@@ -34,8 +34,8 @@ func TestEventLimit(t *testing.T) {
 		announced int
 		want      int
 	}{
-		{"none", 0, wire.BodyLimit(wire.MaxMessageBytesDefault)},
-		{"negative", -1, wire.BodyLimit(wire.MaxMessageBytesDefault)},
+		{"none", 0, wire.BodyLimit(wire.DefaultMaxMessageBytes)},
+		{"negative", -1, wire.BodyLimit(wire.DefaultMaxMessageBytes)},
 		{"small", 100, wire.BodyLimit(100)},
 		{"the largest a broker accepts", wire.MaxMessageBytesLimit, wire.BodyLimit(wire.MaxMessageBytesLimit)},
 		{"more than any broker accepts", wire.MaxMessageBytesLimit + 1, wire.BodyLimit(wire.MaxMessageBytesLimit)},

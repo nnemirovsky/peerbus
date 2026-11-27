@@ -116,7 +116,7 @@ func (s *Service) SessionList(_ Caller, req wire.SessionListRequest) (wire.Sessi
 // with its subscriptions, its cursors, its inbox and the direct messages
 // that wait in that inbox. An event stream that follows the session gets the
 // error "unknown_session" and is closed.
-func (s *Service) SessionDelete(caller Caller, req wire.SessionDeleteRequest) (wire.Empty, error) {
+func (s *Service) SessionDelete(caller Caller, req wire.SessionRequest) (wire.Empty, error) {
 	if err := wire.ValidateSessionName(req.Session); err != nil {
 		return wire.Empty{}, invalidName(err)
 	}

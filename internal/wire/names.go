@@ -48,16 +48,19 @@ func all(s string, ok func(byte) bool) bool {
 	return true
 }
 
-// maxEchoLen bounds how much of a rejected value an error message repeats.
+// maxEchoLen bounds how much of a value an error message repeats.
 const maxEchoLen = 80
 
+// peerSeparator stands between the login and the session of a peer name.
+const peerSeparator = "/"
+
 func invalid(what, s, rule string) error {
-	return fmt.Errorf("%w: %s %s must match %s", ErrInvalidName, what, echo(s), rule)
+	return fmt.Errorf("%w: %s %s must match %s", ErrInvalidName, what, Echo(s), rule)
 }
 
-// echo quotes a rejected value for an error message, cut to maxEchoLen bytes
-// so an oversized input cannot produce an oversized error.
-func echo(s string) string {
+// Echo quotes a value that came from outside for an error message or a note,
+// cut to 80 bytes so an oversized input cannot produce an oversized message.
+func Echo(s string) string {
 	if len(s) > maxEchoLen {
 		return fmt.Sprintf("%q…", s[:maxEchoLen])
 	}
@@ -91,7 +94,15 @@ func ValidateSessionName(name string) error {
 // PeerName joins a login and a session name into a peer name. The login is
 // lowercased, so the result is canonical when both parts are valid.
 func PeerName(login, session string) string {
-	return NormalizeLogin(login) + "/" + session
+	return NormalizeLogin(login) + peerSeparator + session
+}
+
+// LoginOf returns the login part of a peer name: what stands before the
+// separator. It checks nothing, and a name without a separator is returned
+// whole.
+func LoginOf(peer string) string {
+	login, _, _ := strings.Cut(peer, peerSeparator)
+	return login
 }
 
 // SplitPeer splits a peer name "<login>/<session>" and validates both parts.
@@ -99,18 +110,18 @@ func PeerName(login, session string) string {
 // is rejected rather than folded, because the broker never rewrites a name
 // inside a signed payload.
 func SplitPeer(peer string) (login, session string, err error) {
-	login, session, ok := strings.Cut(peer, "/")
+	login, session, ok := strings.Cut(peer, peerSeparator)
 	if !ok {
 		return "", "", invalid("peer name", peer, "<login>/<session>")
 	}
 	if err := ValidateLogin(login); err != nil {
-		return "", "", fmt.Errorf("peer name %s: %w", echo(peer), err)
+		return "", "", fmt.Errorf("peer name %s: %w", Echo(peer), err)
 	}
 	if login != NormalizeLogin(login) {
-		return "", "", fmt.Errorf("%w: peer name %s: the login part must be lowercase", ErrInvalidName, echo(peer))
+		return "", "", fmt.Errorf("%w: peer name %s: the login part must be lowercase", ErrInvalidName, Echo(peer))
 	}
 	if err := ValidateSessionName(session); err != nil {
-		return "", "", fmt.Errorf("peer name %s: %w", echo(peer), err)
+		return "", "", fmt.Errorf("peer name %s: %w", Echo(peer), err)
 	}
 	return login, session, nil
 }
@@ -125,11 +136,11 @@ func ValidatePeer(peer string) error {
 // "<login>/<session>", into the peer name the wire format wants: the login
 // part in lower case. Everything else about the name is checked as it is.
 func CanonicalPeer(to string) (string, error) {
-	login, session, ok := strings.Cut(to, "/")
+	login, session, ok := strings.Cut(to, peerSeparator)
 	if !ok {
 		return "", invalid("peer name", to, "<login>/<session>")
 	}
-	peer := NormalizeLogin(login) + "/" + session
+	peer := PeerName(login, session)
 	if err := ValidatePeer(peer); err != nil {
 		return "", err
 	}

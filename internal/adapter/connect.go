@@ -188,9 +188,3 @@ func serveConnected(ctx context.Context, connect func(ctx context.Context) error
 		return err
 	}
 }
-
-// isCode reports whether err is the broker's error with this code.
-func isCode(err error, code string) bool {
-	var we *wire.Error
-	return errors.As(err, &we) && we.Code == code
-}

@@ -8,16 +8,10 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-const (
-	// defaultPullLimit is how many records a pull returns when the request
-	// names no limit.
-	defaultPullLimit = 100
-	// maxPullLimit is the most records one pull returns. A request that asks
-	// for more gets this many, and "more" in the reply says that some are
-	// left. The byte budget of a page (Config.pageBytes) can end a pull
-	// before either limit.
-	maxPullLimit = 500
-)
+// defaultPullLimit is how many records a pull returns when the request names
+// no limit. The most it returns is wire.MaxPullLimit; the byte budget of a
+// page (Config.pageBytes) can end a pull before either.
+const defaultPullLimit = 100
 
 // checkLogRef checks a log reference a client sent in a request: the kind is
 // one of the three there are ("bad_request" otherwise) and the name is one a
@@ -76,8 +70,8 @@ func (s *Service) Pull(caller Caller, req wire.PullRequest) (wire.PullReply, err
 		return wire.PullReply{}, wire.BadRequest("limit must not be negative")
 	case limit == 0:
 		limit = defaultPullLimit
-	case limit > maxPullLimit:
-		limit = maxPullLimit
+	case limit > wire.MaxPullLimit:
+		limit = wire.MaxPullLimit
 	}
 	for _, floor := range req.After {
 		if err := checkLogRef(floor.Log); err != nil {

@@ -33,9 +33,9 @@ func (tb *testBroker) mustPull(t *testing.T, login string, req wire.PullRequest)
 // acked, in the order pull returns it.
 func (tb *testBroker) unread(t *testing.T, login, session string) []string {
 	t.Helper()
-	got := tb.mustPull(t, login, wire.PullRequest{Session: session, Limit: maxPullLimit})
+	got := tb.mustPull(t, login, wire.PullRequest{Session: session, Limit: wire.MaxPullLimit})
 	if got.More {
-		t.Fatalf("more than %d unread records: use a smaller fixture", maxPullLimit)
+		t.Fatalf("more than %d unread records: use a smaller fixture", wire.MaxPullLimit)
 	}
 	return idsOf(got.Messages)
 }
@@ -193,7 +193,7 @@ func TestPull(t *testing.T) {
 func TestPull_Limit(t *testing.T) {
 	tb := twoPeers(t, withoutAudit())
 	tb.mustSubscribe(t, "alice", "laptop", "notes", "")
-	ids := tb.appendMessages(t, topicLog("notes"), "bob/desk", maxPullLimit+7)
+	ids := tb.appendMessages(t, topicLog("notes"), "bob/desk", wire.MaxPullLimit+7)
 
 	tests := []struct {
 		name     string
@@ -204,9 +204,9 @@ func TestPull_Limit(t *testing.T) {
 		{"no limit is the default", 0, defaultPullLimit, true},
 		{"one", 1, 1, true},
 		{"a few", 7, 7, true},
-		{"the most", maxPullLimit, maxPullLimit, true},
-		{"more than the most", maxPullLimit + 1, maxPullLimit, true},
-		{"far more than the most", 1 << 30, maxPullLimit, true},
+		{"the most", wire.MaxPullLimit, wire.MaxPullLimit, true},
+		{"more than the most", wire.MaxPullLimit + 1, wire.MaxPullLimit, true},
+		{"far more than the most", 1 << 30, wire.MaxPullLimit, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,7 +225,7 @@ func TestPull_Limit(t *testing.T) {
 	})
 
 	// Exactly as many as are left is everything, and nothing is not more.
-	tb.ack(t, "alice", "laptop", topicLog("notes"), maxPullLimit+4)
+	tb.ack(t, "alice", "laptop", topicLog("notes"), wire.MaxPullLimit+4)
 	for _, limit := range []int{3, 4} {
 		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: limit})
 		if len(got.Messages) != 3 || got.More {
@@ -236,7 +236,7 @@ func TestPull_Limit(t *testing.T) {
 	if len(got.Messages) != 2 || !got.More {
 		t.Errorf("limit 2 with 3 left: %d records, more %v", len(got.Messages), got.More)
 	}
-	tb.ack(t, "alice", "laptop", topicLog("notes"), maxPullLimit+7)
+	tb.ack(t, "alice", "laptop", topicLog("notes"), wire.MaxPullLimit+7)
 	empty := tb.pull(t, "alice", wire.PullRequest{Session: "laptop"})
 	if got := decodeReply[wire.PullReply](t, empty); len(got.Messages) != 0 || got.More {
 		t.Errorf("pull of a read log = %+v", got)
@@ -275,7 +275,7 @@ func TestPull_ByteBudget(t *testing.T) {
 		tb.mustSubscribe(t, "alice", "laptop", "notes", "")
 		ids := tb.appendSized(t, topicLog("notes"), 8, size)
 
-		for _, limit := range []int{0, 4, 100, maxPullLimit} {
+		for _, limit := range []int{0, 4, 100, wire.MaxPullLimit} {
 			got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: limit})
 			if !slices.Equal(idsOf(got.Messages), ids[:3]) || !got.More {
 				t.Errorf("limit %d: %d records, more %v; want the first 3 and more", limit, len(got.Messages), got.More)
@@ -338,7 +338,7 @@ func TestPull_ByteBudget(t *testing.T) {
 			if pages > len(want) {
 				t.Fatalf("paging does not end: %d pages for %d records", pages, len(want))
 			}
-			req := wire.PullRequest{Session: "laptop", Limit: maxPullLimit}
+			req := wire.PullRequest{Session: "laptop", Limit: wire.MaxPullLimit}
 			for ref, seq := range floors {
 				req.After = append(req.After, wire.PullFloor{Log: ref, Seq: seq})
 			}
@@ -377,8 +377,8 @@ func TestPull_ByteBudget(t *testing.T) {
 			t.Fatalf("the default budget is %d bytes, want 1 MiB", tb.svc.cfg.pageBytes)
 		}
 		// Five of the largest messages are more than a page.
-		ids := tb.appendSized(t, inboxLog("alice/laptop"), 5, wire.MaxMessageBytesDefault)
-		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: maxPullLimit})
+		ids := tb.appendSized(t, inboxLog("alice/laptop"), 5, wire.DefaultMaxMessageBytes)
+		got := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: wire.MaxPullLimit})
 		if !slices.Equal(idsOf(got.Messages), ids[:4]) || !got.More {
 			t.Errorf("%d records, more %v; want the first 4 and more", len(got.Messages), got.More)
 		}
@@ -413,7 +413,7 @@ func TestPull_StalledClient(t *testing.T) {
 
 	// The client takes the header of the reply and then reads nothing.
 	req, err := http.NewRequest(http.MethodPost, srv.URL+wire.PathPull,
-		strings.NewReader(fmt.Sprintf(`{"session":"laptop","limit":%d}`, maxPullLimit)))
+		strings.NewReader(fmt.Sprintf(`{"session":"laptop","limit":%d}`, wire.MaxPullLimit)))
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}

@@ -218,7 +218,7 @@ func TestAPIShapes(t *testing.T) {
 			InfoReply{
 				ProtocolVersion: ProtocolVersion, BrokerVersion: "2.0.0",
 				Auth:             InfoAuth{Provider: "github", DeviceFlow: true},
-				Limits:           InfoLimits{MaxMessageBytes: MaxMessageBytesDefault, RateLimit: 30, RateWindowSeconds: 600},
+				Limits:           InfoLimits{MaxMessageBytes: DefaultMaxMessageBytes, RateLimit: 30, RateWindowSeconds: 600},
 				RetentionSeconds: 2592000, SessionTTLSeconds: 2592000, KeepaliveSeconds: 20,
 			},
 			`{"protocol_version":"v2","broker_version":"2.0.0","auth":{"provider":"github","device_flow":true},` +

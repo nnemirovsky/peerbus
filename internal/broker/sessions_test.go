@@ -216,7 +216,7 @@ func TestSession_InvalidNames(t *testing.T) {
 			return tb.post(t, wire.PathSessionEnsure, token, wire.SessionEnsureRequest{Session: name})
 		},
 		"session/delete": func(name string) reply {
-			return tb.post(t, wire.PathSessionDelete, token, wire.SessionDeleteRequest{Session: name})
+			return tb.post(t, wire.PathSessionDelete, token, wire.SessionRequest{Session: name})
 		},
 		"subscriptions": func(name string) reply {
 			return tb.post(t, wire.PathSubscriptions, token, wire.SessionRequest{Session: name})
@@ -372,7 +372,7 @@ func TestSessionDelete(t *testing.T) {
 		t.Fatalf("GetLog: %v", err)
 	}
 
-	r := tb.post(t, wire.PathSessionDelete, token, wire.SessionDeleteRequest{Session: "laptop"})
+	r := tb.post(t, wire.PathSessionDelete, token, wire.SessionRequest{Session: "laptop"})
 	decodeReply[wire.Empty](t, r)
 	if body := strings.TrimSpace(string(r.body)); body != `{}` {
 		t.Errorf("body = %s, want {}", body)
@@ -469,7 +469,7 @@ func TestSession_OtherLogin(t *testing.T) {
 		path string
 		req  any
 	}{
-		{"delete", wire.PathSessionDelete, wire.SessionDeleteRequest{Session: "laptop"}},
+		{"delete", wire.PathSessionDelete, wire.SessionRequest{Session: "laptop"}},
 		{"subscriptions", wire.PathSubscriptions, wire.SessionRequest{Session: "laptop"}},
 		{"subscribe", wire.PathSubscribe, wire.SubscribeRequest{Session: "laptop", Topic: "notes", From: "end"}},
 		{"subscribe to a new topic", wire.PathSubscribe, wire.SubscribeRequest{Session: "laptop", Topic: "fresh"}},
@@ -495,7 +495,7 @@ func TestSession_OtherLogin(t *testing.T) {
 	if own := tb.ensureSession(t, "bob", "laptop"); !own.Created {
 		t.Errorf("bob's own session of that name = %+v, want it created", own)
 	}
-	decodeReply[wire.Empty](t, tb.post(t, wire.PathSessionDelete, bob, wire.SessionDeleteRequest{Session: "laptop"}))
+	decodeReply[wire.Empty](t, tb.post(t, wire.PathSessionDelete, bob, wire.SessionRequest{Session: "laptop"}))
 	if _, err := tb.store.GetSession("alice", "laptop"); err != nil {
 		t.Errorf("deleting bob's session removed alice's: %v", err)
 	}
@@ -550,7 +550,7 @@ func TestSessionsAndTopics_StoreFailure(t *testing.T) {
 			return err
 		},
 		"SessionDelete": func() error {
-			_, err := tb.svc.SessionDelete(alice, wire.SessionDeleteRequest{Session: "laptop"})
+			_, err := tb.svc.SessionDelete(alice, wire.SessionRequest{Session: "laptop"})
 			return err
 		},
 		"TopicEnsure": func() error {

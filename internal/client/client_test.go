@@ -76,7 +76,7 @@ func TestMethods(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Info: %v", err)
 	}
-	if info.ProtocolVersion != wire.ProtocolVersion || info.Limits.MaxMessageBytes != wire.MaxMessageBytesDefault {
+	if info.ProtocolVersion != wire.ProtocolVersion || info.Limits.MaxMessageBytes != wire.DefaultMaxMessageBytes {
 		t.Errorf("info = %+v", info)
 	}
 
@@ -171,7 +171,7 @@ func TestMethods(t *testing.T) {
 	if err := bob.Unsubscribe(ctx, wire.UnsubscribeRequest{Session: "desk", Topic: topic}); err != nil {
 		t.Fatalf("Unsubscribe: %v", err)
 	}
-	if err := bob.SessionDelete(ctx, wire.SessionDeleteRequest{Session: "desk"}); err != nil {
+	if err := bob.SessionDelete(ctx, wire.SessionRequest{Session: "desk"}); err != nil {
 		t.Fatalf("SessionDelete: %v", err)
 	}
 	if _, err := bob.Pull(ctx, wire.PullRequest{Session: "desk"}); err == nil {

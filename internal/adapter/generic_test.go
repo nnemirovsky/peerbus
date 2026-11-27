@@ -658,7 +658,7 @@ func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
 		}
 
 		c := client.New(b.URL(), b.Token("bob"))
-		if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+		if err := c.SessionDelete(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -727,7 +727,7 @@ func TestGeneric_RemovedSessionIsMadeAgain(t *testing.T) {
 			bob := startGeneric(t, b, "bob", "work")
 			bob.drain()
 			c := client.New(b.URL(), b.Token("bob"))
-			if err := c.SessionDelete(context.Background(), wire.SessionDeleteRequest{Session: "work"}); err != nil {
+			if err := c.SessionDelete(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
 				t.Fatal(err)
 			}
 			if r := call(bob); r.IsError {

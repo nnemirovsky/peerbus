@@ -13,10 +13,6 @@ import (
 )
 
 const (
-	// DefaultSource is the payload `source` a Sender stamps: a label that
-	// says the message came through this client library. A receiver must not
-	// read anything into it, any sender can write any label.
-	DefaultSource = "peer-bus"
 	// sendRetries is how many times a failed send is repeated after the
 	// first attempt.
 	sendRetries = 3
@@ -63,7 +59,7 @@ func (s *Sender) Send(ctx context.Context, kind wire.Kind, to string, body json.
 		To:     to,
 		Kind:   kind,
 		TS:     now().UTC().Format(time.RFC3339),
-		Source: DefaultSource,
+		Source: wire.DefaultSource,
 		Body:   body,
 	})
 	if err != nil {

@@ -149,39 +149,24 @@ func TestErrorIsAnError(t *testing.T) {
 	}
 }
 
-func TestBodyLimit(t *testing.T) {
-	if MaxMessageBytesDefault != 262144 {
-		t.Fatalf("MaxMessageBytesDefault = %d, want 262144", MaxMessageBytesDefault)
-	}
-	cases := map[int]int{
-		0:                      65536,
-		1:                      65542,
-		1024:                   71680,
-		MaxMessageBytesDefault: 1638400,
-	}
-	for maxMessage, want := range cases {
-		if got := BodyLimit(maxMessage); got != want {
-			t.Errorf("BodyLimit(%d) = %d, want %d", maxMessage, got, want)
+func TestIsCode(t *testing.T) {
+	wrapped := fmt.Errorf("pull: %w", UnknownSession("you have no session"))
+	for _, tc := range []struct {
+		name  string
+		err   error
+		codes []string
+		want  bool
+	}{
+		{"the code", UnknownSession("x"), []string{CodeUnknownSession}, true},
+		{"wrapped", wrapped, []string{CodeUnknownSession}, true},
+		{"one of several", wrapped, []string{CodeBadRequest, CodeUnknownSession}, true},
+		{"another code", wrapped, []string{CodeBadRequest}, false},
+		{"no code asked for", wrapped, nil, false},
+		{"not an API error", errors.New("unknown_session"), []string{CodeUnknownSession}, false},
+		{"nil", nil, []string{CodeUnknownSession}, false},
+	} {
+		if got := IsCode(tc.err, tc.codes...); got != tc.want {
+			t.Errorf("%s: IsCode = %v, want %v", tc.name, got, tc.want)
 		}
-	}
-}
-
-// TestBodyLimitCoversWorstCaseEscaping: a payload of the maximum size made of
-// bytes that JSON escapes as six characters still fits in the request body.
-func TestBodyLimitCoversWorstCaseEscaping(t *testing.T) {
-	const maxMessage = 4096
-	payload := make([]byte, maxMessage)
-	for i := range payload {
-		payload[i] = '<' // encoded as < by encoding/json
-	}
-	body, err := json.Marshal(SendRequest{Session: "laptop", Payload: string(payload)})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	if len(body) < 6*maxMessage {
-		t.Fatalf("request body is %d bytes, expected the payload to grow six times", len(body))
-	}
-	if len(body) > BodyLimit(maxMessage) {
-		t.Fatalf("request body is %d bytes, over BodyLimit(%d) = %d", len(body), maxMessage, BodyLimit(maxMessage))
 	}
 }

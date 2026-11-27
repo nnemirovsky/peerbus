@@ -203,3 +203,34 @@ func TestCanonicalPeer(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginOf(t *testing.T) {
+	for _, tc := range []struct{ peer, want string }{
+		{"alice/laptop", "alice"},
+		{"alice/", "alice"},
+		{"/laptop", ""},
+		{"alice", "alice"},
+		{"alice/a/b", "alice"},
+		{"", ""},
+	} {
+		if got := LoginOf(tc.peer); got != tc.want {
+			t.Errorf("LoginOf(%q) = %q, want %q", tc.peer, got, tc.want)
+		}
+	}
+	if got := LoginOf(PeerName("Alice", "laptop")); got != "alice" {
+		t.Errorf("LoginOf of a peer name = %q, want the login PeerName wrote", got)
+	}
+}
+
+func TestEcho(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{"short", "abc", `"abc"`},
+		{"quoted", "a\"b\n", `"a\"b\n"`},
+		{"at the limit", strings.Repeat("x", 80), `"` + strings.Repeat("x", 80) + `"`},
+		{"over the limit", strings.Repeat("x", 81), `"` + strings.Repeat("x", 80) + `"…`},
+	} {
+		if got := Echo(tc.in); got != tc.want {
+			t.Errorf("%s: Echo = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}

@@ -21,8 +21,6 @@ const (
 	// one query. The byte budget of a page (Config.pageBytes) ends a read
 	// earlier when the records are large.
 	streamPageSize = 500
-	// eventStreamType is the media type of an event stream.
-	eventStreamType = "text/event-stream"
 	// pingComment is the comment line a stream writes as its keep-alive.
 	pingComment = "ping"
 	// keptBufferBytes is the largest write buffer a stream keeps between two
@@ -415,7 +413,7 @@ func (s *Service) serveStream(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	h := w.Header()
-	h.Set("Content-Type", eventStreamType)
+	h.Set("Content-Type", wire.ContentTypeEventStream)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -596,7 +594,7 @@ func (d *delivery) finish(ctx context.Context, cause error) {
 		// attaches again.
 		reason = wire.CodeInternal
 		d.s.log.Error("stream failed", "session", peer, "err", cause)
-		_ = d.out.event(wire.EventError, wire.Internal("internal error"))
+		_ = d.out.event(wire.EventError, wire.Internal(internalMessage))
 	}
 	d.s.log.Debug("stream closed", "session", peer, "reason", reason)
 }

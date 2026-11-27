@@ -12,9 +12,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// maxPullPage is the largest page the broker serves.
-const maxPullPage = 500
-
 // pullRecord is the --json form of one message: the record plus how the
 // receiver classified it and the framed text.
 type pullRecord struct {
@@ -105,7 +102,7 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 	for {
 		want := 0
 		if limit > 0 {
-			want = min(limit-out.n, maxPullPage)
+			want = min(limit-out.n, wire.MaxPullLimit)
 		}
 		reply, err := c.client.Pull(ctx, wire.PullRequest{Session: session, Limit: want, After: client.Floors(seen)})
 		if err != nil {

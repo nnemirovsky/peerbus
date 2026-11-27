@@ -234,7 +234,7 @@ func (a *app) printStatus(rep statusReport) {
 	}
 
 	if rep.Signing.HMAC {
-		p("signing:  hmac-sha256 (secret from the %s)\n", rep.Signing.From)
+		p("signing:  %s (secret from the %s)\n", wire.AlgHMAC, rep.Signing.From)
 	} else {
 		p("signing:  none: messages are sent unsigned\n")
 	}

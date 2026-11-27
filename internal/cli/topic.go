@@ -102,13 +102,13 @@ func (a *app) topicList(ctx context.Context, args []string) error {
 // validFrom reports whether from is a form of the subscribe `from` member.
 func validFrom(from string) bool {
 	switch {
-	case from == "start", from == "end":
+	case from == wire.FromStart, from == wire.FromEnd:
 		return true
-	case strings.HasPrefix(from, "seq:"):
-		n, err := strconv.ParseInt(strings.TrimPrefix(from, "seq:"), 10, 64)
+	case strings.HasPrefix(from, wire.FromSeqPrefix):
+		n, err := strconv.ParseInt(strings.TrimPrefix(from, wire.FromSeqPrefix), 10, 64)
 		return err == nil && n >= 0
-	case strings.HasPrefix(from, "session:"):
-		return wire.ValidateSessionName(strings.TrimPrefix(from, "session:")) == nil
+	case strings.HasPrefix(from, wire.FromSessionPrefix):
+		return wire.ValidateSessionName(strings.TrimPrefix(from, wire.FromSessionPrefix)) == nil
 	}
 	return false
 }

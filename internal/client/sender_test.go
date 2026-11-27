@@ -134,7 +134,7 @@ func TestSenderPaths(t *testing.T) {
 			if res.Tier != tc.tier {
 				t.Errorf("tier = %s (%s), want %s", res.Tier, res.Note, tc.tier)
 			}
-			if res.Payload.From != "bob/desk" || res.Payload.Source != client.DefaultSource {
+			if res.Payload.From != "bob/desk" || res.Payload.Source != wire.DefaultSource {
 				t.Errorf("payload = %+v", res.Payload)
 			}
 			if string(res.Payload.Body) != `{"text":"hello <b>"}` {

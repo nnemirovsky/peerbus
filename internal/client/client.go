@@ -169,11 +169,11 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, out a
 		return fmt.Errorf("client: build the request: %w", err)
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", wire.ContentTypeJSON)
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", wire.ContentTypeJSON)
 	if auth && c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+		req.Header.Set("Authorization", wire.AuthScheme+" "+c.Token)
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
@@ -229,7 +229,7 @@ func (c *Client) replyError(resp *http.Response) error {
 
 func isJSON(contentType string) bool {
 	mt, _, err := mime.ParseMediaType(contentType)
-	return err == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json"))
+	return err == nil && (mt == wire.ContentTypeJSON || strings.HasSuffix(mt, "+json"))
 }
 
 // Info reads GET /v2/info. It needs no token and sends none.
@@ -283,7 +283,7 @@ func (c *Client) SessionList(ctx context.Context, req wire.SessionListRequest) (
 }
 
 // SessionDelete deletes one of the caller's sessions.
-func (c *Client) SessionDelete(ctx context.Context, req wire.SessionDeleteRequest) error {
+func (c *Client) SessionDelete(ctx context.Context, req wire.SessionRequest) error {
 	return c.call(ctx, wire.PathSessionDelete, req, nil)
 }
 

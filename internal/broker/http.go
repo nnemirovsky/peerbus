@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	jsonMediaType = "application/json"
-	bearerScheme  = "Bearer"
+	// internalMessage is all a caller learns about a failure of the broker
+	// itself.
+	internalMessage = "internal error"
 	// openBodyLimit is the limit on the body of a request to an operation
 	// that takes no token. Such a body is read for anybody who reaches the
 	// broker, so it gets the room its request needs (a device-flow handle)
@@ -138,7 +139,7 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(v)
 		}
 		a.s.log.Error("handler panicked", "path", r.URL.Path, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
-		a.s.writeJSON(w, http.StatusInternalServerError, wire.ErrorReply{Error: wire.Internal("internal error")})
+		a.s.writeJSON(w, http.StatusInternalServerError, wire.ErrorReply{Error: wire.Internal(internalMessage)})
 	}()
 	a.s.limitBodyTime(w, r, 0)
 	h, ok := a.routes[r.URL.Path]
@@ -177,8 +178,8 @@ func handle[Req, Resp any](s *Service, authenticated bool, op func(context.Conte
 			s.writeError(w, r, wire.MethodNotAllowed("this path takes POST"))
 			return
 		}
-		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != jsonMediaType {
-			s.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+jsonMediaType))
+		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
+			s.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
 			return
 		}
 		var caller Caller
@@ -212,7 +213,7 @@ func handle[Req, Resp any](s *Service, authenticated bool, op func(context.Conte
 // and "" when the request has no such header.
 func bearerToken(r *http.Request) string {
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok || !strings.EqualFold(scheme, bearerScheme) {
+	if !ok || !strings.EqualFold(scheme, wire.AuthScheme) {
 		return ""
 	}
 	return strings.TrimSpace(token)
@@ -268,7 +269,7 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	var apiErr *wire.Error
 	if !errors.As(err, &apiErr) {
 		s.log.Error("request failed", "path", r.URL.Path, "err", err)
-		apiErr = wire.Internal("internal error")
+		apiErr = wire.Internal(internalMessage)
 	}
 	status := apiErr.Status
 	if status == 0 {
@@ -276,7 +277,7 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 	switch status {
 	case http.StatusUnauthorized:
-		w.Header().Set("WWW-Authenticate", bearerScheme)
+		w.Header().Set("WWW-Authenticate", wire.AuthScheme)
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfterSeconds))
 	}
@@ -301,9 +302,9 @@ func (s *Service) writeJSON(w http.ResponseWriter, status int, v any) {
 		// with a fixed body rather than with half a reply.
 		status = http.StatusInternalServerError
 		buf.Reset()
-		buf.WriteString(`{"error":{"code":"` + wire.CodeInternal + `","message":"internal error"}}` + "\n")
+		buf.WriteString(`{"error":{"code":"` + wire.CodeInternal + `","message":"` + internalMessage + `"}}` + "\n")
 	}
-	w.Header().Set("Content-Type", jsonMediaType)
+	w.Header().Set("Content-Type", wire.ContentTypeJSON)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))

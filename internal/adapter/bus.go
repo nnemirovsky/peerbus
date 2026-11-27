@@ -58,7 +58,7 @@ func (b *apiBus) withSession(ctx context.Context, op func(session string) error)
 		return err
 	}
 	err = op(session)
-	if !isCode(err, wire.CodeUnknownSession) {
+	if !wire.IsCode(err, wire.CodeUnknownSession) {
 		return err
 	}
 	reply, eerr := b.client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: session})

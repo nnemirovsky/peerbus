@@ -759,7 +759,7 @@ func TestStream_SessionDeleted(t *testing.T) {
 	desk.backlog(t)
 
 	decodeReply[wire.Empty](t, tb.post(t, wire.PathSessionDelete, tb.token(t, "alice"),
-		wire.SessionDeleteRequest{Session: "laptop"}))
+		wire.SessionRequest{Session: "laptop"}))
 	apiErr := laptop.errorEvent(t, wire.CodeUnknownSession)
 	if !strings.Contains(apiErr.Message, `"laptop"`) {
 		t.Errorf("message %q does not name the session", apiErr.Message)
@@ -1033,7 +1033,7 @@ func TestStream_ConcurrentSenders(t *testing.T) {
 func TestStream_LargestPayload(t *testing.T) {
 	tb := twoPeers(t)
 	limit := tb.svc.cfg.MaxMessageBytes
-	if limit != wire.MaxMessageBytesDefault {
+	if limit != wire.DefaultMaxMessageBytes {
 		t.Fatalf("the limit is %d, want the default", limit)
 	}
 	build := func(text string) string {
