@@ -2,8 +2,10 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"sync"
 
@@ -45,7 +47,7 @@ type genericBus struct {
 
 	maxRecords, maxBytes int
 
-	// mu guards the pending batch and serialises drains and flushes.
+	// mu guards the pending batch and serialises drains.
 	mu sync.Mutex
 	// pendingAcks are the cumulative acks (highest seq per log) of the
 	// batches returned and not acked yet; pendingIDs are the ids of every
@@ -54,9 +56,13 @@ type genericBus struct {
 	pendingAcks []wire.AckEntry
 	pendingIDs  map[string]wire.LogRef
 	// last is the batch of the last drain for as long as it can be taken
-	// back: until the host comes back (the next drain, or a flush before a
-	// cursor moves). Nil otherwise.
+	// back: until the host comes back with the next drain. Nil otherwise.
 	last *drainedBatch
+
+	// movedMu guards moved: the topics whose cursor the host moved through
+	// this adapter since the last drain (see cursorMoved).
+	movedMu sync.Mutex
+	moved   []wire.LogRef
 }
 
 // drainedBatch is what one drain added to the pending batch, kept so that the
@@ -75,11 +81,11 @@ type drainedBatch struct {
 // flush does not ack it, and the records it returned leave the seen-id cache,
 // so the next drain returns them again.
 //
-// It does nothing once the host came back: a drain or a flush that began
-// counts the batch as received, and a request the host withdrew after it had
-// made the next one is a duplicate at worst. That is also why a drain or a
-// flush that is under way is not waited for: it holds the lock, it began with
-// the batch, so there is nothing left to take back.
+// It does nothing once the host came back: a drain that began counts the
+// batch as received, and a request the host withdrew after it had made the
+// next one is a duplicate at worst. That is also why a drain that is under
+// way is not waited for: it holds the lock, it began with the batch, so there
+// is nothing left to take back.
 func (b *genericBus) undelivered(batch *drainedBatch) {
 	if !b.mu.TryLock() {
 		return
@@ -93,14 +99,6 @@ func (b *genericBus) undelivered(batch *drainedBatch) {
 	b.rcv.Forget(batch.fresh...)
 	b.log.Warn("the result of a drain did not reach the host; its messages come again with the next one",
 		"messages", len(batch.fresh))
-}
-
-// flush sends the acks left pending and, when the broker confirmed them,
-// forgets the ids of the batch and clears both. On failure both stay pending.
-func (b *genericBus) flush(ctx context.Context, session string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.flushLocked(ctx, session)
 }
 
 // settle drops what is pending for one log, or for every log when log is nil.
@@ -124,11 +122,13 @@ func (b *genericBus) settle(log *wire.LogRef) {
 	b.pendingAcks = kept
 }
 
-// flushLocked is flush under b.mu.
+// flushLocked sends the acks left pending and, when the broker confirmed
+// them, forgets the ids of the batch and clears both. On failure both stay
+// pending. The caller holds b.mu.
 //
 // An ack the broker will never take is given up, or it would stay pending for
-// ever and block every later subscribe with from and every unsubscribe: the
-// session is gone and its cursors with it (unknown_session), or one entry
+// ever and every later drain would send it again: the session is gone and its
+// cursors with it (unknown_session), or one entry
 // points beyond the head of its log (bad_request). The broker never makes a
 // log shorter (a log that is removed and made again goes on numbering), so
 // the second is the answer of a broker whose database was put back to an
@@ -200,6 +200,7 @@ func (b *genericBus) Drain(ctx context.Context) (out mcp.Drained, err error) {
 func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.dropMoved()
 	if err := b.flushLocked(ctx, session); err != nil {
 		b.log.Warn("could not acknowledge the previous batch, it stays pending", "err", err)
 	}
@@ -260,41 +261,80 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 }
 
 // Subscribe subscribes the session to a topic. An explicit from moves the
-// cursor, so the pending batch is flushed first: the host came back, so the
-// batch counts as consumed, and its ack is one for the cursor as it was. An
-// ack sets a cursor to max(cursor, seq); the broker does not let one from
-// before a rewind undo the rewind (it does not apply a stale ack), and the
-// adapter does not lean on that: it sends what it holds while it still means
-// what it says. When the flush fails the call fails and the broker is not
-// asked to subscribe.
+// cursor: see cursorMoved.
 func (b *genericBus) Subscribe(ctx context.Context, topic, from string) error {
+	err := b.apiBus.Subscribe(ctx, topic, from)
 	if from != "" {
-		if err := b.beforeCursorMove(ctx); err != nil {
-			return err
-		}
+		b.cursorMoved(topic, err)
 	}
-	return b.apiBus.Subscribe(ctx, topic, from)
+	return err
 }
 
-// Unsubscribe removes the subscription to a topic, after the flush Subscribe
-// describes: a later subscribe starts over, and a pending ack must not move
-// its cursor.
+// Unsubscribe removes the subscription to a topic, and its cursor with it: a
+// later subscribe starts over. See cursorMoved.
 func (b *genericBus) Unsubscribe(ctx context.Context, topic string) error {
-	if err := b.beforeCursorMove(ctx); err != nil {
-		return err
-	}
-	return b.apiBus.Unsubscribe(ctx, topic)
+	err := b.apiBus.Unsubscribe(ctx, topic)
+	b.cursorMoved(topic, err)
+	return err
 }
 
-func (b *genericBus) beforeCursorMove(ctx context.Context) error {
-	session, err := b.session(ctx)
-	if err != nil {
-		return err
+// cursorMoved notes that the host moved the cursor of a topic through this
+// adapter, with a call that ended with err. The next drain then drops what the
+// adapter holds for that topic before it does anything else (dropMoved).
+//
+// The call itself acks nothing. A host that moves a cursor while it works
+// through a batch has not come back for more, and a host that dies after the
+// call must find the rest of the batch again, in every log. (The first
+// version sent the pending ack before the call, so that an ack from before a
+// rewind could not undo it. The broker closes that now: it does not apply a
+// stale ack.)
+//
+// What the adapter holds for the topic is of no use after the move. The ack
+// is one for the cursor as it was: the broker would not apply it, or it does
+// not reach beyond the new cursor and changes nothing. The ids are what has
+// to go.
+// While they sit in the seen-id cache a replay is dropped as a redelivery,
+// and they sit there until the ack of the batch is settled. When that ack
+// fails and the pull behind it works, the broker hands the replay out, the
+// cache drops it, and the drain after that acks it: the rewind the host asked
+// for never reaches it. So they are forgotten whatever becomes of the ack.
+//
+// A call the broker refused moved nothing. Any other failure (the broker was
+// not reached, a server error, an answer that could not be read) may be a
+// call that was carried out with its answer lost, so it counts as a move:
+// when it was none, the records of the topic that were pending come once
+// more, and a duplicate is acceptable.
+func (b *genericBus) cursorMoved(topic string, err error) {
+	if refused(err) {
+		return
 	}
-	if err := b.flush(ctx, session); err != nil {
-		return fmt.Errorf("could not acknowledge the messages already returned, so the cursor was not moved: %w", err)
+	b.movedMu.Lock()
+	defer b.movedMu.Unlock()
+	b.moved = append(b.moved, wire.LogRef{Kind: wire.KindTopic, Name: topic})
+}
+
+// refused reports whether err is the broker's answer that it did not carry a
+// call out: an API error with a 4xx status.
+func refused(err error) bool {
+	var apiErr *wire.Error
+	return errors.As(err, &apiErr) &&
+		apiErr.Status >= http.StatusBadRequest && apiErr.Status < http.StatusInternalServerError
+}
+
+// dropMoved drops what is pending for the topics whose cursor the host moved
+// since the last drain: their acks are not sent and their ids leave the
+// seen-id cache. The caller holds b.mu. It runs at the start of a drain and
+// not with the call that moved the cursor, so that the pending batch changes
+// under b.mu in a drain and nowhere else (see undelivered), and a batch that
+// is taken back in between is covered as well.
+func (b *genericBus) dropMoved() {
+	b.movedMu.Lock()
+	moved := b.moved
+	b.moved = nil
+	b.movedMu.Unlock()
+	for i := range moved {
+		b.settle(&moved[i])
 	}
-	return nil
 }
 
 // genericMode is the running generic adapter.

@@ -320,23 +320,27 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 			if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 				t.Fatalf("cursor = %d after the rewind, want 0", c)
 			}
-			if n := mode.bus.rcv.Dedupe.Len(); n != 0 {
-				t.Fatalf("seen-id cache holds %d ids after the flush, want 0", n)
-			}
 			got := bob.drain()
 			if len(got) != 3 {
 				t.Fatalf("drain after the rewind = %d messages, want the whole history (3)", len(got))
 			}
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
+				t.Fatalf("cursor = %d after the drain of the replay, want 0: the ack from before the rewind must not count", c)
+			}
 			bob.drain()
 			if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
 				t.Fatalf("cursor = %d at the end, want the head (3)", c)
+			}
+			if acks, ids, seen := pendingOf(mode); acks+ids+seen != 0 {
+				t.Fatalf("at the end: %d acks and %d ids pending, %d ids in the seen-id cache; want none", acks, ids, seen)
 			}
 		})
 	}
 }
 
 // TestGeneric_UnsubscribeThenSubscribeStartsOver: after an unsubscribe a new
-// subscription replays the topic, with the pending batch flushed first.
+// subscription replays the topic, also when the batch from before is still
+// unacked.
 func TestGeneric_UnsubscribeThenSubscribeStartsOver(t *testing.T) {
 	b := brokertest.New(t)
 	bob := startGeneric(t, b, "bob", "work")
@@ -350,39 +354,6 @@ func TestGeneric_UnsubscribeThenSubscribeStartsOver(t *testing.T) {
 	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 	if got := bob.drain(); len(got) != 2 {
 		t.Fatalf("drain after resubscribing = %d messages, want the history (2)", len(got))
-	}
-}
-
-// TestGeneric_FailedFlushBlocksTheCursorMove: when the pending batch cannot be
-// acked, a subscribe with from fails and the cursor stays where it is.
-func TestGeneric_FailedFlushBlocksTheCursorMove(t *testing.T) {
-	b := brokertest.New(t)
-	proxy := newBrokenAcks(t, b)
-	cfg := cfgFor(t, b, "bob", "work")
-	cfg.Client.BaseURL = proxy.srv.URL
-	bob := startHost(t, newGeneric, cfg)
-	bob.Handshake()
-	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
-	postN(t, b, "t1", 2)
-	if got := bob.drain(); len(got) != 2 {
-		t.Fatalf("drain = %d, want 2", len(got))
-	}
-
-	proxy.fail.Store(true)
-	if r := bob.Call("bus_subscribe", map[string]any{"topic": "t1", "from": "end"}); !r.IsError {
-		t.Fatalf("subscribe with from succeeded although the flush failed: %s", r.Text)
-	}
-	if r := bob.Call("bus_unsubscribe", map[string]any{"topic": "t1"}); !r.IsError {
-		t.Fatalf("unsubscribe succeeded although the flush failed: %s", r.Text)
-	}
-	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
-		t.Fatalf("cursor = %d, want 0: the broker must not have been called", c)
-	}
-
-	proxy.fail.Store(false)
-	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "end"})
-	if c := b.Cursor("bob", "work", topicLog("t1")); c != 2 {
-		t.Fatalf("cursor = %d once the flush works, want 2", c)
 	}
 }
 
@@ -643,8 +614,9 @@ func TestGeneric_DropsDirectMessageForAnotherPeer(t *testing.T) {
 }
 
 // TestGeneric_AckRefusedForGoodIsDropped: an ack the broker will never take
-// must not stay pending, or every later drain would send it again and every
-// subscribe with from and unsubscribe would fail until the adapter restarts.
+// must not stay pending, or every later drain would send it again, and the
+// ids of its batch would stay in the seen-id cache, until the adapter
+// restarts.
 func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
 	t.Run("the session was removed", func(t *testing.T) {
 		b := brokertest.New(t)
@@ -662,12 +634,15 @@ func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// the session is made again by the first call that needs it, and
-		// the ack of the old batch, which nobody can take any more, is gone
-		bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
-		if n := len(mode.bus.pendingAcks) + len(mode.bus.pendingIDs) + mode.bus.rcv.Dedupe.Len(); n != 0 {
-			t.Fatalf("%d acks and ids are still pending for a session that was removed", n)
+		// the drain that sends the ack of the old batch, which nobody can
+		// take any more, drops it and makes the session again
+		if got := bob.drain(); len(got) != 0 {
+			t.Fatalf("drain on the new session = %+v, want nothing: it reads no topic yet", got)
 		}
+		if acks, ids, seen := pendingOf(mode); acks+ids+seen != 0 {
+			t.Fatalf("%d acks and %d ids are still pending for a session that was removed, %d ids in the seen-id cache", acks, ids, seen)
+		}
+		bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 		if got := bob.drain(); len(got) != 2 {
 			t.Fatalf("drain on the new session = %d messages, want the topic from its start (2)", len(got))
 		}
@@ -705,7 +680,6 @@ func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
 		if c := b.Cursor("bob", "work", topicLog("t2")); c != 2 {
 			t.Fatalf("cursor of t2 = %d, want 2: the good ack next to the refused one must be applied", c)
 		}
-		bob.MustCall("bus_unsubscribe", map[string]any{"topic": "t2"})
 	})
 }
 
