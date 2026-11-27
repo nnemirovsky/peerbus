@@ -460,7 +460,7 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 type cliFollowDriver struct {
 	*cliDriver
 	gathered *collector
-	admin    *client.Client
+	b        *brokertest.Broker
 	done     chan int
 }
 
@@ -469,7 +469,7 @@ func startCLIFollow(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver
 	d := &cliFollowDriver{
 		cliDriver: newCLIDriver(t, b, cfg),
 		gathered:  &collector{},
-		admin:     client.New(b.URL(), b.Token(cfg.login)),
+		b:         b,
 		done:      make(chan int, 1),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -493,7 +493,7 @@ func (d *cliFollowDriver) Name() string { return "cli-follow" }
 
 func (d *cliFollowDriver) Receive(time.Duration) []Received {
 	d.t.Helper()
-	waitDrained(d.t, d.admin, d.cfg.session)
+	d.b.WaitDrained(d.cfg.login, d.cfg.session)
 	return d.gathered.take()
 }
 
@@ -674,7 +674,7 @@ var ccHeaderTier = regexp.MustCompile(` · tier (\S+)(?: \(([^)]*)\))? · id `)
 type ccDriver struct {
 	toolDriver
 	gathered *collector
-	admin    *client.Client
+	b        *brokertest.Broker
 
 	mu      sync.Mutex
 	notices []map[string]string
@@ -687,7 +687,7 @@ func startCC(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 
 func startCCDriver(t testing.TB, b *brokertest.Broker, cfg driverConfig) *ccDriver {
 	t.Helper()
-	d := &ccDriver{gathered: &collector{}, admin: client.New(b.URL(), b.Token(cfg.login))}
+	d := &ccDriver{gathered: &collector{}, b: b}
 	d.t, d.name, d.cfg = t, "cc", cfg
 	d.host = startMCPHost(t, adapter.ModeCC, adapterConfig(t, b, cfg), d.onNote)
 	if self := d.host.connect(); self != cfg.self() {
@@ -730,7 +730,7 @@ func (d *ccDriver) onNote(method string, params json.RawMessage) {
 // makes sure every push written so far has been read and returns them.
 func (d *ccDriver) Receive(time.Duration) []Received {
 	d.t.Helper()
-	waitDrained(d.t, d.admin, d.cfg.session)
+	d.b.WaitDrained(d.cfg.login, d.cfg.session)
 	// the response to a request comes after every notification written
 	// before it, and the host handled those first
 	d.host.Request("ping", nil)

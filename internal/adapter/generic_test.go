@@ -103,7 +103,7 @@ func TestGeneric_ManyPagesInOneDrain(t *testing.T) {
 			if again := bob.drain(); len(again) != 0 {
 				t.Fatalf("second drain returned %d messages, want 0", len(again))
 			}
-			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != int64(tc.n) {
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != int64(tc.n) {
 				t.Fatalf("cursor = %d after the second drain, want %d", c, tc.n)
 			}
 		})
@@ -135,7 +135,7 @@ func TestGeneric_FailedAckLosesNothingAndRepeatsNothing(t *testing.T) {
 	if len(second) != 1 {
 		t.Fatalf("drain with a failing ack = %d messages, want only the new one: %+v", len(second), second)
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d while acks fail, want 0", c)
 	}
 	if third := bob.drain(); len(third) != 0 {
@@ -146,7 +146,7 @@ func TestGeneric_FailedAckLosesNothingAndRepeatsNothing(t *testing.T) {
 	if last := bob.drain(); len(last) != 0 {
 		t.Fatalf("drain after the ack recovered returned %d messages again", len(last))
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 3 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
 		t.Fatalf("cursor = %d after the ack recovered, want 3", c)
 	}
 	if n := mode.bus.rcv.Dedupe.Len(); n != 0 {
@@ -168,11 +168,11 @@ func TestGeneric_AckComesWithTheNextDrainOnly(t *testing.T) {
 	if got := bob.drain(); len(got) != 2 {
 		t.Fatalf("drain = %d messages, want 2", len(got))
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d right after a drain, want 0 (the ack is deferred)", c)
 	}
 	bob.drain()
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 2 {
 		t.Fatalf("cursor = %d after the next drain, want 2", c)
 	}
 }
@@ -214,7 +214,7 @@ func TestGeneric_ShutdownAcksNothing(t *testing.T) {
 			}
 
 			end(t, bob)
-			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 				t.Fatalf("cursor = %d after the adapter ended, want 0: the batch was acked although the host never came back for more", c)
 			}
 
@@ -281,7 +281,7 @@ func TestGeneric_DrainDropsTamperedMessage(t *testing.T) {
 		t.Fatalf("drain = %+v, want only the genuine signed message", got)
 	}
 	bob.drain() // acks the batch, the dropped record included
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 2 {
 		t.Fatalf("cursor = %d, want 2: the dropped record is acked like a consumed one", c)
 	}
 	if again := bob.drain(); len(again) != 0 {
@@ -317,7 +317,7 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 			}
 
 			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "start"})
-			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 				t.Fatalf("cursor = %d after the rewind, want 0", c)
 			}
 			if n := mode.bus.rcv.Dedupe.Len(); n != 0 {
@@ -328,7 +328,7 @@ func TestGeneric_SubscribeFromStartReturnsHistoryAgain(t *testing.T) {
 				t.Fatalf("drain after the rewind = %d messages, want the whole history (3)", len(got))
 			}
 			bob.drain()
-			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 3 {
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
 				t.Fatalf("cursor = %d at the end, want the head (3)", c)
 			}
 		})
@@ -375,13 +375,13 @@ func TestGeneric_FailedFlushBlocksTheCursorMove(t *testing.T) {
 	if r := bob.Call("bus_unsubscribe", map[string]any{"topic": "t1"}); !r.IsError {
 		t.Fatalf("unsubscribe succeeded although the flush failed: %s", r.Text)
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d, want 0: the broker must not have been called", c)
 	}
 
 	proxy.fail.Store(false)
 	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1", "from": "end"})
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 2 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 2 {
 		t.Fatalf("cursor = %d once the flush works, want 2", c)
 	}
 }
@@ -494,7 +494,7 @@ func TestGeneric_StdinOpenEndsWhenContextIsCancelled(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("Run did not return after its context was cancelled with stdin open")
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d after the cancelled Run, want 0: a shutdown acks nothing", c)
 	}
 }
@@ -558,7 +558,7 @@ func TestGeneric_DrainIsBounded(t *testing.T) {
 			if got, more := bob.drainMore(); len(got) != 0 || more {
 				t.Fatalf("a drain after the last = %d messages, more %v; want nothing", len(got), more)
 			}
-			if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != total {
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != total {
 				t.Fatalf("cursor = %d, want the head (%d)", c, total)
 			}
 		})
@@ -596,7 +596,7 @@ func TestGeneric_PullFailure(t *testing.T) {
 	if len(first) == 0 || len(first) >= 6 || !more {
 		t.Fatalf("a drain whose second pull failed = %d messages, more %v; want page one and more", len(first), more)
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d after the partial drain, want 0", c)
 	}
 
@@ -612,7 +612,7 @@ func TestGeneric_PullFailure(t *testing.T) {
 		}
 	}
 	bob.drain()
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 6 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 6 {
 		t.Fatalf("cursor = %d at the end, want the head (6)", c)
 	}
 }
@@ -702,7 +702,7 @@ func TestGeneric_AckRefusedForGoodIsDropped(t *testing.T) {
 		if got := bob.drain(); len(got) != 2 {
 			t.Fatalf("drain = %d messages, want the 2 of t1 again: their ack was refused and dropped", len(got))
 		}
-		if c := cursorOf(t, b, "bob", "work", topicLog("t2")); c != 2 {
+		if c := b.Cursor("bob", "work", topicLog("t2")); c != 2 {
 			t.Fatalf("cursor of t2 = %d, want 2: the good ack next to the refused one must be applied", c)
 		}
 		bob.MustCall("bus_unsubscribe", map[string]any{"topic": "t2"})

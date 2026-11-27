@@ -351,23 +351,6 @@ func (b *rewritingBody) Read(p []byte) (int, error) {
 
 func (b *rewritingBody) Close() error { return b.closer.Close() }
 
-// cursorOf returns the cursor of the session's subscription to a log.
-func cursorOf(t testing.TB, b *brokertest.Broker, login, session string, log wire.LogRef) int64 {
-	t.Helper()
-	c := client.New(b.URL(), b.Token(login))
-	reply, err := c.Subscriptions(context.Background(), wire.SessionRequest{Session: session})
-	if err != nil {
-		t.Fatalf("subscriptions: %v", err)
-	}
-	for _, s := range reply.Subscriptions {
-		if s.Log == log {
-			return s.Cursor
-		}
-	}
-	t.Fatalf("no subscription to %v", log)
-	return 0
-}
-
 // newSigner returns an HMAC signer for secret.
 func newSigner(secret string) (trust.Signer, error) {
 	return trust.NewHMACSigner([]byte(secret))

@@ -156,14 +156,9 @@ func unread(t *testing.T, c *client.Client) int64 {
 
 func waitUnread(t *testing.T, c *client.Client, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(testTimeout)
-	for time.Now().Before(deadline) {
-		if unread(t, c) == want {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("unread = %d, want %d", unread(t, c), want)
+	brokertest.Eventually(t, testTimeout, fmt.Sprintf("%d unread records", want), func() bool {
+		return unread(t, c) == want
+	})
 }
 
 // TestFollowerBacklogThenLive reads a backlog (in byte pages of the broker's
@@ -258,13 +253,9 @@ func TestFollowerSurfacesAReplayAfterARewind(t *testing.T) {
 	waitUnread(t, alice, 0)
 	// the broker has the acks; the follower forgets an id when the reply
 	// of its ack arrives, which is a moment later
-	deadline := time.Now().Add(testTimeout)
-	for h.f.Receiver.Dedupe.Len() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := h.f.Receiver.Dedupe.Len(); n != 0 {
-		t.Fatalf("the seen-id cache holds %d ids after every ack was confirmed, want 0", n)
-	}
+	brokertest.Eventually(t, testTimeout, "the seen-id cache to be empty after every ack was confirmed", func() bool {
+		return h.f.Receiver.Dedupe.Len() == 0
+	})
 
 	other := client.New(b.URL(), b.Token("alice"))
 	for _, tc := range []struct {
@@ -331,10 +322,7 @@ func TestFollowerForgetsAnAckWhoseReplyWasLost(t *testing.T) {
 	// attach 4: caught-up, then the replay of both reaches the handler
 	h.expect("one", "two", "one", "two")
 	h.expectNothing()
-	deadline := time.Now().Add(testTimeout)
-	for acks.Load() < 5 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	brokertest.Eventually(t, testTimeout, "the fifth ack", func() bool { return acks.Load() >= 5 })
 	if acks.Load() != 5 {
 		t.Errorf("acks = %d, want 5", acks.Load())
 	}
@@ -531,10 +519,7 @@ func TestFollowerSilentStream(t *testing.T) {
 	h.waitConnected()
 	h.waitConnected()
 	h.expect("after the silence")
-	deadline := time.Now().Add(testTimeout)
-	for acks.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	brokertest.Eventually(t, testTimeout, "the ack", func() bool { return acks.Load() != 0 })
 	if acks.Load() != 1 {
 		t.Errorf("acks = %d, want 1", acks.Load())
 	}

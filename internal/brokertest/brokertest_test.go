@@ -80,6 +80,8 @@ func errorCode(t *testing.T, body []byte) string {
 // eventStream is the lines of an open event stream.
 type eventStream struct {
 	lines *bufio.Reader
+	// detach ends the stream from the client side.
+	detach func()
 }
 
 // attach opens the event stream of a session. The stream ends with the test
@@ -102,7 +104,10 @@ func attach(t *testing.T, b *brokertest.Broker, token, session string) *eventStr
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET stream: status %d", resp.StatusCode)
 	}
-	return &eventStream{lines: bufio.NewReader(resp.Body)}
+	return &eventStream{lines: bufio.NewReader(resp.Body), detach: func() {
+		cancel()
+		_ = resp.Body.Close()
+	}}
 }
 
 // until reads the stream up to the first line that starts with prefix and

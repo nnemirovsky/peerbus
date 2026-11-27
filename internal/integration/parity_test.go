@@ -223,9 +223,9 @@ func TestParity_SessionTakeover(t *testing.T) {
 	f := newFixture(t)
 	alice := sender(t, f)
 	first := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
-	waitAttached(t, f.client("alice"), "bob/desk", true)
+	f.b.WaitAttached("bob/desk", true)
 	second := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
-	eventually(t, "the first adapter to be told", func() bool {
+	brokertest.Eventually(t, testTimeout, "the first adapter to be told", func() bool {
 		for _, n := range first.systemNotices() {
 			if n[channel.MetaEvent] == channel.EventReplaced {
 				return true
@@ -250,7 +250,7 @@ func TestParity_SessionTakeover(t *testing.T) {
 func TestParity_PeerDiscovery(t *testing.T) {
 	f := newFixture(t)
 	startCCDriver(t, f.b, driverConfig{login: "alice", session: "pushy"})
-	waitAttached(t, f.client("alice"), "alice/pushy", true)
+	f.b.WaitAttached("alice/pushy", true)
 	f.ensure("bob", "idle")
 	me := startGeneric(t, f.b, driverConfig{login: "bob", session: "me"}).(*genericDriver)
 
@@ -392,7 +392,7 @@ func TestParity_BadTokenRejected(t *testing.T) {
 func TestParity_NothingBeforeInitialized(t *testing.T) {
 	f := newFixture(t)
 	alice := sender(t, f)
-	bob := f.ensure("bob", "idle")
+	f.ensure("bob", "idle")
 	if err := alice.Direct("bob/idle", text("waiting for you")); err != nil {
 		t.Fatal(err)
 	}
@@ -417,10 +417,10 @@ func TestParity_NothingBeforeInitialized(t *testing.T) {
 	settle := time.NewTimer(300 * time.Millisecond)
 	defer settle.Stop()
 	for waiting := true; waiting; {
-		if attached(t, f.client("alice"), "bob/idle") {
+		if f.b.Attached("bob/idle") {
 			t.Fatal("the stream is attached before notifications/initialized")
 		}
-		if c := cursor(t, bob, "idle", inbox); c != 0 {
+		if c := f.b.Cursor("bob", "idle", inbox); c != 0 {
 			t.Fatalf("cursor = %d before notifications/initialized: a push nobody received was acked", c)
 		}
 		select {
@@ -443,7 +443,7 @@ func TestParity_NothingBeforeInitialized(t *testing.T) {
 			if !strings.Contains(p.Content, "| waiting for you") {
 				t.Fatalf("push = %q, want the message that was waiting", p.Content)
 			}
-			waitDrained(t, bob, "idle")
+			f.b.WaitDrained("bob", "idle")
 			return
 		case <-deadline:
 			t.Fatal("the backlog was not pushed after notifications/initialized")

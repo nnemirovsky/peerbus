@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -277,23 +278,6 @@ func (p *proc) waitOutput(re *regexp.Regexp, fromStderr bool) []string {
 		case <-deadline.C:
 			p.t.Fatalf("%s did not print %v in time\nstdout:\n%s\nstderr:\n%s",
 				p.name, re, p.stdout.all.String(), p.stderr.String())
-		case <-tick.C:
-		}
-	}
-}
-
-// eventually polls cond until it holds and fails the test after
-// waitTimeout.
-func eventually(t testing.TB, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.NewTimer(waitTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(pollInterval)
-	defer tick.Stop()
-	for !cond() {
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out waiting for %s", what)
 		case <-tick.C:
 		}
 	}
@@ -726,7 +710,7 @@ func (f *follower) messages() []shown {
 // waitCount waits until the follow has printed n messages.
 func (f *follower) waitCount(n int) []shown {
 	f.t.Helper()
-	eventually(f.t, fmt.Sprintf("the follow to print %d messages", n), func() bool {
+	brokertest.Eventually(f.t, waitTimeout, fmt.Sprintf("the follow to print %d messages", n), func() bool {
 		if f.p.exited() {
 			f.t.Fatalf("the follow ended (exit %d) after %d of %d messages:\n%s",
 				f.p.exitCode(), len(f.messages()), n, f.p.stderr.String())
@@ -743,7 +727,7 @@ func (f *follower) waitCount(n int) []shown {
 func (f *follower) settled(u *user, n int) []shown {
 	f.t.Helper()
 	f.waitCount(n)
-	eventually(f.t, "the follow to ack what it printed", func() bool { return len(u.unread()) == 0 })
+	brokertest.Eventually(f.t, waitTimeout, "the follow to ack what it printed", func() bool { return len(u.unread()) == 0 })
 	return f.messages()
 }
 

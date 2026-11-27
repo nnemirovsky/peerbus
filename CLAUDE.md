@@ -53,7 +53,8 @@ before changing behaviour. Do not duplicate the protocol here.
   independent), the HTTP layer, auth, sessions, topics, send, pull/ack, the
   stream hub, the rate limiter, the sweeper, config from `PEERBUS_*`.
 - `internal/brokertest` — a real broker inside a test, with a controllable
-  clock.
+  clock, probes of a session's state and the one polling wait
+  (`Eventually`).
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`,
   `Receiver` (classify, drop invalid, dedupe).
 - `internal/cli` — the client commands, config files and the config lock;
@@ -261,11 +262,17 @@ credentials file.
   `go test -race ./...` before a change lands.
 - Broker-facing tests use `internal/brokertest` (a real broker, a SQLite file
   in a temp dir, a clock the test moves) and `githubfake` for the GitHub
-  provider.
+  provider. Its probes read the state of a session the way the API reports it
+  (`Cursor`, `Unread`, `Attached`, and `WaitCursor`, `WaitDrained`,
+  `WaitAttached`), and `brokertest.Clock` is the hand-moved clock for anything
+  else. The tests of `internal/broker` and `internal/store` keep helpers of
+  their own, because `brokertest` imports both packages.
 - The `--adapter` mode registry (`internal/adapter/mode.go`) is a **package
   global**. A test that `Register`s a mode restores state with
   `unregisterMode(name)` in `t.Cleanup`.
-- No `time.Sleep` as synchronisation; every test that waits has a timeout.
+- No `time.Sleep` as synchronisation; every test that waits has a timeout. A
+  test that has no channel to wait on polls with `brokertest.Eventually`,
+  never with a loop of its own.
 - MCP hosts in tests are `internal/mcptest` (handshake in two steps, every
   wait bounded, a write to a server that has ended fails instead of hanging).
 - The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`). With

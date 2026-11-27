@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
 	"github.com/nnemirovsky/peerbus/internal/store"
@@ -236,7 +237,7 @@ func cliEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
 	e.subscribe = func(topic string) { u.must("subscribe", topic, "--from", "start") }
 	e.collect = func(n int) []shown {
 		var all []shown
-		eventually(t, fmt.Sprintf("pull to return %d messages", n), func() bool {
+		brokertest.Eventually(t, waitTimeout, fmt.Sprintf("pull to return %d messages", n), func() bool {
 			all = append(all, u.pull()...)
 			return len(all) >= n
 		})
@@ -270,7 +271,7 @@ func ccEndpoint(t *testing.T, b *broker, login, session string) *endpoint {
 		h.waitPushes(n)
 		// the adapter acks a push after it wrote it; with nothing unread,
 		// nothing comes a second time
-		eventually(t, "the cc adapter to ack what it pushed", func() bool { return len(u.unread()) == 0 })
+		brokertest.Eventually(t, waitTimeout, "the cc adapter to ack what it pushed", func() bool { return len(u.unread()) == 0 })
 		h.Request("ping", nil) // every push written before the answer has been read
 		return h.messages()
 	}
@@ -404,7 +405,7 @@ func TestChannelWaitsForInitialized(t *testing.T) {
 
 	h.Initialized()
 	requireTexts(t, "pushed after notifications/initialized", h.waitPushes(1), "waiting-for-you")
-	eventually(t, "the push to be acked", func() bool { return len(bob.unread()) == 0 })
+	brokertest.Eventually(t, waitTimeout, "the push to be acked", func() bool { return len(bob.unread()) == 0 })
 	h.stop()
 }
 

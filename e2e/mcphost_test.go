@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/channel"
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/mcptest"
@@ -121,7 +122,7 @@ func (h *mcpHost) messages() []shown {
 // waitPushes waits until n messages were pushed and returns them all.
 func (h *mcpHost) waitPushes(n int) []shown {
 	h.t.Helper()
-	eventually(h.t, fmt.Sprintf("%s to push %d messages", h.name, n), func() bool {
+	brokertest.Eventually(h.t, waitTimeout, fmt.Sprintf("%s to push %d messages", h.name, n), func() bool {
 		if h.p.exited() {
 			h.t.Fatalf("%s ended (exit %d) after %d of %d pushes:\n%s",
 				h.name, h.p.exitCode(), len(h.messages()), n, h.p.stderr.String())
@@ -135,7 +136,7 @@ func (h *mcpHost) waitPushes(n int) []shown {
 // pushes when its stream is attached.
 func (h *mcpHost) waitNotice() {
 	h.t.Helper()
-	eventually(h.t, h.name+" to announce its connection", func() bool {
+	brokertest.Eventually(h.t, waitTimeout, h.name+" to announce its connection", func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		return len(h.notices) > 0
@@ -170,7 +171,7 @@ func (h *mcpHost) drain() []shown {
 func (h *mcpHost) drainCount(n int) []shown {
 	h.t.Helper()
 	var all []shown
-	eventually(h.t, fmt.Sprintf("%s to drain %d messages", h.name, n), func() bool {
+	brokertest.Eventually(h.t, waitTimeout, fmt.Sprintf("%s to drain %d messages", h.name, n), func() bool {
 		all = append(all, h.drain()...)
 		return len(all) >= n
 	})

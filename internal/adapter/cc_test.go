@@ -86,43 +86,6 @@ func (h *host) noMoreNow() {
 	}
 }
 
-// waitCursor waits until the cursor of the session on a log reaches want.
-func waitCursor(t testing.TB, b *brokertest.Broker, login, session string, log wire.LogRef, want int64) {
-	t.Helper()
-	deadline := time.Now().Add(testTimeout)
-	for {
-		if got := cursorOf(t, b, login, session, log); got >= want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("cursor of %s/%s on %v = %d, want %d", login, session, log, cursorOf(t, b, login, session, log), want)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// waitAttached waits until the session shows the given attached state.
-func waitAttached(t testing.TB, b *brokertest.Broker, peer string, want bool) {
-	t.Helper()
-	c := client.New(b.URL(), b.Token("alice"))
-	deadline := time.Now().Add(testTimeout)
-	for {
-		list, err := c.SessionList(context.Background(), wire.SessionListRequest{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, p := range list.Sessions {
-			if p.Name == peer && p.Attached == want {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not reach attached=%v", peer, want)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // ensureSession creates a session of login on b.
 func ensureSession(t testing.TB, b *brokertest.Broker, login, session string) *client.Client {
 	t.Helper()
@@ -190,7 +153,7 @@ func TestCC_BacklogWaitsForInitialized(t *testing.T) {
 		t.Fatal(res.Error.Message)
 	}
 	for _, l := range []wire.LogRef{topicLog("t1"), inboxLog("bob/work"), broadcastLog} {
-		if c := cursorOf(t, b, "bob", "work", l); c != 0 {
+		if c := b.Cursor("bob", "work", l); c != 0 {
 			t.Fatalf("cursor on %v = %d before initialized, want 0", l, c)
 		}
 	}
@@ -213,9 +176,9 @@ func TestCC_BacklogWaitsForInitialized(t *testing.T) {
 			t.Errorf("kind %s pushed %d times, want 1 (%v)", k, seen[k], seen)
 		}
 	}
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 1)
-	waitCursor(t, b, "bob", "work", inboxLog("bob/work"), 1)
-	waitCursor(t, b, "bob", "work", broadcastLog, 1)
+	b.WaitCursor("bob", "work", topicLog("t1"), 1)
+	b.WaitCursor("bob", "work", inboxLog("bob/work"), 1)
+	b.WaitCursor("bob", "work", broadcastLog, 1)
 
 	// a live message as a fence: nothing else was queued behind it
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "fence"})
@@ -320,7 +283,7 @@ func TestCC_InvalidMessageIsNotPushed(t *testing.T) {
 		t.Fatalf("push = %+v, want the genuine signed message", p)
 	}
 	h.noMoreNow()
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 2)
+	b.WaitCursor("bob", "work", topicLog("t1"), 2)
 }
 
 // failingWriter fails every write while fail is set.
@@ -353,14 +316,8 @@ func TestCC_FailedWriteLeavesMessageUnacked(t *testing.T) {
 
 	fw.fail.Store(true)
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "stuck"})
-	deadline := time.Now().Add(testTimeout)
-	for fw.failed.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the adapter never tried to push")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	brokertest.Eventually(t, testTimeout, "the adapter to try a push", func() bool { return fw.failed.Load() != 0 })
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d after a failed push, want 0", c)
 	}
 	h.stop()
@@ -370,7 +327,7 @@ func TestCC_FailedWriteLeavesMessageUnacked(t *testing.T) {
 	if !strings.Contains(p.Content, "stuck") {
 		t.Fatalf("push = %q", p.Content)
 	}
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 1)
+	b.WaitCursor("bob", "work", topicLog("t1"), 1)
 	next.noMoreNow()
 }
 
@@ -385,7 +342,7 @@ func TestCC_BrokerRestartDoesNotDuplicate(t *testing.T) {
 	if p := h.nextMessage(); !strings.Contains(p.Content, "before") {
 		t.Fatalf("push = %q", p.Content)
 	}
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 1)
+	b.WaitCursor("bob", "work", topicLog("t1"), 1)
 
 	b.Restart()
 	if s := h.nextSystem(); !strings.Contains(s.Content, "connected as bob/work") {
@@ -426,7 +383,7 @@ func TestCC_RewindIsPushedAgain(t *testing.T) {
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "two"})
 	h.nextMessage()
 	h.nextMessage()
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 2)
+	b.WaitCursor("bob", "work", topicLog("t1"), 2)
 
 	rewinds := map[string]func(){
 		"own bus_subscribe": func() {
@@ -446,7 +403,7 @@ func TestCC_RewindIsPushedAgain(t *testing.T) {
 				t.Fatalf("%s: push = %q, want %q", name, p.Content, want)
 			}
 		}
-		waitCursor(t, b, "bob", "work", topicLog("t1"), 2)
+		b.WaitCursor("bob", "work", topicLog("t1"), 2)
 	}
 }
 
@@ -546,11 +503,11 @@ func TestCC_StdinCloseEndsRunAndDetaches(t *testing.T) {
 	b := brokertest.New(t)
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	waitAttached(t, b, "bob/work", true)
+	b.WaitAttached("bob/work", true)
 	if err := h.closeStdin(); err != nil {
 		t.Fatalf("Run returned %v after stdin closed", err)
 	}
-	waitAttached(t, b, "bob/work", false)
+	b.WaitAttached("bob/work", false)
 }
 
 // TestCC_ContextEndsRunWithStdinOpen: cancelling the context ends Run although
@@ -559,7 +516,7 @@ func TestCC_ContextEndsRunWithStdinOpen(t *testing.T) {
 	b := brokertest.New(t)
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	waitAttached(t, b, "bob/work", true)
+	b.WaitAttached("bob/work", true)
 	h.cancel()
 	select {
 	case err := <-h.done:
@@ -570,7 +527,7 @@ func TestCC_ContextEndsRunWithStdinOpen(t *testing.T) {
 	case <-time.After(testTimeout):
 		t.Fatal("Run did not end when its context was cancelled")
 	}
-	waitAttached(t, b, "bob/work", false)
+	b.WaitAttached("bob/work", false)
 }
 
 // TestNewCC_RejectsBadConfig: the constructor refuses what the broker would
@@ -615,13 +572,9 @@ func TestCC_DropsDirectMessageForAnotherPeer(t *testing.T) {
 	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
 
 	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", map[string]any{"text": "for carol only"}, nil)
-	deadline := time.Now().Add(testTimeout)
-	for !proxy.acked(inboxLog("carol/desk")) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the record for another peer was never acked; acks seen: %v", proxy.acks())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	brokertest.Eventually(t, testTimeout, "the ack of the record for another peer", func() bool {
+		return proxy.acked(inboxLog("carol/desk"))
+	})
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "for everybody"})
 	if p := h.nextMessage(); !strings.Contains(p.Content, "for everybody") {
 		t.Fatalf("push = %q, want the topic message: the direct one names another peer", p.Content)
@@ -655,12 +608,12 @@ func TestCC_LostAckIsNotPushedTwice(t *testing.T) {
 			t.Fatalf("notice = %q, want the announcement of a new attach", s.Content)
 		}
 	}
-	if c := cursorOf(t, b, "bob", "work", topicLog("t1")); c != 0 {
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
 		t.Fatalf("cursor = %d while acks fail, want 0", c)
 	}
 
 	proxy.fail.Store(false)
-	waitCursor(t, b, "bob", "work", topicLog("t1"), 1)
+	b.WaitCursor("bob", "work", topicLog("t1"), 1)
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "fence"})
 	if p := h.nextMessage(); !strings.Contains(p.Content, "fence") {
 		t.Fatalf("the next message pushed is %q, want the fence: the first one was pushed twice", p.Content)
@@ -678,7 +631,7 @@ func TestCC_RefusedLoginTellsTheSession(t *testing.T) {
 	b.GitHub().AddUser("bob", 2)
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
-	waitAttached(t, b, "bob/work", true)
+	b.WaitAttached("bob/work", true)
 
 	if revoked, _, err := b.Store().RevokeTokensFor("bob"); err != nil || revoked == 0 {
 		t.Fatalf("revoke the tokens of bob: revoked %d, %v", revoked, err)
@@ -692,7 +645,7 @@ func TestCC_RefusedLoginTellsTheSession(t *testing.T) {
 			t.Fatalf("notice %q does not say %q", s.Content, want)
 		}
 	}
-	waitAttached(t, b, "bob/work", false)
+	b.WaitAttached("bob/work", false)
 }
 
 // TestCC_RemovedSessionIsMadeAgainAndFollowed: a session that is removed on
@@ -703,7 +656,7 @@ func TestCC_RemovedSessionIsMadeAgainAndFollowed(t *testing.T) {
 	h := startCC(t, b, "bob", "work")
 	h.nextSystem()
 	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
-	waitAttached(t, b, "bob/work", true)
+	b.WaitAttached("bob/work", true)
 
 	c := client.New(b.URL(), b.Token("bob"))
 	if err := c.SessionDelete(context.Background(), wire.SessionRequest{Session: "work"}); err != nil {
@@ -716,7 +669,7 @@ func TestCC_RemovedSessionIsMadeAgainAndFollowed(t *testing.T) {
 	if s := h.nextSystem(); !strings.Contains(s.Content, "connected as bob/work") {
 		t.Fatalf("notice = %q, want the announcement of the new attach", s.Content)
 	}
-	waitAttached(t, b, "bob/work", true)
+	b.WaitAttached("bob/work", true)
 
 	// the subscription went with the old session
 	post(t, b, "alice", "src", "t1", map[string]any{"text": "unheard"})

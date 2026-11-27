@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -19,10 +18,6 @@ import (
 
 // testTimeout bounds every wait of these tests.
 const testTimeout = 10 * time.Second
-
-// pollInterval is how often a test looks again at a condition that only the
-// broker can make true.
-const pollInterval = 5 * time.Millisecond
 
 // secretA is an HMAC secret of more than the minimum length, and secretB is
 // another one.
@@ -69,61 +64,6 @@ func (f *fixture) ensure(login, session string) *client.Client {
 		f.t.Fatalf("ensure the session %s/%s: %v", login, session, err)
 	}
 	return c
-}
-
-// eventually polls cond until it holds. It fails the test after testTimeout.
-func eventually(t testing.TB, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.NewTimer(testTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(pollInterval)
-	defer tick.Stop()
-	for !cond() {
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out waiting for %s", what)
-		case <-tick.C:
-		}
-	}
-}
-
-// unread returns how many records the session has not acked, over every log
-// it reads.
-func unread(t testing.TB, c *client.Client, session string) int64 {
-	t.Helper()
-	reply, err := c.Subscriptions(context.Background(), wire.SessionRequest{Session: session})
-	if err != nil {
-		t.Fatalf("subscriptions of %s: %v", session, err)
-	}
-	var n int64
-	for _, s := range reply.Subscriptions {
-		n += s.Unread
-	}
-	return n
-}
-
-// waitDrained waits until the session of c has acked everything it was sent.
-func waitDrained(t testing.TB, c *client.Client, session string) {
-	t.Helper()
-	eventually(t, "the session "+session+" to ack everything", func() bool {
-		return unread(t, c, session) == 0
-	})
-}
-
-// cursor returns the cursor of the session's subscription to a log.
-func cursor(t testing.TB, c *client.Client, session string, log wire.LogRef) int64 {
-	t.Helper()
-	reply, err := c.Subscriptions(context.Background(), wire.SessionRequest{Session: session})
-	if err != nil {
-		t.Fatalf("subscriptions of %s: %v", session, err)
-	}
-	for _, s := range reply.Subscriptions {
-		if s.Log == log {
-			return s.Cursor
-		}
-	}
-	t.Fatalf("%s has no subscription to %v", session, log)
-	return 0
 }
 
 // head returns the seq of the newest message of a topic.
@@ -210,29 +150,4 @@ func postAll(t testing.TB, d Driver, topic string, bodies ...string) {
 			t.Fatalf("%s posts %q: %v", d.Self(), b, err)
 		}
 	}
-}
-
-// attached reports whether the session peer has a stream attached, in the
-// listing the client sees. A session that is not listed has none.
-func attached(t testing.TB, c *client.Client, peer string) bool {
-	t.Helper()
-	list, err := c.SessionList(context.Background(), wire.SessionListRequest{})
-	if err != nil {
-		t.Fatalf("session list: %v", err)
-	}
-	for _, p := range list.Sessions {
-		if p.Name == peer {
-			return p.Attached
-		}
-	}
-	return false
-}
-
-// waitAttached waits until the session peer shows the given attached state
-// in the listing the client sees.
-func waitAttached(t testing.TB, c *client.Client, peer string, want bool) {
-	t.Helper()
-	eventually(t, fmt.Sprintf("%s to be attached=%v", peer, want), func() bool {
-		return attached(t, c, peer) == want
-	})
 }

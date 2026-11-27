@@ -99,24 +99,6 @@ func WithPageBytes(n int) Option {
 	return func(o *options) { o.pageBytes = n }
 }
 
-// clock is a clock that stands still until it is moved.
-type clock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *clock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *clock) advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-}
-
 // logBuffer collects the log of the broker.
 type logBuffer struct {
 	mu  sync.Mutex
@@ -145,7 +127,7 @@ type Broker struct {
 	// the old server still answers and the new server must not write the
 	// chain side by side.
 	appender *audit.Appender
-	clock    *clock
+	clock    *Clock
 	log      *logBuffer
 	gh       *githubfake.Server
 	// addr is the address the broker listens on, the same after a Restart.
@@ -176,7 +158,7 @@ func New(t testing.TB, opts ...Option) *Broker {
 	b := &Broker{
 		t:      t,
 		opts:   o,
-		clock:  &clock{now: time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)},
+		clock:  NewClock(),
 		log:    &logBuffer{},
 		tokens: make(map[string]string),
 	}
@@ -336,7 +318,7 @@ func (b *Broker) Service() *broker.Service {
 func (b *Broker) Now() time.Time { return b.clock.Now() }
 
 // Advance moves the broker's clock forward by d. Nothing else moves it.
-func (b *Broker) Advance(d time.Duration) { b.clock.advance(d) }
+func (b *Broker) Advance(d time.Duration) { b.clock.Advance(d) }
 
 // Logs returns everything the broker has logged, at every level.
 func (b *Broker) Logs() string { return b.log.String() }

@@ -195,7 +195,7 @@ func TestScenarioLostAckIsDeduped(t *testing.T) {
 			proxy.fail.Store(false)
 			wantBodies(t, "the read after acks work again", r.Receive(testTimeout))
 			log := wire.LogRef{Kind: wire.KindTopic, Name: scenarioTopic}
-			if got, want := cursor(t, admin, "s", log), head(t, admin, scenarioTopic); got != want {
+			if got, want := f.b.Cursor("bob", "s", log), head(t, admin, scenarioTopic); got != want {
 				t.Fatalf("cursor = %d, want %d: the ack never got through", got, want)
 			}
 		})
@@ -209,9 +209,9 @@ func TestScenarioLostAckIsDeduped(t *testing.T) {
 
 		proxy.fail.Store(true)
 		postAll(t, alice, scenarioTopic, "once")
-		eventually(t, "the message to be shown", func() bool { return r.pushed() >= 1 })
+		brokertest.Eventually(t, testTimeout, "the message to be shown", func() bool { return r.pushed() >= 1 })
 		// the broker sends the record again after every refused ack
-		eventually(t, "the broker to send the record again", func() bool { return proxy.calls.Load() >= 3 })
+		brokertest.Eventually(t, testTimeout, "the broker to send the record again", func() bool { return proxy.calls.Load() >= 3 })
 
 		proxy.fail.Store(false)
 		wantBodies(t, "everything shown", r.Receive(testTimeout), "once")
@@ -349,7 +349,7 @@ func TestScenarioForgedSignatureDropped(t *testing.T) {
 				}
 				wantBodies(t, "a second read", r.Receive(testTimeout))
 				// the dropped message was consumed, so nothing is stuck
-				waitDrained(t, f.client("bob"), "r")
+				f.b.WaitDrained("bob", "r")
 			})
 		})
 	}
@@ -671,11 +671,10 @@ func TestScenarioRevokedToken(t *testing.T) {
 	t.Run("attached surfaces", func(t *testing.T) {
 		forEachStream(t, func(t *testing.T, rf factory) {
 			f := newGitHubFixture(t)
-			watcher := f.client("bob")
 			rf.start(t, f.b, driverConfig{login: "alice", session: "s"})
-			waitAttached(t, watcher, "alice/s", true)
+			f.b.WaitAttached("alice/s", true)
 			revoke(t, f)
-			waitAttached(t, watcher, "alice/s", false)
+			f.b.WaitAttached("alice/s", false)
 		})
 	})
 }
