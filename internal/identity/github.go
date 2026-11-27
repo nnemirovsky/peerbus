@@ -46,6 +46,21 @@ const (
 	scopeReadOrg = "read:org"
 	// deviceGrantType is the grant type of a device-flow token request.
 	deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+	// gitHubAPIVersion is the version of GitHub's REST API the provider asks
+	// for.
+	gitHubAPIVersion = "2022-11-28"
+	// membershipActive is the state of an org membership the user has
+	// accepted.
+	membershipActive = "active"
+)
+
+// The error codes of a device-flow token poll that are not a failure of the
+// request (RFC 8628, section 3.5).
+const (
+	oauthAuthorizationPending = "authorization_pending"
+	oauthSlowDown             = "slow_down"
+	oauthExpiredToken         = "expired_token"
+	oauthAccessDenied         = "access_denied"
 )
 
 // GitHubConfig configures the GitHub provider.
@@ -245,9 +260,12 @@ func (g *GitHub) Start(ctx context.Context) (DeviceStart, error) {
 	}, nil
 }
 
+// pollOutcome is what one token poll found out.
+type pollOutcome int
+
 // The outcomes of one token poll.
 const (
-	pollPending = iota
+	pollPending pollOutcome = iota
 	pollSlowDown
 	pollGone
 	pollGranted
@@ -322,7 +340,7 @@ func (g *GitHub) Poll(ctx context.Context, handle string) (Identity, bool, error
 // exchange sends one token poll for deviceCode. It returns the outcome, the
 // token of a pollGranted, the interval a pollSlowDown named (zero when it
 // named none) and the error of a pollGone or a pollFailed.
-func (g *GitHub) exchange(ctx context.Context, deviceCode string) (outcome int, token string, interval time.Duration, err error) {
+func (g *GitHub) exchange(ctx context.Context, deviceCode string) (outcome pollOutcome, token string, interval time.Duration, err error) {
 	form := url.Values{
 		"client_id":   {g.clientID},
 		"device_code": {deviceCode},
@@ -339,13 +357,13 @@ func (g *GitHub) exchange(ctx context.Context, deviceCode string) (outcome int, 
 	switch {
 	case reply.AccessToken != "":
 		return pollGranted, reply.AccessToken, 0, nil
-	case reply.Error == "authorization_pending":
+	case reply.Error == oauthAuthorizationPending:
 		return pollPending, "", 0, nil
-	case reply.Error == "slow_down":
+	case reply.Error == oauthSlowDown:
 		return pollSlowDown, "", time.Duration(reply.Interval) * time.Second, nil
-	case reply.Error == "expired_token":
+	case reply.Error == oauthExpiredToken:
 		return pollGone, "", 0, fmt.Errorf("%w: the device code expired", ErrUnknownHandle)
-	case reply.Error == "access_denied":
+	case reply.Error == oauthAccessDenied:
 		return pollGone, "", 0, fmt.Errorf("%w: the user refused the login", ErrUnknownHandle)
 	case reply.Error != "":
 		return pollFailed, "", 0, fmt.Errorf("github: token request refused: %s", oauthCode(reply.Error))
@@ -428,7 +446,7 @@ func (g *GitHub) ownMembership(ctx context.Context, token, org string) (bool, er
 	}
 	switch status {
 	case http.StatusOK:
-		return membership.State == "active", nil
+		return membership.State == membershipActive, nil
 	case http.StatusNotFound:
 		return false, nil
 	default:
@@ -593,7 +611,7 @@ func (g *GitHub) get(ctx context.Context, path, token string, out any) (int, err
 		return 0, fmt.Errorf("github: GET %s: %w", path, err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("X-GitHub-Api-Version", gitHubAPIVersion)
 	req.Header.Set("Authorization", "Bearer "+token)
 	return g.do(req, out)
 }
