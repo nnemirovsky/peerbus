@@ -123,6 +123,7 @@ type brokerOptions struct {
 	previous *testBroker
 	static   []string
 	policy   *identity.Policy
+	orgToken string
 	provider identity.Provider
 	noAudit  bool
 	config   Config
@@ -141,6 +142,19 @@ func withStatic(logins ...string) brokerOption {
 // admitting by policy.
 func withGitHub(policy identity.Policy) brokerOption {
 	return func(o *brokerOptions) { o.policy, o.static = &policy, nil }
+}
+
+// withOrgToken gives the GitHub provider a token for the membership
+// re-check, and makes the fake GitHub accept it as the token of a member of
+// every org.
+func withOrgToken(token string) brokerOption {
+	return func(o *brokerOptions) { o.orgToken = token }
+}
+
+// withOption passes an option to NewService, after the clock and the logger
+// of the test broker.
+func withOption(opt Option) brokerOption {
+	return func(o *brokerOptions) { o.options = append(o.options, opt) }
 }
 
 // withProvider replaces the provider of a static broker after its tokens
@@ -213,11 +227,15 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 			BaseURL:  tb.gh.URL(),
 			APIURL:   tb.gh.URL(),
 			Policy:   *o.policy,
+			OrgToken: o.orgToken,
 			Clock:    tb.clock.Now,
 			Logger:   tb.log.logger(),
 		})
 		if err != nil {
 			t.Fatalf("identity.NewGitHub: %v", err)
+		}
+		if o.orgToken != "" {
+			tb.gh.SetOrgToken(o.orgToken, true)
 		}
 	} else {
 		for _, login := range o.static {

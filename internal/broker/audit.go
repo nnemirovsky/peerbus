@@ -13,9 +13,11 @@ const (
 	auditSessionCreate = "session_create"
 	auditSessionDelete = "session_delete"
 	auditTopicCreate   = "topic_create"
+	auditTopicDelete   = "topic_delete"
 	auditPost          = "post"
 	auditDeliver       = "deliver"
 	auditAck           = "ack"
+	auditMigrate       = "migrate"
 )
 
 // The ways a message reaches a session, as a deliver event names them.
@@ -38,6 +40,11 @@ const (
 	reasonProviderChanged = "provider_changed"
 	// reasonRequested: the owner of a session asked for its deletion.
 	reasonRequested = "requested"
+	// reasonExpired: a session was not used for the session lifetime.
+	reasonExpired = "expired"
+	// reasonLeftOrg: the membership re-check found that the login is in no
+	// allowed org any longer.
+	reasonLeftOrg = "left_org"
 )
 
 // The fields of each kind of audit event. An event is hashed into the audit
@@ -78,6 +85,12 @@ type topicCreateEvent struct {
 	By    string `json:"by"`
 }
 
+// topicDeleteEvent records that the retention sweep deleted a topic nobody
+// used any longer.
+type topicDeleteEvent struct {
+	Topic string `json:"topic"`
+}
+
 // postEvent records that a message was appended to a log. From is the
 // authenticated sender. PayloadHash is the blake3 of the payload bytes in
 // hex, so the chain commits to what was posted without holding it.
@@ -108,6 +121,16 @@ type ackEvent struct {
 	LogKind string `json:"log_kind"`
 	LogName string `json:"log_name"`
 	Seq     int64  `json:"seq"`
+}
+
+// migrateEvent records that the database was converted from an older schema
+// when the broker started. From and To are schema versions, and
+// DroppedMessages is the number of messages of the old queue that were not
+// acked and went with it.
+type migrateEvent struct {
+	From            int `json:"from"`
+	To              int `json:"to"`
+	DroppedMessages int `json:"dropped_messages"`
 }
 
 // auditEvent appends one event to the audit log through the broker's single
@@ -168,4 +191,34 @@ func (s *Service) auditHandover(h store.Handover, provider string) string {
 		s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: session.Peer(), Reason: reason})
 	}
 	return reason
+}
+
+// AuditMigration records in the audit log that the database was converted
+// from an older schema before this service was built. A result that reports
+// no conversion records nothing.
+//
+// The conversion runs before the store is open, so the process that starts
+// the broker reports it here, through the one audit writer.
+func (s *Service) AuditMigration(res store.MigrationResult) {
+	if !res.Migrated() {
+		return
+	}
+	s.auditEvent(auditMigrate, migrateEvent{
+		From:            res.FromVersion,
+		To:              store.SchemaVersion,
+		DroppedMessages: res.DroppedMessages,
+	})
+}
+
+// AuditHandovers records the hand-overs that happened before this service
+// was built: the ones store.SyncStaticTokens reports when a login of the
+// static configuration was held under another provider. Each is recorded as
+// a hand-over at a login is: one token_revoke and one session_delete per
+// deleted session.
+func (s *Service) AuditHandovers(handovers []store.Handover) {
+	for _, h := range handovers {
+		reason := s.auditHandover(h, s.provider.Name())
+		s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
+			"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
+	}
 }

@@ -4,8 +4,12 @@
 //
 // Subcommands:
 //
-//	serve                       start the broker. A stub that exits 2 until
-//	                            the v2 broker is wired in.
+//	serve [--db PATH]           run the broker until it is interrupted. The
+//	                            configuration is read from the PEERBUS_*
+//	                            environment.
+//	token list|revoke --login LOGIN [--db PATH]
+//	                            operator commands on the broker's host: show
+//	                            or revoke the login tokens of a login.
 //	audit verify [--db PATH]    walk the blake3 hash-chain audit log and
 //	                            report any break.
 //	adapter --adapter=<mode>    run an adapter. A stub that exits 2 until the
@@ -36,8 +40,8 @@ func main() {
 
 // dispatch routes the top-level args to the matching subcommand handler.
 // Split out of main so the routing is testable; each subcommand handler
-// (brokerServe, brokerAuditVerify, adapterRun) is also independently
-// testable.
+// (brokerServe, tokenRun, brokerAuditVerify, adapterRun) is also
+// independently testable.
 func dispatch(args []string, stdout, stderr io.Writer) int {
 	// Top-level --version MUST work BEFORE subcommand parsing so
 	// `peerbus --version` is answerable without a subcommand.
@@ -61,6 +65,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return brokerServe(args[1:], stdout, stderr)
+	case "token":
+		return tokenRun(args[1:], stdout, stderr)
 	case "audit":
 		return brokerAuditVerify(args[1:], stdout, stderr)
 	case "adapter":
@@ -78,7 +84,11 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "usage: peerbus <command> [flags]\n\n")
 	_, _ = fmt.Fprintf(w, "commands:\n")
-	_, _ = fmt.Fprintf(w, "  serve                        start the broker (%s)\n", notInThisBuildStep)
+	_, _ = fmt.Fprintf(w, "  serve [--db PATH]            run the broker (configured by PEERBUS_* variables)\n")
+	_, _ = fmt.Fprintf(w, "  token list --login LOGIN [--db PATH]\n")
+	_, _ = fmt.Fprintf(w, "                               list the login tokens of a login (on the broker host)\n")
+	_, _ = fmt.Fprintf(w, "  token revoke --login LOGIN [--db PATH]\n")
+	_, _ = fmt.Fprintf(w, "                               revoke the login tokens of a login (on the broker host)\n")
 	_, _ = fmt.Fprintf(w, "  audit verify [--db PATH]     walk the blake3 audit hash-chain\n")
 	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (%s)\n\n", notInThisBuildStep)
 	_, _ = fmt.Fprintf(w, "flags:\n")

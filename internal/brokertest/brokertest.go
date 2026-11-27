@@ -1,0 +1,362 @@
+// Package brokertest runs a real broker inside a test: the service of
+// internal/broker over a SQLite file in a temporary directory, behind the
+// HTTP server a production broker uses, on a loopback port.
+//
+// It is the one in-process broker of the tests outside internal/broker (the
+// tests of that package have a helper of their own, because this package
+// imports it). A test gets the address and a token and talks to the broker
+// the way a client does:
+//
+//	b := brokertest.New(t)
+//	c := client.Client{BaseURL: b.URL(), Token: b.Token("alice")}
+//
+// Without options the broker runs the static provider with the logins alice
+// and bob. WithGitHub makes it run the GitHub provider against a fake
+// GitHub. The clock of the broker is the test's: it stands still until the
+// test moves it with Advance. The keep-alive and sweep intervals are short,
+// so a test that waits for one does not wait long.
+package brokertest
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/audit"
+	"github.com/nnemirovsky/peerbus/internal/broker"
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+const (
+	// DefaultKeepAlive is the keep-alive interval of the event streams of a
+	// test broker, unless WithKeepAlive sets another.
+	DefaultKeepAlive = 100 * time.Millisecond
+	// DefaultSweepInterval is the time between two retention sweeps of a
+	// test broker, unless WithSweepInterval sets another.
+	DefaultSweepInterval = 100 * time.Millisecond
+	// loginTimeout bounds the device-flow login Token runs for a login of
+	// the fake GitHub.
+	loginTimeout = 30 * time.Second
+)
+
+// options is what the options of New fill in.
+type options struct {
+	logins        []string
+	policy        *identity.Policy
+	config        broker.Config
+	keepAlive     time.Duration
+	sweepInterval time.Duration
+}
+
+// Option configures the broker New builds.
+type Option func(*options)
+
+// WithLogins makes the broker run the static provider with these logins.
+// Without it, and without WithGitHub, the logins are alice and bob.
+func WithLogins(logins ...string) Option {
+	return func(o *options) { o.logins, o.policy = logins, nil }
+}
+
+// WithGitHub makes the broker run the GitHub provider against a fake GitHub
+// (see GitHub), admitting by policy. A test adds its users to the fake.
+func WithGitHub(policy identity.Policy) Option {
+	return func(o *options) { o.policy, o.logins = &policy, nil }
+}
+
+// WithConfig edits the configuration of the broker before it is built: the
+// limits, the lifetimes, the org token of the membership re-check. The
+// listen address, the database path and the choice of the provider are the
+// harness's and are ignored.
+func WithConfig(edit func(*broker.Config)) Option {
+	return func(o *options) { edit(&o.config) }
+}
+
+// WithKeepAlive sets the keep-alive interval of the event streams.
+func WithKeepAlive(d time.Duration) Option {
+	return func(o *options) { o.keepAlive = d }
+}
+
+// WithSweepInterval sets the time between two retention sweeps.
+func WithSweepInterval(d time.Duration) Option {
+	return func(o *options) { o.sweepInterval = d }
+}
+
+// clock is a clock that stands still until it is moved.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// logBuffer collects the log of the broker.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// Broker is a broker that runs inside a test. Its methods are safe for
+// concurrent use. A method that cannot do its work fails the test.
+type Broker struct {
+	t     testing.TB
+	opts  options
+	store *store.Store
+	// appender is the single audit writer. It outlives a Restart: a request
+	// the old server still answers and the new server must not write the
+	// chain side by side.
+	appender *audit.Appender
+	clock    *clock
+	log      *logBuffer
+	gh       *githubfake.Server
+	// addr is the address the broker listens on, the same after a Restart.
+	addr string
+
+	mu sync.Mutex
+	// tokens holds the token of every static login, and the token of every
+	// login Token signed in through the fake GitHub.
+	tokens map[string]string
+	svc    *broker.Service
+	// stop ends the server and the background work of svc and waits for
+	// both. It is nil while the broker does not run.
+	stop   func()
+	closed bool
+}
+
+// New starts a broker and stops it when the test ends.
+func New(t testing.TB, opts ...Option) *Broker {
+	t.Helper()
+	o := options{
+		logins:        []string{"alice", "bob"},
+		keepAlive:     DefaultKeepAlive,
+		sweepInterval: DefaultSweepInterval,
+	}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	b := &Broker{
+		t:      t,
+		opts:   o,
+		clock:  &clock{now: time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)},
+		log:    &logBuffer{},
+		tokens: make(map[string]string),
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "peerbus.db"), store.WithClock(b.clock.Now))
+	if err != nil {
+		t.Fatalf("brokertest: open the store: %v", err)
+	}
+	b.store = st
+	b.appender = audit.NewAppender(st)
+	t.Cleanup(b.Close)
+	if o.policy != nil {
+		b.gh = githubfake.New(t)
+	} else {
+		for _, login := range o.logins {
+			b.tokens[wire.NormalizeLogin(login)] = "brokertest-token-of-" + login + "-0123456789abcdef"
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.start()
+	return b
+}
+
+// start builds a service over the store and serves it. The caller holds
+// b.mu.
+func (b *Broker) start() {
+	b.t.Helper()
+	logger := slog.New(slog.NewTextHandler(b.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var provider identity.Provider
+	var handovers []store.Handover
+	if b.opts.policy != nil {
+		gh, err := identity.NewGitHub(identity.GitHubConfig{
+			ClientID: githubfake.ClientID,
+			BaseURL:  b.gh.URL(),
+			APIURL:   b.gh.URL(),
+			Policy:   *b.opts.policy,
+			OrgToken: b.opts.config.GitHubOrgToken,
+			Clock:    b.clock.Now,
+			Logger:   logger,
+		})
+		if err != nil {
+			b.t.Fatalf("brokertest: the github provider: %v", err)
+		}
+		provider = gh
+	} else {
+		static := identity.NewStatic(b.tokens)
+		var err error
+		if handovers, err = b.store.SyncStaticTokens(static.Hashes()); err != nil {
+			b.t.Fatalf("brokertest: sync the static tokens: %v", err)
+		}
+		provider = static
+	}
+
+	svc, err := broker.NewService(b.opts.config, b.store, provider, b.appender,
+		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
+		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval))
+	if err != nil {
+		b.t.Fatalf("brokertest: the service: %v", err)
+	}
+	svc.AuditHandovers(handovers)
+
+	// The first start takes a free port; a restart takes the same one, so
+	// the address a client holds stays good.
+	addr := b.addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		b.t.Fatalf("brokertest: listen on %s: %v", addr, err)
+	}
+	b.addr = ln.Addr().String()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := svc.Serve(ctx, ln); err != nil {
+			b.t.Errorf("brokertest: serve: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		svc.RunBackground(ctx)
+	}()
+	b.svc = svc
+	b.stop = func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+// URL returns the base address of the broker's API, "http://host:port". It
+// stays the same after a Restart.
+func (b *Broker) URL() string { return "http://" + b.addr }
+
+// Token returns a token of login that the broker accepts.
+//
+// For a static broker it is the configured token of the login. For a GitHub
+// broker the first call signs the login in through the device flow of the
+// fake GitHub, which must know the user, and later calls return the same
+// token.
+func (b *Broker) Token(login string) string {
+	b.t.Helper()
+	login = wire.NormalizeLogin(login)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if token, ok := b.tokens[login]; ok {
+		return token
+	}
+	if b.gh == nil {
+		b.t.Fatalf("brokertest: no static token for the login %q", login)
+	}
+	if b.stop == nil {
+		b.t.Fatal("brokertest: Token after Close")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout)
+	defer cancel()
+	start, err := b.svc.DeviceStart(ctx)
+	if err != nil {
+		b.t.Fatalf("brokertest: start the login of %q: %v", login, err)
+	}
+	b.gh.Approve(start.UserCode, login)
+	reply, err := b.svc.DevicePoll(ctx, wire.DevicePollRequest{Handle: start.Handle})
+	if err != nil {
+		b.t.Fatalf("brokertest: the login of %q: %v", login, err)
+	}
+	if reply.Status != wire.DeviceStatusOK || reply.Token == "" {
+		b.t.Fatalf("brokertest: the login of %q: status %q", login, reply.Status)
+	}
+	b.tokens[login] = reply.Token
+	return reply.Token
+}
+
+// Store returns the store of the broker, for a test that prepares or checks
+// state behind the API. It stays the same after a Restart.
+func (b *Broker) Store() *store.Store { return b.store }
+
+// GitHub returns the fake GitHub of a broker built with WithGitHub, and nil
+// for a static one.
+func (b *Broker) GitHub() *githubfake.Server { return b.gh }
+
+// Service returns the service that runs now, for a test that calls an
+// operation without HTTP or runs a sweep or a membership re-check by hand. A
+// Restart replaces it.
+func (b *Broker) Service() *broker.Service {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.svc
+}
+
+// Now returns the time on the broker's clock.
+func (b *Broker) Now() time.Time { return b.clock.Now() }
+
+// Advance moves the broker's clock forward by d. Nothing else moves it.
+func (b *Broker) Advance(d time.Duration) { b.clock.advance(d) }
+
+// Logs returns everything the broker has logged, at every level.
+func (b *Broker) Logs() string { return b.log.String() }
+
+// Restart stops the server and starts a new one over the same store, at the
+// same address: what a client sees when the broker process is restarted.
+// Every event stream ends, and whatever lives in memory only (the rate
+// limits, the logins that were started and not completed) is gone.
+func (b *Broker) Restart() {
+	b.t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		b.t.Fatal("brokertest: Restart after Close")
+	}
+	b.stop()
+	b.start()
+}
+
+// Close stops the broker and closes its store. New arranges for it to run
+// when the test ends; calling it earlier, or twice, is fine.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	if b.stop != nil {
+		b.stop()
+		b.stop = nil
+	}
+	_ = b.store.Close()
+}

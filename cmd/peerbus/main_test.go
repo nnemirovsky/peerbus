@@ -47,6 +47,30 @@ func TestHelpExits0(t *testing.T) {
 	}
 }
 
+// TestUsageListsEveryCommand: the usage block names every subcommand the
+// dispatcher routes.
+func TestUsageListsEveryCommand(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := dispatch([]string{"help"}, &out, &errb); code != 0 {
+		t.Fatalf("help exit %d, want 0", code)
+	}
+	for _, want := range []string{
+		"serve [--db PATH]",
+		"token list --login LOGIN [--db PATH]",
+		"token revoke --login LOGIN [--db PATH]",
+		"audit verify [--db PATH]",
+		"adapter --adapter=<mode>",
+		"--version",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the usage does not list %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "serve                        start the broker (not available") {
+		t.Errorf("the usage still calls serve unavailable:\n%s", out.String())
+	}
+}
+
 // TestUnknownCommandExits2: an unknown top-level subcommand prints the
 // "unknown command" line and exits 2.
 func TestUnknownCommandExits2(t *testing.T) {

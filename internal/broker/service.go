@@ -66,6 +66,28 @@ func WithLogger(log *slog.Logger) Option {
 	return func(s *Service) { s.log = log }
 }
 
+// WithKeepAlive sets the time between two keep-alive pings on an event
+// stream, which is 20 seconds otherwise. A test that waits for something a
+// keep-alive does shortens it. A value that is not positive changes nothing.
+func WithKeepAlive(d time.Duration) Option {
+	return func(s *Service) {
+		if d > 0 {
+			s.cfg.keepAlive = d
+		}
+	}
+}
+
+// WithSweepInterval sets the time between two retention sweeps of
+// RunBackground, which is 10 minutes otherwise. A value that is not positive
+// changes nothing.
+func WithSweepInterval(d time.Duration) Option {
+	return func(s *Service) {
+		if d > 0 {
+			s.cfg.sweepInterval = d
+		}
+	}
+}
+
 // NewService returns the broker API over st, with provider as the one
 // identity provider. appender is the single audit writer of this broker; nil
 // switches the audit log off. Fields of cfg that are not set take their

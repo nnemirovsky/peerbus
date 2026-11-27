@@ -1,0 +1,85 @@
+package broker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+)
+
+const (
+	// readHeaderTimeout is how long a client may take to send the header of
+	// a request.
+	readHeaderTimeout = 10 * time.Second
+	// shutdownGrace is how long a shutdown waits for the requests that are
+	// being served before it closes their connections.
+	shutdownGrace = 10 * time.Second
+)
+
+// ListenAndServe binds addr (host:port) and serves the HTTP API there until
+// ctx is done: see Serve.
+func (s *Service) ListenAndServe(ctx context.Context, addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("broker: listen on %s: %w", addr, err)
+	}
+	return s.Serve(ctx, ln)
+}
+
+// httpServer returns the HTTP server of the API. Every request runs under
+// base.
+//
+// The server limits the time a client may take over a request header and
+// has no write timeout, because an event stream is one reply that never
+// ends; a stream sets a deadline per write instead.
+func (s *Service) httpServer(base context.Context) *http.Server {
+	return &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: readHeaderTimeout,
+		BaseContext:       func(net.Listener) context.Context { return base },
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+	}
+}
+
+// Serve serves the HTTP API on ln until ctx is done, then shuts down and
+// returns nil. It closes ln. An error is a failure to serve.
+//
+// The shutdown first ends every event stream (Shutdown), so that their
+// handlers return, then stops accepting connections, cancels the context of
+// the requests that are still being served and waits for them. A request
+// that outlasts the grace period loses its connection. The Service cannot
+// serve again afterwards: a broker that is started again builds a new one.
+func (s *Service) Serve(ctx context.Context, ln net.Listener) error {
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := s.httpServer(base)
+	// Shutdown calls this once the listener is closed.
+	srv.RegisterOnShutdown(cancel)
+
+	s.log.Info("broker listening", "addr", ln.Addr().String())
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(ln) }()
+	select {
+	case err := <-failed:
+		return fmt.Errorf("broker: serve: %w", err)
+	case <-ctx.Done():
+	}
+
+	// http.Server.Shutdown waits for every handler, and the handler of an
+	// event stream returns only when the stream ends.
+	s.Shutdown()
+	grace, stop := context.WithTimeout(context.Background(), shutdownGrace)
+	defer stop()
+	if err := srv.Shutdown(grace); err != nil {
+		s.log.Warn("requests outlasted the shutdown, closing their connections", "err", err)
+		_ = srv.Close()
+	}
+	if err := <-failed; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("broker: serve: %w", err)
+	}
+	s.log.Info("broker stopped")
+	return nil
+}

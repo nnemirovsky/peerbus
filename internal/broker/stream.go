@@ -519,6 +519,14 @@ func (d *delivery) finish(ctx context.Context, cause error) {
 	peer := d.st.key.Peer()
 	reason := "client gone"
 	var apiErr *wire.Error
+	// When the hub ended the stream, that is the cause, whatever the handler
+	// noticed first: a shutdown of the server ends the stream and the
+	// context of its request in the same moment.
+	select {
+	case <-d.st.done:
+		cause = errStreamEnded
+	default:
+	}
 	switch {
 	case errors.Is(cause, errStreamEnded):
 		switch end := d.st.end; end.event {
