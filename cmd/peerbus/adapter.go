@@ -74,11 +74,6 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 	if err != nil {
 		return usage("%v", err)
 	}
-	if d.Session == "" && *mode == adapter.ModeGeneric {
-		return usage("the %s adapter needs a session: set %s or run `peerbus session use NAME` in this directory",
-			*mode, cli.EnvSession)
-	}
-
 	m, err := ctor(adapter.Config{
 		Client:    d.Client,
 		Session:   d.Session,
@@ -89,6 +84,12 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		Stdout:    env.Stdout,
 		Logger:    slog.New(slog.NewTextHandler(stderr, nil)),
 	})
+	if errors.Is(err, adapter.ErrNoSession) {
+		// whichever mode says so: how a session is named is this binary's
+		// knowledge, not the mode's
+		return usage("the %s adapter needs a session: set %s or run `peerbus session use NAME` in this directory",
+			*mode, cli.EnvSession)
+	}
 	if err != nil {
 		return usage("%v", err)
 	}

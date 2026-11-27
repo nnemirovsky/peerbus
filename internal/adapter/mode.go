@@ -25,6 +25,11 @@ import (
 // from an init() in its own file, so adding one never edits a central switch.
 // This file owns only the registry mechanism, never a per-mode entry.
 
+// ErrNoSession is the error of a constructor whose mode cannot work without a
+// configured session (Config.Session). The binary tells the user how to name
+// one, for whichever mode returns it.
+var ErrNoSession = errors.New("needs a session")
+
 // Mode is a running adapter instance. The binary starts it with Run and exits
 // when Run returns.
 type Mode interface {

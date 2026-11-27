@@ -55,7 +55,7 @@ func TestAdapterFailFast(t *testing.T) {
 		{"no url", []string{"--adapter=generic"}, map[string]string{"PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work"}, "no broker address"},
 		{"no token", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_SESSION": "work"}, "not logged in"},
 		{"short secret", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_HMAC_SECRET": "short"}, "shorter than 32 bytes"},
-		{"generic without a session", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t"}, "needs a session"},
+		{"generic without a session", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t"}, "the generic adapter needs a session: set PEERBUS_SESSION or run `peerbus session use NAME`"},
 		{"invalid session name", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
 		{"cc: no url", []string{"--adapter=cc"}, map[string]string{"PEERBUS_TOKEN": "t"}, "no broker address"},
 		{"cc: no token", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example"}, "not logged in"},

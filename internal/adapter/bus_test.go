@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -209,8 +210,13 @@ func TestNewGeneric_RejectsBadConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := good
 			tc.edit(&cfg)
-			if _, err := newGeneric(cfg); err == nil {
+			_, err := newGeneric(cfg)
+			if err == nil {
 				t.Fatalf("newGeneric(%+v) succeeded", cfg)
+			}
+			// the binary tells a missing session from every other refusal
+			if got, want := errors.Is(err, ErrNoSession), tc.name == "no session"; got != want {
+				t.Fatalf("errors.Is(%v, ErrNoSession) = %v, want %v", err, got, want)
 			}
 		})
 	}

@@ -349,7 +349,7 @@ func newGeneric(cfg Config) (Mode, error) {
 		return nil, err
 	}
 	if cfg.Session == "" {
-		return nil, fmt.Errorf("adapter: the %s mode needs a session", ModeGeneric)
+		return nil, fmt.Errorf("adapter: the %s mode %w", ModeGeneric, ErrNoSession)
 	}
 	l := newLink()
 	bus := &genericBus{
