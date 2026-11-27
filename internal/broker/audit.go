@@ -13,6 +13,7 @@ const (
 	auditSessionCreate = "session_create"
 	auditSessionDelete = "session_delete"
 	auditTopicCreate   = "topic_create"
+	auditPost          = "post"
 )
 
 // The reasons of a token_revoke and of a session_delete event.
@@ -65,6 +66,21 @@ type sessionDeleteEvent struct {
 type topicCreateEvent struct {
 	Topic string `json:"topic"`
 	By    string `json:"by"`
+}
+
+// postEvent records that a message was appended to a log. From is the
+// authenticated sender. PayloadHash is the blake3 of the payload bytes in
+// hex, so the chain commits to what was posted without holding it.
+type postEvent struct {
+	ID          string `json:"id"`
+	LogKind     string `json:"log_kind"`
+	LogName     string `json:"log_name"`
+	Seq         int64  `json:"seq"`
+	From        string `json:"from"`
+	SigAlg      string `json:"sig_alg"`
+	SigCheck    string `json:"sig_check"`
+	KeyFP       string `json:"key_fp"`
+	PayloadHash string `json:"payload_hash"`
 }
 
 // auditEvent appends one event to the audit log through the broker's single

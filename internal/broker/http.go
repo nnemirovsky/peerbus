@@ -63,6 +63,8 @@ func (s *Service) Handler() http.Handler {
 		wire.PathSubscribe:     operation(s, s.Subscribe),
 		wire.PathUnsubscribe:   operation(s, s.Unsubscribe),
 		wire.PathSubscriptions: operation(s, s.Subscriptions),
+		wire.PathSend:          operation(s, s.Send),
+		wire.PathMessageGet:    operation(s, s.MessageGet),
 	}
 	return a
 }

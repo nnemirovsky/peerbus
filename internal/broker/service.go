@@ -43,6 +43,8 @@ type Service struct {
 	// deviceStarts limits how many device-flow logins are started, over all
 	// callers.
 	deviceStarts *bucket
+	// sends limits how many messages a peer posts to a log.
+	sends *rateLimiter
 }
 
 // Option configures a Service at NewService.
@@ -87,6 +89,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		opt(s)
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	return s, nil
 }
 

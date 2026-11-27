@@ -1,0 +1,114 @@
+package broker
+
+import (
+	"sync"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// limitKey names one bucket of the send limit: the messages one peer posts
+// to one log.
+type limitKey struct {
+	peer string
+	log  wire.LogRef
+}
+
+// rateLimiter limits how many messages a peer posts to a log: a token bucket
+// per limitKey that holds limit tokens and gains limit tokens per window,
+// spread evenly. It is a backstop against two agents that answer each other
+// without end, not a quota: another session or another log has a bucket of
+// its own.
+//
+// The buckets live in memory, so a restart of the broker fills them all. A
+// bucket nobody takes from fills up, and a full bucket is the same as no
+// bucket, so full buckets are dropped once per window and the map stays as
+// small as the number of peers that posted lately.
+//
+// A rateLimiter is safe for concurrent use.
+type rateLimiter struct {
+	limit  int
+	window time.Duration
+	now    func() time.Time
+
+	mu      sync.Mutex
+	buckets map[limitKey]*bucket
+	// evictAt is when the full buckets are dropped next.
+	evictAt time.Time
+}
+
+// newRateLimiter returns a limiter of limit messages per window that reads
+// the time from now. A limit of 0 or less switches the limit off.
+func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rateLimiter {
+	return &rateLimiter{
+		limit:   limit,
+		window:  window,
+		now:     now,
+		buckets: make(map[limitKey]*bucket),
+		evictAt: now().Add(window),
+	}
+}
+
+// Allow takes one token from the bucket of key. When the bucket is empty it
+// takes nothing and reports how long it takes until a token is there.
+func (l *rateLimiter) Allow(key limitKey) (ok bool, retryAfter time.Duration) {
+	if l.limit <= 0 {
+		return true, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.evict(now)
+	b, found := l.buckets[key]
+	if !found {
+		b = newBucket(l.limit, l.window, now)
+		l.buckets[key] = b
+	}
+	return b.take(now)
+}
+
+// Refund gives back the token an Allow of key took, for a send that posted
+// nothing: a failed one, or a retry of a message that is already stored.
+func (l *rateLimiter) Refund(key limitKey) {
+	if l.limit <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// A bucket that is gone was full, so it has the token back already.
+	if b, found := l.buckets[key]; found {
+		b.refund()
+	}
+}
+
+// evict drops the buckets that are full at now, once per window. The caller
+// holds l.mu.
+func (l *rateLimiter) evict(now time.Time) {
+	if now.Before(l.evictAt) {
+		return
+	}
+	for key, b := range l.buckets {
+		if b.full(now) {
+			delete(l.buckets, key)
+		}
+	}
+	l.evictAt = now.Add(l.window)
+}
+
+// refund puts one token back into the bucket, up to its capacity.
+func (b *bucket) refund() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.capacity, b.tokens+1)
+}
+
+// full reports whether the bucket holds its whole capacity at now.
+func (b *bucket) full(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tokens := b.tokens
+	if elapsed := now.Sub(b.last); elapsed > 0 {
+		tokens += float64(elapsed) * b.capacity / float64(b.window)
+	}
+	return tokens >= b.capacity
+}
