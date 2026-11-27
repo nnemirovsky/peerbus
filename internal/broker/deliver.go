@@ -56,7 +56,8 @@ func (s *Service) delivered(id, to, via string) {
 // delivery from before the placement, which a client may still be sending or
 // keeping for later, must not move the cursor past what the placement asked
 // for again. For a session that is replayed nothing, which is nearly every
-// session nearly all the time, this is one look at an empty map per row.
+// session nearly all the time, this is one look at an empty map per log of
+// the page.
 func (s *Service) handing(key store.SessionKey, replaying map[int64]bool, rows ...store.MessageRow) error {
 	// A page holds the rows of one log next to each other, in order.
 	for len(rows) > 0 {

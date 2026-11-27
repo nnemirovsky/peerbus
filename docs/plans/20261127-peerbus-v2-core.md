@@ -1074,6 +1074,13 @@ The review of the whole branch (quality, implementation, testing, simplification
 - **deploy and CI:** the s6 run script exports its env file; the image is stamped with its version; the compose manifest passes every broker variable; coverage floor 85; vet and lint see the `e2e` files; a `release-config` job.
 - **tests:** `internal/mcptest`; the e2e binary is built with `-race`; the tests named by the testing review that could not fail now do (each was checked against the mutant the review named).
 
+The external review (another model family, after the passes above) found seven narrow races and bounds around the two core guarantees. All seven were confirmed with a test that fails on the code before; "Technical Details" carries each under the words "external review":
+
+- **hand-over:** `store.Login` records a login and its token in one transaction; every authenticated operation runs under `Service.hold`, which checks the token again after the body was read, and `Service.admit` shuts the callers out while a login changes hands.
+- **acks:** a log that is removed and made again goes on numbering (`retired_logs`), and an ack from before a cursor was placed is not applied until the replay has handed its record out again (`replays`, `store.Handed`, `Service.handing`). No change on the wire. The generic adapter's "a rewind by another process is undone" limit is gone with it.
+- **generic adapter:** a drain whose result did not reach the host (cancelled before or after its reply, or the reply not written) is taken back (`mcp.Drained.Undelivered`).
+- **client:** the watchdog of a stream covers the body of a refusal; the size a reply may have follows the broker's payload limit above 64 MiB.
+
 Deferred to the owner, not decided here:
 
 - ⚠️ Whether the cc adapter should attach its stream only on an explicit opt-in, so that a Claude Code session without the channel flag cannot consume messages unseen (see "Adapters", cc). Documented as a known limit; no code changed.
