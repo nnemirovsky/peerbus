@@ -161,6 +161,10 @@ func commands() []command {
 			"send a message", (*app).send,
 		},
 		{"message", "message get ID [--json]", "show a message by id", (*app).message},
+		{
+			"pull", "pull [--follow] [--json] [--no-ack] [--limit N]",
+			"print unread messages and ack them", (*app).pull,
+		},
 	}
 }
 
