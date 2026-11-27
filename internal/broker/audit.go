@@ -179,11 +179,11 @@ func encodeAuditEvent(kind string, fields any) ([]byte, error) {
 	return event, nil
 }
 
-// auditHandover records what a login lost when it changed hands: one
-// token_revoke for the login and one session_delete per deleted session.
-// provider is the provider of the new holder. It returns the reason it
-// recorded.
-func (s *Service) auditHandover(h store.Handover, provider string) string {
+// recordHandover records what a login lost when it changed hands: in the
+// audit log one token_revoke for the login and one session_delete per deleted
+// session, and one line in the log of the broker. provider is the provider of
+// the new holder.
+func (s *Service) recordHandover(h store.Handover, provider string) {
 	reason := reasonSubjectChanged
 	if h.Previous.Provider != provider {
 		reason = reasonProviderChanged
@@ -192,7 +192,8 @@ func (s *Service) auditHandover(h store.Handover, provider string) string {
 	for _, session := range h.Sessions {
 		s.auditEvent(auditSessionDelete, sessionDeleteEvent{Session: session.Peer(), Reason: reason})
 	}
-	return reason
+	s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
+		"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
 }
 
 // AuditMigration records in the audit log, through appender, that the
@@ -231,8 +232,6 @@ func AuditMigration(appender *audit.Appender, res store.MigrationResult) error {
 // deleted session.
 func (s *Service) AuditHandovers(handovers []store.Handover) {
 	for _, h := range handovers {
-		reason := s.auditHandover(h, s.provider.Name())
-		s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
-			"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
+		s.recordHandover(h, s.provider.Name())
 	}
 }

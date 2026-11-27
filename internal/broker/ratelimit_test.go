@@ -44,56 +44,56 @@ func TestRateLimiter(t *testing.T) {
 	}
 
 	for i := range 2 {
-		if ok, wait := l.Allow(topic); !ok || wait != 0 {
+		if ok, wait := l.allow(topic); !ok || wait != 0 {
 			t.Fatalf("Allow %d = %v, %v, want a token", i+1, ok, wait)
 		}
 	}
-	if ok, wait := l.Allow(topic); ok || wait != 5*time.Second {
+	if ok, wait := l.allow(topic); ok || wait != 5*time.Second {
 		t.Fatalf("Allow on an empty bucket = %v, %v, want a wait of 5s", ok, wait)
 	}
 	// Every other peer and every other log has a bucket of its own.
 	for name, key := range others {
-		if ok, _ := l.Allow(key); !ok {
+		if ok, _ := l.allow(key); !ok {
 			t.Errorf("%s: no token although only %+v is used up", name, topic)
 		}
 	}
 
 	// The bucket gains a token every five seconds.
 	clock.Advance(4 * time.Second)
-	if ok, wait := l.Allow(topic); ok || wait <= 0 || wait > time.Second {
+	if ok, wait := l.allow(topic); ok || wait <= 0 || wait > time.Second {
 		t.Fatalf("Allow after 4s = %v, %v, want a wait of about 1s", ok, wait)
 	}
 	clock.Advance(time.Second)
-	if ok, _ := l.Allow(topic); !ok {
+	if ok, _ := l.allow(topic); !ok {
 		t.Fatal("Allow after 5s found no token")
 	}
-	if ok, _ := l.Allow(topic); ok {
+	if ok, _ := l.allow(topic); ok {
 		t.Fatal("Allow found a second token after 5s")
 	}
 
 	// A refund gives back what an Allow took, and nothing more.
-	l.Refund(topic)
-	if ok, _ := l.Allow(topic); !ok {
+	l.refund(topic)
+	if ok, _ := l.allow(topic); !ok {
 		t.Fatal("Allow after a refund found no token")
 	}
-	if ok, _ := l.Allow(topic); ok {
+	if ok, _ := l.allow(topic); ok {
 		t.Fatal("one refund gave two tokens")
 	}
 	for range 5 {
-		l.Refund(topic)
+		l.refund(topic)
 	}
 	for i := range 2 {
-		if ok, _ := l.Allow(topic); !ok {
+		if ok, _ := l.allow(topic); !ok {
 			t.Fatalf("Allow %d after five refunds found no token", i+1)
 		}
 	}
-	if ok, _ := l.Allow(topic); ok {
+	if ok, _ := l.allow(topic); ok {
 		t.Fatal("refunds filled the bucket beyond its capacity")
 	}
 
 	// A refund for a key without a bucket creates none.
 	before := l.size()
-	l.Refund(limitKey{peer: "carol/desk", log: broadcastLog})
+	l.refund(limitKey{peer: "carol/desk", log: broadcastLog})
 	if got := l.size(); got != before {
 		t.Errorf("a refund for an unknown key changed the number of buckets from %d to %d", before, got)
 	}
@@ -104,11 +104,11 @@ func TestRateLimiter_Disabled(t *testing.T) {
 		l := newRateLimiter(limit, time.Minute, newTestClock().Now)
 		key := limitKey{peer: "alice/laptop", log: broadcastLog}
 		for i := range 1000 {
-			if ok, wait := l.Allow(key); !ok || wait != 0 {
+			if ok, wait := l.allow(key); !ok || wait != 0 {
 				t.Fatalf("limit %d: Allow %d = %v, %v, want no limit", limit, i+1, ok, wait)
 			}
 		}
-		l.Refund(key)
+		l.refund(key)
 		if got := l.size(); got != 0 {
 			t.Errorf("limit %d: %d buckets, want none", limit, got)
 		}
@@ -123,11 +123,11 @@ func TestRateLimiter_EvictsIdleBuckets(t *testing.T) {
 	l := newRateLimiter(2, 10*time.Second, clock.Now)
 	key := func(peer string) limitKey { return limitKey{peer: peer, log: broadcastLog} }
 
-	l.Allow(key("alice/laptop"))
-	l.Allow(key("bob/desk"))
+	l.allow(key("alice/laptop"))
+	l.allow(key("bob/desk"))
 	clock.Advance(9 * time.Second)
-	l.Allow(key("carol/desk"))
-	l.Allow(key("carol/desk"))
+	l.allow(key("carol/desk"))
+	l.allow(key("carol/desk"))
 	if got := l.size(); got != 3 {
 		t.Fatalf("%d buckets, want 3", got)
 	}
@@ -135,35 +135,35 @@ func TestRateLimiter_EvictsIdleBuckets(t *testing.T) {
 	// A window after the limiter started, the two buckets that are full
 	// again go. The bucket of the peer that asks is made anew.
 	clock.Advance(time.Second)
-	if ok, _ := l.Allow(key("alice/laptop")); !ok {
+	if ok, _ := l.allow(key("alice/laptop")); !ok {
 		t.Fatal("no token for a peer that was idle for a window")
 	}
 	if got := l.size(); got != 2 {
 		t.Errorf("%d buckets after the eviction, want 2", got)
 	}
-	if ok, wait := l.Allow(key("carol/desk")); ok || wait <= 3*time.Second || wait > 4*time.Second {
+	if ok, wait := l.allow(key("carol/desk")); ok || wait <= 3*time.Second || wait > 4*time.Second {
 		t.Errorf("the busy bucket = %v, %v, want it empty for about 4s more: it was dropped or refilled", ok, wait)
 	}
 	// A peer that was dropped starts with a full bucket, as it would have
 	// had anyway.
 	for i := range 2 {
-		if ok, _ := l.Allow(key("bob/desk")); !ok {
+		if ok, _ := l.allow(key("bob/desk")); !ok {
 			t.Fatalf("Allow %d of a dropped peer found no token", i+1)
 		}
 	}
-	if ok, _ := l.Allow(key("bob/desk")); ok {
+	if ok, _ := l.allow(key("bob/desk")); ok {
 		t.Fatal("a dropped peer got more than a full bucket")
 	}
 
 	// Nothing is dropped again before another window has passed, and then
 	// every bucket goes once every peer was idle long enough.
 	clock.Advance(9 * time.Second)
-	l.Allow(key("dave/desk"))
+	l.allow(key("dave/desk"))
 	if got := l.size(); got != 4 {
 		t.Errorf("%d buckets before the next eviction, want 4", got)
 	}
 	clock.Advance(time.Hour)
-	l.Allow(key("erin/desk"))
+	l.allow(key("erin/desk"))
 	if got := l.size(); got != 1 {
 		t.Errorf("%d buckets after a long pause, want 1", got)
 	}
@@ -178,7 +178,7 @@ func TestRateLimiter_Concurrent(t *testing.T) {
 	results := make(chan bool, callers)
 	for range callers {
 		go func() {
-			ok, _ := l.Allow(key)
+			ok, _ := l.allow(key)
 			results <- ok
 		}()
 	}
@@ -325,4 +325,42 @@ func TestSend_UnknownRecipientAtTheLimit(t *testing.T) {
 		t.Fatalf("session/delete = %d: %s", r.status, r.body)
 	}
 	wantError(t, tb.sendMessage(t, "alice", "laptop", direct), wire.CodeUnknownRecipient)
+}
+
+func TestBucket(t *testing.T) {
+	clock := newTestClock()
+	b := newBucket(2, 10*time.Second, clock.Now())
+	take := func() (bool, time.Duration) { return b.take(clock.Now()) }
+
+	for i := range 2 {
+		if ok, wait := take(); !ok || wait != 0 {
+			t.Fatalf("take %d = %v, %v, want a token", i+1, ok, wait)
+		}
+	}
+	if ok, wait := take(); ok || wait != 5*time.Second {
+		t.Fatalf("take from an empty bucket = %v, %v, want a wait of 5s", ok, wait)
+	}
+	clock.Advance(4 * time.Second)
+	if ok, wait := take(); ok || wait <= 0 || wait > time.Second {
+		t.Fatalf("take after 4s = %v, %v, want a wait of about 1s", ok, wait)
+	}
+	clock.Advance(2 * time.Second)
+	if ok, _ := take(); !ok {
+		t.Fatal("take after 6s found no token")
+	}
+	// A long pause fills the bucket and no further.
+	clock.Advance(time.Hour)
+	for i := range 2 {
+		if ok, _ := take(); !ok {
+			t.Fatalf("take %d after the pause found no token", i+1)
+		}
+	}
+	if ok, _ := take(); ok {
+		t.Fatal("the bucket holds more than its capacity")
+	}
+	// A clock that steps back takes nothing away and adds nothing.
+	clock.Advance(-time.Minute)
+	if ok, _ := take(); ok {
+		t.Fatal("a clock stepping back filled the bucket")
+	}
 }

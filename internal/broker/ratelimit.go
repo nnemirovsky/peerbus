@@ -49,9 +49,9 @@ func newRateLimiter(limit int, window time.Duration, now func() time.Time) *rate
 	}
 }
 
-// Allow takes one token from the bucket of key. When the bucket is empty it
+// allow takes one token from the bucket of key. When the bucket is empty it
 // takes nothing and reports how long it takes until a token is there.
-func (l *rateLimiter) Allow(key limitKey) (ok bool, retryAfter time.Duration) {
+func (l *rateLimiter) allow(key limitKey) (ok bool, retryAfter time.Duration) {
 	if l.limit <= 0 {
 		return true, 0
 	}
@@ -67,9 +67,9 @@ func (l *rateLimiter) Allow(key limitKey) (ok bool, retryAfter time.Duration) {
 	return b.take(now)
 }
 
-// Refund gives back the token an Allow of key took, for a send that posted
+// refund gives back the token an allow of key took, for a send that posted
 // nothing: a failed one, or a retry of a message that is already stored.
-func (l *rateLimiter) Refund(key limitKey) {
+func (l *rateLimiter) refund(key limitKey) {
 	if l.limit <= 0 {
 		return
 	}
@@ -93,6 +93,38 @@ func (l *rateLimiter) evict(now time.Time) {
 		}
 	}
 	l.evictAt = now.Add(l.window)
+}
+
+// bucket is a token bucket: it holds at most capacity tokens and gains
+// capacity tokens per window, spread evenly. It is safe for concurrent use.
+type bucket struct {
+	mu       sync.Mutex
+	capacity float64
+	window   time.Duration
+	tokens   float64
+	last     time.Time
+}
+
+// newBucket returns a full bucket.
+func newBucket(capacity int, window time.Duration, now time.Time) *bucket {
+	return &bucket{capacity: float64(capacity), window: window, tokens: float64(capacity), last: now}
+}
+
+// take removes one token. When the bucket is empty it removes nothing and
+// reports how long it takes until a token is there.
+func (b *bucket) take(now time.Time) (ok bool, retryAfter time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if elapsed := now.Sub(b.last); elapsed > 0 {
+		b.tokens = min(b.capacity, b.tokens+float64(elapsed)*b.capacity/float64(b.window))
+		b.last = now
+	}
+	if b.tokens >= 1 {
+		b.tokens--
+		return true, 0
+	}
+	missing := 1 - b.tokens
+	return false, time.Duration(missing * float64(b.window) / b.capacity)
 }
 
 // refund puts one token back into the bucket, up to its capacity.

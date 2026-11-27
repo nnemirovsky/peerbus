@@ -100,12 +100,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 	}
 	identities := make([]identity.Identity, 0, len(rows))
 	for _, row := range rows {
-		identities = append(identities, identity.Identity{
-			Login:    row.Login,
-			Provider: row.Provider,
-			Subject:  row.Subject,
-			Via:      row.Via,
-		})
+		identities = append(identities, providerIdentity(row))
 	}
 
 	confirmed, revoke, warning := checker.Recheck(ctx, identities)

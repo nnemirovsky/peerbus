@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
@@ -90,12 +89,7 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 	if id.Provider != s.provider.Name() {
 		return Caller{}, wire.Unauthorized("the token was issued under another identity provider: log in again")
 	}
-	err = s.provider.Allowed(identity.Identity{
-		Login:    id.Login,
-		Provider: id.Provider,
-		Subject:  id.Subject,
-		Via:      id.Via,
-	})
+	err = s.provider.Allowed(providerIdentity(id))
 	if errors.Is(err, identity.ErrNotAllowed) {
 		return Caller{}, wire.Forbidden("this login is not allowed on this broker")
 	}
@@ -103,6 +97,12 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 		return Caller{}, fmt.Errorf("authenticate: %w", err)
 	}
 	return Caller{Login: id.Login, TokenHash: hash}, nil
+}
+
+// providerIdentity returns a stored identity as the identity provider takes
+// it: the four members that say who it is and how it was admitted.
+func providerIdentity(row store.Identity) identity.Identity {
+	return identity.Identity{Login: row.Login, Provider: row.Provider, Subject: row.Subject, Via: row.Via}
 }
 
 // IssueToken creates a login token for login, which must have an identity
@@ -201,9 +201,7 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}
 	if handover != nil {
-		reason := s.auditHandover(*handover, stored.Provider)
-		s.log.Info("login changed hands", "login", stored.Login, "reason", reason,
-			"tokens_deleted", handover.Tokens, "sessions_deleted", len(handover.Sessions))
+		s.recordHandover(*handover, stored.Provider)
 		// The former holder's sessions are gone and so are its tokens: a
 		// stream that still follows one of them ends here.
 		for _, session := range handover.Sessions {
@@ -290,36 +288,4 @@ func timeOrNil(t time.Time) *time.Time {
 		return nil
 	}
 	return &t
-}
-
-// bucket is a token bucket: it holds at most capacity tokens and gains
-// capacity tokens per window, spread evenly. It is safe for concurrent use.
-type bucket struct {
-	mu       sync.Mutex
-	capacity float64
-	window   time.Duration
-	tokens   float64
-	last     time.Time
-}
-
-// newBucket returns a full bucket.
-func newBucket(capacity int, window time.Duration, now time.Time) *bucket {
-	return &bucket{capacity: float64(capacity), window: window, tokens: float64(capacity), last: now}
-}
-
-// take removes one token. When the bucket is empty it removes nothing and
-// reports how long it takes until a token is there.
-func (b *bucket) take(now time.Time) (ok bool, retryAfter time.Duration) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if elapsed := now.Sub(b.last); elapsed > 0 {
-		b.tokens = min(b.capacity, b.tokens+float64(elapsed)*b.capacity/float64(b.window))
-		b.last = now
-	}
-	if b.tokens >= 1 {
-		b.tokens--
-		return true, 0
-	}
-	missing := 1 - b.tokens
-	return false, time.Duration(missing * float64(b.window) / b.capacity)
 }

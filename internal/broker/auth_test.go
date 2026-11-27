@@ -839,44 +839,6 @@ func TestConcurrentCallers(t *testing.T) {
 	})
 }
 
-func TestBucket(t *testing.T) {
-	clock := newTestClock()
-	b := newBucket(2, 10*time.Second, clock.Now())
-	take := func() (bool, time.Duration) { return b.take(clock.Now()) }
-
-	for i := range 2 {
-		if ok, wait := take(); !ok || wait != 0 {
-			t.Fatalf("take %d = %v, %v, want a token", i+1, ok, wait)
-		}
-	}
-	if ok, wait := take(); ok || wait != 5*time.Second {
-		t.Fatalf("take from an empty bucket = %v, %v, want a wait of 5s", ok, wait)
-	}
-	clock.Advance(4 * time.Second)
-	if ok, wait := take(); ok || wait <= 0 || wait > time.Second {
-		t.Fatalf("take after 4s = %v, %v, want a wait of about 1s", ok, wait)
-	}
-	clock.Advance(2 * time.Second)
-	if ok, _ := take(); !ok {
-		t.Fatal("take after 6s found no token")
-	}
-	// A long pause fills the bucket and no further.
-	clock.Advance(time.Hour)
-	for i := range 2 {
-		if ok, _ := take(); !ok {
-			t.Fatalf("take %d after the pause found no token", i+1)
-		}
-	}
-	if ok, _ := take(); ok {
-		t.Fatal("the bucket holds more than its capacity")
-	}
-	// A clock that steps back takes nothing away and adds nothing.
-	clock.Advance(-time.Minute)
-	if ok, _ := take(); ok {
-		t.Fatal("a clock stepping back filled the bucket")
-	}
-}
-
 func TestAuditEvents(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -155,80 +155,12 @@ func LoadConfig(base Config) (Config, error) {
 			"set %s to a list of login:token entries instead", EnvLegacyTokens, EnvStaticTokens)
 	}
 	cfg := base
-
-	for _, v := range []struct {
-		env string
-		dst *string
-	}{
-		{EnvListen, &cfg.ListenAddr},
-		{EnvDB, &cfg.DBPath},
-		{EnvStaticTokens, &cfg.StaticTokens},
-		{EnvGitHubClientID, &cfg.GitHubClientID},
-		{EnvGitHubOrgToken, &cfg.GitHubOrgToken},
-		{EnvGitHubURL, &cfg.GitHubURL},
-		{EnvGitHubAPIURL, &cfg.GitHubAPIURL},
-	} {
-		if s := os.Getenv(v.env); s != "" {
-			*v.dst = s
-		}
+	loadText(&cfg)
+	if err := loadDurations(&cfg); err != nil {
+		return Config{}, err
 	}
-
-	for _, v := range []struct {
-		env string
-		dst *[]string
-	}{
-		{EnvGitHubAllowedOrgs, &cfg.GitHubAllowedOrgs},
-		{EnvGitHubAllowedUsers, &cfg.GitHubAllowedUsers},
-		{EnvGitHubDeniedUsers, &cfg.GitHubDeniedUsers},
-	} {
-		if s := os.Getenv(v.env); s != "" {
-			*v.dst = splitList(s)
-		}
-	}
-
-	for _, v := range []struct {
-		env string
-		dst *time.Duration
-	}{
-		{EnvGitHubRecheck, &cfg.GitHubRecheck},
-		{EnvTokenTTL, &cfg.TokenTTL},
-		{EnvRetention, &cfg.Retention},
-		{EnvSessionTTL, &cfg.SessionTTL},
-		{EnvRateWindow, &cfg.RateWindow},
-	} {
-		s := os.Getenv(v.env)
-		if s == "" {
-			continue
-		}
-		d, err := time.ParseDuration(s)
-		if err != nil {
-			return Config{}, fmt.Errorf("broker config: %s: %w", v.env, err)
-		}
-		switch {
-		case d < 0 && v.env == EnvTokenTTL:
-			return Config{}, fmt.Errorf("broker config: %s: the duration must not be negative", v.env)
-		case d <= 0 && v.env != EnvTokenTTL:
-			return Config{}, fmt.Errorf("broker config: %s: the duration must be positive", v.env)
-		}
-		*v.dst = d
-	}
-
-	if s := os.Getenv(EnvRateLimit); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n < 0 {
-			return Config{}, fmt.Errorf("broker config: %s: want a whole number, 0 or more", EnvRateLimit)
-		}
-		if n == 0 {
-			n = -1 // zero is "not set" in the struct
-		}
-		cfg.RateLimit = n
-	}
-	if s := os.Getenv(EnvMaxMessageBytes); s != "" {
-		n, err := strconv.Atoi(s)
-		if err != nil || n <= 0 {
-			return Config{}, fmt.Errorf("broker config: %s: want a whole number above 0", EnvMaxMessageBytes)
-		}
-		cfg.MaxMessageBytes = n
+	if err := loadNumbers(&cfg); err != nil {
+		return Config{}, err
 	}
 
 	cfg = cfg.withDefaults()
@@ -239,6 +171,96 @@ func LoadConfig(base Config) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// loadText replaces the fields of c that hold text, and the lists, with
+// their variables.
+func loadText(c *Config) {
+	for _, v := range []struct {
+		env string
+		dst *string
+	}{
+		{EnvListen, &c.ListenAddr},
+		{EnvDB, &c.DBPath},
+		{EnvStaticTokens, &c.StaticTokens},
+		{EnvGitHubClientID, &c.GitHubClientID},
+		{EnvGitHubOrgToken, &c.GitHubOrgToken},
+		{EnvGitHubURL, &c.GitHubURL},
+		{EnvGitHubAPIURL, &c.GitHubAPIURL},
+	} {
+		if s := os.Getenv(v.env); s != "" {
+			*v.dst = s
+		}
+	}
+	for _, v := range []struct {
+		env string
+		dst *[]string
+	}{
+		{EnvGitHubAllowedOrgs, &c.GitHubAllowedOrgs},
+		{EnvGitHubAllowedUsers, &c.GitHubAllowedUsers},
+		{EnvGitHubDeniedUsers, &c.GitHubDeniedUsers},
+	} {
+		if s := os.Getenv(v.env); s != "" {
+			*v.dst = splitList(s)
+		}
+	}
+}
+
+// loadDurations replaces the durations of c with their variables. A duration has
+// to be positive, except one that has a meaning at zero (zeroOK): a token
+// lifetime of zero is a token that never expires.
+func loadDurations(c *Config) error {
+	for _, v := range []struct {
+		env    string
+		dst    *time.Duration
+		zeroOK bool
+	}{
+		{EnvGitHubRecheck, &c.GitHubRecheck, false},
+		{EnvTokenTTL, &c.TokenTTL, true},
+		{EnvRetention, &c.Retention, false},
+		{EnvSessionTTL, &c.SessionTTL, false},
+		{EnvRateWindow, &c.RateWindow, false},
+	} {
+		s := os.Getenv(v.env)
+		if s == "" {
+			continue
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("broker config: %s: %w", v.env, err)
+		}
+		switch {
+		case d < 0 && v.zeroOK:
+			return fmt.Errorf("broker config: %s: the duration must not be negative", v.env)
+		case d <= 0 && !v.zeroOK:
+			return fmt.Errorf("broker config: %s: the duration must be positive", v.env)
+		}
+		*v.dst = d
+	}
+	return nil
+}
+
+// loadNumbers replaces the send limit and the message size limit of c with
+// their variables.
+func loadNumbers(c *Config) error {
+	if s := os.Getenv(EnvRateLimit); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return fmt.Errorf("broker config: %s: want a whole number, 0 or more", EnvRateLimit)
+		}
+		if n == 0 {
+			n = -1 // zero is "not set" in the struct
+		}
+		c.RateLimit = n
+	}
+	if s := os.Getenv(EnvMaxMessageBytes); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("broker config: %s: want a whole number above 0", EnvMaxMessageBytes)
+		}
+		c.MaxMessageBytes = n
+	}
+	return nil
 }
 
 // splitList splits a comma-separated list, trims the entries and drops the

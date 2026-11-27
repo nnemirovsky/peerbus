@@ -18,7 +18,13 @@ const maxWindowSeconds = int64(math.MaxInt64 / time.Second)
 // internal/wire into the error "invalid_name". The message names the value
 // and the rule it breaks.
 func invalidName(err error) *wire.Error {
-	return wire.InvalidName(strings.TrimPrefix(err.Error(), wire.ErrInvalidName.Error()+": "))
+	return wire.InvalidName(withoutSentinel(err, wire.ErrInvalidName))
+}
+
+// withoutSentinel returns the text of err without the text of the sentinel
+// it wraps, which says nothing to a caller of the API.
+func withoutSentinel(err, sentinel error) string {
+	return strings.Replace(err.Error(), sentinel.Error()+": ", "", 1)
 }
 
 // unknownSession is the error of a session name the caller has no session

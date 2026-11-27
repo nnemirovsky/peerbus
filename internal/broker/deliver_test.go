@@ -888,3 +888,35 @@ func TestCheckLogRef(t *testing.T) {
 		})
 	}
 }
+
+// TestInvalidNameMessage: the message of an "invalid_name" error names the
+// value and the rule, and never the sentinel the validators wrap, wherever in
+// the text the validator put it.
+func TestInvalidNameMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a topic", wire.ValidateTopic("no spaces"), `topic "no spaces" must match [A-Za-z0-9][A-Za-z0-9._+/-]{0,199}`},
+		{"a peer without a session", wire.ValidatePeer("alice"), `peer name "alice" must match <login>/<session>`},
+		{
+			"a peer with a bad session", wire.ValidatePeer("alice/"),
+			`peer name "alice/": session name "" must match [a-z0-9][a-z0-9._-]{0,62}`,
+		},
+		{"a peer with an uppercase login", wire.ValidatePeer("Alice/laptop"), `peer name "Alice/laptop": the login part must be lowercase`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.err == nil {
+				t.Fatal("the validator accepted the name")
+			}
+			got := invalidName(tc.err)
+			if got.Code != wire.CodeInvalidName || got.Message != tc.want {
+				t.Errorf("invalidName = %s %q, want invalid_name %q", got.Code, got.Message, tc.want)
+			}
+			if payload := payloadError(tc.err); payload.Message != got.Message {
+				t.Errorf("payloadError says %q, invalidName %q", payload.Message, got.Message)
+			}
+		})
+	}
+}

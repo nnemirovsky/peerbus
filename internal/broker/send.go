@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/store"
@@ -38,15 +37,9 @@ type outgoing struct {
 // is wrong and why.
 func payloadError(err error) *wire.Error {
 	if errors.Is(err, wire.ErrInvalidName) {
-		return wire.InvalidName(withoutSentinel(err, wire.ErrInvalidName))
+		return invalidName(err)
 	}
 	return wire.InvalidPayload(withoutSentinel(err, wire.ErrInvalidPayload))
-}
-
-// withoutSentinel returns the text of err without the text of the sentinel
-// it wraps, which says nothing to a caller of the API.
-func withoutSentinel(err, sentinel error) string {
-	return strings.Replace(err.Error(), sentinel.Error()+": ", "", 1)
 }
 
 // unknownRecipient is the error of a direct message to a peer that has no
@@ -113,7 +106,7 @@ func (s *Service) Send(caller Caller, req wire.SendRequest) (wire.SendReply, err
 	}
 
 	limit := limitKey{peer: peer, log: ref}
-	if ok, retryAfter := s.sends.Allow(limit); !ok {
+	if ok, retryAfter := s.sends.allow(limit); !ok {
 		// A retry of a message that is already stored posts nothing, so the
 		// limit does not stand in its way.
 		if reply, found, err := s.sentBefore(peer, out); err != nil || found {
@@ -125,7 +118,7 @@ func (s *Service) Send(caller Caller, req wire.SendRequest) (wire.SendReply, err
 	}
 	reply, posted, err := s.post(peer, ref, out)
 	if !posted {
-		s.sends.Refund(limit)
+		s.sends.refund(limit)
 	}
 	return reply, err
 }
