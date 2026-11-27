@@ -174,6 +174,15 @@ by then the batch counts as received. A host that gives a drain up without
 saying so (a timeout with no `notifications/cancelled`) cannot be told from
 one that got the answer, so send the notification.
 
+**One `bus_drain` per JSON-RPC batch.** MCP revision `2025-03-26` lets a host
+put several requests into one array. Their replies go out together, after the
+last one ran, so a second `bus_drain` in the same batch would begin before
+the host has seen what the first returned, and would ack it. The second one
+is refused with a tool error and acks nothing; call `bus_drain` again after
+the reply of the batch. A `tools/call` inside a batch can be withdrawn with
+`notifications/cancelled` like any other, and its reply is then left out of
+the array.
+
 While the adapter runs it keeps the ids of the batches it could not ack yet,
 so a repeat that follows a failed ack is not returned twice. An ack the broker
 will never take (the session was removed, or the broker says a log is shorter

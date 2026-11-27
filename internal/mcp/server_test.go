@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,10 +97,15 @@ type drainBus struct {
 	// returns when release is closed or its context ends.
 	entered chan struct{}
 	release chan struct{}
+	// drains, when set, counts the calls of Drain.
+	drains *atomic.Int32
 }
 
 // Drain hands out the inbox once, like a real bus that acks what it returns.
 func (b drainBus) Drain(ctx context.Context) (mcp.Drained, error) {
+	if b.drains != nil {
+		b.drains.Add(1)
+	}
 	if b.entered != nil {
 		b.entered <- struct{}{}
 		select {
@@ -1097,6 +1103,64 @@ func TestBatch(t *testing.T) {
 	wantError(t, h.readResponse(), -32700)
 }
 
+// drainMember is a bus_drain as a member of a batch, with the request id.
+func drainMember(id int) string {
+	return `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"bus_drain","arguments":{}}}`
+}
+
+// TestBatchDrainsOnce: a bus takes a drain as the sign that the host received
+// the batch of the drain before. The replies of a JSON-RPC batch go out
+// together, after its last member ran, so a second bus_drain in one batch
+// would give that sign for messages that are still in the server's hands. It
+// is refused without the bus hearing of it; the first one and the other
+// members are answered as usual.
+func TestBatchDrainsOnce(t *testing.T) {
+	var drains atomic.Int32
+	bus := drainBus{
+		fakeBus:   &fakeBus{inbox: []mcp.InboundMessage{{ID: "m1"}}},
+		takenBack: make(chan struct{}, 4),
+		drains:    &drains,
+	}
+	h := newHarness(t, bus)
+	h.raw("[" + drainMember(1) + "," + drainMember(2) + `,{"jsonrpc":"2.0","id":3,"method":"ping"}]` + "\n")
+	var replies []json.RawMessage
+	if err := json.Unmarshal(h.readResponse(), &replies); err != nil || len(replies) != 3 {
+		t.Fatalf("the batch was answered with %d replies (%v), want 3: %s", len(replies), err, replies)
+	}
+	var first struct {
+		Result struct {
+			IsError    bool `json:"isError"`
+			Structured struct {
+				Messages []mcp.InboundMessage `json:"messages"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(replies[0], &first); err != nil || first.Result.IsError || len(first.Result.Structured.Messages) != 1 {
+		t.Fatalf("the first drain = %s (%v), want the one message", replies[0], err)
+	}
+	if text := errorText(t, replies[1]); !strings.Contains(text, "twice in one batch") || !strings.Contains(text, "Call bus_drain again") {
+		t.Fatalf("the second drain of the batch was refused with %q", text)
+	}
+	if r := decodeReply(t, replies[2]); string(r.ID) != "3" || r.Error != nil {
+		t.Fatalf("third reply = %+v, want the answer to the ping", r)
+	}
+	if got := drains.Load(); got != 1 {
+		t.Fatalf("the bus drained %d times for the batch, want once", got)
+	}
+	wantNotTakenBack(t, h, bus)
+
+	// The batch is answered: the next drain is the host coming back.
+	if _, isErr, rpcErr := h.callTool("bus_drain", nil); isErr || rpcErr != nil {
+		t.Fatalf("the drain after the batch failed: isErr=%v rpcErr=%v", isErr, rpcErr)
+	}
+	// And a batch of its own drains again.
+	h.raw("[" + drainMember(7) + "]\n")
+	h.readResponse()
+	if got := drains.Load(); got != 3 {
+		t.Fatalf("the bus drained %d times, want 3", got)
+	}
+}
+
 // TestHiddenDrainIsUnknown: on a bus that cannot drain a call to bus_drain is
 // an unknown-tool error, not a silent empty list.
 func TestHiddenDrainIsUnknown(t *testing.T) {
@@ -1497,6 +1561,89 @@ func TestDrainThatDidNotReachTheHostIsTakenBack(t *testing.T) {
 			t.Fatalf("Serve: %v", err)
 		}
 		wantTakenBack(t, bus)
+	})
+
+	t.Run("two drains in a batch whose reply cannot be written", func(t *testing.T) {
+		bus := newBus(false)
+		var drains atomic.Int32
+		bus.drains = &drains
+		srv := mcp.NewServer(bus, strings.NewReader("["+drainMember(7)+","+drainMember(8)+"]\n"), failWriter{})
+		if err := srv.Serve(context.Background()); err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		wantTakenBack(t, bus)
+		// The second one never reached the bus: with it the bus would have
+		// counted the batch of the first as received, and acked it.
+		if got := drains.Load(); got != 1 {
+			t.Fatalf("the bus drained %d times, want once", got)
+		}
+		select {
+		case <-bus.takenBack:
+			t.Fatal("a second drain was taken back")
+		default:
+		}
+	})
+
+	t.Run("in a batch, cancelled while it runs", func(t *testing.T) {
+		bus := newBus(true)
+		h := newHarness(t, bus)
+		h.raw("[" + drainMember(7) + `,{"jsonrpc":"2.0","id":8,"method":"ping"}]` + "\n")
+		<-bus.entered
+		h.cancelNote(7)
+		wantTakenBack(t, bus)
+		// The withdrawn member is not answered, the rest of the batch is.
+		var replies []json.RawMessage
+		if err := json.Unmarshal(h.readResponse(), &replies); err != nil || len(replies) != 1 {
+			t.Fatalf("the batch was answered with %d replies (%v), want the ping alone: %s", len(replies), err, replies)
+		}
+		if r := decodeReply(t, replies[0]); string(r.ID) != "8" || r.Error != nil {
+			t.Fatalf("reply = %+v, want the answer to the ping", r)
+		}
+	})
+
+	t.Run("in a batch, cancelled before its turn", func(t *testing.T) {
+		held := newBlockingBus()
+		bus := newBus(false)
+		var drains atomic.Int32
+		bus.drains = &drains
+		h := newHarness(t, struct {
+			*blockingBus
+			mcp.Drainer
+		}{held, bus})
+		h.post("tools/call", map[string]any{"name": "bus_publish", "arguments": map[string]any{"topic": "t", "body": "x"}})
+		<-held.entered
+		h.raw("[" + drainMember(7) + "]\n")
+		h.cancelNote(7)
+		close(held.release)
+		h.readResponse() // the publish
+		// The batch holds nothing to answer: the next line is the ping's.
+		h.pinged()
+		if got := drains.Load(); got != 0 {
+			t.Fatalf("a drain that was withdrawn before its turn ran %d times", got)
+		}
+	})
+
+	t.Run("in a batch, cancelled after the reply", func(t *testing.T) {
+		bus := newBus(false)
+		h := newHarness(t, bus)
+		h.raw("[" + drainMember(7) + "]\n")
+		h.readResponse()
+		wantNotTakenBack(t, h, bus)
+		h.cancelNote(7)
+		wantTakenBack(t, bus)
+		h.cancelNote(7)
+		wantNotTakenBack(t, h, bus)
+	})
+
+	t.Run("cancelled by a notification inside a later batch", func(t *testing.T) {
+		bus := newBus(false)
+		h := newHarness(t, bus)
+		id := h.post("tools/call", drainCall)
+		h.readResponse()
+		h.raw(`[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":` + strconv.Itoa(id) + `}},` +
+			`{"jsonrpc":"2.0","id":90,"method":"ping"}]` + "\n")
+		wantTakenBack(t, bus)
+		h.readResponse()
 	})
 
 	t.Run("delivered", func(t *testing.T) {

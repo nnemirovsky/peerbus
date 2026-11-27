@@ -186,7 +186,11 @@ credentials file.
   then leaves the pending acks and the seen-id cache and comes again. A tool
   whose reply hands something over that must not count as received on a lost
   reply registers with `onUndelivered`; never ack on the strength of a reply
-  that may not have been written.
+  that may not have been written. The replies of a JSON-RPC batch are written
+  together after its last member ran, so a batch drains once: a second
+  `bus_drain` in it is refused before it reaches the bus
+  (`mcp.batchState`), and each `tools/call` of a batch is a call of its own
+  for `notifications/cancelled` and for `onUndelivered`.
 - **One stream per session, attached to the hub before its backlog is read.**
   Streams re-check the token and the policy on every keep-alive.
 - **Single audit writer.** One broker-owned `audit.Appender`. No second process

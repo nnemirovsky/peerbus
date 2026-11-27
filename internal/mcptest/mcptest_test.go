@@ -125,6 +125,33 @@ func TestHostTalksToAServer(t *testing.T) {
 	}
 }
 
+// TestHostSendsABatch: a JSON-RPC batch reaches the server as one line, and
+// the array it answers with is taken apart instead of being reported as
+// something that is not JSON-RPC.
+func TestHostSendsABatch(t *testing.T) {
+	h, _, b, _ := serve(t, mcptest.Options{})
+	h.Handshake()
+	broadcast := func(id, body string) map[string]any {
+		return map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": "bus_broadcast", "arguments": map[string]any{"body": body}},
+		}
+	}
+	h.SendBatch(broadcast("b1", "one"), broadcast("b2", "two"))
+	for _, want := range []string{`"one"`, `"two"`} {
+		select {
+		case got := <-b.broadcasts:
+			if got != want {
+				t.Fatalf("the bus got %s, want %s", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the bus never got %s", want)
+		}
+	}
+	// The reply to the batch is read before the reply to this call is.
+	h.MustCall("bus_peers", map[string]any{})
+}
+
 // failing is a testing.TB that records the first fatal failure instead of
 // failing the test that runs it.
 type failing struct {

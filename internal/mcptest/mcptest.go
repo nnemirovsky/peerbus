@@ -14,6 +14,7 @@ package mcptest
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"strconv"
@@ -109,8 +110,20 @@ func (h *Host) detail() string {
 }
 
 // Line takes one line the server wrote: a reply goes to the request that
-// waits for its id, everything else to Options.OnNote.
+// waits for its id, everything else to Options.OnNote. The reply to a batch,
+// an array, is taken member by member.
 func (h *Host) Line(line []byte) {
+	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && trimmed[0] == '[' {
+		var members []json.RawMessage
+		if err := json.Unmarshal(trimmed, &members); err != nil {
+			h.t.Errorf("%s wrote something that is not JSON-RPC: %q", h.opts.Name, line)
+			return
+		}
+		for _, m := range members {
+			h.Line(m)
+		}
+		return
+	}
 	var m Message
 	if err := json.Unmarshal(line, &m); err != nil {
 		h.t.Errorf("%s wrote something that is not JSON-RPC: %q", h.opts.Name, line)
@@ -144,6 +157,20 @@ func (h *Host) Follow(r io.Reader) {
 // write does not complete in time, which is what happens when the server has
 // stopped reading.
 func (h *Host) Send(v map[string]any) {
+	h.t.Helper()
+	h.write(v)
+}
+
+// SendBatch writes the messages to the server as one JSON-RPC batch, which
+// MCP revision 2025-03-26 has. The replies come as one array; Line takes it
+// apart, and a reply nobody waits for is dropped.
+func (h *Host) SendBatch(batch ...map[string]any) {
+	h.t.Helper()
+	h.write(batch)
+}
+
+// write is Send for anything that encodes to one JSON-RPC line.
+func (h *Host) write(v any) {
 	h.t.Helper()
 	raw, err := json.Marshal(v)
 	if err != nil {

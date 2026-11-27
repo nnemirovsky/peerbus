@@ -170,6 +170,31 @@ type runningCall struct {
 	cancelled bool
 }
 
+// toolCall is one tools/call from the moment it was read: the context it
+// runs under, its entry in Server.running (when it has an id) and what it
+// wants taken back when its reply does not reach the host.
+type toolCall struct {
+	// key is the id of the request, its JSON text; empty for a call that
+	// cannot be withdrawn.
+	key   string
+	ctx   context.Context
+	run   *runningCall
+	hooks *callHooks
+}
+
+// batchState is what the members of one JSON-RPC batch share. Only the
+// goroutine that runs the batch touches it.
+type batchState struct {
+	// drained says that a bus_drain of this batch has handed its messages
+	// over. Their reply goes out with the reply of the whole batch, so until
+	// then the host has not seen them.
+	drained bool
+}
+
+// batchKey is the context key of the batchState of a call that is a member
+// of a batch.
+type batchKey struct{}
+
 // answeredCall is a call whose reply was handed to the writer, with what has
 // to be taken back when the reply turns out not to count.
 type answeredCall struct {
@@ -485,33 +510,135 @@ func (s *Server) dispatch(ctx context.Context, raw []byte) {
 // dispatchBatch answers a JSON-RPC batch: every member is handled in order
 // and the replies go out as one array (nothing when the batch held only
 // notifications). It runs like a tool call, behind the calls before it.
+//
+// A tools/call in a batch is a call like any other: it can be withdrawn with
+// notifications/cancelled, while it waits, while it runs and after the reply
+// went out, and what it handed over is taken back when the reply of the batch
+// is not written (onUndelivered). Its reply is not on the pipe before every
+// member has run, which a tool that hands something over has to know: see
+// callDrain.
 func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
-	var members []json.RawMessage
-	if err := json.Unmarshal(raw, &members); err != nil {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(raw, &raws); err != nil {
 		s.reply(errorOf(nil, errParse, "parse error", err.Error()))
 		return
 	}
-	if len(members) == 0 {
+	if len(raws) == 0 {
 		s.reply(errorOf(nil, errInvalidRequest, "invalid request", "an empty batch"))
 		return
 	}
-	s.startCall(ctx, nil, func(ctx context.Context) any {
-		replies := make([]*rpcResponse, 0, len(members))
+	// The members are read here, on the read loop, so that a call of the
+	// batch can be withdrawn from the moment the batch arrived.
+	type member struct {
+		req rpcRequest
+		// reply is the answer: set here for a member that is no request, and
+		// by the batch for the others once they ran. Nil sends nothing.
+		reply *rpcResponse
+		// call is set for a tools/call that has an id.
+		call *toolCall
+	}
+	ctx = context.WithValue(ctx, batchKey{}, &batchState{})
+	members := make([]*member, len(raws))
+	var calls []*toolCall
+	for i, r := range raws {
+		m := &member{}
+		members[i] = m
+		switch err := json.Unmarshal(r, &m.req); {
+		case err != nil:
+			m.reply = errorOf(nil, errInvalidRequest, "invalid request", err.Error())
+		case m.req.Method == methodCancelled:
+			s.cancelCall(m.req.Params)
+		case m.req.Method == methodToolsCall && len(m.req.ID) > 0:
+			m.call = s.admit(ctx, m.req.ID)
+			calls = append(calls, m.call)
+		}
+	}
+	s.queue(func() {
 		for _, m := range members {
-			var req rpcRequest
-			if err := json.Unmarshal(m, &req); err != nil {
-				replies = append(replies, errorOf(nil, errInvalidRequest, "invalid request", err.Error()))
-				continue
-			}
-			if resp := s.handle(ctx, req); resp != nil {
-				replies = append(replies, resp)
+			switch {
+			case m.reply != nil:
+			case m.call == nil:
+				m.reply = s.handle(ctx, m.req)
+			case m.call.ctx.Err() == nil:
+				m.reply = s.handle(m.call.ctx, m.req)
 			}
 		}
-		if len(replies) == 0 {
-			return nil
+		withdrawn := s.release(calls...)
+		var replies []*rpcResponse
+		for _, m := range members {
+			switch {
+			case m.call != nil && withdrawn[m.call]:
+				m.call.hooks.undelivered()
+			case m.reply != nil:
+				replies = append(replies, m.reply)
+			}
 		}
-		return replies
+		if len(replies) > 0 && s.send(replies) != nil {
+			for _, c := range calls {
+				c.hooks.undelivered()
+			}
+		}
 	})
+}
+
+// queue runs fn on a goroutine of its own, after everything queued before it
+// has ended. The read loop is its only caller.
+func (s *Server) queue(fn func()) {
+	prev := s.lastCall
+	done := make(chan struct{})
+	s.lastCall = done
+	s.calls.Add(1)
+	go func() {
+		defer s.calls.Done()
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		fn()
+	}()
+}
+
+// admit makes the call with the given request id known: from here on
+// notifications/cancelled finds it. An empty id gives a call that cannot be
+// withdrawn.
+func (s *Server) admit(ctx context.Context, id json.RawMessage) *toolCall {
+	ctx, cancel := context.WithCancel(ctx)
+	c := &toolCall{
+		key:   string(bytes.TrimSpace(id)),
+		run:   &runningCall{cancel: cancel},
+		hooks: &callHooks{},
+	}
+	c.ctx = context.WithValue(ctx, hooksKey{}, c.hooks)
+	if c.key != "" {
+		s.callMu.Lock()
+		s.running[c.key] = c.run
+		s.callMu.Unlock()
+	}
+	return c
+}
+
+// release ends calls that have run and whose replies are about to be
+// written, as one line. It returns the ones the host withdrew: they get no
+// reply.
+//
+// From here on a cancellation does not find the calls running. It finds what
+// they handed over here (Server.answered), in the same critical section, so
+// none falls between the two.
+func (s *Server) release(calls ...*toolCall) (withdrawn map[*toolCall]bool) {
+	withdrawn = make(map[*toolCall]bool, len(calls))
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+	for _, c := range calls {
+		c.run.cancel()
+		if c.key != "" && s.running[c.key] == c.run {
+			delete(s.running, c.key)
+		}
+		withdrawn[c] = c.run.cancelled
+		if !c.run.cancelled && c.key != "" && c.hooks.any() {
+			s.answered = answeredCall{key: c.key, hooks: c.hooks}
+		}
+	}
+	return withdrawn
 }
 
 // startCall runs fn on a goroutine of its own, after every call started
@@ -524,48 +651,17 @@ func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
 // was not written (the call was cancelled, or the write failed), or the
 // cancellation comes after the reply went out (see cancelCall).
 func (s *Server) startCall(ctx context.Context, id json.RawMessage, fn func(ctx context.Context) any) {
-	prev := s.lastCall
-	done := make(chan struct{})
-	s.lastCall = done
-
-	ctx, cancel := context.WithCancel(ctx)
-	hooks := &callHooks{}
-	ctx = context.WithValue(ctx, hooksKey{}, hooks)
-	call := &runningCall{cancel: cancel}
-	key := string(bytes.TrimSpace(id))
-	if key != "" {
-		s.callMu.Lock()
-		s.running[key] = call
-		s.callMu.Unlock()
-	}
-	s.calls.Add(1)
-	go func() {
-		defer s.calls.Done()
-		defer close(done)
-		defer cancel()
-		if prev != nil {
-			<-prev
-		}
+	c := s.admit(ctx, id)
+	s.queue(func() {
 		var out any
-		if ctx.Err() == nil {
-			out = fn(ctx)
+		if c.ctx.Err() == nil {
+			out = fn(c.ctx)
 		}
-		s.callMu.Lock()
-		if key != "" && s.running[key] == call {
-			delete(s.running, key)
+		withdrawn := s.release(c)[c]
+		if out == nil || withdrawn || s.send(out) != nil {
+			c.hooks.undelivered()
 		}
-		cancelled := call.cancelled
-		// From here on a cancellation does not find the call running. It
-		// finds it here, in the same critical section, so none falls between
-		// the two.
-		if !cancelled && key != "" && hooks.any() {
-			s.answered = answeredCall{key: key, hooks: hooks}
-		}
-		s.callMu.Unlock()
-		if out == nil || cancelled || s.send(out) != nil {
-			hooks.undelivered()
-		}
-	}()
+	})
 }
 
 // cancelCall handles notifications/cancelled. The named call, when it has not

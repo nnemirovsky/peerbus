@@ -44,6 +44,10 @@ type Bus interface {
 type Drainer interface {
 	// Drain returns the messages that arrived since the last drain, already
 	// classified, with invalid ones dropped and duplicates suppressed.
+	//
+	// The server calls it again only after the reply of the drain before
+	// was handed to the writer, or was given up (Drained.Undelivered): a
+	// bus may take the call as the host coming back for more.
 	Drain(ctx context.Context) (Drained, error)
 }
 
@@ -84,6 +88,12 @@ type InboundMessage struct {
 	Body     json.RawMessage `json:"body"`
 	Text     string          `json:"text"`
 }
+
+// errDrainTwiceInBatch is the tool error of a bus_drain that follows another
+// one in the same JSON-RPC batch. A model reads it, so it says what to do.
+var errDrainTwiceInBatch = errors.New("bus_drain was called twice in one batch. " +
+	"The messages of the first call are in the reply of this batch, which has not been sent yet. " +
+	"Call bus_drain again after that reply to get what is still waiting")
 
 // errUnknownTool is returned by callTool for a tools/call naming a tool
 // this server does not expose (mapped to a JSON-RPC method-not-found).
@@ -409,10 +419,23 @@ func callPeers(ctx context.Context, s *Server, _ json.RawMessage) (map[string]an
 //
 // What Drain returns is in the hands of the host only when the reply of this
 // call is: the bus learns through the call when it is not (onUndelivered).
+//
+// A bus takes the next Drain as the sign that the host received the batch of
+// the one before (Drainer). In a JSON-RPC batch that sign would be false: the
+// reply of the first bus_drain goes out with the reply of the whole batch,
+// after the second one ran. So a batch drains once, and a further bus_drain
+// in it is refused without the bus hearing of it.
 func callDrain(ctx context.Context, s *Server, _ json.RawMessage) (map[string]any, error) {
+	batch, _ := ctx.Value(batchKey{}).(*batchState)
+	if batch != nil && batch.drained {
+		return nil, errDrainTwiceInBatch
+	}
 	d, err := s.drainer.Drain(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if batch != nil {
+		batch.drained = true
 	}
 	onUndelivered(ctx, d.Undelivered)
 	msgs := d.Messages

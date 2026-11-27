@@ -921,6 +921,75 @@ func TestGeneric_DrainWithdrawnAfterItsAnswerComesAgain(t *testing.T) {
 	}
 }
 
+// TestGeneric_TwoDrainsInOneBatch: a host puts two bus_drain calls into one
+// JSON-RPC batch. The replies of a batch go out together, after the second
+// call ran, so when that one begins the host has not seen the messages of the
+// first. It must not ack them: a batch reply that then does not reach the
+// host would leave them acked and read by nobody.
+func TestGeneric_TwoDrainsInOneBatch(t *testing.T) {
+	tests := []struct {
+		name string
+		// lost says the reply of the batch cannot be written.
+		lost bool
+	}{
+		{"the reply of the batch arrives", false},
+		{"the reply of the batch is lost", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			fw := &failingWriter{}
+			var mode *genericMode
+			bob := startHostWith(t, captureGeneric(&mode), cfgFor(t, b, "bob", "work"), func(w io.Writer) io.Writer {
+				fw.w = w
+				return fw
+			})
+			bob.Handshake()
+			bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+			postN(t, b, "t1", 3)
+
+			fw.fail.Store(tc.lost)
+			bob.SendBatch(drainRequest("first"), drainRequest("second"))
+			if !tc.lost {
+				// The calls keep their order: the batch is done when this
+				// one is answered.
+				bob.MustCall("bus_peers", map[string]any{})
+				if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
+					t.Fatalf("cursor = %d after the batch, want 0: the second drain acked what the first returned", c)
+				}
+				if got := bob.drain(); len(got) != 0 {
+					t.Fatalf("the drain after the batch returned %d messages, want 0", len(got))
+				}
+				if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
+					t.Fatalf("cursor = %d, want 3", c)
+				}
+				return
+			}
+
+			brokertest.Eventually(t, testTimeout, "the adapter to take the batch back", func() bool {
+				acks, ids, seen := pendingOf(mode)
+				return fw.failed.Load() != 0 && acks+ids+seen == 0
+			})
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
+				t.Fatalf("cursor = %d after the batch, want 0: the second drain acked what the first returned", c)
+			}
+			// A pipe that failed stays failed: the host starts the adapter
+			// again and finds the messages it never saw.
+			bob.stop()
+			next := startGeneric(t, b, "bob", "work")
+			if got := next.drain(); len(got) != 3 {
+				t.Fatalf("the drain of the next adapter returned %d messages, want the 3 again", len(got))
+			}
+			if got := next.drain(); len(got) != 0 {
+				t.Fatalf("the drain after that returned %d messages, want 0", len(got))
+			}
+			if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
+				t.Fatalf("cursor = %d, want 3", c)
+			}
+		})
+	}
+}
+
 // TestGeneric_WithdrawalAfterTheHostCameBack: a cancellation that arrives
 // when the host has drained again is too late to take the earlier batch
 // back, and must not disturb the one that is pending now.
