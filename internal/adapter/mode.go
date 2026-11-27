@@ -4,9 +4,17 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
 	"sort"
 	"sync"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // --adapter mode dispatch: an additive registry, not a switch.
@@ -25,9 +33,65 @@ type Mode interface {
 	Name() string
 }
 
-// Config is what the binary hands to a mode's constructor. It is a
-// placeholder until the first v2 mode is ported and fills it in.
-type Config struct{}
+// Config is what the binary hands to a mode's constructor.
+type Config struct {
+	// Client is the broker client, carrying the caller's token.
+	Client *client.Client
+	// Session is the caller's own session name (without the login).
+	Session string
+	// Login is the caller's login, which makes the peer name
+	// "<login>/<session>".
+	Login string
+	// Signer signs outgoing messages. Nil sends them unsigned.
+	Signer trust.Signer
+	// Verifiers check the signatures of incoming messages.
+	Verifiers []trust.Verifier
+	// DedupeSize bounds the seen-id cache. Zero means
+	// client.DefaultDedupeSize.
+	DedupeSize int
+	// Stdin and Stdout carry the MCP traffic. Nil means os.Stdin and
+	// os.Stdout.
+	Stdin  io.Reader
+	Stdout io.Writer
+	// Log receives the adapter's diagnostics. It must not be stdout, which
+	// is the MCP channel. Nil means slog.Default.
+	Log *slog.Logger
+}
+
+// validate checks what every mode needs and returns the caller's peer name.
+func (c Config) validate() (peer string, err error) {
+	if c.Client == nil {
+		return "", errors.New("adapter: no broker client")
+	}
+	if err := wire.ValidateSessionName(c.Session); err != nil {
+		return "", fmt.Errorf("adapter: %w", err)
+	}
+	login := wire.NormalizeLogin(c.Login)
+	if err := wire.ValidateLogin(login); err != nil {
+		return "", fmt.Errorf("adapter: %w", err)
+	}
+	return wire.PeerName(login, c.Session), nil
+}
+
+// stdio returns the MCP streams, defaulting to the process's.
+func (c Config) stdio() (io.Reader, io.Writer) {
+	in, out := c.Stdin, c.Stdout
+	if in == nil {
+		in = os.Stdin
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	return in, out
+}
+
+// logger returns the configured logger or slog.Default.
+func (c Config) logger() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
 
 // Constructor builds a Mode from the adapter configuration.
 type Constructor func(Config) (Mode, error)

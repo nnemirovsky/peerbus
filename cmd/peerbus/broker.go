@@ -26,11 +26,6 @@ const defaultDBPath = broker.DefaultDBPath
 // envHMACSecret names the end-to-end signing secret. Only clients hold it.
 const envHMACSecret = "PEERBUS_HMAC_SECRET"
 
-// notInThisBuildStep is what `adapter` prints while the v2 adapters are
-// being built: the v1 runtime is gone and its replacement is not wired into
-// the binary yet.
-const notInThisBuildStep = "not available in this build step"
-
 // brokerServe implements the `serve` subcommand: it runs the broker until
 // the process is interrupted (Ctrl-C) or told to terminate.
 //

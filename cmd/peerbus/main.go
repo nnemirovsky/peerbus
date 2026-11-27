@@ -12,8 +12,9 @@
 //	                            or revoke the login tokens of a login.
 //	audit verify [--db PATH]    walk the blake3 hash-chain audit log and
 //	                            report any break.
-//	adapter --adapter=<mode>    run an adapter. A stub that exits 2 until the
-//	                            v2 adapter modes are wired in.
+//	adapter --adapter=<mode>    run an adapter: a stdio MCP server for an
+//	                            agent runtime, configured by the PEERBUS_*
+//	                            environment and the stored login.
 //	login, logout, status, hmac the client commands of internal/cli; every
 //	                            command that is not a server command goes
 //	                            there.
@@ -92,7 +93,9 @@ func dispatchContext(ctx context.Context, args []string, stdout, stderr io.Write
 	case "audit":
 		return brokerAuditVerify(args[1:], stdout, stderr)
 	case "adapter":
-		return adapterRun(args[1:], stdout, stderr)
+		env := cli.DefaultEnv()
+		env.Stdout, env.Stderr = stdout, stderr
+		return adapterRun(ctx, args[1:], env)
 	default:
 		if cli.Handles(args[0]) {
 			env := cli.DefaultEnv()
@@ -118,7 +121,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "  token revoke --login LOGIN [--db PATH]\n")
 	_, _ = fmt.Fprintf(w, "                               revoke the login tokens of a login (on the broker host)\n")
 	_, _ = fmt.Fprintf(w, "  audit verify [--db PATH]     walk the blake3 audit hash-chain\n")
-	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (%s)\n\n", notInThisBuildStep)
+	_, _ = fmt.Fprintf(w, "  adapter --adapter=<mode>     run an adapter (generic)\n\n")
 	_, _ = fmt.Fprintf(w, "flags:\n")
 	_, _ = fmt.Fprintf(w, "  --version                    print version and exit\n")
 	_, _ = fmt.Fprintf(w, "  -h, --help                   print this help and exit\n")
