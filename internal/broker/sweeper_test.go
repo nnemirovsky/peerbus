@@ -418,6 +418,45 @@ func TestRecheckMembership(t *testing.T) {
 	assertNoSecret(t, "the log", tb.log.String(), secrets...)
 }
 
+// TestRecheckMembership_LoginTakenByAnotherAccount: an identity is the
+// account with the numeric id it logged in with, and the member check goes by
+// name. bob renames his account, another member of the org takes the name,
+// and bob leaves the org. The org still has a member called bob, who is not
+// the bob the broker admitted: his token must not outlive that.
+func TestRecheckMembership_LoginTakenByAnotherAccount(t *testing.T) {
+	tb := newTestBroker(t, withGitHub(orgPolicy), withOrgToken(testOrgToken))
+	tb.gh.AddUser("alice", 1001, "example-org")
+	tb.gh.AddUser("bob", 2002, "example-org")
+	alice, bob := tb.login(t, "alice"), tb.login(t, "bob")
+
+	tb.gh.Rename("bob", "bob-before")
+	tb.gh.RemoveFromOrg("bob-before", "example-org")
+	tb.gh.AddUser("bob", 2999, "example-org")
+	before := tb.auditEvents(t)
+	tb.recheck(t)
+
+	wantError(t, tb.whoami(t, bob), wire.CodeUnauthorized)
+	wantAudit := []string{`{"event":"token_revoke","login":"bob","reason":"left_org"}`}
+	if got := tb.auditEvents(t)[len(before):]; !slices.Equal(got, wantAudit) {
+		t.Errorf("audit events of the re-check = %v, want %v", got, wantAudit)
+	}
+	if who := decodeReply[wire.WhoAmIReply](t, tb.whoami(t, alice)); who.Login != "alice" {
+		t.Errorf("alice lost her access: %+v", who)
+	}
+
+	// The account that holds the name now logs in and is the bob of the
+	// broker from then on; the next re-check confirms it.
+	newBob := tb.login(t, "bob")
+	if got := tb.identityOf(t, "bob").Subject; got != "2999" {
+		t.Fatalf("the subject of bob = %q, want 2999", got)
+	}
+	tb.recheck(t)
+	if who := decodeReply[wire.WhoAmIReply](t, tb.whoami(t, newBob)); who.Login != "bob" {
+		t.Errorf("the new holder lost the access: %+v", who)
+	}
+	wantError(t, tb.whoami(t, bob), wire.CodeUnauthorized)
+}
+
 // TestRecheckMembership_Undecided: an answer of GitHub that decides nothing
 // revokes nothing. Nobody loses access because the API is down or the org
 // token cannot see an org.

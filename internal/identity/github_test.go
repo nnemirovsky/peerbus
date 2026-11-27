@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1019,18 +1020,27 @@ func TestGitHubNeverLeaksAToken(t *testing.T) {
 
 func TestGitHubRecheck(t *testing.T) {
 	twoOrgs := Policy{AllowedOrgs: []string{"example-org", "other-org"}, AllowedUsers: []string{"dave"}}
+	// ids are the numeric ids of the accounts at GitHub; an identity carries
+	// the id of the account it was admitted as.
+	ids := map[string]int64{"bob": 2001, "carol": 2002, "erin": 2003, "dave": 2004}
 	member := func(login, org string) Identity {
-		return Identity{Login: login, Provider: ProviderGitHub, Subject: "s-" + login, Via: ViaOrg(org)}
+		return Identity{
+			Login: login, Provider: ProviderGitHub, Via: ViaOrg(org),
+			Subject: strconv.FormatInt(ids[strings.ToLower(login)], 10),
+		}
 	}
 	cases := []struct {
 		name   string
 		policy Policy
 		// orgs maps a login to the orgs it belongs to at GitHub.
-		orgs          map[string][]string
+		orgs map[string][]string
+		// change is what happens at GitHub after the identities were
+		// admitted.
+		change        func(gh *githubfake.Server)
 		identities    []Identity
 		wantConfirmed []Identity
 		wantRevoke    []string
-		// wantRequests are the member checks sent, in order.
+		// wantRequests are the checks sent, in order.
 		wantRequests []string
 	}{
 		{
@@ -1039,7 +1049,43 @@ func TestGitHubRecheck(t *testing.T) {
 			orgs:          map[string][]string{"bob": {"example-org"}},
 			identities:    []Identity{member("bob", "example-org")},
 			wantConfirmed: []Identity{member("bob", "example-org")},
-			wantRequests:  []string{"GET /orgs/example-org/members/bob"},
+			wantRequests:  []string{"GET /orgs/example-org/members/bob", "GET /users/bob"},
+		},
+		{
+			// The account was renamed, another member took its login, and
+			// the account itself left the org. A check by name alone finds a
+			// member called bob and keeps the access of the one who left.
+			name:   "the login is another member's account now",
+			policy: twoOrgs,
+			orgs:   map[string][]string{"bob": nil},
+			change: func(gh *githubfake.Server) {
+				gh.Rename("bob", "bob-before")
+				gh.AddUser("bob", 2999, "example-org")
+			},
+			identities:   []Identity{member("bob", "example-org")},
+			wantRevoke:   []string{"bob"},
+			wantRequests: []string{"GET /orgs/example-org/members/bob", "GET /users/bob"},
+		},
+		{
+			name:   "the login is another member's account now, and the first one is still a member",
+			policy: twoOrgs,
+			orgs:   map[string][]string{"bob": {"other-org"}},
+			change: func(gh *githubfake.Server) {
+				gh.Rename("bob", "bob-before")
+				gh.AddUser("bob", 2999, "example-org")
+			},
+			identities:   []Identity{member("bob", "example-org")},
+			wantRevoke:   []string{"bob"},
+			wantRequests: []string{"GET /orgs/example-org/members/bob", "GET /users/bob"},
+		},
+		{
+			name:         "a renamed account whose login nobody took",
+			policy:       twoOrgs,
+			orgs:         map[string][]string{"bob": {"example-org"}},
+			change:       func(gh *githubfake.Server) { gh.Rename("bob", "bob-before") },
+			identities:   []Identity{member("bob", "example-org")},
+			wantRevoke:   []string{"bob"},
+			wantRequests: []string{"GET /orgs/example-org/members/bob", "GET /orgs/other-org/members/bob"},
 		},
 		{
 			name:         "removed from the org",
@@ -1062,7 +1108,9 @@ func TestGitHubRecheck(t *testing.T) {
 			orgs:          map[string][]string{"bob": {"other-org"}},
 			identities:    []Identity{member("bob", "example-org")},
 			wantConfirmed: []Identity{member("bob", "other-org")},
-			wantRequests:  []string{"GET /orgs/example-org/members/bob", "GET /orgs/other-org/members/bob"},
+			wantRequests: []string{
+				"GET /orgs/example-org/members/bob", "GET /orgs/other-org/members/bob", "GET /users/bob",
+			},
 		},
 		{
 			name:          "the org of the admission is asked first and kept",
@@ -1070,7 +1118,7 @@ func TestGitHubRecheck(t *testing.T) {
 			orgs:          map[string][]string{"bob": {"example-org", "other-org"}},
 			identities:    []Identity{member("bob", "other-org")},
 			wantConfirmed: []Identity{member("bob", "other-org")},
-			wantRequests:  []string{"GET /orgs/other-org/members/bob"},
+			wantRequests:  []string{"GET /orgs/other-org/members/bob", "GET /users/bob"},
 		},
 		{
 			name:          "admitted through an org that is not allowed any more",
@@ -1078,7 +1126,9 @@ func TestGitHubRecheck(t *testing.T) {
 			orgs:          map[string][]string{"bob": {"old-org", "other-org"}},
 			identities:    []Identity{member("bob", "old-org")},
 			wantConfirmed: []Identity{member("bob", "other-org")},
-			wantRequests:  []string{"GET /orgs/example-org/members/bob", "GET /orgs/other-org/members/bob"},
+			wantRequests: []string{
+				"GET /orgs/example-org/members/bob", "GET /orgs/other-org/members/bob", "GET /users/bob",
+			},
 		},
 		{
 			name:          "the via takes the policy's spelling of the org",
@@ -1086,7 +1136,7 @@ func TestGitHubRecheck(t *testing.T) {
 			orgs:          map[string][]string{"bob": {"example-org"}},
 			identities:    []Identity{member("bob", "example-org")},
 			wantConfirmed: []Identity{member("bob", "Example-Org")},
-			wantRequests:  []string{"GET /orgs/Example-Org/members/bob"},
+			wantRequests:  []string{"GET /orgs/Example-Org/members/bob", "GET /users/bob"},
 		},
 		{
 			name:   "several identities, each decided on its own",
@@ -1098,9 +1148,9 @@ func TestGitHubRecheck(t *testing.T) {
 			wantConfirmed: []Identity{member("bob", "example-org"), member("erin", "other-org")},
 			wantRevoke:    []string{"carol"},
 			wantRequests: []string{
-				"GET /orgs/example-org/members/bob",
+				"GET /orgs/example-org/members/bob", "GET /users/bob",
 				"GET /orgs/example-org/members/carol", "GET /orgs/other-org/members/carol",
-				"GET /orgs/other-org/members/erin",
+				"GET /orgs/other-org/members/erin", "GET /users/erin",
 			},
 		},
 		{
@@ -1108,7 +1158,7 @@ func TestGitHubRecheck(t *testing.T) {
 			policy: twoOrgs,
 			orgs:   map[string][]string{"dave": nil},
 			identities: []Identity{
-				{Login: "dave", Provider: ProviderGitHub, Subject: "s-dave", Via: ViaUser},
+				{Login: "dave", Provider: ProviderGitHub, Subject: "2004", Via: ViaUser},
 			},
 		},
 		{
@@ -1136,10 +1186,11 @@ func TestGitHubRecheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gt := newGitHubTest(t, tc.policy, func(cfg *GitHubConfig) { cfg.OrgToken = testOrgToken })
 			gt.gh.SetOrgToken(testOrgToken, true)
-			id := int64(2000)
 			for login, orgs := range tc.orgs {
-				id++
-				gt.gh.AddUser(login, id, orgs...)
+				gt.gh.AddUser(login, ids[login], orgs...)
+			}
+			if tc.change != nil {
+				tc.change(gt.gh)
 			}
 
 			confirmed, revoke, err := gt.g.Recheck(testContext(t), tc.identities)
@@ -1232,6 +1283,46 @@ func TestGitHubRecheckUndecided(t *testing.T) {
 		}
 		if got := gt.countPrefix("GET /orgs/"); got != 4 {
 			t.Fatalf("member checks = %d, want 4", got)
+		}
+	})
+
+	t.Run("an account check that fails keeps access", func(t *testing.T) {
+		gt := newGitHubTest(t, policy, func(cfg *GitHubConfig) { cfg.OrgToken = testOrgToken })
+		gt.gh.SetOrgToken(testOrgToken, true)
+		gt.gh.AddUser("bob", 1002, "example-org")
+		gt.gh.AddUser("carol", 1003, "example-org")
+		gt.gh.FailNextAt("/users/", http.StatusForbidden)
+
+		// bob is a member, and whose account the login is could not be read:
+		// neither confirmed (the member may be somebody else) nor revoked
+		confirmed, revoke, err := gt.g.Recheck(testContext(t), []Identity{bob, carol})
+		if !reflect.DeepEqual(confirmed, []Identity{carol}) || len(revoke) != 0 {
+			t.Fatalf("confirmed %v, revoke %v, want only carol confirmed", confirmed, revoke)
+		}
+		if err == nil || !strings.Contains(err.Error(), "account check: status 403") || isSentinel(err) {
+			t.Fatalf("Recheck = %v, want a warning naming the account check and status 403", err)
+		}
+
+		// The next run reaches GitHub and decides.
+		confirmed, revoke, err = gt.g.Recheck(testContext(t), []Identity{bob})
+		if err != nil || !reflect.DeepEqual(confirmed, []Identity{bob}) || len(revoke) != 0 {
+			t.Fatalf("second Recheck: confirmed %v, revoke %v, %v, want bob confirmed", confirmed, revoke, err)
+		}
+	})
+
+	t.Run("an identity without a numeric id keeps access", func(t *testing.T) {
+		gt := newGitHubTest(t, policy, func(cfg *GitHubConfig) { cfg.OrgToken = testOrgToken })
+		gt.gh.SetOrgToken(testOrgToken, true)
+		gt.gh.AddUser("bob", 1002, "example-org")
+		noID := bob
+		noID.Subject = ""
+
+		confirmed, revoke, err := gt.g.Recheck(testContext(t), []Identity{noID})
+		if len(confirmed) != 0 || len(revoke) != 0 {
+			t.Fatalf("confirmed %v, revoke %v, want neither", confirmed, revoke)
+		}
+		if err == nil || !strings.Contains(err.Error(), "no numeric id to compare") {
+			t.Fatalf("Recheck = %v, want a warning about the id", err)
 		}
 	})
 

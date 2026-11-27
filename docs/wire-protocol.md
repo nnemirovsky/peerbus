@@ -788,6 +788,16 @@ At least one allowed user or org is required.
 each login admitted through an org. A `404` for every allowed org revokes all
 tokens of the login. Any other answer changes nothing and logs a warning.
 
+That check goes by name, and an identity is bound to the account's numeric id
+(a renamed account frees its name for another one). So for a login an org
+confirmed, the broker also asks `GET /users/{login}` and compares the `id`
+with the one the identity logged in with. Another id means the member is a
+different account that took the name: the tokens of the login are revoked, as
+they are for a renamed account whose name nobody took (audit reason
+`left_org` in both cases). An answer other than `200` with an id changes
+nothing and logs a warning. The account that holds the name now gets the
+login when it logs in (it changes hands, see below).
+
 **Tokens.** `pbt_` followed by 32 random bytes in base64url. The broker stores
 only the SHA-256 hex of a token. Login tokens do not expire unless
 `PEERBUS_TOKEN_TTL` is set. They end by `auth/logout`, by the operator

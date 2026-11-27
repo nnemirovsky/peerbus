@@ -1,6 +1,7 @@
 // Package githubfake is a fake of the parts of GitHub that the github
 // identity provider talks to: the OAuth device flow, the signed-in user, the
-// user's own org memberships and the org member check.
+// user's own org memberships, the org member check and the account behind a
+// login.
 //
 // One Server answers both the web routes (/login/...) and the API routes
 // (/user, /orgs/...), so a provider under test takes URL() as its base URL
@@ -93,6 +94,7 @@ type Server struct {
 	interval      int
 	slowDown      bool
 	failNext      int
+	failAt        string // the path prefix failNext waits for; empty for any
 	requests      []string
 }
 
@@ -110,6 +112,7 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("POST /login/device/code", s.deviceCode)
 	mux.HandleFunc("POST /login/oauth/access_token", s.accessToken)
 	mux.HandleFunc("GET /user", s.currentUser)
+	mux.HandleFunc("GET /users/{login}", s.userByLogin)
 	mux.HandleFunc("GET /user/memberships/orgs/{org}", s.ownMembership)
 	mux.HandleFunc("GET /orgs/{org}/members/{login}", s.orgMember)
 	mux.HandleFunc("GET /orgs/{org}/public_members/{login}", s.publicMember)
@@ -235,10 +238,14 @@ func (s *Server) SetOrgToken(token string, ownerIsMember bool) {
 
 // FailNext makes the next request, whatever its route, fail with the given
 // HTTP status.
-func (s *Server) FailNext(status int) {
+func (s *Server) FailNext(status int) { s.FailNextAt("", status) }
+
+// FailNextAt makes the next request whose path starts with prefix fail with
+// the given HTTP status. The requests before it are served.
+func (s *Server) FailNextAt(prefix string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.failNext = status
+	s.failNext, s.failAt = status, prefix
 }
 
 // Requests returns the requests received so far as "METHOD /path", in order.
@@ -313,8 +320,10 @@ func (s *Server) record(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.requests = append(s.requests, r.Method+" "+r.URL.Path)
-		fail := s.failNext
-		s.failNext = 0
+		fail := 0
+		if strings.HasPrefix(r.URL.Path, s.failAt) {
+			fail, s.failNext, s.failAt = s.failNext, 0, ""
+		}
 		s.mu.Unlock()
 		if fail != 0 {
 			writeJSON(w, fail, map[string]any{"message": "fake failure"})
@@ -395,6 +404,25 @@ func (s *Server) currentUser(w http.ResponseWriter, r *http.Request) {
 	u, _, ok := s.tokenUser(r)
 	if !ok {
 		badCredentials(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"login": u.login, "id": u.id})
+}
+
+// userByLogin serves GET /users/{login}: the public profile of the account
+// that holds the login now, for the org token and for any token the fake
+// issued.
+func (s *Server) userByLogin(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	token, ok := bearer(r)
+	if _, issued := s.tokens[token]; !ok || (!issued && (s.orgToken == "" || token != s.orgToken)) {
+		badCredentials(w)
+		return
+	}
+	u := s.byLogin(r.PathValue("login"))
+	if u == nil {
+		notFound(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"login": u.login, "id": u.id})

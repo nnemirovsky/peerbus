@@ -317,6 +317,40 @@ func TestUser(t *testing.T) {
 	}
 }
 
+func TestUserByLogin(t *testing.T) {
+	gh := githubfake.New(t)
+	gh.SetOrgToken("ghp_org-token", true)
+	gh.AddUser("Alice", 1001)
+
+	for name, token := range map[string]string{"the org token": "ghp_org-token", "a user's token": login(t, gh, "alice", "")} {
+		r := get(t, gh.URL()+"/users/alice", token)
+		if r.status != http.StatusOK || r.str("login") != "Alice" || r.json["id"] != float64(1001) {
+			t.Fatalf("%s: GET /users/alice = %d %s, want Alice with id 1001", name, r.status, r.raw)
+		}
+	}
+	if got := get(t, gh.URL()+"/users/nobody", "ghp_org-token").status; got != http.StatusNotFound {
+		t.Errorf("an unknown login: status = %d, want 404", got)
+	}
+	for name, bad := range map[string]string{"no token": "", "a token the fake does not know": "gho_forged"} {
+		if got := get(t, gh.URL()+"/users/alice", bad).status; got != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want 401", name, got)
+		}
+	}
+
+	// The login names whoever holds it now.
+	gh.Rename("alice", "alice-old")
+	if got := get(t, gh.URL()+"/users/alice", "ghp_org-token").status; got != http.StatusNotFound {
+		t.Errorf("a login nobody holds: status = %d, want 404", got)
+	}
+	gh.AddUser("alice", 2002)
+	if r := get(t, gh.URL()+"/users/alice", "ghp_org-token"); r.json["id"] != float64(2002) {
+		t.Fatalf("GET /users/alice for the new holder = %s, want id 2002", r.raw)
+	}
+	if r := get(t, gh.URL()+"/users/alice-old", "ghp_org-token"); r.json["id"] != float64(1001) {
+		t.Fatalf("GET /users/alice-old = %s, want id 1001", r.raw)
+	}
+}
+
 func TestOwnMembership(t *testing.T) {
 	gh := githubfake.New(t)
 	gh.AddUser("bob", 1002, "example-org")
@@ -422,6 +456,24 @@ func TestFailNext(t *testing.T) {
 		t.Fatalf("status = %d, want 503", got)
 	}
 	if got := get(t, gh.URL()+"/user", token).status; got != http.StatusOK {
+		t.Fatalf("the request after the failure: status = %d, want 200", got)
+	}
+}
+
+func TestFailNextAt(t *testing.T) {
+	gh := githubfake.New(t)
+	gh.SetOrgToken("ghp_org-token", true)
+	gh.AddUser("alice", 1001)
+	token := login(t, gh, "alice", "")
+
+	gh.FailNextAt("/users/", http.StatusForbidden)
+	if got := get(t, gh.URL()+"/user", token).status; got != http.StatusOK {
+		t.Fatalf("a request of another route: status = %d, want 200", got)
+	}
+	if got := get(t, gh.URL()+"/users/alice", "ghp_org-token").status; got != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", got)
+	}
+	if got := get(t, gh.URL()+"/users/alice", "ghp_org-token").status; got != http.StatusOK {
 		t.Fatalf("the request after the failure: status = %d, want 200", got)
 	}
 }

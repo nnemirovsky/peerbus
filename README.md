@@ -138,7 +138,8 @@ their own token. The broker listens on `127.0.0.1:47821`. Set
 4. If an org restricts third-party apps, an org owner approves the OAuth app
    once. For orgs, set `PEERBUS_GITHUB_ORG_TOKEN` (a token that can read the
    org's members) so the broker checks every hour that a login is still a
-   member and revokes the tokens of those who left.
+   member, and still the same GitHub account, and revokes the tokens of those
+   who left.
 
 The broker asks GitHub for the `read:org` scope when org allowlists are set
 and for no scope otherwise. It reads the login and the membership, then

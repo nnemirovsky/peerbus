@@ -464,13 +464,27 @@ func (g *GitHub) ownMembership(ctx context.Context, token, org string) (bool, er
 // the identity was admitted through first and then about the other allowed
 // orgs, in the order of the policy:
 //
-//   - the first org that answers 204 keeps the login: the identity is
-//     returned in confirmed with that org as its Via, which differs from the
-//     one passed in when the login moved to another allowed org;
+//   - the first org that answers 204 says the login is a member, and the
+//     account that holds the login is then compared with the identity (see
+//     below);
 //   - a 404 from every allowed org puts the login into revoke;
 //   - any other answer (a network error, 5xx, 401, 403, or the 302 GitHub
 //     sends when the org token's owner is not a member of the org) decides
 //     nothing: the login is in neither list and keeps its access.
+//
+// The member check goes by login name, and an identity is the account with
+// the numeric id in Subject. The two come apart when an account is renamed
+// and another one takes the name: the member GitHub confirms is then somebody
+// else. So a login that an org confirmed is looked up once more
+// (GET /users/{login}):
+//
+//   - the account has the id of the identity: the identity is returned in
+//     confirmed with that org as its Via, which differs from the one passed
+//     in when the login moved to another allowed org;
+//   - the account has another id: the login is not this identity's any more
+//     and goes into revoke, as a renamed login that nobody took does (every
+//     org answers 404 for it);
+//   - anything else decides nothing, as above.
 //
 // The error joins one warning per org and kind of undecided answer. It is
 // not a failure of the call: confirmed and revoke are valid next to it.
@@ -492,13 +506,55 @@ func (g *GitHub) Recheck(ctx context.Context, identities []Identity) (confirmed 
 		org, left := g.memberOrg(ctx, id.Login, admitted, &warnings)
 		switch {
 		case org != "":
-			id.Via = ViaOrg(org)
-			confirmed = append(confirmed, id)
+			switch g.holderOf(ctx, id, &warnings) {
+			case holderSame:
+				id.Via = ViaOrg(org)
+				confirmed = append(confirmed, id)
+			case holderOther:
+				g.log.Info("github login is another account's now", "login", id.Login)
+				revoke = append(revoke, id.Login)
+			case holderUnknown:
+			}
 		case left:
 			revoke = append(revoke, id.Login)
 		}
 	}
 	return confirmed, revoke, warnings.join()
+}
+
+// holder is what GitHub says about the account behind a login.
+type holder int
+
+const (
+	// holderUnknown: the answer decides nothing.
+	holderUnknown holder = iota
+	// holderSame: the login is held by the account of the identity.
+	holderSame
+	// holderOther: the login is held by another account.
+	holderOther
+)
+
+// holderOf asks GitHub which account holds the login of id now and compares
+// its numeric id with the Subject of id. An answer that decides nothing goes
+// to warnings.
+func (g *GitHub) holderOf(ctx context.Context, id Identity, warnings *recheckWarnings) holder {
+	var user struct {
+		ID int64 `json:"id"`
+	}
+	status, err := g.get(ctx, "/users/"+url.PathEscape(id.Login), g.orgToken, &user)
+	switch {
+	case err != nil:
+		warnings.add("", "account request", fmt.Errorf("github: account check: %w", err))
+	case status != http.StatusOK:
+		warnings.add("", "account "+strconv.Itoa(status), fmt.Errorf("github: account check: status %d", status))
+	case user.ID <= 0 || id.Subject == "":
+		warnings.add("", "account id", errors.New("github: account check: no numeric id to compare"))
+	case strconv.FormatInt(user.ID, 10) == id.Subject:
+		return holderSame
+	default:
+		return holderOther
+	}
+	return holderUnknown
 }
 
 // memberOrg asks the allowed orgs, the one named admitted first, whether

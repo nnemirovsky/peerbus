@@ -74,7 +74,9 @@ func (s *Service) Sweep(now time.Time) error {
 //
 // A login that left every allowed org loses its tokens (audit event
 // token_revoke with the reason "left_org"), so its event streams end within
-// one keep-alive interval. A login that is still a member gets the time of
+// one keep-alive interval. So does a login that is a member under the same
+// name and is another account by now: the provider compares the account with
+// the one that was admitted. A login that is still a member gets the time of
 // the check recorded, with the org it is in now. An answer that decides
 // nothing (the provider's API fails or refuses the org token) is logged as a
 // warning and changes nothing: nobody loses access because the API is down.
