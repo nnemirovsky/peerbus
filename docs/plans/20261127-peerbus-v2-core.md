@@ -952,13 +952,71 @@ Commit: `docs: rewrite the wire protocol, readme and guides for v2`
 
 Commit: `test: close gaps found while verifying the v2 core acceptance criteria` (only if this task changes files besides the plan; otherwise `docs(plans): record v2 core acceptance verification`)
 
-- [ ] verify every row of the "HTTP API" table has a handler, a client method and a test
-- [ ] verify each key decision (1-12) in "Solution Overview" against the code and name the test that proves it
-- [ ] verify no v1 path remains reachable (`grep -rn "websocket\|ControlRegister\|DeliveryKey" --include=*.go .` is empty) and no dotted tool name remains (`grep -rn '"bus\.' --include=*.go .` is empty)
-- [ ] verify the public-repo rule: no company, host, tailnet or person names anywhere in the diff (`git diff main...HEAD`)
-- [ ] run the full suite: `go test -race -count=1 ./...` and `make e2e`
-- [ ] run `go test ./... -coverprofile=coverage.out` and confirm total coverage is at least 60% (CI floor)
-- [ ] build the binary and smoke it by hand: `peerbus serve` with a static token, `peerbus login --token-stdin`, `session use`, `send --topic`, a second config dir pulls it
+- [x] verify every row of the "HTTP API" table has a handler, a client method and a test (all 19 rows: the routes of `internal/broker/http.go` `Handler`, one `client.Client` method each in `internal/client/client.go` and `stream.go`, broker tests over HTTP per row, and `TestMethods`, `TestDeviceFlowAndLogout`, `TestStreamAgainstBroker` on the client side; the row-by-row list is in the "Acceptance evidence" table below)
+- [x] verify each key decision (1-12) in "Solution Overview" against the code and name the test that proves it (see "Acceptance evidence" below; each decision was also checked by breaking its code in a scratch copy and watching the named test fail. Three gaps were closed: nothing failed when `pull` acked a message it could not print, nothing asserted that the GitHub token stays out of the replies and the database, and the stream helpers of the broker tests waited without a bound while pings kept arriving)
+- [x] verify no v1 path remains reachable (`grep -rn "websocket\|ControlRegister\|DeliveryKey" --include=*.go .` is empty) and no dotted tool name remains (`grep -rn '"bus\.' --include=*.go .` is empty) (the first was empty; the second hit the test that refuses the dotted names, `TestProtocolErrors`, which now derives them from `tools/list` and covers all eight tools, so the grep is empty too)
+- [x] verify the public-repo rule: no company, host, tailnet or person names anywhere in the diff (`git diff main...HEAD`) (added lines scanned for mail addresses, host names, addresses, home paths, logins and org names: only `alice`, `bob`, `carol`, `dave`, `erin`, `mallory`, `example-org`, `other-org`, `old-org`, `*.example` hosts and loopback addresses; the upstream projects named in `README.md` were on `main` already)
+- [x] run the full suite: `go test -race -count=1 ./...` and `make e2e` (both pass, before and after the test changes of this task)
+- [x] run `go test ./... -coverprofile=coverage.out` and confirm total coverage is at least 60% (CI floor) (93.1% of statements in total)
+- [x] build the binary and smoke it by hand: `peerbus serve` with a static token, `peerbus login --token-stdin`, `session use`, `send --topic`, a second config dir pulls it (done with two config directories against a broker on a loopback port: login, `session use|show|list|rm`, `peers`, `topic list|info`, `subscribe` with a replay and a rewind, `unsubscribe`, `send --topic|--to|--broadcast`, `pull` with `--no-ack`, `--limit`, `--json` and `--follow` ended by SIGINT and by SIGTERM, `message get`, `hmac set|clear` with all three tiers, `status`, `logout`, `token list|revoke`, `audit verify`, the stream and a send with `curl`, both adapters over stdio by hand; the broker ended with exit 0 on SIGTERM, also with a stream attached. No defect found; what was surprising is listed under "Smoke-test notes" below)
+
+#### Acceptance evidence
+
+HTTP API rows (handler in `internal/broker`, client method in `internal/client`, tests):
+
+| Row | Handler | Client | Tests |
+| --- | --- | --- | --- |
+| `GET /v2/info` | `http.go:80`, `service.go:155` | `client.go:236` | `TestHTTP_Info`, `TestInfo`; client `TestMethods` |
+| `auth/device/start` | `http.go:81`, `auth.go:145` | `client.go:244` | `TestDeviceFlow_PendingThenOK`, `TestDeviceStart_RateLimit`, `TestDeviceFlow_UnsupportedOnStaticBroker`; client `TestDeviceFlowAndLogout` |
+| `auth/device/poll` | `http.go:85`, `auth.go:176` | `client.go:252` | `TestDeviceFlow_PendingThenOK`, `TestDeviceFlow_Refusals`; client `TestDeviceFlowAndLogout` |
+| `auth/whoami` | `http.go:89`, `auth.go:230` | `client.go:259` | `TestBearer_Refused`, `TestDeviceFlow_PendingThenOK`; client `TestMethods` |
+| `auth/logout` | `http.go:93`, `auth.go:263` | `client.go:266` | `TestLogout`; client `TestDeviceFlowAndLogout` |
+| `session/ensure` | `http.go:97`, `sessions.go:59` | `client.go:272` | `TestSessionEnsure`, `TestSessionEnsure_CreateOnly`; client `TestMethods` |
+| `session/list` | `http.go:98`, `sessions.go:91` | `client.go:279` | `TestSessionList`; client `TestMethods` |
+| `session/delete` | `http.go:99`, `sessions.go:119` | `client.go:286` | `TestSessionDelete`; client `TestMethods` |
+| `topic/ensure` | `http.go:100`, `topics.go:56` | `client.go:291` | `TestTopicEnsure`; client `TestMethods` |
+| `topic/list` | `http.go:101`, `topics.go:74` | `client.go:298` | `TestTopicList`; client `TestMethods` |
+| `topic/info` | `http.go:102`, `topics.go:88` | `client.go:305` | `TestTopicInfo`; client `TestMethods` |
+| `subscribe` | `http.go:103`, `topics.go:142` | `client.go:313` | `TestSubscribe_From`, `TestSubscribe_FromSession`, `TestSubscribe_Again`; client `TestMethods` |
+| `unsubscribe` | `http.go:104`, `topics.go:194` | `client.go:320` | `TestUnsubscribe`; client `TestMethods` |
+| `subscriptions` | `http.go:105`, `topics.go:222` | `client.go:326` | `TestSubscriptions_Unread`; client `TestMethods` |
+| `send` | `http.go:106`, `send.go:88` | `client.go:333` | `TestSend_Forms`, `TestSend_Refused`, `TestSend_SamePayloadAgain`, `TestSend_IDConflict`; client `TestMethods` (both forms) |
+| `pull` | `http.go:107`, `deliver.go:72` | `client.go:346` | `TestPull`, `TestPull_Limit`, `TestPull_ByteBudget`, `TestPull_PagingWithAfter`; client `TestMethods`, `TestPullPageEndsEarly` |
+| `ack` | `http.go:108`, `deliver.go:145` | `client.go:353` | `TestAck`, `TestAck_Refused`; client `TestMethods` |
+| `message/get` | `http.go:109`, `send.go:376` | `client.go:360` | `TestMessageGet`; client `TestMethods` |
+| `GET /v2/stream` | `http.go:110`, `stream.go:387` | `stream.go:107` | `TestStream_HelloBacklogCaughtUp`, `TestStream_Live`, `TestStream_Replaced`; client `TestStreamAgainstBroker` |
+
+What the HTTP layer enforces on every route (token, method, strict body) is in `TestSessionAndTopicRoutes`, `TestSendRoutes`, `TestDeliverRoutes`, `TestHTTP_WrongMethod` and `TestStream_Refused`.
+
+Key decisions (code, then the tests that fail when it is broken):
+
+| # | Code | Tests |
+| --- | --- | --- |
+| 1 | `internal/broker/config.go:153` (`PEERBUS_TOKENS` is fatal), `internal/wire/payload.go:17` (exactly `v2`), `internal/client/sender.go:78` (signs only with a secret), `internal/trust/trust.go:190` (`signed`) | `TestLoadConfig_Errors`, `TestBrokerServe_ConfigErrors`, `TestParsePayloadRejects`, `TestSenderPaths`, `TestClassify`; e2e `TestSignatures`, `TestUpgradeFromV1` |
+| 2 | `internal/broker/http.go:77` (routes), `internal/broker/stream.go:387` and `:145` (one stream per session); no WebSocket module in `go.mod` | `TestStream_HelloBacklogCaughtUp`, `TestStream_Replaced`, `TestStream_SimultaneousAttaches`; by hand: `curl -N` followed a stream |
+| 3 | `internal/store/message.go:99` (one log per message), `internal/store/subscription.go:292` (`Unread`), called by `internal/broker/deliver.go:98` and `internal/broker/stream.go:535` | `TestUnread`, `TestAppend`, `TestPull`, `TestStream_HelloBacklogCaughtUp`, `TestParityMatrix` |
+| 4 | `internal/store/schema.sql:88` (the `subscriptions` key is login, session, log), `internal/store/subscription.go:179` (`session:<name>` reads a session of the caller's login only) | `TestUnreadIndependentCursors`, `TestSubscribeFromSessionAcrossOwners`, `TestSubscribe_FromSession`, `TestPull_SessionsOfOneLogin`, `TestScenarioSessionHandover`, `TestPersistence`; e2e `TestBrokerRestart` |
+| 5 | `internal/identity/github.go:269` (`Poll`), `internal/broker/auth.go:176` (`DevicePoll`), `internal/cli/auth.go` (shows the code, polls the broker) | `TestDeviceFlow_GitHubTokenStaysInTheBroker` (new), `TestDeviceFlow_PendingThenOK`, `TestLogs_HoldNoSecret`; e2e `TestLoginGitHub` |
+| 6 | `internal/broker/auth.go:69` (lookup, revoked, expired, policy on every request), `:113` (`IssueToken`, hash only, no expiry without a TTL), `:263` (`Logout`), `internal/broker/stream.go:545` (keep-alive re-check), `internal/broker/sweeper.go:85` (membership), `cmd/peerbus/token.go:164` | `TestIssueToken`, `TestDeviceFlow_WithoutTokenLifetime`, `TestBearer_Refused`, `TestLogout`, `TestDeniedUser_RefusedOnExistingToken`, `TestStream_ClosedOnKeepAlive`, `TestRecheckMembership`, `TestTokenRevoke_NextToRunningBroker`; e2e `TestOperatorTokenRevoke` |
+| 7 | `internal/broker/send.go:190` (the received bytes are stored), `:350` (`record` returns them), `internal/trust/trust.go` `Classify` (verifies the received text) | `TestSend_KeepsPayloadBytes`, `TestClassifyVerifierInput`, `TestClassify`; e2e `TestSignatures` |
+| 8 | `internal/broker/send.go:183` (`sender_mismatch`), `:350` (attestation from the stored sender) | `TestSend_Refused`, `TestSend_Forms`, `TestScenarioForgedFromRejected` |
+| 9 | `internal/store/session.go:149` (broadcast cursor at the head), `internal/store/subscription.go:223` (own messages left out) | `TestEnsureSessionBuiltinSubscriptions`, `TestSessionEnsure_NoBroadcastBackfill`, `TestPull_NoBroadcastBackfill`, `TestUnread`, `TestParity_BroadcastFanOutSenderExcluded` |
+| 10 | no check between a caller and a topic in `internal/broker/topics.go` and `send.go`; `internal/broker/send.go:393` (`mayRead`); a session is looked up under the caller's login | `TestMessageGet`, `TestSession_OtherLogin`, `TestDeliverRoutes`, `TestStream_Refused`, client `TestMethods` |
+| 11 | `internal/client/receive.go:45` (invalid is dropped), `internal/framing/framing.go:41`, `:160`, `:186` (header, prefixed lines, escaped channel body), `internal/broker/send.go:122` (rate limit) | `TestReceiverFilter`, `TestFollowerInvalidIsAcked`, `TestPullTiers`, `TestCC_InvalidMessageIsNotPushed`, `TestGeneric_DrainDropsTamperedMessage`, `TestTextGolden`, `TestBodyLines`, `TestForgedHeaderStaysBody`, `TestChannelContentEscapes`, `TestSend_RateLimit`, `TestScenarioHeaderImitation` |
+| 12 | `internal/client/follower.go:162` (`consume`), `internal/cli/pull.go:114` (`pullPages`), `internal/adapter/generic.go:91` (`Drain`), `internal/adapter/cc.go:114` and `:128` | `TestFollowerHandlerFailure`, `TestFollowerAckAfterConsume`, `TestPullDoesNotAckWhatItCouldNotPrint` (new), `TestFollowEndsWhenStdoutIsGone`, `TestGeneric_CrashRedelivers`, `TestGeneric_AckComesWithTheNextDrainOrShutdown`, `TestCC_BacklogWaitsForInitialized`, `TestCC_FailedWriteLeavesMessageUnacked` |
+
+#### Smoke-test notes
+
+Nothing below is a defect of the specification; they are observations for a later pass.
+
+- The top-level usage does not align the description of the long command lines (`login`, `status`, `subscribe`, `send`, `pull`).
+- Some errors show an internal prefix: `peerbus: wire: invalid name: topic "bad topic" …`, `peerbus: adapter: adapter: unknown mode "nope"`.
+- `pull --follow` writes nothing to stderr while the broker is away and it reconnects, so a silent follower and a follower without a broker look the same.
+- `session use NAME --dir DIR` binds a directory that does not exist.
+- A config directory that exists already keeps its mode; a directory the CLI creates is 0700 and the files are 0600 either way.
+- The broker creates its database with the mode the process umask gives (0644 here). The file holds direct messages and token hashes, so a host shared with other users wants a private data directory.
+- A line on an adapter's stdin that is not JSON is answered with a parse error that has no `id` member (JSON-RPC asks for `"id": null`).
+- `docs/plans/completed/20260518-peerbus.md` (on `main` before this branch, not part of the diff) names a home directory path.
 
 ### Task 28: [Final] Update documentation
 

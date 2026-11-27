@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -428,6 +429,60 @@ func TestDeviceFlow_WithoutTokenLifetime(t *testing.T) {
 	}
 	if strings.Contains(string(r.body), "expires_at") {
 		t.Errorf("body %s names an expiry for a token that has none", r.body)
+	}
+}
+
+// TestDeviceFlow_GitHubTokenStaysInTheBroker: the access token GitHub issues
+// for a login tells the broker who logged in and is then dropped. No reply
+// hands it to the client, the database holds neither it nor the broker's own
+// token (only the hash of that one), and the broker does not take a GitHub
+// token as a bearer token.
+func TestDeviceFlow_GitHubTokenStaysInTheBroker(t *testing.T) {
+	tb := newTestBroker(t, withGitHub(identity.Policy{AllowedOrgs: []string{"example-org"}}))
+	tb.gh.AddUser("bob", 2002, "example-org")
+
+	start := tb.post(t, wire.PathDeviceStart, "", wire.Empty{})
+	started := decodeReply[wire.DeviceStartReply](t, start)
+	tb.gh.Approve(started.UserCode, "bob")
+	done := tb.poll(t, started.Handle)
+	got := decodeReply[wire.DevicePollReply](t, done)
+	if got.Status != wire.DeviceStatusOK || got.Login != "bob" || got.Token == "" {
+		t.Fatalf("poll after the approval: status %q, login %q, token set: %v", got.Status, got.Login, got.Token != "")
+	}
+	who := tb.whoami(t, got.Token)
+	if who.status != http.StatusOK {
+		t.Fatalf("whoami with the broker's token = %d: %s", who.status, who.body)
+	}
+
+	githubTokens := tb.gh.Tokens()
+	if len(githubTokens) != 1 {
+		t.Fatalf("the fake GitHub issued %d tokens, want 1", len(githubTokens))
+	}
+	githubToken := githubTokens[0]
+	if githubToken == got.Token {
+		t.Fatal("the broker handed out the token of GitHub as its own")
+	}
+	for what, r := range map[string]reply{"device/start": start, "device/poll": done, "whoami": who} {
+		assertNoSecret(t, "the reply of "+what, string(r.body), githubToken)
+		for name, values := range r.header {
+			assertNoSecret(t, "the header "+name+" of "+what, strings.Join(values, "\n"), githubToken)
+		}
+	}
+	wantError(t, tb.whoami(t, githubToken), wire.CodeUnauthorized)
+
+	// The database as it is on disk, the write-ahead log included.
+	var stored strings.Builder
+	for _, path := range []string{tb.dbPath, tb.dbPath + "-wal"} {
+		data, err := os.ReadFile(path)
+		if err != nil && (path == tb.dbPath || !errors.Is(err, os.ErrNotExist)) {
+			t.Fatalf("read %s: %v", filepath.Base(path), err)
+		}
+		stored.Write(data)
+	}
+	assertNoSecret(t, "the database", stored.String(), githubToken, got.Token)
+	// The search above finds what is stored: the hash of the token is there.
+	if !strings.Contains(stored.String(), identity.HashToken(got.Token)) {
+		t.Error("the database does not hold the hash of the issued token, so searching it proves nothing")
 	}
 }
 

@@ -705,7 +705,20 @@ func TestToolArgumentErrorsAreToolErrors(t *testing.T) {
 func TestProtocolErrors(t *testing.T) {
 	h := newHarness(t, &fakeBus{self: "errs"})
 
-	for _, name := range []string{"bus_nope", "bus.send", "bus.peers", "bus.broadcast", "bus.drain"} {
+	// The v1 name of a tool had a dot where the v2 name has its first
+	// underscore. None of them is a tool any more, for every tool there is.
+	unknown := []string{"bus_nope"}
+	for name := range h.toolNames() {
+		dotted := strings.Replace(name, "_", ".", 1)
+		if dotted == name {
+			t.Fatalf("tool %q has no underscore name", name)
+		}
+		unknown = append(unknown, dotted)
+	}
+	if len(unknown) < 9 {
+		t.Fatalf("names to refuse = %v, want the dotted name of each of the 8 tools", unknown)
+	}
+	for _, name := range unknown {
 		_, _, rpcErr := h.callTool(name, map[string]any{"to": "x", "body": "y"})
 		if rpcErr == nil {
 			t.Fatalf("tool %q must be a JSON-RPC error", name)

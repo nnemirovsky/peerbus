@@ -128,6 +128,66 @@ func TestPullLimitLeavesTheRestUnread(t *testing.T) {
 	}
 }
 
+// failAfter is a stdout that takes a number of writes and fails every later
+// one.
+type failAfter struct {
+	buf   strings.Builder
+	takes int
+}
+
+func (w *failAfter) Write(p []byte) (int, error) {
+	if w.takes == 0 {
+		return 0, errors.New("broken pipe")
+	}
+	w.takes--
+	return w.buf.Write(p)
+}
+
+// TestPullDoesNotAckWhatItCouldNotPrint: a pull whose stdout fails ends with
+// a failure and acks nothing behind the message it could not print, with and
+// without --json, so the next pull shows it.
+func TestPullDoesNotAckWhatItCouldNotPrint(t *testing.T) {
+	tests := []struct {
+		name  string
+		args  []string
+		takes int
+	}{
+		{"the first message", []string{"pull"}, 0},
+		{"the second message", []string{"pull"}, 1},
+		{"the second message as json", []string{"pull", "--json"}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			alice := userWithSession(t, b, "alice", "laptop")
+			bob := userWithSession(t, b, "bob", "desk")
+			sentID(t, alice, "--to", "bob/desk", "one")
+			second := sentID(t, alice, "--to", "bob/desk", "two")
+
+			out := &failAfter{takes: tt.takes}
+			var stderr strings.Builder
+			code := Run(tt.args, Env{
+				Stdin:  strings.NewReader(""),
+				Stdout: out,
+				Stderr: &stderr,
+				Getenv: func(k string) string { return bob.vars[k] },
+				Cwd:    bob.cwd,
+				Now:    bob.clock.Now,
+			})
+			if code != 1 || !strings.Contains(stderr.String(), "broken pipe") {
+				t.Fatalf("exit code %d, want 1 and the write error; stderr = %q", code, stderr.String())
+			}
+			if left := unreadIDs(t, b, "bob", "desk"); !contains(left, second) {
+				t.Fatalf("the message that was not printed was acked: unread = %v, want %s among them", left, second)
+			}
+			again := runCLI(t, bob, "pull").wantCode(t, 0)
+			if !strings.Contains(again.stdout, "id "+second) {
+				t.Fatalf("the next pull does not show the unprinted message %s:\n%s", second, again.stdout)
+			}
+		})
+	}
+}
+
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {

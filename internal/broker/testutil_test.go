@@ -586,15 +586,22 @@ func (s *sseStream) next(t *testing.T) (ev sseEvent, ok bool) {
 }
 
 // nextEvent returns the next event of the stream, passing over comments.
+// The wait is bounded as a whole: the pings of a stream that never sends the
+// event do not keep the test waiting.
 func (s *sseStream) nextEvent(t *testing.T) sseEvent {
 	t.Helper()
+	deadline := time.After(streamTimeout)
 	for {
-		ev, ok := s.next(t)
-		if !ok {
-			t.Fatal("the stream ended, want an event")
-		}
-		if ev.name != "" {
-			return ev
+		select {
+		case ev, ok := <-s.events:
+			if !ok {
+				t.Fatal("the stream ended, want an event")
+			}
+			if ev.name != "" {
+				return ev
+			}
+		case <-deadline:
+			t.Fatal("the stream sent no event, only comments")
 		}
 	}
 }
@@ -661,16 +668,23 @@ func (s *sseStream) errorEvent(t *testing.T, code string) *wire.Error {
 	return &apiErr
 }
 
-// ended checks that the stream ends without another event.
+// ended checks that the stream ends without another event. Like nextEvent
+// it bounds the wait as a whole, so a stream that goes on pinging fails the
+// test instead of holding it.
 func (s *sseStream) ended(t *testing.T) {
 	t.Helper()
+	deadline := time.After(streamTimeout)
 	for {
-		ev, ok := s.next(t)
-		if !ok {
-			return
-		}
-		if ev.name != "" {
-			t.Fatalf("event %q with data %.200s, want the end of the stream", ev.name, ev.data)
+		select {
+		case ev, ok := <-s.events:
+			if !ok {
+				return
+			}
+			if ev.name != "" {
+				t.Fatalf("event %q with data %.200s, want the end of the stream", ev.name, ev.data)
+			}
+		case <-deadline:
+			t.Fatal("the stream did not end")
 		}
 	}
 }
