@@ -260,34 +260,60 @@ func (a *app) pollLogin(ctx context.Context, c *client.Client, handle string, in
 	}
 }
 
-// logout implements `peerbus logout`: revoke the token on the broker, then
-// forget it locally even when the revoke failed.
+// logout implements `peerbus logout`: revoke the stored login on the broker
+// that issued it, then forget it locally even when the revoke failed.
+//
+// Logout is about the login in credentials.json and nothing else. The token
+// it revokes is the one it forgets, on the broker stored next to it, whatever
+// PEERBUS_URL and PEERBUS_TOKEN say. A token in PEERBUS_TOKEN is
+// configuration somebody else put there, possibly shared: it is neither
+// revoked nor can it be forgotten here, and the command says so.
 func (a *app) logout(ctx context.Context, args []string) error {
 	fs := a.flagSet("logout", "logout")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	r, err := a.resolve(Flags{})
+	// Resolve is not used: it would hand back the environment's token and
+	// address, and a problem with another value (a short HMAC secret) must
+	// not keep anyone from logging out.
+	dir, err := ConfigDir(a.getenv)
 	if err != nil {
 		return err
 	}
-	if r.Token == "" {
+	creds, err := LoadCredentials(dir)
+	if err != nil {
+		return err
+	}
+	envToken := a.getenv(EnvToken) != ""
+	if creds.Token == "" {
+		if envToken {
+			_, _ = fmt.Fprintf(a.stdout(), "no stored login to forget; %s is set in the environment and was left alone: "+
+				"it is not revoked, unset it to stop using it\n", EnvToken)
+			return nil
+		}
 		_, _ = fmt.Fprintln(a.stdout(), "not logged in")
 		return nil
 	}
 
 	var revokeErr error
-	if r.URL != "" {
-		revokeErr = client.New(r.URL, r.Token).Logout(ctx)
+	if creds.URL != "" {
+		revokeErr = client.New(creds.URL, creds.Token).Logout(ctx)
 	} else {
-		revokeErr = errors.New("no broker address is known")
+		revokeErr = errors.New("the credentials file names no broker")
 	}
-	err = UpdateCredentials(ctx, r.ConfigDir, func(c *Credentials) error {
-		c.Token, c.Login = "", ""
+	// Forget exactly the token this command dealt with: a login that another
+	// command stored in the meantime stays.
+	err = UpdateCredentials(ctx, dir, func(c *Credentials) error {
+		if c.Token == creds.Token {
+			c.Token, c.Login = "", ""
+		}
 		return nil
 	})
 	if err != nil {
 		return updateFailure(err, "cannot update the credentials file")
+	}
+	if envToken {
+		_, _ = fmt.Fprintf(a.stderr(), "note: %s is set in the environment and still in use: it was not revoked\n", EnvToken)
 	}
 
 	var we *wire.Error

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -428,6 +430,114 @@ func TestLogoutBrokerUnreachable(t *testing.T) {
 	got := mustCreds(t, env)
 	if got.Token != "" || got.URL != url {
 		t.Fatalf("credentials after logout = %+v", got)
+	}
+}
+
+// githubLogin logs alice in to b through the device flow in a fresh
+// environment and returns it. Every call gives a token of its own.
+func githubLogin(t *testing.T, b *brokertest.Broker) *cliEnv {
+	t.Helper()
+	env := newCLIEnv(t)
+	code := startLogin(t, env, b.URL())
+	b.GitHub().Approve(code, "alice")
+	runCLI(t, env, "login", "--finish").wantCode(t, 0)
+	return env
+}
+
+// works reports whether the broker accepts token.
+func works(b *brokertest.Broker, token string) bool {
+	_, err := client.New(b.URL(), token).WhoAmI(context.Background())
+	return err == nil
+}
+
+// TestLogoutWithATokenInTheEnvironment: logout revokes and forgets the stored
+// login. A token in PEERBUS_TOKEN is another login: it is not sent to the
+// logout call, stays valid, and the command says that it is still in use.
+func TestLogoutWithATokenInTheEnvironment(t *testing.T) {
+	b := githubBroker(t)
+	env := githubLogin(t, b)
+	stored := mustCreds(t, env).Token
+	inEnv := mustCreds(t, githubLogin(t, b)).Token
+	if stored == inEnv || !works(b, stored) || !works(b, inEnv) {
+		t.Fatal("the two logins do not have a working token each")
+	}
+	env.set(EnvToken, inEnv)
+
+	r := runCLI(t, env, "logout").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "logged out") {
+		t.Errorf("stdout = %q", r.stdout)
+	}
+	if !strings.Contains(r.stderr, EnvToken) || !strings.Contains(r.stderr, "not revoked") {
+		t.Errorf("stderr does not say that the environment's token stays: %q", r.stderr)
+	}
+	if strings.Contains(r.stdout+r.stderr, stored) || strings.Contains(r.stdout+r.stderr, inEnv) {
+		t.Error("the output holds a token")
+	}
+	if works(b, stored) {
+		t.Error("the stored token was forgotten here but still works on the broker")
+	}
+	if !works(b, inEnv) {
+		t.Error("the token of the environment was revoked")
+	}
+	if got := mustCreds(t, env); got.Token != "" || got.Login != "" || got.URL != b.URL() {
+		t.Errorf("credentials after logout = %+v", got)
+	}
+
+	// nothing stored any more: the environment's token is left alone again
+	r = runCLI(t, env, "logout").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "no stored login") || !strings.Contains(r.stdout, EnvToken) || !works(b, inEnv) {
+		t.Errorf("second logout: stdout = %q, the environment's token works: %v", r.stdout, works(b, inEnv))
+	}
+}
+
+// TestLogoutGoesToTheBrokerOfTheStoredLogin: PEERBUS_URL names another host.
+// The stored login is revoked where it was issued, and the other host hears
+// nothing.
+func TestLogoutGoesToTheBrokerOfTheStoredLogin(t *testing.T) {
+	b := githubBroker(t)
+	env := githubLogin(t, b)
+	stored := mustCreds(t, env).Token
+	other := newOtherHost(t)
+	env.set(EnvURL, other.URL)
+	// a problem with another value does not keep anyone from logging out
+	env.set(EnvHMACSecret, "too-short")
+
+	r := runCLI(t, env, "logout").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "logged out") {
+		t.Errorf("stdout = %q", r.stdout)
+	}
+	if works(b, stored) {
+		t.Error("the stored token still works on its broker")
+	}
+	if paths, _ := other.requests(); len(paths) != 0 {
+		t.Errorf("the other host was asked for %v", paths)
+	}
+}
+
+// TestLogoutKeepsALoginStoredMeanwhile: the file is changed under the lock
+// and only the token that was revoked is removed from it.
+func TestLogoutKeepsALoginStoredMeanwhile(t *testing.T) {
+	env := newCLIEnv(t)
+	// The broker's answer takes long enough for another login to land: here
+	// it is stored by the handler itself, before the revoke is answered.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		err := UpdateCredentials(context.Background(), env.configDir(), func(c *Credentials) error {
+			c.Token, c.Login = "a-newer-token", "bob"
+			return nil
+		})
+		if err != nil {
+			t.Errorf("store the newer login: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	if err := SaveCredentials(env.configDir(), Credentials{URL: srv.URL, Token: "the-old-token", Login: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, env, "logout").wantCode(t, 0)
+	if got := mustCreds(t, env); got.Token != "a-newer-token" || got.Login != "bob" {
+		t.Fatalf("credentials after logout = %+v, want the newer login kept", got)
 	}
 }
 
