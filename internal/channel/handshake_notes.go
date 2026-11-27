@@ -18,7 +18,7 @@ package channel
 import "encoding/json"
 
 // MCPProtocolVersion is the MCP protocol version string the cc adapter
-// advertises (echoed from the client when present; this is the fallback).
+// answers when the client asks for a revision it does not support.
 const MCPProtocolVersion = "2025-06-18"
 
 // ChannelCapabilityKey is the experimental capability key the server
@@ -30,6 +30,32 @@ const ChannelCapabilityKey = "claude/channel"
 // PushMethod is the JSON-RPC notification method the server emits to
 // push-wake an idle session (DOCUMENTED, CHANNELS_SCHEMA.md §3).
 const PushMethod = "notifications/claude/channel"
+
+// The meta keys of a channel notification. Every key is an identifier
+// (letters, digits, underscore): Claude Code silently drops any other.
+// MetaFrom ... MetaTS are the keys of a delivered message (framing.ChannelMeta,
+// MetaTopic only for a topic message); MetaKind, MetaSelf and MetaEvent are
+// those of the adapter's own system notices.
+const (
+	MetaFrom   = "from"
+	MetaTier   = "tier"
+	MetaKind   = "kind"
+	MetaTopic  = "topic"
+	MetaMsgID  = "msg_id"
+	MetaSource = "source"
+	MetaSig    = "sig"
+	MetaTS     = "ts"
+	MetaSelf   = "self"
+	MetaEvent  = "event"
+)
+
+// KindSystem is the MetaKind of a notice from the adapter itself, as opposed
+// to a message (whose kind is direct, topic or broadcast).
+const KindSystem = "system"
+
+// EventReplaced is the MetaEvent of the notice that another connection took
+// over the session.
+const EventReplaced = "replaced"
 
 // ClientInfo is the MCP client identity block.
 type ClientInfo struct {

@@ -1,17 +1,13 @@
-// Package mcp is the stdio MCP server for the generic adapter, exposing the
-// bus.* tools (bus.send / bus.broadcast / bus.peers / bus.drain).
+// Package mcp is the stdio MCP server both adapters build on, exposing the
+// bus_* tools (bus_send, bus_broadcast, bus_publish, bus_subscribe,
+// bus_unsubscribe, bus_topics, bus_peers and, for the generic adapter,
+// bus_drain).
 //
-// Transport / dependency choice (documented per Task 10):
-//
-// peerbus has NO MCP Go SDK as a dependency and we deliberately do not add
-// one. The MCP wire protocol we need is a thin slice of JSON-RPC 2.0 over
-// stdio — exactly three request methods (initialize, tools/list,
-// tools/call) plus the initialized notification — so the minimal server is
-// implemented directly here. Adding a heavy SDK to cover four tools would
-// be unjustified weight for an open-source adapter binary; the protocol is
-// small and stable enough to own. This keeps the binary dependency-light
-// (rationale mirrors the coder/websocket choice documented in
-// internal/broker/server.go).
+// peerbus has no MCP Go SDK as a dependency and deliberately adds none. The
+// MCP wire protocol it needs is a thin slice of JSON-RPC 2.0 over stdio:
+// exactly three request methods (initialize, tools/list, tools/call) plus the
+// initialized notification, so the minimal server is implemented directly
+// here. That keeps the binary dependency-light.
 //
 // Framing: MCP stdio transport frames each JSON-RPC message. We accept both
 // supported framings on input and emit newline-delimited JSON on output:
@@ -23,7 +19,7 @@
 //
 // Concurrency: requests are handled one at a time off a single stdin
 // reader (a stdio MCP server has exactly one peer, the host). Tool calls
-// may block (bus.drain waits for the broker round-trip the host asked
+// may block (bus_drain waits for the broker round-trip the host asked
 // for); that is intentional and matches the host's synchronous tools/call
 // expectation.
 package mcp
@@ -35,9 +31,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // JSON-RPC 2.0 error codes used by this server (subset of the spec plus the
@@ -51,10 +50,23 @@ const (
 	errInternal       = -32603
 )
 
-// protocolVersion is the MCP protocol version this server advertises. It is
-// echoed from the client when the client sends one (forward-compatible);
-// this is the fallback when the client omits it.
+// protocolVersion is the MCP protocol version this server answers when the
+// client asks for a revision it does not support, or for none.
 const protocolVersion = "2025-06-18"
+
+// supportedVersions are the MCP revisions this server speaks. A client asking
+// for one of them gets it echoed; anything else is answered with
+// protocolVersion, so an unknown revision is never echoed back as if it were
+// understood.
+var supportedVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+
+// negotiateVersion picks the protocolVersion of the initialize result.
+func negotiateVersion(requested string) string {
+	if slices.Contains(supportedVersions, requested) {
+		return requested
+	}
+	return protocolVersion
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -125,11 +137,17 @@ type Server struct {
 	// experimental["claude/channel"]). nil for the generic adapter — its
 	// behaviour is byte-identical to before this field existed.
 	extraCaps map[string]any
-	// hideDrain omits bus.drain from tools/list. The cc adapter is
-	// push-driven (inbound arrives as claude/channel notifications, not via
-	// host-driven drain) so it must not advertise a no-op bus.drain. false
-	// for the generic adapter — unchanged behaviour.
+	// hideDrain omits bus_drain from tools/list and makes it an unknown
+	// tool. The cc adapter is push-driven (inbound arrives as claude/channel
+	// notifications, not via host-driven drain). false for the generic
+	// adapter.
 	hideDrain bool
+	// instructions is the optional `instructions` member of the initialize
+	// result: the rules text a client puts in front of its model.
+	instructions string
+	// onClose runs once when Serve returns.
+	onClose   func()
+	closeOnce sync.Once
 }
 
 // ServerOption configures a Server at construction. Options are purely
@@ -164,9 +182,21 @@ func WithChannelCapability() ServerOption {
 	}
 }
 
-// WithoutDrain omits bus.drain from tools/list. The cc adapter (push-driven
-// via claude/channel notifications) uses this so it does not advertise a
-// no-op drain tool.
+// WithInstructions adds an `instructions` member to the initialize result.
+func WithInstructions(text string) ServerOption {
+	return func(s *Server) { s.instructions = text }
+}
+
+// OnClose registers fn to run once when Serve returns, whatever the reason
+// (end of input, cancelled context, read error). The generic adapter uses it
+// to acknowledge the messages of its last drain on a clean shutdown.
+func OnClose(fn func()) ServerOption {
+	return func(s *Server) { s.onClose = fn }
+}
+
+// WithoutDrain omits bus_drain from tools/list and makes a call to it an
+// unknown-tool error. The cc adapter (push-driven via claude/channel
+// notifications) uses this so it does not offer a drain tool.
 func WithoutDrain() ServerOption {
 	return func(s *Server) { s.hideDrain = true }
 }
@@ -192,18 +222,26 @@ func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Serv
 
 // Notify emits a server -> client JSON-RPC notification (no id). It shares
 // the Server's single serialised writer, so a push never interleaves with a
-// tools/call reply. This is the additive server->client path the cc
-// adapter's claude/channel push uses; the generic adapter never calls it.
-func (s *Server) Notify(method string, params any) {
+// tools/call reply. It returns the error of the write or the flush, so a
+// caller can tell a push that reached the host's pipe from one that did not:
+// the cc adapter acknowledges a message only after its push succeeded.
+func (s *Server) Notify(method string, params any) error {
 	b, err := json.Marshal(rpcNotification{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
-		return // a marshal failure on our own notification is unrecoverable; drop
+		return fmt.Errorf("mcp: encode %s notification: %w", method, err)
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, _ = s.out.Write(b)
-	_ = s.out.WriteByte('\n')
-	_ = s.out.Flush()
+	if _, err := s.out.Write(b); err != nil {
+		return fmt.Errorf("mcp: write %s notification: %w", method, err)
+	}
+	if err := s.out.WriteByte('\n'); err != nil {
+		return fmt.Errorf("mcp: write %s notification: %w", method, err)
+	}
+	if err := s.out.Flush(); err != nil {
+		return fmt.Errorf("mcp: flush %s notification: %w", method, err)
+	}
+	return nil
 }
 
 // Initialized returns a channel that is closed once the client has sent the
@@ -259,6 +297,9 @@ func (s *Server) signalInitialized() {
 // one outstanding read at a time) — the next read is only started after the
 // previous result is consumed.
 func (s *Server) Serve(ctx context.Context) error {
+	if s.onClose != nil {
+		defer s.closeOnce.Do(s.onClose)
+	}
 	type readResult struct {
 		raw []byte
 		err error
@@ -413,24 +454,25 @@ func (s *Server) handleInitialize(req rpcRequest) {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
 	_ = json.Unmarshal(req.Params, &p) // params optional/forgiving
-	pv := p.ProtocolVersion
-	if pv == "" {
-		pv = protocolVersion
-	}
+	pv := negotiateVersion(p.ProtocolVersion)
 	caps := map[string]any{
 		"tools": map[string]any{},
 	}
 	for k, v := range s.extraCaps {
 		caps[k] = v
 	}
-	s.writeResult(req.ID, map[string]any{
+	result := map[string]any{
 		"protocolVersion": pv,
 		"capabilities":    caps,
 		"serverInfo": map[string]any{
 			"name":    s.serverName,
-			"version": "1",
+			"version": version.Version,
 		},
-	})
+	}
+	if s.instructions != "" {
+		result["instructions"] = s.instructions
+	}
+	s.writeResult(req.ID, result)
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) {
@@ -458,13 +500,8 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) {
 	}
 	res, err := s.callTool(ctx, call.Name, call.Arguments)
 	if err != nil {
-		// Argument/availability problems are JSON-RPC errors; runtime tool
-		// failures are surfaced as an isError tool result (see callTool).
-		var argErr *toolArgError
-		if errors.As(err, &argErr) {
-			s.writeError(req.ID, errInvalidParams, "invalid params", err.Error())
-			return
-		}
+		// An unknown tool is a JSON-RPC error; every other failure, bad
+		// arguments included, is an isError tool result (see callTool).
 		if errors.Is(err, errUnknownTool) {
 			s.writeError(req.ID, errMethodNotFound, "unknown tool", call.Name)
 			return

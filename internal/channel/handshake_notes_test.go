@@ -2,7 +2,12 @@ package channel
 
 import (
 	"encoding/json"
+	"regexp"
 	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // These tests assert the DOCUMENTED handshake structs round-trip the
@@ -182,3 +187,30 @@ var errInvalidPush = &pushError{"frame is not a valid claude/channel push (missi
 type pushError struct{ msg string }
 
 func (e *pushError) Error() string { return e.msg }
+
+// TestMetaKeyConstants: the Meta* constants name exactly the attributes
+// framing.ChannelMeta sets plus the system notice keys, all identifiers.
+func TestMetaKeyConstants(t *testing.T) {
+	known := map[string]bool{}
+	for _, k := range []string{
+		MetaFrom, MetaTier, MetaKind, MetaTopic, MetaMsgID, MetaSource, MetaSig, MetaTS, MetaSelf, MetaEvent,
+	} {
+		if !metaKeyPattern.MatchString(k) {
+			t.Fatalf("meta key %q is not an identifier", k)
+		}
+		known[k] = true
+	}
+	meta := framing.ChannelMeta(trust.Surfaced{Result: trust.Result{Payload: wire.Payload{Kind: wire.KindTopic}}})
+	for k := range meta {
+		if !known[k] {
+			t.Fatalf("framing.ChannelMeta sets %q, which has no constant", k)
+		}
+	}
+	for _, k := range []string{MetaFrom, MetaTier, MetaKind, MetaTopic, MetaMsgID, MetaSource, MetaSig, MetaTS} {
+		if _, ok := meta[k]; !ok {
+			t.Fatalf("framing.ChannelMeta does not set %q", k)
+		}
+	}
+}
+
+var metaKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
