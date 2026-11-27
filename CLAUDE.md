@@ -217,8 +217,18 @@ credentials file.
   config directory. `pending-login.json` (a device-flow login between
   `--start` and `--finish`) is written and removed without it.
 - **Login reuse is handled inside the store call** that records the new holder
-  (`UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors and inbox
-  of the former holder are deleted in the same transaction.
+  (`Login`, `UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors
+  and inbox of the former holder are deleted in the same transaction.
+- **A login and its token are one transaction** (`store.Login`, called by
+  `Service.admit` alone). Never record an identity and create its token in two
+  calls: a hand-over between them gives the former holder a token of the new
+  one.
+- **Every authenticated operation runs under `Service.hold`**, and a hand-over
+  (`Service.admit`) waits for all of them. The check of the token that counts
+  is the one after the body was read; the one before only refuses early. A
+  new entry point of the API (another transport, a new handler) authenticates
+  and works under one hold, and holds nothing while it reads a request or
+  writes a reply.
 
 ## Patterns and pitfalls
 

@@ -257,6 +257,123 @@ func TestUpsertIdentityHandoverRollsBack(t *testing.T) {
 	}
 }
 
+// TestLogin: a login is recorded and gets its token in one call. The token
+// belongs to the login of the identity whatever the token argument names.
+func TestLogin(t *testing.T) {
+	s, clock := openClocked(t)
+	clock.Advance(time.Minute)
+	expires := testEpoch.Add(48 * time.Hour)
+
+	id, tok, handover, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"},
+		Token{Hash: "h1", Login: "somebody-else", Label: "login", Expires: expires})
+	if err != nil || handover != nil {
+		t.Fatalf("Login = (_, _, %+v, %v), want no hand-over and no error", handover, err)
+	}
+	at := testEpoch.Add(time.Minute)
+	if want := (Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user", FirstSeen: at, LastLogin: at, CheckedAt: at}); id != want {
+		t.Fatalf("identity = %+v, want %+v", id, want)
+	}
+	want := Token{Hash: "h1", Login: "alice", Label: "login", Created: at, Expires: expires}
+	if tok != want {
+		t.Fatalf("token = %+v, want %+v", tok, want)
+	}
+	if got := mustLookup(t, s, "h1"); got != want {
+		t.Fatalf("LookupToken = %+v, want %+v", got, want)
+	}
+
+	// The same holder again: a second token, the first one stays.
+	if _, _, handover, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "h2"}); err != nil || handover != nil {
+		t.Fatalf("second Login = (_, _, %+v, %v), want no hand-over and no error", handover, err)
+	}
+	if toks, err := s.ListTokens("alice"); err != nil || len(toks) != 2 {
+		t.Fatalf("ListTokens = (%v, %v), want both tokens", toks, err)
+	}
+
+	rejects := []struct {
+		name string
+		id   Identity
+		tok  Token
+	}{
+		{"empty login", Identity{Provider: "github"}, Token{Hash: "h3"}},
+		{"empty provider", Identity{Login: "bob"}, Token{Hash: "h3"}},
+		{"empty token hash", Identity{Login: "bob", Provider: "github"}, Token{}},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := s.Login(tc.id, tc.tok); err == nil {
+				t.Fatal("Login: want an error, got nil")
+			}
+			if _, err := s.GetIdentity("bob"); !errors.Is(err, ErrUnknownIdentity) {
+				t.Fatalf("GetIdentity(bob) = %v, want ErrUnknownIdentity", err)
+			}
+		})
+	}
+}
+
+// TestLoginHandover: a login that changes hands in Login leaves exactly one
+// token behind, the one of the new holder. Everything of the former holder
+// goes, and the new token is not swept up with it.
+func TestLoginHandover(t *testing.T) {
+	s := openTemp(t)
+	if _, _, _, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	mustSession(t, s, "alice", "laptop")
+
+	id, tok, handover, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "new"})
+	if err != nil {
+		t.Fatalf("Login of the new holder: %v", err)
+	}
+	if handover == nil || handover.Previous.Subject != "1001" || handover.Tokens != 1 ||
+		!slices.Equal(handover.Sessions, []SessionKey{{Login: "alice", Name: "laptop"}}) {
+		t.Fatalf("hand-over = %+v, want the former holder with one token and one session", handover)
+	}
+	if id.Subject != "9009" || tok.Hash != "new" || tok.Login != "alice" {
+		t.Fatalf("Login = (%+v, %+v), want the new holder and its token", id, tok)
+	}
+	mustNoToken(t, s, "old")
+	toks, err := s.ListTokens("alice")
+	if err != nil || len(toks) != 1 || toks[0].Hash != "new" {
+		t.Fatalf("ListTokens = (%+v, %v), want the token of the new holder alone", toks, err)
+	}
+}
+
+// TestLoginRollsBack: when the token cannot be stored, the identity is not
+// recorded either and no hand-over happens: a login is all of it or nothing.
+func TestLoginRollsBack(t *testing.T) {
+	s := openTemp(t)
+	if _, _, _, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	mustSession(t, s, "alice", "laptop")
+
+	// The hash is taken (by bob), so the insert of the token fails after the
+	// hand-over has deleted what alice had.
+	mustIdentity(t, s, "bob", "github")
+	mustToken(t, s, Token{Hash: "taken", Login: "bob"})
+	if _, _, _, err := s.Login(
+		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "taken"}); err == nil {
+		t.Fatal("Login with a hash that is stored already: want an error, got nil")
+	}
+	if id, err := s.GetIdentity("alice"); err != nil || id.Subject != "1001" {
+		t.Fatalf("identity after the failed login = (%+v, %v), want the former holder", id, err)
+	}
+	if tok := mustLookup(t, s, "old"); tok.Login != "alice" {
+		t.Fatalf("token after the failed login = %+v, want it kept", tok)
+	}
+	if _, err := s.GetSession(SessionKey{Login: "alice", Name: "laptop"}); err != nil {
+		t.Fatalf("session after the failed login: %v", err)
+	}
+	if tok := mustLookup(t, s, "taken"); tok.Login != "bob" {
+		t.Fatalf("the token of bob = %+v", tok)
+	}
+}
+
 func TestUpsertIdentityRejects(t *testing.T) {
 	s := openTemp(t)
 	tests := []struct {

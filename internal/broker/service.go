@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
@@ -48,6 +49,9 @@ type Service struct {
 	sends *rateLimiter
 	// hub holds the event streams of the attached sessions.
 	hub *hub
+	// holders orders the work of the callers against a login changing hands:
+	// see hold, which takes it shared, and admit, which takes it alone.
+	holders sync.RWMutex
 	// hooks lets a test of this package watch an event stream from inside.
 	hooks streamHooks
 }

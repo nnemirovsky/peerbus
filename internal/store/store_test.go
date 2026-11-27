@@ -81,6 +81,10 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			_, err := s.CreateToken(Token{Hash: "h1", Login: "alice"})
 			return err
 		},
+		"Login": func() error {
+			_, _, _, err := s.Login(Identity{Login: "alice", Provider: "github"}, Token{Hash: "h1"})
+			return err
+		},
 		"LookupToken": func() error {
 			_, err := s.LookupToken("h1")
 			return err

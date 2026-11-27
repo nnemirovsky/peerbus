@@ -44,6 +44,11 @@ the deployment (a TLS reverse proxy or a private network); see
 - Every authenticated call checks the caller against the access policy
   again. A login that was denied after it logged in is refused on its next
   call.
+- The token is checked when the header of a request arrives and **again when
+  its body is complete**, and the second check holds for the whole operation:
+  a token that was revoked, or whose login was given to another holder, while
+  the client was still sending the body is `unauthorized`, and nothing of the
+  operation happens.
 - A reply is never cached (`Cache-Control: no-store`).
 - A request body is limited to `6 * max_message_bytes + 65536` bytes (the
   default is 1638400), because a payload carried as a JSON string can grow six
@@ -735,6 +740,16 @@ When a login is admitted again under a new provider, or under a changed
 GitHub account id, it **changes hands**: its tokens, its sessions with their
 cursors and inboxes, and the old identity row are deleted, so a new holder of
 a login name never sees what the former one had.
+
+A hand-over is one step for everybody else. The broker records the new
+holder, deletes what the former one had and stores the new holder's token in
+one transaction, so two accounts that complete a login under one name at the
+same moment leave exactly one of them with a working token. While it does
+that and ends the former holder's event streams, no authenticated operation
+runs: one that was let in before finishes first, and one that comes after is
+checked against the new state. A request of the former holder therefore
+never runs under the login once it is somebody else's, however long the
+client took to send it.
 
 ## 13. Limits
 

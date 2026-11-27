@@ -151,6 +151,9 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 // same transaction then deletes the former holder's tokens and sessions and
 // starts a new row; the returned Handover says what was deleted. It is nil
 // in every other case.
+//
+// A login that ends with a token for its holder is Login, not this call
+// followed by CreateToken: between the two the login can change hands again.
 func (s *Store) UpsertIdentity(id Identity) (Identity, *Handover, error) {
 	if err := s.ready(); err != nil {
 		return Identity{}, nil, err
@@ -163,23 +166,71 @@ func (s *Store) UpsertIdentity(id Identity) (Identity, *Handover, error) {
 	var handover *Handover
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		handover, err = handOver(tx, id.Login, id.Provider, id.Subject)
-		if err != nil {
-			return err
-		}
-		stored, err = scanIdentity(tx.QueryRow(`
-			INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(login) DO UPDATE SET
-				via = excluded.via, last_login = excluded.last_login, checked_at = excluded.checked_at
-			RETURNING `+identityColumns,
-			id.Login, id.Provider, id.Subject, id.Via, now, now, now))
+		stored, handover, err = upsertIdentity(tx, id, now)
 		return err
 	})
 	if err != nil {
 		return Identity{}, nil, fmt.Errorf("upsert identity: %w", err)
 	}
 	return stored, handover, nil
+}
+
+// upsertIdentity is UpsertIdentity inside the caller's transaction.
+func upsertIdentity(tx *sql.Tx, id Identity, now int64) (Identity, *Handover, error) {
+	handover, err := handOver(tx, id.Login, id.Provider, id.Subject)
+	if err != nil {
+		return Identity{}, nil, err
+	}
+	stored, err := scanIdentity(tx.QueryRow(`
+		INSERT INTO identities (login, provider, subject, via, first_seen, last_login, checked_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(login) DO UPDATE SET
+			via = excluded.via, last_login = excluded.last_login, checked_at = excluded.checked_at
+		RETURNING `+identityColumns,
+		id.Login, id.Provider, id.Subject, id.Via, now, now, now))
+	if err != nil {
+		return Identity{}, nil, err
+	}
+	return stored, handover, nil
+}
+
+// Login records a login as UpsertIdentity does and stores a token for it as
+// CreateToken does, in one transaction. t.Login is ignored: the token belongs
+// to id.Login.
+//
+// The two must not be two transactions. A token is created for a login, and
+// who holds that login is what the identity row says at that moment: were the
+// login handed to another holder between the row and the token, the token
+// would be one of the new holder's, in the hands of the former one. Inside
+// one transaction the token is created for exactly the holder the row was
+// just written for, and a hand-over that follows deletes it with the rest.
+func (s *Store) Login(id Identity, t Token) (Identity, Token, *Handover, error) {
+	if err := s.ready(); err != nil {
+		return Identity{}, Token{}, nil, err
+	}
+	if id.Login == "" || id.Provider == "" || t.Hash == "" {
+		return Identity{}, Token{}, nil, fmt.Errorf("login: login, provider and token hash are required")
+	}
+	t.Login = id.Login
+	now := toNanos(s.now())
+	var (
+		stored   Identity
+		token    Token
+		handover *Handover
+	)
+	err := withTx(s.db, func(tx *sql.Tx) error {
+		var err error
+		stored, handover, err = upsertIdentity(tx, id, now)
+		if err != nil {
+			return err
+		}
+		token, err = insertToken(tx, t, now)
+		return err
+	})
+	if err != nil {
+		return Identity{}, Token{}, nil, fmt.Errorf("login %q: %w", id.Login, err)
+	}
+	return stored, token, handover, nil
 }
 
 // GetIdentity returns the identity row of login, or ErrUnknownIdentity.
@@ -235,6 +286,10 @@ func (s *Store) SetIdentityChecked(login, via string, at time.Time) error {
 // (ErrUnknownIdentity otherwise). Created is the store's current time; the
 // Created and RevokedAt fields of the argument are ignored. A hash that is
 // already stored is an error. It returns the row as stored.
+//
+// The token is for whoever holds the login when CreateToken runs. A caller
+// that has just admitted somebody under that login uses Login, which does
+// both in one transaction.
 func (s *Store) CreateToken(t Token) (Token, error) {
 	if err := s.ready(); err != nil {
 		return Token{}, err
@@ -242,6 +297,7 @@ func (s *Store) CreateToken(t Token) (Token, error) {
 	if t.Hash == "" || t.Login == "" {
 		return Token{}, fmt.Errorf("create token: hash and login are required")
 	}
+	now := toNanos(s.now())
 	var stored Token
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var one int
@@ -252,17 +308,22 @@ func (s *Store) CreateToken(t Token) (Token, error) {
 		if err != nil {
 			return err
 		}
-		stored, err = scanToken(tx.QueryRow(`
-			INSERT INTO tokens (hash, login, label, created, expires, revoked)
-			VALUES (?, ?, ?, ?, ?, 0)
-			RETURNING `+tokenColumns,
-			t.Hash, t.Login, t.Label, toNanos(s.now()), toNanos(t.Expires)))
+		stored, err = insertToken(tx, t, now)
 		return err
 	})
 	if err != nil {
 		return Token{}, fmt.Errorf("create token: %w", err)
 	}
 	return stored, nil
+}
+
+// insertToken writes the row of a new token and returns it as stored.
+func insertToken(tx *sql.Tx, t Token, now int64) (Token, error) {
+	return scanToken(tx.QueryRow(`
+		INSERT INTO tokens (hash, login, label, created, expires, revoked)
+		VALUES (?, ?, ?, ?, ?, 0)
+		RETURNING `+tokenColumns,
+		t.Hash, t.Login, t.Label, now, toNanos(t.Expires)))
 }
 
 // LookupToken returns the token row for hash, or ErrUnknownToken. A revoked

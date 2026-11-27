@@ -63,6 +63,29 @@ func (s *Service) recheck(caller Caller) error {
 	return nil
 }
 
+// hold checks the caller again, as recheck does, and from then until release
+// is called no login changes hands: a hand-over (see DevicePoll) waits for
+// every held caller. The work of a request runs between the two.
+//
+// A Caller is the answer to "who is behind this token" at the moment
+// Authenticate ran, and a request can take a while from there to its work: a
+// client decides when the last byte of a body arrives. Were the login handed
+// to another holder in between, the work would run for the former holder
+// under a name that is somebody else's now, on the sessions the new holder
+// made under it. With the check and the work under one hold, the caller is
+// the holder for all of the work, or the request is refused.
+//
+// A hold is short: it covers the calls to the store of one operation, never
+// the reading of a request or the writing of a reply.
+func (s *Service) hold(caller Caller) (release func(), err error) {
+	s.holders.RLock()
+	if err := s.recheck(caller); err != nil {
+		s.holders.RUnlock()
+		return nil, err
+	}
+	return s.holders.RUnlock, nil
+}
+
 // authenticate returns the caller behind the token with the given hash, or
 // the error of Authenticate that says why the token does not work.
 func (s *Service) authenticate(hash string) (Caller, error) {
@@ -105,26 +128,80 @@ func providerIdentity(row store.Identity) identity.Identity {
 	return identity.Identity{Login: row.Login, Provider: row.Provider, Subject: row.Subject, Via: row.Via}
 }
 
-// IssueToken creates a login token for login, which must have an identity
-// row, and returns it with the row that was stored. The token is "pbt_"
-// followed by 32 random bytes in unpadded base64url. Only its hash is
+// newToken makes a login token and the row that stores it: "pbt_" followed
+// by 32 random bytes in unpadded base64url, and its hash. Only the hash is
 // stored, so the returned string is the one copy there is. With a token
 // lifetime configured the token expires after it; otherwise it never does.
-func (s *Service) IssueToken(login, label string) (string, store.Token, error) {
+func (s *Service) newToken(login, label string) (string, store.Token, error) {
 	raw := make([]byte, tokenBytes)
 	if _, err := rand.Read(raw); err != nil {
-		return "", store.Token{}, fmt.Errorf("issue token: %w", err)
+		return "", store.Token{}, err
 	}
 	token := TokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
 	row := store.Token{Hash: identity.HashToken(token), Login: login, Label: label}
 	if s.cfg.TokenTTL > 0 {
 		row.Expires = s.now().Add(s.cfg.TokenTTL)
 	}
+	return token, row, nil
+}
+
+// IssueToken creates a login token (see newToken) for login, which must have
+// an identity row, and returns it with the row that was stored. The token is
+// for whoever holds the login at that moment; a login that has just been
+// admitted gets its token from admit, in the transaction that records it.
+func (s *Service) IssueToken(login, label string) (string, store.Token, error) {
+	token, row, err := s.newToken(login, label)
+	if err != nil {
+		return "", store.Token{}, fmt.Errorf("issue token: %w", err)
+	}
 	stored, err := s.store.CreateToken(row)
 	if err != nil {
 		return "", store.Token{}, fmt.Errorf("issue token: %w", err)
 	}
 	return token, stored, nil
+}
+
+// admit records the login the provider admitted and issues its token, and
+// returns the token with the two rows as stored.
+//
+// The store does both in one transaction, so the token is one of exactly the
+// holder that was recorded: a second login of the same name with another
+// subject, running next to this one, comes before both or after both.
+//
+// A login that comes back with another subject or under another provider
+// than its stored identity has changed hands. The same transaction then
+// deletes every token and session of the former holder, and admit writes the
+// audit rows of the hand-over and ends the event streams of the deleted
+// sessions. All of that happens with every caller shut out (see hold): no
+// request that was let in for the former holder is still at work when the
+// login is somebody else's, and none is let in until the streams are ended.
+func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Token, error) {
+	// Made before the callers are shut out: nothing that can wait runs there.
+	token, row, err := s.newToken(id.Login, labelLogin)
+	if err != nil {
+		return "", store.Identity{}, store.Token{}, err
+	}
+	s.holders.Lock()
+	defer s.holders.Unlock()
+	stored, row, handover, err := s.store.Login(store.Identity{
+		Login:    id.Login,
+		Provider: id.Provider,
+		Subject:  id.Subject,
+		Via:      id.Via,
+	}, row)
+	if err != nil {
+		return "", store.Identity{}, store.Token{}, err
+	}
+	if handover != nil {
+		s.recordHandover(*handover, stored.Provider)
+		// The former holder's sessions are gone and so are its tokens: a
+		// stream that still follows one of them ends here.
+		for _, session := range handover.Sessions {
+			s.hub.closeSession(session, wire.Unauthorized(
+				"this login belongs to another holder now: log in again"))
+		}
+	}
+	return token, stored, row, nil
 }
 
 // deviceFlow returns the device flow of the provider, or the error
@@ -166,13 +243,8 @@ func (s *Service) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error
 
 // DevicePoll asks whether the login behind a handle is complete. It needs no
 // token. While the user has not approved the code the reply is "pending".
-// Once the provider admits the login, the reply carries a fresh login token.
-//
-// A login that comes back with another subject or under another provider
-// than its stored identity has changed hands. The store then deletes every
-// token and session of the former holder in the transaction that records the
-// new one, and the broker writes the audit rows of that hand-over and ends
-// the event streams of the deleted sessions before it issues the token.
+// Once the provider admits the login, the reply carries a fresh login token:
+// see admit, which also deals with a login that changed hands.
 func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	flow, err := s.deviceFlow()
 	if err != nil {
@@ -191,26 +263,7 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{Status: wire.DeviceStatusPending}, nil
 	}
 
-	stored, handover, err := s.store.UpsertIdentity(store.Identity{
-		Login:    id.Login,
-		Provider: id.Provider,
-		Subject:  id.Subject,
-		Via:      id.Via,
-	})
-	if err != nil {
-		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
-	}
-	if handover != nil {
-		s.recordHandover(*handover, stored.Provider)
-		// The former holder's sessions are gone and so are its tokens: a
-		// stream that still follows one of them ends here.
-		for _, session := range handover.Sessions {
-			s.hub.closeSession(session, wire.Unauthorized(
-				"this login belongs to another holder now: log in again"))
-		}
-	}
-
-	token, row, err := s.IssueToken(stored.Login, labelLogin)
+	token, stored, row, err := s.admit(id)
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}

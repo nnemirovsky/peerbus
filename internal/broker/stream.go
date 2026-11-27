@@ -387,23 +387,12 @@ func (a *api) serveStream(w http.ResponseWriter, r *http.Request) {
 	if !a.allowMethod(w, r, http.MethodGet) {
 		return
 	}
-	caller, err := s.Authenticate(r.Context(), bearerToken(r))
+	caller, st, err := a.attach(r)
 	if err != nil {
 		a.writeError(w, r, err)
 		return
 	}
-	key, err := s.session(caller, r.URL.Query().Get(wire.StreamSessionParam))
-	if err != nil {
-		a.writeError(w, r, err)
-		return
-	}
-	// The stream joins the hub before it reads anything, so a message that
-	// is appended while the backlog is written wakes it and is not missed.
-	st, ok := s.hub.attach(key)
-	if !ok {
-		a.writeError(w, r, wire.Internal("the broker is shutting down"))
-		return
-	}
+	key := st.key
 	defer func() {
 		s.hub.detach(st)
 		if s.hooks.detached != nil {
@@ -432,6 +421,38 @@ func (a *api) serveStream(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Debug("stream attached", "session", key.Peer())
 	d.finish(r.Context(), d.run(r.Context()))
+}
+
+// attach authenticates the request of a stream and registers the stream of
+// its session with the hub.
+//
+// It does both under one hold of the caller (Service.hold). A stream that is
+// in the hub is ended by the hand-over of its login; one that is not there
+// yet would be missed, and would then follow a session the new holder makes
+// under the same name, until its next keep-alive.
+//
+// The stream joins the hub before it reads anything, so a message that is
+// appended while the backlog is written wakes it and is not missed.
+func (a *api) attach(r *http.Request) (Caller, *stream, error) {
+	s := a.s
+	caller, err := s.Authenticate(r.Context(), bearerToken(r))
+	if err != nil {
+		return Caller{}, nil, err
+	}
+	release, err := s.hold(caller)
+	if err != nil {
+		return Caller{}, nil, err
+	}
+	defer release()
+	key, err := s.session(caller, r.URL.Query().Get(wire.StreamSessionParam))
+	if err != nil {
+		return Caller{}, nil, err
+	}
+	st, ok := s.hub.attach(key)
+	if !ok {
+		return Caller{}, nil, wire.Internal("the broker is shutting down")
+	}
+	return caller, st, nil
 }
 
 // run writes the stream until it has to end, and returns why.

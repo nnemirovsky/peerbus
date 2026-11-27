@@ -193,6 +193,13 @@ func (a *api) info(w http.ResponseWriter, r *http.Request) {
 // (wire.BodyLimit). An operation without authentication gets the zero Caller
 // and a body of at most openBodyLimit bytes. Either way the body has to
 // arrive in time: see readBody.
+//
+// The token is checked twice. The first check, before the body is read, only
+// spares the broker the body of a caller it will not serve. The one that
+// counts comes when the body is there and holds until op has returned
+// (Service.hold): the client decides how long its body takes, and a token
+// that was good when the header arrived says nothing about who holds its
+// login when the request is finally complete.
 func handle[Req, Resp any](a *api, authenticated bool, op func(context.Context, Caller, Req) (Resp, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.allowMethod(w, r, http.MethodPost) {
@@ -220,13 +227,30 @@ func handle[Req, Resp any](a *api, authenticated bool, op func(context.Context, 
 			a.writeError(w, r, err)
 			return
 		}
-		resp, err := op(r.Context(), caller, req)
+		resp, err := run(a.s, authenticated, caller, func() (Resp, error) {
+			return op(r.Context(), caller, req)
+		})
 		if err != nil {
 			a.writeError(w, r, err)
 			return
 		}
 		a.writeJSON(w, http.StatusOK, resp)
 	})
+}
+
+// run calls op, for an authenticated operation under a hold of the caller: it
+// is checked again and stays the holder of its login until op has returned.
+// The hold ends before the reply is written, which a client can slow down.
+func run[Resp any](s *Service, authenticated bool, caller Caller, op func() (Resp, error)) (Resp, error) {
+	if authenticated {
+		release, err := s.hold(caller)
+		if err != nil {
+			var none Resp
+			return none, err
+		}
+		defer release()
+	}
+	return op()
 }
 
 // bearerToken returns the token of an "Authorization: Bearer <token>" header,
