@@ -157,19 +157,28 @@ func (c Config) connect(ctx context.Context, l *link, ensure func(ctx context.Co
 }
 
 // serveConnected runs connect next to serve, which is the MCP loop of the
-// mode, and returns when serve does. A connect that fails for good ends serve
-// and is what serveConnected returns.
+// mode, and returns when serve has returned and connect has ended. A connect
+// that fails for good ends serve and is what serveConnected returns.
+//
+// A connect that is still under way when serve returns loses its context and
+// is waited for: every call it makes ends with the context, and what it left
+// on the broker (a session whose create was on its way) is the caller's to
+// settle, which it can only do once nothing changes that any more.
 func serveConnected(ctx context.Context, connect func(ctx context.Context) error, serve func(ctx context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failed := make(chan error, 1)
+	ended := make(chan struct{})
 	go func() {
+		defer close(ended)
 		if err := connect(ctx); err != nil && ctx.Err() == nil {
 			failed <- err
 			cancel()
 		}
 	}()
 	err := serve(ctx)
+	cancel()
+	<-ended
 	select {
 	case cerr := <-failed:
 		return cerr

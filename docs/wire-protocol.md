@@ -402,6 +402,16 @@ the current head, and records that it was seen.
 With `"create_only":true` an existing session is `session_exists`.
 `attached` says whether a stream follows the session now.
 
+A `create_only` call whose answer did not arrive (a network error, a 5xx) may
+have been carried out. A client that repeats it under the same name and gets
+`session_exists` can tell its own session from somebody else's without
+comparing clocks: a plain `session/ensure` touches the session, so
+`last_seen_at - created_at` of its answer is the age of the session by the
+broker's clock. A session that is no older than the client's first unanswered
+call, and that is not `attached`, is the one that call created. The reference
+`cc` adapter does this for the name it makes up, so a lost answer leaves no
+session behind; any other `session_exists` makes it pick another name.
+
 ### POST /v2/session/list
 
 Lists the sessions of every identity. `active_within_seconds` keeps those

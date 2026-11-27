@@ -66,8 +66,9 @@ Add `peerbus hmac set < secret-file` on both machines for the signed run.
 The adapter reads the stored login. Leave the session unset to exercise the
 auto-minted name: the adapter makes up `<adjective>-<noun>-<3 base36>` such as
 `wild-wasp-3kx` and creates it with `create_only`, rotating it if the name is
-taken. A minted session belongs to that run of the adapter and is removed when
-it ends. To pin the name add `"env": {"PEERBUS_SESSION": "laptop"}`.
+taken. While the broker cannot be reached it keeps trying the same name, so a
+create whose answer was lost leaves no second session behind. A minted session
+belongs to that run of the adapter and is removed when it ends. To pin the name add `"env": {"PEERBUS_SESSION": "laptop"}`.
 
 ## 3. Launch the session as a channel
 
