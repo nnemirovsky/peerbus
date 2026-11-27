@@ -89,18 +89,35 @@ func (b *fakeBus) Peers(context.Context) (string, []wire.PeerInfo, error) {
 type drainBus struct {
 	*fakeBus
 	more bool
+	// takenBack, when set, receives one value each time the server says
+	// that the result of a drain did not reach the host.
+	takenBack chan struct{}
+	// entered and release, when set, hold a drain: it reports on entered and
+	// returns when release is closed or its context ends.
+	entered chan struct{}
+	release chan struct{}
 }
 
 // Drain hands out the inbox once, like a real bus that acks what it returns.
-func (b drainBus) Drain(context.Context) ([]mcp.InboundMessage, bool, error) {
+func (b drainBus) Drain(ctx context.Context) (mcp.Drained, error) {
+	if b.entered != nil {
+		b.entered <- struct{}{}
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.err != nil {
-		return nil, false, b.err
+		return mcp.Drained{}, b.err
 	}
-	out := b.inbox
+	out := mcp.Drained{Messages: b.inbox, More: b.more}
 	b.inbox = nil
-	return out, b.more, nil
+	if b.takenBack != nil {
+		out.Undelivered = func() { b.takenBack <- struct{}{} }
+	}
+	return out, nil
 }
 
 // blockingBus is a fakeBus whose Publish waits until the test releases it or
@@ -1375,4 +1392,126 @@ func TestEndOfInputWaitsForTheCallUnderWay(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after the call ended")
 	}
+}
+
+// cancelNote tells the server that the host withdrew the request id.
+func (h *mcpHarness) cancelNote(id int) {
+	h.t.Helper()
+	h.raw(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":` + strconv.Itoa(id) + `,"reason":"test"}}` + "\n")
+}
+
+// wantTakenBack waits for the server to take a drain back, and
+// wantNotTakenBack checks that it has not, once the server has answered
+// everything the test sent before.
+func wantTakenBack(t *testing.T, bus drainBus) {
+	t.Helper()
+	select {
+	case <-bus.takenBack:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain was not taken back")
+	}
+}
+
+func wantNotTakenBack(t *testing.T, h *mcpHarness, bus drainBus) {
+	t.Helper()
+	h.pinged()
+	select {
+	case <-bus.takenBack:
+		t.Fatal("the drain was taken back although its result reached the host")
+	default:
+	}
+}
+
+// drainCall is the request of a bus_drain.
+var drainCall = map[string]any{"name": "bus_drain", "arguments": map[string]any{}}
+
+// TestDrainThatDidNotReachTheHostIsTakenBack: what bus_drain returns is acked
+// by the next drain. That is right only when the host got it, so the server
+// tells the bus every time it did not: the call was cancelled while it ran
+// (the reply is dropped), the reply could not be written, or the host
+// withdrew the call after the reply had gone out, in which case it ignores
+// the reply.
+func TestDrainThatDidNotReachTheHostIsTakenBack(t *testing.T) {
+	newBus := func(hold bool) drainBus {
+		bus := drainBus{
+			fakeBus:   &fakeBus{inbox: []mcp.InboundMessage{{ID: "m1"}}},
+			takenBack: make(chan struct{}, 4),
+		}
+		if hold {
+			bus.entered, bus.release = make(chan struct{}, 4), make(chan struct{})
+		}
+		return bus
+	}
+
+	t.Run("cancelled while it runs", func(t *testing.T) {
+		bus := newBus(true)
+		h := newHarness(t, bus)
+		id := h.post("tools/call", drainCall)
+		<-bus.entered
+		h.cancelNote(id)
+		wantTakenBack(t, bus)
+		// The call is not answered: the next line is the answer to the ping.
+		h.pinged()
+	})
+
+	t.Run("cancelled after the reply", func(t *testing.T) {
+		bus := newBus(false)
+		h := newHarness(t, bus)
+		id := h.post("tools/call", drainCall)
+		if r := decodeReply(t, h.readResponse()); string(r.ID) != strconv.Itoa(id) || r.Error != nil {
+			t.Fatalf("reply = %+v, want the result of the drain", r)
+		}
+		wantNotTakenBack(t, h, bus)
+		h.cancelNote(id)
+		wantTakenBack(t, bus)
+		// Once is enough.
+		h.cancelNote(id)
+		wantNotTakenBack(t, h, bus)
+	})
+
+	t.Run("cancelled after the reply and after another call", func(t *testing.T) {
+		bus := newBus(false)
+		h := newHarness(t, bus)
+		id := h.post("tools/call", drainCall)
+		h.readResponse()
+		h.send("tools/call", map[string]any{"name": "bus_peers", "arguments": map[string]any{}})
+		h.cancelNote(id)
+		wantTakenBack(t, bus)
+	})
+
+	t.Run("the reply cannot be written", func(t *testing.T) {
+		bus := newBus(false)
+		req := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_drain","arguments":{}}}` + "\n"
+		srv := mcp.NewServer(bus, strings.NewReader(req), failWriter{})
+		if err := srv.Serve(context.Background()); err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		wantTakenBack(t, bus)
+	})
+
+	t.Run("in a batch whose reply cannot be written", func(t *testing.T) {
+		bus := newBus(false)
+		req := `[{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bus_drain","arguments":{}}}]` + "\n"
+		srv := mcp.NewServer(bus, strings.NewReader(req), failWriter{})
+		if err := srv.Serve(context.Background()); err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		wantTakenBack(t, bus)
+	})
+
+	t.Run("delivered", func(t *testing.T) {
+		bus := newBus(false)
+		h := newHarness(t, bus)
+		id := h.post("tools/call", drainCall)
+		if r := decodeReply(t, h.readResponse()); string(r.ID) != strconv.Itoa(id) || r.Error != nil {
+			t.Fatalf("reply = %+v, want the result of the drain", r)
+		}
+		// The cancellation of another request, and of one nobody made, is
+		// none of this drain's.
+		other := h.post("tools/call", map[string]any{"name": "bus_peers", "arguments": map[string]any{}})
+		h.readResponse()
+		h.cancelNote(other)
+		h.cancelNote(id + 100)
+		wantNotTakenBack(t, h, bus)
+	})
 }

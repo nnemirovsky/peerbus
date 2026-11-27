@@ -158,6 +158,9 @@ type Server struct {
 	calls    sync.WaitGroup
 	callMu   sync.Mutex
 	running  map[string]*runningCall
+	// answered is the newest call that was answered and has something to
+	// take back when the host says it withdrew the call after all.
+	answered answeredCall
 }
 
 // runningCall is a tool call that was started and has not ended.
@@ -165,6 +168,71 @@ type runningCall struct {
 	cancel context.CancelFunc
 	// cancelled says the client withdrew the request: no reply is sent.
 	cancelled bool
+}
+
+// answeredCall is a call whose reply was handed to the writer, with what has
+// to be taken back when the reply turns out not to count.
+type answeredCall struct {
+	key   string
+	hooks *callHooks
+}
+
+// callHooks collects what a tool call wants done when its reply does not
+// reach the host.
+type callHooks struct {
+	mu   sync.Mutex
+	undo []func()
+	// done says the reply was declared lost: the functions ran, and one that
+	// is added now runs at once.
+	done bool
+}
+
+// add registers fn.
+func (h *callHooks) add(fn func()) {
+	h.mu.Lock()
+	done := h.done
+	if !done {
+		h.undo = append(h.undo, fn)
+	}
+	h.mu.Unlock()
+	if done {
+		fn()
+	}
+}
+
+// any reports whether something is registered.
+func (h *callHooks) any() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.undo) > 0
+}
+
+// undelivered runs what was registered, once.
+func (h *callHooks) undelivered() {
+	h.mu.Lock()
+	undo := h.undo
+	h.undo, h.done = nil, true
+	h.mu.Unlock()
+	for _, fn := range undo {
+		fn()
+	}
+}
+
+// hooksKey is the context key of the callHooks of a call.
+type hooksKey struct{}
+
+// onUndelivered registers fn to run when the reply of the tool call that
+// runs under ctx does not reach the host: it could not be written, or the
+// host withdrew the call, before the reply or after it. A tool whose result
+// hands something over that must not count as received in that case (the
+// messages of a drain) uses it. A nil fn and a ctx of no call are ignored.
+func onUndelivered(ctx context.Context, fn func()) {
+	if fn == nil {
+		return
+	}
+	if h, ok := ctx.Value(hooksKey{}).(*callHooks); ok {
+		h.add(fn)
+	}
 }
 
 // ServerOption configures a Server at construction.
@@ -450,12 +518,19 @@ func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
 // before it has ended, and writes what it returns (nil writes nothing). A
 // call with an id can be withdrawn with notifications/cancelled: its context
 // ends and its reply is dropped.
+//
+// A call can hand the host something that must not count as received when
+// the reply does not arrive (onUndelivered). That is settled here: the reply
+// was not written (the call was cancelled, or the write failed), or the
+// cancellation comes after the reply went out (see cancelCall).
 func (s *Server) startCall(ctx context.Context, id json.RawMessage, fn func(ctx context.Context) any) {
 	prev := s.lastCall
 	done := make(chan struct{})
 	s.lastCall = done
 
 	ctx, cancel := context.WithCancel(ctx)
+	hooks := &callHooks{}
+	ctx = context.WithValue(ctx, hooksKey{}, hooks)
 	call := &runningCall{cancel: cancel}
 	key := string(bytes.TrimSpace(id))
 	if key != "" {
@@ -480,15 +555,23 @@ func (s *Server) startCall(ctx context.Context, id json.RawMessage, fn func(ctx 
 			delete(s.running, key)
 		}
 		cancelled := call.cancelled
+		// From here on a cancellation does not find the call running. It
+		// finds it here, in the same critical section, so none falls between
+		// the two.
+		if !cancelled && key != "" && hooks.any() {
+			s.answered = answeredCall{key: key, hooks: hooks}
+		}
 		s.callMu.Unlock()
-		if out != nil && !cancelled {
-			s.reply(out)
+		if out == nil || cancelled || s.send(out) != nil {
+			hooks.undelivered()
 		}
 	}()
 }
 
-// cancelCall handles notifications/cancelled: the named call, when it has not
-// ended yet, loses its context and its reply.
+// cancelCall handles notifications/cancelled. The named call, when it has not
+// ended yet, loses its context and its reply. When its reply went out
+// already, the host ignores that reply (it has given the request up), so what
+// the reply handed over is taken back (onUndelivered).
 func (s *Server) cancelCall(params json.RawMessage) {
 	var p struct {
 		RequestID json.RawMessage `json:"requestId"`
@@ -496,11 +579,21 @@ func (s *Server) cancelCall(params json.RawMessage) {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return
 	}
+	key := string(bytes.TrimSpace(p.RequestID))
 	s.callMu.Lock()
-	defer s.callMu.Unlock()
-	if call, ok := s.running[string(bytes.TrimSpace(p.RequestID))]; ok {
+	if call, ok := s.running[key]; ok {
 		call.cancelled = true
 		call.cancel()
+		s.callMu.Unlock()
+		return
+	}
+	var late *callHooks
+	if key != "" && s.answered.key == key {
+		late, s.answered = s.answered.hooks, answeredCall{}
+	}
+	s.callMu.Unlock()
+	if late != nil {
+		late.undelivered()
 	}
 }
 
@@ -586,15 +679,21 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcRespon
 // reply writes one reply (or one array of replies) and flushes, so the host
 // sees it immediately. A host that has gone away cannot be told so: a failed
 // write is dropped.
-func (s *Server) reply(v any) {
+func (s *Server) reply(v any) { _ = s.send(v) }
+
+// send is reply for a caller whose reply hands something over: the error
+// says that v did not reach the pipe of the host.
+func (s *Server) send(v any) error {
 	b, err := framing.JSON(v)
 	if err != nil {
 		// A marshal failure on our own reply is an internal bug; emit a
 		// minimal hand-built error so the host is not left waiting.
 		b = []byte(`{"jsonrpc":"` + jsonrpcVersion + `","id":null,"error":{"code":` +
 			strconv.Itoa(errInternal) + `,"message":"internal marshal error"}}`)
+		_ = s.writeLine(b)
+		return fmt.Errorf("mcp: encode the reply: %w", err)
 	}
-	_ = s.writeLine(b)
+	return s.writeLine(b)
 }
 
 // writeLine writes one newline-delimited message under the write lock. The

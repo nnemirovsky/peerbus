@@ -290,8 +290,8 @@ func TestInitializedSignal(t *testing.T) {
 // drainingBus is a bus that can drain, as the one of the generic adapter.
 type drainingBus struct{ *fakeBus }
 
-func (drainingBus) Drain(context.Context) ([]mcp.InboundMessage, bool, error) {
-	return []mcp.InboundMessage{{ID: "drained"}}, false, nil
+func (drainingBus) Drain(context.Context) (mcp.Drained, error) {
+	return mcp.Drained{Messages: []mcp.InboundMessage{{ID: "drained"}}}, nil
 }
 
 // TestToolsListNoDrain: cc advertises the seven underscore tools and not

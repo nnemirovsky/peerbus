@@ -245,9 +245,9 @@ func TestGeneric_CrashRedelivers(t *testing.T) {
 		t.Fatal(err)
 	}
 	postN(t, b, "t1", 2)
-	first, _, err := crashed.bus.Drain(ctx)
-	if err != nil || len(first) != 2 {
-		t.Fatalf("drain = %d messages, %v; want 2", len(first), err)
+	first, err := crashed.bus.Drain(ctx)
+	if err != nil || len(first.Messages) != 2 {
+		t.Fatalf("drain = %d messages, %v; want 2", len(first.Messages), err)
 	}
 	// the process is gone
 
@@ -812,5 +812,162 @@ func TestGeneric_RewindByAnotherProcessIsReplayed(t *testing.T) {
 	}
 	if cur := b.Cursor("bob", "work", topicLog("t1")); cur != 3 {
 		t.Fatalf("cursor = %d, want 3: the ack of the replay counts", cur)
+	}
+}
+
+// drainRequest is the JSON-RPC request of a bus_drain with an id the test
+// chooses, so that the test can withdraw exactly that request.
+func drainRequest(id string) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0", "id": id, "method": "tools/call",
+		"params": map[string]any{"name": "bus_drain", "arguments": map[string]any{}},
+	}
+}
+
+// cancelRequest is the notification that withdraws the request id.
+func cancelRequest(id string) map[string]any {
+	return map[string]any{
+		"jsonrpc": "2.0", "method": "notifications/cancelled",
+		"params": map[string]any{"requestId": id, "reason": "the host gave up"},
+	}
+}
+
+// pendingOf returns how many acks and ids the bus of mode holds as pending,
+// and how many ids its seen-id cache holds.
+func pendingOf(mode *genericMode) (acks, ids, seen int) {
+	mode.bus.mu.Lock()
+	defer mode.bus.mu.Unlock()
+	return len(mode.bus.pendingAcks), len(mode.bus.pendingIDs), mode.bus.rcv.Dedupe.Len()
+}
+
+// TestGeneric_CancelledDrainComesAgain: the host withdraws a bus_drain while
+// the drain is reading its second page. The call is not answered, so the host
+// never saw the records of the first page. They were pending by then, and the
+// next drain would have acked them: a message nobody read, gone.
+func TestGeneric_CancelledDrainComesAgain(t *testing.T) {
+	const n = 12
+	b := brokertest.New(t, brokertest.WithPageBytes(700))
+	// The second pull of the adapter waits until its request is given up.
+	var pulls atomic.Int32
+	held := make(chan struct{})
+	proxy := newFaultProxy(t, b, func(r *http.Request) bool {
+		if r.URL.Path != wire.PathPull || pulls.Add(1) != 2 {
+			return false
+		}
+		close(held)
+		// The server notices that the client went away once the body of
+		// the request was read.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(testTimeout):
+		}
+		return true
+	})
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Client.BaseURL = proxy.srv.URL
+	var mode *genericMode
+	bob := startHost(t, captureGeneric(&mode), cfg)
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	postN(t, b, "t1", n)
+
+	bob.Send(drainRequest("withdrawn"))
+	select {
+	case <-held:
+	case <-time.After(testTimeout):
+		t.Fatal("the drain never asked for its second page")
+	}
+	bob.Send(cancelRequest("withdrawn"))
+
+	// The calls keep their order, so this one runs when the withdrawn drain
+	// has ended.
+	bob.MustCall("bus_peers", map[string]any{})
+	if acks, ids, seen := pendingOf(mode); acks+ids+seen != 0 {
+		t.Fatalf("after a drain that was not answered: %d acks and %d ids pending, %d ids in the seen-id cache; want none",
+			acks, ids, seen)
+	}
+
+	got := bob.drain()
+	if len(got) != n {
+		t.Fatalf("the drain after the withdrawn one returned %d messages, want all %d", len(got), n)
+	}
+	for i, m := range got {
+		if want := fmt.Sprintf("| message %03d", i+1); !strings.Contains(m.Text, want) {
+			t.Fatalf("message %d is %q, want %q", i, m.Text, want)
+		}
+	}
+	if again := bob.drain(); len(again) != 0 {
+		t.Fatalf("the next drain returned %d messages, want 0", len(again))
+	}
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != n {
+		t.Fatalf("cursor = %d, want %d", c, n)
+	}
+}
+
+// TestGeneric_DrainWithdrawnAfterItsAnswerComesAgain: the host gives a
+// bus_drain up at the moment the answer goes out. A host that has cancelled a
+// request ignores its answer, so the batch counts as not received, also when
+// the host has made other calls in between.
+func TestGeneric_DrainWithdrawnAfterItsAnswerComesAgain(t *testing.T) {
+	b := brokertest.New(t)
+	var mode *genericMode
+	bob := startHost(t, captureGeneric(&mode), cfgFor(t, b, "bob", "work"))
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	postN(t, b, "t1", 3)
+
+	bob.Send(drainRequest("late"))
+	// The answer to the drain is out when this later call is answered.
+	bob.MustCall("bus_peers", map[string]any{})
+	if acks, _, seen := pendingOf(mode); acks != 1 || seen != 3 {
+		t.Fatalf("after the drain: %d acks pending and %d ids seen, want 1 and 3", acks, seen)
+	}
+	bob.Send(cancelRequest("late"))
+	// A notification is read before the request behind it is.
+	bob.MustCall("bus_peers", map[string]any{})
+	if acks, ids, seen := pendingOf(mode); acks+ids+seen != 0 {
+		t.Fatalf("after the drain was withdrawn: %d acks and %d ids pending, %d ids seen; want none", acks, ids, seen)
+	}
+
+	if got := bob.drain(); len(got) != 3 {
+		t.Fatalf("the drain after the withdrawn one returned %d messages, want the 3 again", len(got))
+	}
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 0 {
+		t.Fatalf("cursor = %d, want 0: nothing was acked yet", c)
+	}
+	// This batch arrived, so a cancellation of the request before it, or a
+	// second one for the same request, changes nothing now.
+	bob.Send(cancelRequest("late"))
+	if got := bob.drain(); len(got) != 0 {
+		t.Fatalf("the next drain returned %d messages, want 0", len(got))
+	}
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
+		t.Fatalf("cursor = %d, want 3", c)
+	}
+}
+
+// TestGeneric_WithdrawalAfterTheHostCameBack: a cancellation that arrives
+// when the host has drained again is too late to take the earlier batch
+// back, and must not disturb the one that is pending now.
+func TestGeneric_WithdrawalAfterTheHostCameBack(t *testing.T) {
+	b := brokertest.New(t)
+	bob := startGeneric(t, b, "bob", "work")
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	postN(t, b, "t1", 2)
+
+	bob.Send(drainRequest("first"))
+	bob.MustCall("bus_peers", map[string]any{})
+	postN(t, b, "t1", 1)
+	if got := bob.drain(); len(got) != 1 || !strings.Contains(got[0].Text, "| message 001") {
+		t.Fatalf("second drain = %+v, want the one new message", got)
+	}
+	bob.Send(cancelRequest("first"))
+	bob.MustCall("bus_peers", map[string]any{})
+	if got := bob.drain(); len(got) != 0 {
+		t.Fatalf("the drain after the late cancellation returned %d messages, want 0", len(got))
+	}
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 3 {
+		t.Fatalf("cursor = %d, want 3", c)
 	}
 }

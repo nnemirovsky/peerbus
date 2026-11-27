@@ -269,7 +269,10 @@ MCP tools (underscore names):
 acknowledges them on the next drain and at no other time. A host that
 crashes, is killed or simply exits after a drain has not come back for more,
 so that batch is delivered again to the next adapter on the session: a
-duplicate is possible, a loss is not. One drain returns at most 500 messages
+duplicate is possible, a loss is not. The same holds for a drain whose result
+did not reach the host (the call was withdrawn with `notifications/cancelled`,
+or the reply could not be written): the adapter takes that batch back and the
+next drain returns it again. One drain returns at most 500 messages
 and reads no further once it holds 1 MiB of payload; `more` says that further
 ones are waiting. Guides: [`docs/integrations/generic-adapter.md`](docs/integrations/generic-adapter.md),
 [`docs/integrations/hermes-drain-skill.md`](docs/integrations/hermes-drain-skill.md).

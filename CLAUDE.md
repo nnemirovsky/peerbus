@@ -177,6 +177,14 @@ credentials file.
   in the middle of a batch closes the pipe like one that exits in good order.
   The batch comes again at the next start. A duplicate is acceptable, a loss
   is not. Do not add an ack on shutdown.
+- **A drain whose result did not reach the host is taken back.** What a drain
+  returns is pending at once, so the MCP server tells the bus when the reply
+  of a `bus_drain` was not written or the host withdrew the call, before the
+  reply or after it (`mcp.Drained.Undelivered`, `onUndelivered`). The batch
+  then leaves the pending acks and the seen-id cache and comes again. A tool
+  whose reply hands something over that must not count as received on a lost
+  reply registers with `onUndelivered`; never ack on the strength of a reply
+  that may not have been written.
 - **One stream per session, attached to the hub before its backlog is read.**
   Streams re-check the token and the policy on every keep-alive.
 - **Single audit writer.** One broker-owned `audit.Appender`. No second process

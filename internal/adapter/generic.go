@@ -3,6 +3,8 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -51,6 +53,46 @@ type genericBus struct {
 	// seen-id cache until the ack of that log is settled.
 	pendingAcks []wire.AckEntry
 	pendingIDs  map[string]wire.LogRef
+	// last is the batch of the last drain for as long as it can be taken
+	// back: until the host comes back (the next drain, or a flush before a
+	// cursor moves). Nil otherwise.
+	last *drainedBatch
+}
+
+// drainedBatch is what one drain added to the pending batch, kept so that the
+// drain can be taken back when its result did not reach the host.
+type drainedBatch struct {
+	// acks and ids are the pending batch as it was before the drain pulled.
+	acks []wire.AckEntry
+	ids  map[string]wire.LogRef
+	// fresh are the ids the drain put into the seen-id cache: the records it
+	// returned.
+	fresh []string
+}
+
+// undelivered takes batch back: the result of its drain did not reach the
+// host. What the drain made pending is not pending any more, so the next
+// flush does not ack it, and the records it returned leave the seen-id cache,
+// so the next drain returns them again.
+//
+// It does nothing once the host came back: a drain or a flush that began
+// counts the batch as received, and a request the host withdrew after it had
+// made the next one is a duplicate at worst. That is also why a drain or a
+// flush that is under way is not waited for: it holds the lock, it began with
+// the batch, so there is nothing left to take back.
+func (b *genericBus) undelivered(batch *drainedBatch) {
+	if !b.mu.TryLock() {
+		return
+	}
+	defer b.mu.Unlock()
+	if b.last != batch {
+		return
+	}
+	b.last = nil
+	b.pendingAcks, b.pendingIDs = batch.acks, batch.ids
+	b.rcv.Forget(batch.fresh...)
+	b.log.Warn("the result of a drain did not reach the host; its messages come again with the next one",
+		"messages", len(batch.fresh))
 }
 
 // flush sends the acks left pending and, when the broker confirmed them,
@@ -98,6 +140,8 @@ func (b *genericBus) settle(log *wire.LogRef) {
 // cursor was moved back since (the records come again, and the seen-id cache
 // must let them through). Either way nothing is pending afterwards.
 func (b *genericBus) flushLocked(ctx context.Context, session string) error {
+	// The host came back: the batch of the last drain counts as received.
+	b.last = nil
 	if len(b.pendingAcks) == 0 {
 		b.settle(nil)
 		return nil
@@ -137,22 +181,33 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 // records again and the seen-id cache drops them as duplicates.
 //
 // A drain is bounded: it stops reading pages once it has examined maxRecords
-// records or maxBytes of payload, and more then says that further messages
+// records or maxBytes of payload, and More then says that further messages
 // wait for the next drain. So a first drain after subscribing to a busy topic
 // does not put a whole retention window into the host's memory and context.
-func (b *genericBus) Drain(ctx context.Context) (msgs []mcp.InboundMessage, more bool, err error) {
+//
+// What a drain returns is pending from then on, and the next drain acks it.
+// That is right only when the host got the result, which the bus cannot see:
+// the caller says when it did not (Undelivered of the result), and the batch
+// is taken back.
+func (b *genericBus) Drain(ctx context.Context) (out mcp.Drained, err error) {
 	err = b.withSession(ctx, func(session string) error {
-		msgs, more, err = b.drain(ctx, session)
+		out, err = b.drain(ctx, session)
 		return err
 	})
-	return msgs, more, err
+	return out, err
 }
 
-func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMessage, bool, error) {
+func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.flushLocked(ctx, session); err != nil {
 		b.log.Warn("could not acknowledge the previous batch, it stays pending", "err", err)
+	}
+	// What is pending now stays pending whatever becomes of this drain.
+	batch := &drainedBatch{acks: slices.Clone(b.pendingAcks), ids: maps.Clone(b.pendingIDs)}
+	handOver := func(out []mcp.InboundMessage, more bool) mcp.Drained {
+		b.last = batch
+		return mcp.Drained{Messages: out, More: more, Undelivered: func() { b.undelivered(batch) }}
 	}
 
 	var out []mcp.InboundMessage
@@ -172,9 +227,9 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 				// rather than lose it to the ack of the next drain, which
 				// reads on from where this one stopped.
 				b.log.Warn("pull failed after a partial drain", "err", err)
-				return out, true, nil
+				return handOver(out, true), nil
 			}
-			return nil, false, fmt.Errorf("pull: %w", err)
+			return mcp.Drained{}, fmt.Errorf("pull: %w", err)
 		}
 		surfaced, acks := b.rcv.Filter(reply.Messages)
 		if b.pendingIDs == nil {
@@ -190,15 +245,16 @@ func (b *genericBus) drain(ctx context.Context, session string) ([]mcp.InboundMe
 			read = client.RaiseAck(read, e.Log, e.Seq)
 		}
 		for _, s := range surfaced {
+			batch.fresh = append(batch.fresh, s.Message.ID)
 			out = append(out, inbound(s))
 		}
 		// a page can end early on the byte budget: only More says whether
 		// anything is left
 		if !reply.More || len(reply.Messages) == 0 {
-			return out, false, nil
+			return handOver(out, false), nil
 		}
 		if records >= b.maxRecords || bytes >= b.maxBytes {
-			return out, true, nil
+			return handOver(out, true), nil
 		}
 	}
 }

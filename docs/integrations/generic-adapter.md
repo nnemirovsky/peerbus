@@ -111,7 +111,8 @@ content is the same JSON):
 
 The server reads its input while a tool call runs: it answers `ping` and
 honours `notifications/cancelled` for a call that is still under way (the call
-is ended and gets no reply). Tool calls run one after another, in the order
+is ended and gets no reply). For a `bus_drain` it honours the notification
+after the reply as well: see [bus_drain](#bus_drain). Tool calls run one after another, in the order
 they arrived. No line the server writes holds a raw control character: DEL
 and the C1 controls of a body are written as `\u00XX` escapes, in the line and
 in the text content.
@@ -160,6 +161,19 @@ the session. Delivery is at-least-once: plan for a batch that arrives twice
 (remember the ids you have handled, or make handling a message twice
 harmless), and drain once more before you stop if you want the last batch
 acked.
+
+**A drain the host did not get is not acked.** The next drain acks a batch
+because the host came back for more, and that says something only when the
+host received the batch. When it did not, the adapter takes the batch back and
+the next drain returns it again: the host withdrew the `bus_drain` call with
+`notifications/cancelled` (while the drain ran, so no answer is written, or
+after the answer went out, because a host that has cancelled a request
+ignores its answer), or the answer could not be written to the host's pipe.
+A cancellation that arrives after the host has drained again, or has moved a
+cursor with `bus_subscribe`, changes nothing: by then the batch counts as
+received. A host that gives a drain up without saying so (a timeout with no
+`notifications/cancelled`) cannot be told from one that got the answer, so
+send the notification.
 
 While the adapter runs it keeps the ids of the batches it could not ack yet,
 so a repeat that follows a failed ack is not returned twice. An ack the broker

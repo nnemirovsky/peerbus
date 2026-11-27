@@ -42,11 +42,27 @@ type Bus interface {
 // instead of having them pushed. A bus that implements it gets the bus_drain
 // tool; for any other bus bus_drain is an unknown tool.
 type Drainer interface {
-	// Drain returns messages that arrived since the last drain, already
-	// classified, with invalid ones dropped and duplicates suppressed. more
-	// says that the drain stopped at its size limit and further messages
-	// are waiting for the next one.
-	Drain(ctx context.Context) (msgs []InboundMessage, more bool, err error)
+	// Drain returns the messages that arrived since the last drain, already
+	// classified, with invalid ones dropped and duplicates suppressed.
+	Drain(ctx context.Context) (Drained, error)
+}
+
+// Drained is the result of one drain.
+type Drained struct {
+	Messages []InboundMessage
+	// More says that the drain stopped at its size limit and further
+	// messages are waiting for the next one.
+	More bool
+	// Undelivered takes the batch back: the messages did not reach the host,
+	// so they must come again and must not be acknowledged. The server calls
+	// it when the reply of the bus_drain call was not written, and when the
+	// host withdrew the call (notifications/cancelled), whether that came
+	// before the reply or after it: a host that has cancelled a request
+	// ignores its answer. It is called at most once, possibly from another
+	// goroutine than the one that drained, and it may come late: after the
+	// bus has counted the batch as received it has to do nothing. Nil means
+	// there is nothing to take back.
+	Undelivered func()
 }
 
 // InboundMessage is one drained message as the host sees it. Text is the
@@ -390,15 +406,20 @@ func callPeers(ctx context.Context, s *Server, _ json.RawMessage) (map[string]an
 
 // callDrain takes no argument and reads none. The table offers it only for a
 // bus that can drain.
+//
+// What Drain returns is in the hands of the host only when the reply of this
+// call is: the bus learns through the call when it is not (onUndelivered).
 func callDrain(ctx context.Context, s *Server, _ json.RawMessage) (map[string]any, error) {
-	msgs, more, err := s.drainer.Drain(ctx)
+	d, err := s.drainer.Drain(ctx)
 	if err != nil {
 		return nil, err
 	}
+	onUndelivered(ctx, d.Undelivered)
+	msgs := d.Messages
 	if msgs == nil {
 		msgs = []InboundMessage{}
 	}
-	return map[string]any{"messages": msgs, "more": more}, nil
+	return map[string]any{"messages": msgs, "more": d.More}, nil
 }
 
 // unmarshalArgs decodes a tools/call arguments object. Absent arguments are
