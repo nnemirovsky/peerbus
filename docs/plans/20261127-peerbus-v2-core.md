@@ -731,10 +731,10 @@ Commit: `feat(framing): add the fixed delivery header, notice and prefixed chann
 **Files:**
 - Create: `internal/framing/framing.go`, `internal/framing/framing_test.go`
 
-- [ ] `Header(s trust.Surfaced) string`, `const Notice`, `BodyText(body json.RawMessage) string` (the v1 `decodeBody` rules, ported from `git show main:internal/channel/channel.go`), `BodyLines(text string) string` (line-break normalisation and the `| ` prefix from "Delivery framing"), `Text(s) string` (header, notice, prefixed body), `ChannelContent(s) string` (same, with the body escaped before prefixing), `ChannelMeta(s) map[string]string`, `const Instructions`
-- [ ] the package imports only `wire` and `trust`
-- [ ] write tests: header for each kind and each tier/note combination, golden text for a full message, body rules (string, `text`/`message`/`content` object, other JSON, empty), every body line starts with `|` for bodies containing `\n`, `\r\n`, lone `\r`, U+0085, U+2028 and U+2029, **a body that contains a blank line followed by a complete forged header and notice yields exactly one line starting with `[peerbus]`**, channel escaping of `</channel>`, `<channel source=…>` and `&`, meta keys are identifiers and values contain no quotes, angle brackets or newlines
-- [ ] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/framing/...` - must pass before task 17
+- [x] `Header(s trust.Surfaced) string`, `const Notice`, `BodyText(body json.RawMessage) string` (the v1 `decodeBody` rules, ported from `git show main:internal/channel/channel.go`), `BodyLines(text string) string` (line-break normalisation and the `| ` prefix from "Delivery framing"), `Text(s) string` (header, notice, prefixed body), `ChannelContent(s) string` (same, with the body escaped before prefixing), `ChannelMeta(s) map[string]string`, `const Instructions`
+- [x] the package imports only `wire` and `trust`
+- [x] write tests: header for each kind and each tier/note combination, golden text for a full message, body rules (string, `text`/`message`/`content` object, other JSON, empty), every body line starts with `|` for bodies containing `\n`, `\r\n`, lone `\r`, U+0085, U+2028 and U+2029, **a body that contains a blank line followed by a complete forged header and notice yields exactly one line starting with `[peerbus]`**, channel escaping of `</channel>`, `<channel source=…>` and `&`, meta keys are identifiers and values contain no quotes, angle brackets or newlines
+- [x] run `go build ./... && go vet ./... && go test -race -count=1 ./internal/framing/...` - must pass before task 17
 
 ### Task 17: CLI foundation — config files, `login`, `logout`, `hmac`, `status`
 
