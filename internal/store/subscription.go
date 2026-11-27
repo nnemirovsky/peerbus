@@ -65,6 +65,17 @@ type Subscription struct {
 	Unread int64
 }
 
+// scanSubscription reads a row of the query of Subscriptions.
+func scanSubscription(row scanner) (Subscription, error) {
+	var sub Subscription
+	var kind string
+	if err := row.Scan(&sub.LogID, &kind, &sub.Log.Name, &sub.Cursor, &sub.Head, &sub.Unread); err != nil {
+		return Subscription{}, err
+	}
+	sub.Log.Kind = wire.Kind(kind)
+	return sub, nil
+}
+
 // insertSubscription adds a subscription of key to the log.
 func insertSubscription(tx *sql.Tx, key SessionKey, logID, cursor, now int64) error {
 	_, err := tx.Exec(`
@@ -217,7 +228,7 @@ func (s *Store) Subscriptions(login, session string) ([]Subscription, error) {
 		return nil, err
 	}
 	key := SessionKey{Login: login, Name: session}
-	rows, err := s.db.Query(`
+	out, err := queryAll(s.db, scanSubscription, `
 		SELECT l.id, l.kind, l.name, sub.cursor, l.head,
 		       (SELECT COUNT(*) FROM messages m
 		        WHERE m.log_id = l.id AND m.seq > sub.cursor AND m.sender <> ?)
@@ -225,21 +236,6 @@ func (s *Store) Subscriptions(login, session string) ([]Subscription, error) {
 		WHERE sub.login = ? AND sub.session = ?
 		ORDER BY l.id ASC`, key.Peer(), key.Login, key.Name)
 	if err != nil {
-		return nil, fmt.Errorf("subscriptions: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Subscription
-	for rows.Next() {
-		var sub Subscription
-		var kind string
-		if err := rows.Scan(&sub.LogID, &kind, &sub.Log.Name, &sub.Cursor, &sub.Head, &sub.Unread); err != nil {
-			return nil, fmt.Errorf("subscriptions: %w", err)
-		}
-		sub.Log.Kind = wire.Kind(kind)
-		out = append(out, sub)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("subscriptions: %w", err)
 	}
 	return out, nil
@@ -251,23 +247,10 @@ func (s *Store) Subscribers(logID int64) ([]SessionKey, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`
+	out, err := queryAll(s.db, scanSessionKey, `
 		SELECT login, session FROM subscriptions WHERE log_id = ?
 		ORDER BY login ASC, session ASC`, logID)
 	if err != nil {
-		return nil, fmt.Errorf("subscribers: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []SessionKey
-	for rows.Next() {
-		var key SessionKey
-		if err := rows.Scan(&key.Login, &key.Name); err != nil {
-			return nil, fmt.Errorf("subscribers: %w", err)
-		}
-		out = append(out, key)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("subscribers: %w", err)
 	}
 	return out, nil
@@ -315,6 +298,18 @@ func (s *Store) Unread(login, session string, limit, maxBytes int, after map[int
 type unreadFloor struct {
 	logID int64
 	seq   int64
+}
+
+// subscribedLog is one log a session reads, with the session's cursor and
+// the head of the log.
+type subscribedLog struct {
+	logID, cursor, head int64
+}
+
+func scanSubscribedLog(row scanner) (subscribedLog, error) {
+	var l subscribedLog
+	err := row.Scan(&l.logID, &l.cursor, &l.head)
+	return l, err
 }
 
 // unreadPage is one page of unread messages while it is read.
@@ -396,7 +391,7 @@ func (p *unreadPage) readLog(stmt *sql.Stmt, args ...any) error {
 // unreadFloors returns the logs key reads that hold a message above
 // max(cursor, after[log]), each with that floor, ordered by log id.
 func unreadFloors(tx *sql.Tx, key SessionKey, after map[int64]int64) ([]unreadFloor, error) {
-	rows, err := tx.Query(`
+	logs, err := queryAll(tx, scanSubscribedLog, `
 		SELECT sub.log_id, sub.cursor, l.head
 		FROM subscriptions sub JOIN logs l ON l.id = sub.log_id
 		WHERE sub.login = ? AND sub.session = ? AND l.head > sub.cursor
@@ -404,21 +399,13 @@ func unreadFloors(tx *sql.Tx, key SessionKey, after map[int64]int64) ([]unreadFl
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
 	var floors []unreadFloor
-	for rows.Next() {
-		var floor unreadFloor
-		var head int64
-		if err := rows.Scan(&floor.logID, &floor.seq, &head); err != nil {
-			return nil, err
-		}
-		floor.seq = max(floor.seq, after[floor.logID])
-		if head > floor.seq {
-			floors = append(floors, floor)
+	for _, l := range logs {
+		if seq := max(l.cursor, after[l.logID]); l.head > seq {
+			floors = append(floors, unreadFloor{logID: l.logID, seq: seq})
 		}
 	}
-	return floors, rows.Err()
+	return floors, nil
 }
 
 // Ack records that the session of login has consumed the log named by ref up

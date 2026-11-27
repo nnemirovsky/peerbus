@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -56,11 +55,6 @@ const (
 	// stateCurrent is a database at SchemaVersion.
 	stateCurrent
 )
-
-// queryer is the part of *sql.DB and *sql.Tx that readState needs.
-type queryer interface {
-	QueryRow(query string, args ...any) *sql.Row
-}
 
 // readState classifies the database behind q. It fails with ErrNewerSchema
 // for a version above SchemaVersion and with a plain error for any other
@@ -152,41 +146,6 @@ func openDB(path string, create bool) (*sql.DB, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 	return db, nil
-}
-
-// withTx runs fn inside one transaction and commits when fn returns nil.
-// Any error rolls the whole transaction back.
-func withTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
-}
-
-// withReadTx runs fn inside one read-only transaction, so every query in fn
-// sees the same snapshot of the database. Unlike withTx it does not take the
-// write lock: _txlock applies to read-write transactions only.
-func withReadTx(db *sql.DB, fn func(tx *sql.Tx) error) error {
-	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return fmt.Errorf("begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
-	}
-	return nil
 }
 
 // createSchema applies the v2 DDL and stamps the version. It runs inside the

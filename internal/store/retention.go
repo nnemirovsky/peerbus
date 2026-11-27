@@ -24,15 +24,11 @@ func (s *Store) PruneMessages(olderThan time.Time) (int, error) {
 	if err := s.ready(); err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`DELETE FROM messages WHERE received < ?`, toNanos(olderThan))
+	n, err := execCount(s.db, `DELETE FROM messages WHERE received < ?`, toNanos(olderThan))
 	if err != nil {
 		return 0, fmt.Errorf("prune messages: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("prune messages: %w", err)
-	}
-	return int(n), nil
+	return n, nil
 }
 
 // PruneTopics deletes the topic logs that nobody uses any longer and returns
@@ -77,7 +73,9 @@ func (s *Store) PruneSessions(inactiveSince time.Time) ([]SessionKey, error) {
 	var keys []SessionKey
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		keys, err = sessionsSeenBefore(tx, toNanos(inactiveSince))
+		keys, err = queryAll(tx, scanSessionKey, `
+			SELECT login, name FROM sessions WHERE last_seen < ?
+			ORDER BY login ASC, name ASC`, toNanos(inactiveSince))
 		if err != nil {
 			return err
 		}
@@ -92,27 +90,4 @@ func (s *Store) PruneSessions(inactiveSince time.Time) ([]SessionKey, error) {
 		return nil, fmt.Errorf("prune sessions: %w", err)
 	}
 	return keys, nil
-}
-
-// sessionsSeenBefore returns the keys of the sessions whose last_seen is
-// before cutoff, ordered by login and name. The rows are read to the end
-// before it returns, so the caller may go on using the transaction.
-func sessionsSeenBefore(tx *sql.Tx, cutoff int64) ([]SessionKey, error) {
-	rows, err := tx.Query(`
-		SELECT login, name FROM sessions WHERE last_seen < ?
-		ORDER BY login ASC, name ASC`, cutoff)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var keys []SessionKey
-	for rows.Next() {
-		var key SessionKey
-		if err := rows.Scan(&key.Login, &key.Name); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
 }

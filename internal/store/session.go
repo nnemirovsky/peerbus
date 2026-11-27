@@ -42,6 +42,13 @@ func (s Session) Key() SessionKey { return SessionKey{Login: s.Login, Name: s.Na
 
 const sessionColumns = `login, name, created, last_seen`
 
+// scanSessionKey reads a row of the two columns that key a session.
+func scanSessionKey(row scanner) (SessionKey, error) {
+	var key SessionKey
+	err := row.Scan(&key.Login, &key.Name)
+	return key, err
+}
+
 func scanSession(row scanner) (Session, error) {
 	var sess Session
 	var created, lastSeen int64
@@ -173,23 +180,10 @@ func (s *Store) ListSessions(activeSince time.Time) ([]Session, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`
+	out, err := queryAll(s.db, scanSession, `
 		SELECT `+sessionColumns+` FROM sessions WHERE last_seen >= ?
 		ORDER BY login ASC, name ASC`, toNanos(activeSince))
 	if err != nil {
-		return nil, fmt.Errorf("list sessions: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Session
-	for rows.Next() {
-		sess, err := scanSession(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list sessions: %w", err)
-		}
-		out = append(out, sess)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return out, nil
@@ -278,25 +272,4 @@ func deleteSession(tx *sql.Tx, key SessionKey) error {
 	}
 	_, err = tx.Exec(`DELETE FROM sessions WHERE login = ? AND name = ?`, key.Login, key.Name)
 	return err
-}
-
-// queryStrings runs a query that selects one text column and returns its
-// values. The rows are read to the end before it returns, so the caller may
-// go on using the transaction.
-func queryStrings(tx *sql.Tx, query string, args ...any) ([]string, error) {
-	rows, err := tx.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []string
-	for rows.Next() {
-		var v string
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
 }

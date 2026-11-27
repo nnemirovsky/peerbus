@@ -129,6 +129,14 @@ type AuditRow struct {
 	TS       int64
 }
 
+const auditColumns = `seq, prev_hash, hash, event, ts`
+
+func scanAuditRow(row scanner) (AuditRow, error) {
+	var r AuditRow
+	err := row.Scan(&r.Seq, &r.PrevHash, &r.Hash, &r.Event, &r.TS)
+	return r, err
+}
+
 // AuditAppend durably appends one audit row. It does NOT compute or validate
 // the hash chain (that is internal/audit's job); it only persists the row as
 // given. The UNIQUE constraint on audit.seq is the last line of defence
@@ -158,23 +166,10 @@ func (s *Store) AuditRows() ([]AuditRow, error) {
 	if err := s.okToUse(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`
-		SELECT seq, prev_hash, hash, event, ts
+	out, err := queryAll(s.db, scanAuditRow, `
+		SELECT `+auditColumns+`
 		FROM audit ORDER BY seq ASC`)
 	if err != nil {
-		return nil, fmt.Errorf("audit rows query: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []AuditRow
-	for rows.Next() {
-		var r AuditRow
-		if err := rows.Scan(&r.Seq, &r.PrevHash, &r.Hash, &r.Event, &r.TS); err != nil {
-			return nil, fmt.Errorf("audit rows scan: %w", err)
-		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("audit rows: %w", err)
 	}
 	return out, nil
@@ -199,11 +194,9 @@ func (s *Store) AuditLast() (AuditRow, bool, error) {
 	if err := s.okToUse(); err != nil {
 		return AuditRow{}, false, err
 	}
-	var r AuditRow
-	err := s.db.QueryRow(`
-		SELECT seq, prev_hash, hash, event, ts
-		FROM audit ORDER BY seq DESC LIMIT 1`).
-		Scan(&r.Seq, &r.PrevHash, &r.Hash, &r.Event, &r.TS)
+	r, err := scanAuditRow(s.db.QueryRow(`
+		SELECT ` + auditColumns + `
+		FROM audit ORDER BY seq DESC LIMIT 1`))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuditRow{}, false, nil
 	}

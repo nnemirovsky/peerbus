@@ -156,24 +156,11 @@ func (s *Store) ListTopics(prefix string) ([]Log, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`
+	out, err := queryAll(s.db, scanLog, `
 		SELECT `+logColumns+` FROM logs
 		WHERE kind = ? AND substr(name, 1, length(?)) = ?
 		ORDER BY name ASC`, string(wire.KindTopic), prefix, prefix)
 	if err != nil {
-		return nil, fmt.Errorf("list topics: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Log
-	for rows.Next() {
-		l, err := scanLog(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list topics: %w", err)
-		}
-		out = append(out, l)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list topics: %w", err)
 	}
 	return out, nil

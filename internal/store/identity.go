@@ -69,11 +69,6 @@ func (t Token) Expired(now time.Time) bool {
 	return !t.Expires.IsZero() && !now.Before(t.Expires)
 }
 
-// scanner is the part of *sql.Row and *sql.Rows the scan helpers need.
-type scanner interface {
-	Scan(dest ...any) error
-}
-
 const identityColumns = `login, provider, subject, via, first_seen, last_login, checked_at`
 
 func scanIdentity(row scanner) (Identity, error) {
@@ -132,11 +127,7 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 	if previous.Provider == provider && previous.Subject == subject {
 		return nil, nil
 	}
-	res, err := tx.Exec(`DELETE FROM tokens WHERE login = ?`, login)
-	if err != nil {
-		return nil, err
-	}
-	tokens, err := res.RowsAffected()
+	tokens, err := execCount(tx, `DELETE FROM tokens WHERE login = ?`, login)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +138,7 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 	if _, err := tx.Exec(`DELETE FROM identities WHERE login = ?`, login); err != nil {
 		return nil, err
 	}
-	return &Handover{Previous: previous, Tokens: int(tokens), Sessions: sessions}, nil
+	return &Handover{Previous: previous, Tokens: tokens, Sessions: sessions}, nil
 }
 
 // UpsertIdentity records a login. A new row gets the store's current time as
@@ -213,22 +204,9 @@ func (s *Store) ListIdentities(provider string) ([]Identity, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(
+	out, err := queryAll(s.db, scanIdentity,
 		`SELECT `+identityColumns+` FROM identities WHERE provider = ? ORDER BY login ASC`, provider)
 	if err != nil {
-		return nil, fmt.Errorf("list identities: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Identity
-	for rows.Next() {
-		id, err := scanIdentity(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list identities: %w", err)
-		}
-		out = append(out, id)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list identities: %w", err)
 	}
 	return out, nil
@@ -242,12 +220,8 @@ func (s *Store) SetIdentityChecked(login, via string, at time.Time) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`UPDATE identities SET via = ?, checked_at = ? WHERE login = ?`,
+	n, err := execCount(s.db, `UPDATE identities SET via = ?, checked_at = ? WHERE login = ?`,
 		via, toNanos(at), login)
-	if err != nil {
-		return fmt.Errorf("set identity checked: %w", err)
-	}
-	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("set identity checked: %w", err)
 	}
@@ -315,13 +289,9 @@ func (s *Store) RevokeToken(hash string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`
+	n, err := execCount(s.db, `
 		UPDATE tokens SET revoked = CASE WHEN revoked = 0 THEN ? ELSE revoked END
 		WHERE hash = ?`, toNanos(s.now()), hash)
-	if err != nil {
-		return fmt.Errorf("revoke token: %w", err)
-	}
-	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("revoke token: %w", err)
 	}
@@ -340,17 +310,13 @@ func (s *Store) RevokeTokensFor(login string) (revoked, skippedStatic int, err e
 		return 0, 0, err
 	}
 	err = withTx(s.db, func(tx *sql.Tx) error {
-		res, err := tx.Exec(`
+		var err error
+		revoked, err = execCount(tx, `
 			UPDATE tokens SET revoked = ?
 			WHERE login = ? AND revoked = 0 AND label <> ?`, toNanos(s.now()), login, Static)
 		if err != nil {
 			return err
 		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		revoked = int(n)
 		return tx.QueryRow(`SELECT COUNT(*) FROM tokens WHERE login = ? AND label = ?`,
 			login, Static).Scan(&skippedStatic)
 	})
@@ -366,22 +332,9 @@ func (s *Store) ListTokens(login string) ([]Token, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(
+	out, err := queryAll(s.db, scanToken,
 		`SELECT `+tokenColumns+` FROM tokens WHERE login = ? ORDER BY created ASC, hash ASC`, login)
 	if err != nil {
-		return nil, fmt.Errorf("list tokens: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var out []Token
-	for rows.Next() {
-		t, err := scanToken(rows)
-		if err != nil {
-			return nil, fmt.Errorf("list tokens: %w", err)
-		}
-		out = append(out, t)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list tokens: %w", err)
 	}
 	return out, nil
@@ -394,18 +347,14 @@ func (s *Store) PruneTokens(now time.Time) (int, error) {
 	if err := s.ready(); err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`
+	n, err := execCount(s.db, `
 		DELETE FROM tokens
 		WHERE (expires <> 0 AND expires <= ?) OR (revoked <> 0 AND revoked < ?)`,
 		toNanos(now), toNanos(now.Add(-revokedRetention)))
 	if err != nil {
 		return 0, fmt.Errorf("prune tokens: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("prune tokens: %w", err)
-	}
-	return int(n), nil
+	return n, nil
 }
 
 // SyncStaticTokens makes the static rows match the configuration, given as a
@@ -494,28 +443,14 @@ func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, erro
 // deleteUnconfiguredStatic deletes the static tokens whose hash is not a key
 // of configured.
 func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
-	rows, err := tx.Query(`SELECT hash FROM tokens WHERE label = ?`, Static)
+	hashes, err := queryStrings(tx, `SELECT hash FROM tokens WHERE label = ?`, Static)
 	if err != nil {
 		return err
 	}
-	var stale []string
-	for rows.Next() {
-		var hash string
-		if err := rows.Scan(&hash); err != nil {
-			_ = rows.Close()
-			return err
+	for _, hash := range hashes {
+		if _, ok := configured[hash]; ok {
+			continue
 		}
-		if _, ok := configured[hash]; !ok {
-			stale = append(stale, hash)
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, hash := range stale {
 		if _, err := tx.Exec(`DELETE FROM tokens WHERE hash = ?`, hash); err != nil {
 			return err
 		}
