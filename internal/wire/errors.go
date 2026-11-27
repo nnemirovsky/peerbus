@@ -5,6 +5,12 @@ import "net/http"
 // MaxMessageBytesDefault is the default limit on the size of a payload.
 const MaxMessageBytesDefault = 262144
 
+// MaxMessageBytesLimit is the largest payload limit a broker can be
+// configured with. It keeps BodyLimit, six times the payload limit, far from
+// the range of an int, and it is the most a client believes of the limit a
+// broker announces.
+const MaxMessageBytesLimit = 64 << 20
+
 // BodyLimit returns the limit on an HTTP request body for a broker whose
 // payload limit is maxMessage bytes. A payload travels as a JSON string and
 // escaping can grow it up to six times (one byte becomes \u00XX), and the

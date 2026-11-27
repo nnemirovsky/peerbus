@@ -37,8 +37,9 @@ var (
 	// ErrStreamClosed is what Next returns after Close.
 	ErrStreamClosed = errors.New("client: the event stream is closed")
 	// ErrLineTooLong is what Next returns for a line over the limit that
-	// comes from the broker's maximum message size.
-	ErrLineTooLong = errors.New("client: an event stream line is over the size limit")
+	// comes from the broker's maximum message size, and for an event whose
+	// data lines together are over it.
+	ErrLineTooLong = errors.New("client: a line or an event of the stream is over the size limit")
 	// ErrMalformedEvent is what Next returns for an event whose data is
 	// not the JSON its name promises.
 	ErrMalformedEvent = errors.New("client: malformed event")
@@ -145,15 +146,27 @@ func (c *Client) Stream(ctx context.Context, session string) (*EventStream, erro
 		return nil, c.replyError(resp)
 	}
 
-	limit := info.Limits.MaxMessageBytes
-	if limit <= 0 {
-		limit = wire.MaxMessageBytesDefault
-	}
 	s.body = resp.Body
 	s.reader = bufio.NewReaderSize(resp.Body, readerBufferBytes)
-	s.maxLine = wire.BodyLimit(limit)
+	s.maxLine = eventLimit(info.Limits.MaxMessageBytes)
 	s.touch() // the reply arrived
 	return s, nil
+}
+
+// eventLimit returns the size limit of one line, and of the data of one
+// event, for the payload limit a broker's info announces. The announcement is
+// not taken on trust: a value no broker can be configured with is replaced
+// (the default for none, wire.MaxMessageBytesLimit for one above it), so
+// whatever answers on the broker's address cannot make the reader hold an
+// event of any size it likes.
+func eventLimit(maxMessage int) int {
+	switch {
+	case maxMessage <= 0:
+		maxMessage = wire.MaxMessageBytesDefault
+	case maxMessage > wire.MaxMessageBytesLimit:
+		maxMessage = wire.MaxMessageBytesLimit
+	}
+	return wire.BodyLimit(maxMessage)
 }
 
 // idleAfter returns the silence after which a stream is dead, for a hello
@@ -213,10 +226,16 @@ func (s *EventStream) Close() error {
 // and the context's error when the context given to Stream ended.
 // Comments (the keep-alive pings) and events with names this client does
 // not know are consumed silently.
+//
+// One event is bounded like one line: when the data lines of an event that
+// has not ended yet pass the limit together, Next returns ErrLineTooLong. A
+// stream of data lines without the blank line that ends an event therefore
+// cannot grow in memory, although every line of it restarts the watchdog.
 func (s *EventStream) Next() (Event, error) {
 	var (
 		name    string
 		data    []string
+		size    int // length of the data lines joined so far
 		pending bool
 	)
 	for {
@@ -233,7 +252,7 @@ func (s *EventStream) Next() (Event, error) {
 			if err != nil {
 				return nil, err
 			}
-			name, data, pending = "", nil, false
+			name, data, size, pending = "", nil, 0, false
 			if ok {
 				return ev, nil
 			}
@@ -248,6 +267,13 @@ func (s *EventStream) Next() (Event, error) {
 		case "event":
 			name, pending = value, true
 		case "data":
+			size += len(value)
+			if len(data) > 0 {
+				size++ // the "\n" that joins two data lines
+			}
+			if size > s.maxLine {
+				return nil, ErrLineTooLong
+			}
 			data, pending = append(data, value), true
 		}
 	}

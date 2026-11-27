@@ -56,7 +56,7 @@ const (
 // MaxMessageBytesLimit is the largest payload limit a broker accepts in its
 // configuration. It keeps wire.BodyLimit, six times the payload limit, far
 // from the range of an int.
-const MaxMessageBytesLimit = 64 << 20
+const MaxMessageBytesLimit = wire.MaxMessageBytesLimit
 
 const (
 	// defaultKeepAlive is the time between two keep-alive pings on an event

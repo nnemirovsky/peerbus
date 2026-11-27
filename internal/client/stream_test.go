@@ -180,6 +180,49 @@ func TestStreamOversizedLine(t *testing.T) {
 	}
 }
 
+// TestStreamOversizedEvent: an event is bounded like a line. Data lines that
+// stay under the line limit one by one but pass it together end the stream,
+// whether or not the event is ever finished, and an event whose data is
+// exactly the limit still passes.
+func TestStreamOversizedEvent(t *testing.T) {
+	const maxMessage = 100
+	limit := wire.BodyLimit(maxMessage)
+	line := "data: " + strings.Repeat("x", 99) + "\n" // 99 bytes of data, plus the joining newline: 100 per line
+	for _, tc := range []struct {
+		name  string
+		lines int
+		last  string // a final, shorter data line
+		over  bool
+	}{
+		{"exactly the limit", limit/100 - 1, "data: " + strings.Repeat("y", limit-(limit/100-1)*100) + "\n", false},
+		{"one byte over", limit/100 - 1, "data: " + strings.Repeat("y", limit-(limit/100-1)*100+1) + "\n", true},
+		{"far over", 3 * limit / 100, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := streamServer(t, maxMessage, func(w http.ResponseWriter, r *http.Request) {
+				// an event name this client ignores, so that an event of
+				// a legal size is consumed without being decoded
+				// written without emit: the client hangs up as soon as it
+				// has seen too much, and the write may fail for that
+				_, _ = io.WriteString(w, "event: padding\n"+strings.Repeat(line, tc.lines)+tc.last+"\nevent: caught-up\ndata: {}\n\n")
+				_ = http.NewResponseController(w).Flush()
+				<-r.Context().Done()
+			})
+			s := openStream(t, client.New(srv.URL, secretToken))
+			ev, err := s.Next()
+			if tc.over {
+				if !errors.Is(err, client.ErrLineTooLong) {
+					t.Fatalf("Next = %T, %v, want ErrLineTooLong", ev, err)
+				}
+				return
+			}
+			if _, ok := ev.(client.CaughtUp); !ok || err != nil {
+				t.Fatalf("Next = %T, %v, want CaughtUp after an event of exactly the limit", ev, err)
+			}
+		})
+	}
+}
+
 // TestStreamMaximumSizeRecord: a record that carries a payload of the
 // largest size, made of characters that every layer wants to escape, passes
 // the line limit.
