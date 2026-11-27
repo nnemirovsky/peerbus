@@ -1,5 +1,5 @@
 .PHONY: build run install test test-coverage e2e lint fmt vet tidy \
-        release release-snapshot deploy-validate clean help
+        release release-snapshot deploy-validate cross clean help
 
 GO       ?= go
 BINDIR   ?= bin
@@ -30,6 +30,18 @@ test:
 # `go test ./...`.
 e2e:
 	$(GO) test -tags e2e -race -count=1 -timeout 300s ./e2e/...
+
+# cross builds and vets every shipped target (linux, darwin, windows x amd64,
+# arm64) without cgo, so a platform-specific break shows up before a release.
+CROSS_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+cross:
+	@set -e; for t in $(CROSS_TARGETS); do \
+		os=$${t%/*}; arch=$${t#*/}; \
+		echo "$$os/$$arch: go build ./... && go vet ./..."; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build ./...; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) vet ./...; \
+	done
 
 test-coverage:
 	$(GO) test ./... -coverprofile=coverage.out
@@ -96,7 +108,8 @@ help:
 	@echo "Test & Lint"
 	@echo "  make test                     Run all tests (-race -count=1)"
 	@echo "  make e2e                      Run the real-binary end-to-end suite (-race -count=1)"
-	@echo "  make test-coverage            Generate coverage.out + coverage.html"
+	@echo "  make cross                    Build and vet all six release targets (no cgo)"
+	@echo "  make test-coverage           Generate coverage.out + coverage.html"
 	@echo "  make lint                     Run golangci-lint (gofmt+vet fallback)"
 	@echo "  make fmt                      Format with gofumpt"
 	@echo "  make vet                      go vet ./..."

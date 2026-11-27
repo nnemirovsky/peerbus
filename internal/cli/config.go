@@ -13,7 +13,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/hmac"
 )
@@ -338,11 +340,39 @@ func writeJSON(dir, name string, v any) error {
 		return fmt.Errorf("write %s: %w", name, err)
 	}
 	target := filepath.Join(dir, name)
-	if err := os.Rename(tmpName, target); err != nil {
+	if err := renameOver(os.Rename, runtime.GOOS == "windows", tmpName, target); err != nil {
 		cleanup()
 		return fmt.Errorf("write %s: %w", target, err)
 	}
 	return nil
+}
+
+// Windows refuses to rename over a file that another process has open at that
+// instant (a command reading the config). The reader closes it within
+// milliseconds, so the rename is retried a bounded number of times.
+const (
+	renameAttempts = 10
+	renamePause    = 20 * time.Millisecond
+)
+
+// renameOver renames from to to with rename. With retry it tries up to
+// renameAttempts times, pausing renamePause between tries, and returns the
+// last error; without it, it tries once.
+func renameOver(rename func(from, to string) error, retry bool, from, to string) error {
+	attempts := 1
+	if retry {
+		attempts = renameAttempts
+	}
+	var err error
+	for i := range attempts {
+		if err = rename(from, to); err == nil {
+			return nil
+		}
+		if i < attempts-1 {
+			time.Sleep(renamePause)
+		}
+	}
+	return err
 }
 
 // removeFile deletes dir/name and ignores a file that is already gone.

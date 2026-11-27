@@ -919,13 +919,13 @@ Owner requirement (added during execution): binary releases for linux, darwin an
 - Modify: `.goreleaser.yml`, `.github/workflows/release.yml`, `.github/workflows/test.yml`, `.github/workflows/docker.yml`, `Makefile`
 - Modify: any Go file or test that does not build or pass on windows or darwin
 
-- [ ] `.goreleaser.yml`: add `windows` to `goos` (six targets: linux, darwin, windows × amd64, arm64; windows binaries get `.exe`), keep bare binaries named `peerbus_<os>_<arch>`, and enable a `checksums.txt` (sha256) covering every artifact; update the stale "four targets" comments here and in `release.yml`
-- [ ] `Makefile`: a `cross` target that runs `CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> go build ./...` and `go vet ./...` for all six targets; run it and fix whatever does not compile (signal handling, file modes, path handling) without build-tagged forks where a portable call exists
-- [ ] `.github/workflows/test.yml`: a `cross-build` job running `make cross`; run the unit job as a matrix on `ubuntu-latest`, `macos-latest` and `windows-latest` (coverage threshold and upload on ubuntu only); the `e2e` job stays on `ubuntu-latest` because it drives processes with POSIX signals
-- [ ] make the tests portable: a test that asserts POSIX file modes, sends SIGTERM, or relies on a unix-only path skips on windows with `t.Skip` and a reason, instead of failing; no test may be skipped on linux
-- [ ] `.github/workflows/docker.yml`: confirm it still builds and pushes `linux/amd64,linux/arm64` to GHCR on a tag; build the image locally for the host platform if docker is available and run `docker run --rm <image> --version`
-- [ ] run `goreleaser check` and `goreleaser release --snapshot --clean` if goreleaser is installed (skip with a note if not) and confirm six binaries plus `checksums.txt` in `dist/`
-- [ ] run `make cross && go test -race -count=1 ./...` - must pass before task 26
+- [x] `.goreleaser.yml`: add `windows` to `goos` (six targets: linux, darwin, windows × amd64, arm64; windows binaries get `.exe`), keep bare binaries named `peerbus_<os>_<arch>`, and enable a `checksums.txt` (sha256) covering every artifact; update the stale "four targets" comments here and in `release.yml`
+- [x] `Makefile`: a `cross` target that runs `CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> go build ./...` and `go vet ./...` for all six targets; run it and fix whatever does not compile (signal handling, file modes, path handling) without build-tagged forks where a portable call exists
+- [x] `.github/workflows/test.yml`: a `cross-build` job running `make cross`; run the unit job as a matrix on `ubuntu-latest`, `macos-latest` and `windows-latest` (coverage threshold and upload on ubuntu only); the `e2e` job stays on `ubuntu-latest` because it drives processes with POSIX signals
+- [x] make the tests portable: a test that asserts POSIX file modes, sends SIGTERM, or relies on a unix-only path skips on windows with `t.Skip` and a reason, instead of failing; no test may be skipped on linux
+- [x] `.github/workflows/docker.yml`: confirm it still builds and pushes `linux/amd64,linux/arm64` to GHCR on a tag; build the image locally for the host platform if docker is available and run `docker run --rm <image> --version` (confirmed unchanged; local image built and `--version` ran)
+- [x] run `goreleaser check` and `goreleaser release --snapshot --clean` if goreleaser is installed (skip with a note if not) and confirm six binaries plus `checksums.txt` in `dist/` (skipped - goreleaser is not installed here; config parsed as YAML and checked by reading)
+- [x] run `make cross && go test -race -count=1 ./...` - must pass before task 26
 
 ### Task 26: Deploy manifests and documentation (chunk D gate)
 

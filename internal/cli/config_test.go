@@ -338,3 +338,31 @@ func TestSameBroker(t *testing.T) {
 		}
 	}
 }
+
+// TestRenameOverRetries: with retry a rename that fails a few times (a
+// reader holding the file on windows) succeeds, the number of tries is
+// bounded, and without retry there is exactly one try.
+func TestRenameOverRetries(t *testing.T) {
+	busy := errors.New("file in use")
+	failing := func(n int, calls *int) func(string, string) error {
+		return func(string, string) error {
+			*calls++
+			if *calls <= n {
+				return busy
+			}
+			return nil
+		}
+	}
+	var calls int
+	if err := renameOver(failing(3, &calls), true, "a", "b"); err != nil || calls != 4 {
+		t.Fatalf("retry after 3 failures = %v after %d calls, want nil after 4", err, calls)
+	}
+	calls = 0
+	if err := renameOver(failing(1000, &calls), true, "a", "b"); !errors.Is(err, busy) || calls != renameAttempts {
+		t.Fatalf("permanent failure = %v after %d calls, want the error after %d", err, calls, renameAttempts)
+	}
+	calls = 0
+	if err := renameOver(failing(1, &calls), false, "a", "b"); !errors.Is(err, busy) || calls != 1 {
+		t.Fatalf("no retry = %v after %d calls, want the error after 1", err, calls)
+	}
+}
