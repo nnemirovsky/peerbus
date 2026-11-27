@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -617,6 +618,122 @@ func TestOpenPathErrors(t *testing.T) {
 			if err := tc.open(); err == nil {
 				t.Fatal("want an error, got nil")
 			}
+		})
+	}
+}
+
+// TestOpenCreatesThePrivateFile: the database holds every message body and
+// the hashes of the login tokens, so a new file is readable by its owner
+// only, whatever the umask, and so are the WAL and shared-memory files
+// SQLite puts next to it. A file that exists keeps the mode it has.
+func TestOpenCreatesThePrivateFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows has no POSIX file modes")
+	}
+	modeOf := func(t *testing.T, path string) fs.FileMode {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+
+	t.Run("a new database", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "peerbus.db")
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		// a write, so the WAL and shared-memory files are there
+		if _, _, err := s.UpsertIdentity(store.Identity{Login: "alice", Provider: "static", Subject: "alice", Via: "static"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{path, path + "-wal", path + "-shm"} {
+			if mode := modeOf(t, name); mode != 0o600 {
+				t.Errorf("%s has mode %o, want 600: other users of the host can read the messages", filepath.Base(name), mode)
+			}
+		}
+	})
+
+	t.Run("an existing file keeps its mode", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "peerbus.db")
+		if err := os.WriteFile(path, nil, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o640); err != nil { // WriteFile is subject to the umask
+			t.Fatal(err)
+		}
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+		if mode := modeOf(t, path); mode != 0o640 {
+			t.Fatalf("the mode of an existing database changed to %o, want 640 as the operator set it", mode)
+		}
+	})
+}
+
+// TestOpenTakesThePathLiterally: the path goes into a SQLite "file:" URI,
+// where '?' starts the query, '#' the fragment and '%' an escape. A path
+// that holds one of them still names the file it says, for every way a
+// database is opened.
+func TestOpenTakesThePathLiterally(t *testing.T) {
+	names := []string{"odd#name.db", "100%25.db", "a b.db"}
+	if runtime.GOOS != "windows" { // windows allows no '?' in a file name
+		names = append(names, "what?mode=memory.db", "x?_pragma=foreign_keys(OFF)#y%41.db")
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			s, err := store.Open(path)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if _, _, err := s.UpsertIdentity(store.Identity{Login: "alice", Provider: "static", Subject: "alice", Via: "static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var files []string
+			for _, e := range entries {
+				files = append(files, e.Name())
+			}
+			if !slices.Contains(files, name) {
+				t.Fatalf("the directory holds %q, want the database %q", files, name)
+			}
+			for _, f := range files {
+				if !strings.HasPrefix(f, name) {
+					t.Fatalf("the directory holds %q: another file than the one named was opened", files)
+				}
+			}
+
+			// what was written is found again through every open path
+			again, err := store.Open(path)
+			if err != nil {
+				t.Fatalf("Open again: %v", err)
+			}
+			if _, err := again.GetIdentity("alice"); err != nil {
+				t.Fatalf("the reopened database has no alice: %v", err)
+			}
+			_ = again.Close()
+			if res, err := store.Migrate(path); err != nil || res.Migrated() {
+				t.Fatalf("Migrate = %+v, %v; want nothing to do", res, err)
+			}
+			ro, err := store.OpenAudit(path)
+			if err != nil {
+				t.Fatalf("OpenAudit: %v", err)
+			}
+			_ = ro.Close()
 		})
 	}
 }

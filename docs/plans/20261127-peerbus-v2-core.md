@@ -361,6 +361,7 @@ Opening a database never destroys data by accident:
 - `store.Migrate(path) (MigrationResult, error)` is the only code that converts a v1 database, and only `peerbus serve` calls it. Inside one transaction it counts the unacked v1 rows, drops `peers`, `messages`, `sender_seq`, creates the v2 tables and sets `user_version = 2`. The `audit` table and its chain are untouched. `serve` logs the number of discarded messages and appends a `migrate` audit event.
 - `store.OpenAudit(path)` opens a database of any version for the `Audit*` functions only and changes nothing. `peerbus audit verify` uses it.
 - `peerbus token list|revoke` use `Open` and, on `ErrNeedsMigration`, tell the operator to start the broker once.
+- **The file is private and its path is taken literally.** `Open` creates a missing database file with mode 0600 before SQLite opens it, whatever the umask: it holds every message body and the token hashes. SQLite gives the `-wal` and `-shm` files the mode of the database file. A file that exists keeps its mode. The path goes into a SQLite `file:` URI, so `%`, `?` and `#` in it are escaped (`%25`, `%3f`, `%23`); unescaped, a `?` in `--db` or `PEERBUS_DB` would open another file.
 
 ### Audit events
 
@@ -1014,7 +1015,7 @@ Nothing below is a defect of the specification; they are observations for a late
 - `pull --follow` writes nothing to stderr while the broker is away and it reconnects, so a silent follower and a follower without a broker look the same.
 - `session use NAME --dir DIR` binds a directory that does not exist.
 - A config directory that exists already keeps its mode; a directory the CLI creates is 0700 and the files are 0600 either way.
-- The broker creates its database with the mode the process umask gives (0644 here). The file holds direct messages and token hashes, so a host shared with other users wants a private data directory.
+- The broker created its database with the mode the process umask gives (0644 here), although the file holds direct messages and token hashes. Fixed in the end-of-plan review: a new database file is created 0600 (see "Store schema").
 - A line on an adapter's stdin that is not JSON is answered with a parse error that has no `id` member (JSON-RPC asks for `"id": null`).
 - `docs/plans/completed/20260518-peerbus.md` (on `main` before this branch, not part of the diff) names a home directory path.
 

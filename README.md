@@ -330,7 +330,11 @@ arrive in a later release.
   HTTP. Tokens and message bodies cross the network in clear unless you put the
   broker behind a TLS proxy or on a private network.
 - **Bodies are not encrypted.** The broker host and its database can read
-  them.
+  them. The broker creates its database file readable by its own user only
+  (mode 0600, and SQLite gives the WAL files next to it the same mode), so
+  other users of the host cannot read direct messages or token hashes. A
+  database file that exists already keeps the mode it has, and a copy or a
+  backup is as private as you make it.
 - **A holder of the shared HMAC secret can forge a `signed` message from any
   sender.**
 - **An operator revocation is not audited.** `peerbus token revoke` runs in a

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // SchemaVersion is the schema this build reads and writes. It is stored in
@@ -89,15 +90,48 @@ func readState(q queryer) (schemaState, error) {
 	return stateV1, nil
 }
 
+// memoryPath is the path of an ephemeral database that lives in its
+// connection.
+const memoryPath = ":memory:"
+
+// dbFileMode is the mode a new database file is created with. The file holds
+// every message body and the hashes of the login tokens, so only the user the
+// broker runs as may read it, whatever the umask says. SQLite gives the WAL
+// and shared-memory files next to it the mode of the database file.
+const dbFileMode = 0o600
+
+// uriPath escapes a file path for the path part of a SQLite "file:" URI: a
+// '?' would start the query, a '#' the fragment and a '%' an escape, so a
+// path that holds one of them would open another file than the one named.
+var uriPath = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
+// createPrivate makes sure the database file at path exists, creating it
+// empty and readable by its owner only. An existing file keeps its mode: the
+// operator may have set it on purpose. An empty file is a database SQLite
+// accepts.
+func createPrivate(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, dbFileMode)
+	if err != nil {
+		return fmt.Errorf("open sqlite: %w", err)
+	}
+	return f.Close()
+}
+
 // openDB opens the SQLite file at path. With create set it creates a missing
-// file and puts the connection in WAL mode; without it a missing file is an
-// error and no pragma that could rewrite the file is applied.
+// file, private to its owner, and puts the connection in WAL mode; without it
+// a missing file is an error and no pragma that could rewrite the file is
+// applied.
 func openDB(path string, create bool) (*sql.DB, error) {
 	// _txlock=immediate makes every transaction take the write lock when it
 	// begins, so a transaction that reads and then writes waits for another
 	// process (busy_timeout) instead of failing on a stale snapshot.
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_txlock=immediate", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_txlock=immediate", uriPath.Replace(path))
 	if create {
+		if path != memoryPath {
+			if err := createPrivate(path); err != nil {
+				return nil, err
+			}
+		}
 		dsn += "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
 	} else {
 		if _, err := os.Stat(path); err != nil {
