@@ -271,11 +271,11 @@ Commit: `feat(broker): verify ssh signatures at ingest and record the key finger
 **Files:**
 - Modify: `internal/broker/http.go`, `internal/broker/http_test.go`, `internal/broker/send.go`, `internal/broker/send_test.go`, `internal/broker/audit.go`, `internal/broker/handover_test.go`, `internal/store/message.go`, `internal/store/message_test.go`
 
-- [ ] the send handler of "Broker", step 1: `prepareSig(ctx, caller, req)` before `run`, with the request context and the 10 s bound; `Send(caller, req, binding)` under the hold; `checkSig` takes both algorithms
-- [ ] duplicate-id rule compares the signature in `sameMessage` and `store.lookupDuplicate`
-- [ ] the `post` audit event carries the real `sig_check` and `key_fp`
-- [ ] tests: verified (GitHub signing key, auth key, static key), unknown key, a key added on GitHub after a cached lookup verified through the miss refresh (with the cached entry at least a minute old), resolver failure, math failure refused with `invalid_signature`, wrong namespace refused, certificate and rsa 1024 refused with `unsupported_sig`, the binding taken from the caller's login and not the payload's `from`, retry with the same and with a different signature, audit rows (in `send_test.go`), a slow fake GitHub does not delay a concurrent `admit` or another caller's request
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/store/...` - must pass before task 9
+- [x] the send handler of "Broker", step 1: `prepareSig(ctx, caller, req)` before `run`, with the request context and the 10 s bound; `Send(caller, req, binding)` under the hold; `checkSig` takes both algorithms
+- [x] duplicate-id rule compares the signature in `sameMessage` and `store.lookupDuplicate`
+- [x] the `post` audit event carries the real `sig_check` and `key_fp`
+- [x] tests: verified (GitHub signing key, auth key, static key), unknown key, a key added on GitHub after a cached lookup verified through the miss refresh (with the cached entry at least a minute old), resolver failure, math failure refused with `invalid_signature`, wrong namespace refused, certificate and rsa 1024 refused with `unsupported_sig`, the binding taken from the caller's login and not the payload's `from`, retry with the same and with a different signature, audit rows (in `send_test.go`), a slow fake GitHub does not delay a concurrent `admit` or another caller's request
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/store/...` - must pass before task 9
 
 ### Task 9: Broker require-signed (chunk B gate)
 

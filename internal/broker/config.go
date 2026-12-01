@@ -153,6 +153,9 @@ type Config struct {
 	writeTimeout  time.Duration
 	readTimeout   time.Duration
 	pageBytes     int
+	// keyTimeout is the bound on the key lookup of one send; zero means
+	// defaultKeyLookupTimeout.
+	keyTimeout time.Duration
 }
 
 // LoadConfig returns the effective configuration: base, overridden by every

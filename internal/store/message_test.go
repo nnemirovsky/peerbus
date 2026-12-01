@@ -225,6 +225,49 @@ func TestAppendDuplicate(t *testing.T) {
 	}
 }
 
+// TestAppendDuplicateSignature: the signature is part of what makes a retry
+// the same message. The same bytes with another signature, with none, or
+// with one where there was none, are an id conflict.
+func TestAppendDuplicateSignature(t *testing.T) {
+	s := openTemp(t)
+	signed := MessageRow{
+		ID: "signed-0001", Log: topicRef("notes"), Sender: "alice/laptop", Payload: []byte(`{"n":1}`),
+		SigAlg: "sshsig", SigValue: "AAAA", SigCheck: "verified", KeyFP: "SHA256:x",
+	}
+	unsigned := MessageRow{ID: "unsigned-0001", Log: topicRef("notes"), Sender: "alice/laptop", Payload: []byte(`{"n":2}`)}
+	for _, row := range []MessageRow{signed, unsigned} {
+		if _, err := s.Append(row, true); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+
+	again := signed
+	again.SigCheck, again.KeyFP = "unverified", ""
+	if res, err := s.Append(again, true); err != nil || !res.Duplicate {
+		t.Fatalf("same signature = (%+v, %v), want a duplicate", res, err)
+	}
+	tests := []struct {
+		name string
+		row  MessageRow
+	}{
+		{"another value", func() MessageRow { r := signed; r.SigValue = "BBBB"; return r }()},
+		{"another algorithm", func() MessageRow { r := signed; r.SigAlg = "hmac-sha256"; return r }()},
+		{"no signature", func() MessageRow { r := signed; r.SigAlg, r.SigValue = "", ""; return r }()},
+		{"a signature where there was none", func() MessageRow {
+			r := unsigned
+			r.SigAlg, r.SigValue = "sshsig", "AAAA"
+			return r
+		}()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.Append(tc.row, true); !errors.Is(err, ErrIDConflict) {
+				t.Fatalf("Append: got %v, want ErrIDConflict", err)
+			}
+		})
+	}
+}
+
 func TestAppendUnknownLog(t *testing.T) {
 	s := openTemp(t)
 	mustSession(t, s, "bob", "desk")

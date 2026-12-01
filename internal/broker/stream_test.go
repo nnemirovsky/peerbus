@@ -1102,7 +1102,7 @@ func TestStream_ConcurrentSenders(t *testing.T) {
 				_, err := tb.svc.Send(Caller{Login: "alice"}, wire.SendRequest{
 					Session: fmt.Sprintf("sender-%d", i),
 					Message: &wire.SendMessage{Kind: wire.KindTopic, To: "notes", Body: textBody(fmt.Sprint(n))},
-				})
+				}, sigBinding{})
 				errs <- err
 			}
 		}()
