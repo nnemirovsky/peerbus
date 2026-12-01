@@ -5,9 +5,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -482,4 +485,139 @@ func TestFollowerKeepsOtherLogsFlowingWhileOneIsHeld(t *testing.T) {
 	h.expect("held", "behind")
 	waitUnread(t, alice, 0)
 	h.expectNothing()
+}
+
+// TestFollowerReadsPastAHeldLogWhosePauseEndsFirst: the pause of a held log
+// that ends while its backlog is still arriving does not end the attach
+// before the logs behind it. The inbox (sent first by the broker) holds the
+// unchecked record; the stream is cut off right behind it until the pause is
+// over, as when the held backlog takes longer than the pause to arrive. The
+// topic record behind it must reach the handler before the follower attaches
+// again, or a held log with a long backlog would starve every log behind it
+// on every attach.
+func TestFollowerReadsPastAHeldLogWhosePauseEndsFirst(t *testing.T) {
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	good, bad := newSSHIdentity(t), newSSHIdentity(t)
+	res := newFPKeys(good, bad)
+	res.setDown(bad.signer.Fingerprint(), true)
+	const heldText = "held-back"
+	sendSignedTo(t, bob, bad, wire.KindDirect, selfPeer, heldText)
+	sendSignedTo(t, bob, good, wire.KindTopic, topicName, "topic-1")
+
+	// the first stream stops right behind the held record until released
+	gate := &streamGate{marker: []byte(heldText), release: make(chan struct{})}
+	alice.HTTP = &http.Client{Transport: gate}
+
+	h := newHarness(t, alice, nil)
+	events := make(chan string, 100)
+	h.f.Receiver.Accept = client.AcceptSigned
+	h.f.Receiver.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: res}}
+	h.f.OnConnect = func() { events <- "connect" }
+	handler := h.f.Handler
+	h.f.Handler = func(ctx context.Context, s trust.Surfaced) error {
+		var text string
+		_ = json.Unmarshal(s.Payload.Body, &text)
+		events <- text
+		return handler(ctx, s)
+	}
+	var fired atomic.Bool
+	client.SetFollowerAfterFunc(h.f, func(_ time.Duration, end func()) func() bool {
+		if fired.CompareAndSwap(false, true) {
+			// the pause is over before the rest of the backlog came
+			end()
+			close(gate.release)
+		}
+		return func() bool { return false }
+	})
+	h.start()
+
+	var got []string
+	for len(got) < 3 {
+		select {
+		case ev := <-events:
+			got = append(got, ev)
+		case <-time.After(testTimeout):
+			t.Fatalf("events %v, want connect, topic-1, connect", got)
+		}
+	}
+	if strings.Join(got, ",") != "connect,topic-1,connect" {
+		t.Fatalf("events %v, want the topic record before the next attach: the attach ended before the log behind the held one", got)
+	}
+	if n := unread(t, alice); n != 1 {
+		t.Fatalf("unread = %d, want 1: the held record only", n)
+	}
+}
+
+// streamGate is a transport whose first event stream stops right behind the
+// bytes that end the event holding marker, until release is closed or the
+// stream is closed. Every other request and stream passes through.
+type streamGate struct {
+	marker  []byte
+	release chan struct{}
+	gated   atomic.Bool
+}
+
+func (g *streamGate) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil || req.URL.Path != wire.PathStream || !g.gated.CompareAndSwap(false, true) {
+		return resp, err
+	}
+	resp.Body = &gatedBody{body: resp.Body, marker: g.marker, release: g.release, done: req.Context().Done(), closed: make(chan struct{})}
+	return resp, nil
+}
+
+// gatedBody passes a body through up to the end of the first event that
+// holds marker, then holds the rest back until release or Close.
+type gatedBody struct {
+	body    io.ReadCloser
+	marker  []byte
+	release <-chan struct{}
+	done    <-chan struct{}
+
+	seen      []byte // what passed before the gate engaged
+	pending   []byte // what was read past the gate
+	engaged   bool
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (b *gatedBody) Read(p []byte) (int, error) {
+	if b.engaged {
+		select {
+		case <-b.closed:
+			return 0, io.ErrClosedPipe
+		default:
+		}
+		select {
+		case <-b.release:
+		case <-b.closed:
+			return 0, io.ErrClosedPipe
+		case <-b.done:
+			return 0, io.ErrClosedPipe
+		}
+		if len(b.pending) > 0 {
+			n := copy(p, b.pending)
+			b.pending = b.pending[n:]
+			return n, nil
+		}
+		return b.body.Read(p)
+	}
+	n, err := b.body.Read(p)
+	all := append(b.seen, p[:n]...)
+	if i := bytes.Index(all, b.marker); i >= 0 {
+		if j := bytes.Index(all[i:], []byte("\n\n")); j >= 0 {
+			cut := i + j + 2 - len(b.seen)
+			b.pending = append(b.pending, p[cut:n]...)
+			b.engaged = true
+			return cut, err
+		}
+	}
+	b.seen = all
+	return n, err
+}
+
+func (b *gatedBody) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return b.body.Close()
 }

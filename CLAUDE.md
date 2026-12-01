@@ -313,10 +313,12 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   an `invalid` one. The unchecked one (`trust.Result.Unchecked`: the keys could
   not be fetched) is a `*client.UncheckedError`, never acked, and holds back
   its own log only (`client.Holdback`): the follower skips later records of
-  that log and re-attaches after its backoff, and no sooner than
+  that log and re-attaches after its backoff, no sooner than
   `client.DefaultHeldPause` (the key cache's failure backoff, so an outage
   does not make the broker resend the held log, with its audit rows, every few
-  seconds), `pull` and the generic drain read
+  seconds) and never before the attach's `caught-up` (the backlog comes log by
+  log, so a held log with a long backlog would otherwise starve the logs behind
+  it), `pull` and the generic drain read
   the other logs with a floor that leaves the held log out
   (`Receiver.FilterHeld`).
 - **A signed message is never lost.** No time or attempt bound drops a held

@@ -652,8 +652,10 @@ set.
   GitHub, so an outage or a sender cannot use up the GitHub quota (60 requests
   an hour without a token; the broker warns at start when a GitHub broker has
   no `PEERBUS_GITHUB_ORG_TOKEN`). A stream receiver reads a held log again no
-  sooner than a minute after the hold; each read makes the broker deliver the
-  held records again, and every delivery is an audit row.
+  sooner than a minute after the hold, and only once the stream got through
+  its backlog, so the logs behind a long held one still arrive; each read
+  makes the broker deliver the held records again, and every delivery is an
+  audit row.
 - **An operator revocation is not audited.** `peerbus token revoke` runs in a
   second process, and the audit chain has one writer, the broker.
 - **An agent still decides what to do with a genuine message.** The header and

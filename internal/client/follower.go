@@ -36,7 +36,11 @@ const (
 // acked), while the records of every other log are consumed as usual. After
 // a pause the follower closes the stream and attaches again at once, so the
 // log held back is read again from its cursor; the pause is the backoff,
-// which grows while records stay unchecked, and at least HeldPause. When the handler fails, the follower
+// which grows while records stay unchecked, and at least HeldPause. The
+// stream is never closed for that before its caught-up: the broker sends the
+// backlog log by log, and a held log whose backlog takes longer than the
+// pause to arrive would otherwise end every attach before the logs behind
+// it. When the handler fails, the follower
 // forgets the id, acks nothing, processes nothing behind the record, closes
 // the stream and attaches again, so the broker sends everything from the
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
@@ -73,6 +77,11 @@ type Follower struct {
 	// HeldPause is the shortest pause before a log held back is read again.
 	// Zero means DefaultHeldPause.
 	HeldPause time.Duration
+
+	// afterFunc starts the pause of a held log: it calls fn after d and
+	// returns the function that stops it. Nil means time.AfterFunc; tests
+	// replace it to end the pause at a moment of their choosing.
+	afterFunc func(d time.Duration, fn func()) (stop func() bool)
 }
 
 // Run follows the session until it must stop. It returns nil after a
@@ -121,13 +130,15 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 	defer func() { _ = stream.Close() }()
 
 	// held is the logs held back by a record that could not be checked; the
-	// first one starts the pause after which the stream is ended
+	// first one starts the pause after which the stream is ended, once it
+	// is through its backlog: due says the pause is over, backlogDone that
+	// caught-up came, and whichever comes second ends the stream
 	var held Holdback
-	var reread atomic.Bool
-	var pause *time.Timer
+	var reread, due, backlogDone atomic.Bool
+	var stopPause func() bool
 	defer func() {
-		if pause != nil {
-			pause.Stop()
+		if stopPause != nil {
+			stopPause()
 		}
 	}()
 
@@ -154,6 +165,12 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 			// lost: it will not be redelivered, so it must not shadow a
 			// later replay.
 			f.Receiver.ForgetAll()
+			backlogDone.Store(true)
+			if due.Load() {
+				// the pause ended while the backlog was still coming
+				reread.Store(true)
+				return false, caughtUp, true, nil
+			}
 		case Replaced:
 			if f.OnReplaced != nil {
 				f.OnReplaced()
@@ -178,10 +195,13 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 				return true, caughtUp, false, ctx.Err()
 			case errors.As(err, &unchecked):
 				held.Hold(unchecked)
-				if pause == nil {
-					pause = time.AfterFunc(f.heldPause(backoff), func() {
-						reread.Store(true)
-						_ = stream.Close()
+				if stopPause == nil {
+					stopPause = f.startPause(f.heldPause(backoff), func() {
+						due.Store(true)
+						if backlogDone.Load() {
+							reread.Store(true)
+							_ = stream.Close()
+						}
 					})
 				}
 			default:
@@ -189,6 +209,14 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 			}
 		}
 	}
+}
+
+// startPause calls fn after d and returns the function that stops it.
+func (f *Follower) startPause(d time.Duration, fn func()) func() bool {
+	if f.afterFunc != nil {
+		return f.afterFunc(d, fn)
+	}
+	return time.AfterFunc(d, fn).Stop
 }
 
 // heldPause returns the pause before a log held back is read again: the

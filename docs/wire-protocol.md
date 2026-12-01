@@ -1078,7 +1078,10 @@ The payload text in `data:` is cut here for the page.
   of the same log, because acks are cumulative. The other logs go on. The
   receiver reads the held log again from its cursor after a pause that grows
   while a record stays unchecked, and it shows the record once its keys can be
-  fetched. No time or attempt bound drops a held record: a duplicate is
+  fetched. A stream receiver ends a stream for that only after its
+  `caught-up`: the backlog comes log by log, so a held log whose backlog takes
+  longer than the pause to arrive would otherwise end every stream before the
+  logs behind it. No time or attempt bound drops a held record: a duplicate is
   acceptable, a loss is not. Only an answer that cannot change (a final
   failure) turns the record into a final `attested` one.
 - **Replay after a rewind.** A `subscribe` with an explicit `from` that moves a
