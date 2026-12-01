@@ -368,10 +368,10 @@ Commit: `test(integration): run the parity matrix across all five surfaces`
 - Modify: `internal/integration/drivers_test.go`, `internal/integration/parity_test.go`, `internal/integration/harness_test.go`
 - Create: `internal/integration/push_scenarios_test.go`
 
-- [ ] drivers for the remote MCP (sender with the unsigned row only, receiver through the stateless `bus_drain`) and a webhook receiver (receiver only, verifying signatures in both formats)
-- [ ] per-receiver expectations: the existing surfaces keep their tiers; the broker-check surfaces (webhook, remote MCP) expect `sig_check` unsigned → `none`, hmac → `unverified`, ssh → `verified`, and drop what rule 1 drops
-- [ ] the parity matrix covers every sender × receiver pair including them; scenarios: push sink exclusivity (a follower stops on `webhook_active`), webhook outage then recovery delivers everything once, disable after sustained failure and re-enable, a rewind re-delivers to the webhook with a new `delivery_id`, a logout or deny stops webhook delivery, a revoked token stops remote MCP calls, a tampered webhook body fails the receiver's signature check
-- [ ] run `go test -race -count=1 ./internal/integration/...` three times - must pass before task 14
+- [x] drivers for the remote MCP (sender with the unsigned row only, receiver through the stateless `bus_drain`) and a webhook receiver (receiver only, verifying signatures in both formats)
+- [x] per-receiver expectations: the existing surfaces keep their tiers; the broker-check surfaces (webhook, remote MCP) expect `sig_check` unsigned → `none`, hmac → `unverified`, ssh → `verified`, and drop what rule 1 drops
+- [x] the parity matrix covers every sender × receiver pair including them; scenarios: push sink exclusivity (a follower stops on `webhook_active`), webhook outage then recovery delivers everything once, disable after sustained failure and re-enable, a rewind re-delivers to the webhook with a new `delivery_id`, a logout or deny stops webhook delivery, a revoked token stops remote MCP calls, a tampered webhook body fails the receiver's signature check
+- [x] run `go test -race -count=1 ./internal/integration/...` three times - must pass before task 14
 
 ### Task 14: e2e for webhooks and the remote MCP
 

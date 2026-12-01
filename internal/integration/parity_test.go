@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,13 @@ func checkFrame(t testing.TB, r Received) {
 	if !strings.HasPrefix(lines[0], framing.HeaderPrefix+" ") {
 		t.Fatalf("the first line is not a header: %q", lines[0])
 	}
-	if lines[1] != framing.Notice {
+	if r.Check != "" {
+		// the broker is the receiver here: the notice carries the hint to
+		// check the message independently
+		if !strings.HasPrefix(lines[1], framing.Notice+" ") || !strings.Contains(lines[1], "peerbus verify "+r.ID) {
+			t.Fatalf("the second line is not the notice with the broker hint: %q", lines[1])
+		}
+	} else if lines[1] != framing.Notice {
 		t.Fatalf("the second line is not the notice: %q", lines[1])
 	}
 	headers := 0
@@ -84,10 +91,20 @@ func mustSubscribe(t testing.TB, d Driver, topic, from string) {
 	}
 }
 
-// TestParityMatrix sends every kind of message from every surface to every
-// surface (16 ordered pairs, with and without a shared HMAC secret) and
-// checks that the receiver shows it exactly once with the same sender, kind,
-// topic, body and tier, framed the same way.
+// The surfaces of the matrix. All six receive; the five that have a way to
+// send do, and the remote MCP sends unsigned messages only (it builds the
+// payload on the broker, which holds no key of the caller).
+var (
+	matrixReceivers = append(slices.Clone(receivers), mcpClassicFactory, webhookFactory)
+	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory)
+)
+
+// TestParityMatrix sends every kind of message from every surface that sends
+// to every surface (30 ordered pairs, unsigned, with a shared HMAC secret and
+// with an ssh key) and checks that the receiver shows it exactly once with the
+// same sender, kind, topic and body, framed the same way, and with the tier
+// the receiver computes. The webhook and the remote MCP have no keys: they
+// show the broker's check (none, unverified, verified) in place of a tier.
 func TestParityMatrix(t *testing.T) {
 	signings := []struct {
 		name   string
@@ -101,12 +118,15 @@ func TestParityMatrix(t *testing.T) {
 		// receiver pins
 		{"ssh", "", true, trust.TierSigned},
 	}
-	for _, sf := range receivers {
-		for _, rf := range receivers {
+	for _, sf := range matrixSenders {
+		for _, rf := range matrixReceivers {
 			for _, sg := range signings {
+				if sf.name == mcpClassicFactory.name && sg.name != "unsigned" {
+					continue
+				}
 				for _, k := range matrixKinds {
 					t.Run(sf.name+"->"+rf.name+"/"+sg.name+"/"+k.name, func(t *testing.T) {
-						var opts []brokertest.Option
+						opts := []brokertest.Option{brokertest.WithWebhooks()}
 						rcfg := driverConfig{login: "bob", session: "recv", secret: sg.secret}
 						scfg := driverConfig{login: "alice", session: "send", secret: sg.secret}
 						var key *sshKey
@@ -142,13 +162,33 @@ func TestParityMatrix(t *testing.T) {
 						if m.Topic != k.topic {
 							t.Errorf("topic = %q, want %q", m.Topic, k.topic)
 						}
-						if m.Tier != string(sg.tier) {
+						brokerChecked := rf.name == mcpClassicFactory.name || rf.name == webhookFactory.name
+						if brokerChecked {
+							// the broker's word, shown as such, and no tier
+							wantCheck := map[string]string{"unsigned": "none", "hmac": "unverified", "ssh": "verified"}[sg.name]
+							if m.Check != wantCheck {
+								t.Errorf("broker check = %q, want %q", m.Check, wantCheck)
+							}
+							if m.Tier != "" || m.KeySource != "" {
+								t.Errorf("tier = %q from %q, want none: the receiver has no keys", m.Tier, m.KeySource)
+							}
+							if !strings.Contains(m.Header(), "broker check: "+wantCheck) {
+								t.Errorf("the header does not carry the broker's check: %q", m.Header())
+							}
+						} else if m.Tier != string(sg.tier) {
 							t.Errorf("tier = %q, want %q", m.Tier, sg.tier)
 						}
 						if m.Body() != body {
 							t.Errorf("body = %q, want %q", m.Body(), body)
 						}
-						if sg.ssh {
+						if sg.ssh && brokerChecked {
+							if m.KeyFP != key.fp {
+								t.Errorf("the broker names key %q, want %q", m.KeyFP, key.fp)
+							}
+							if !strings.Contains(m.Header(), "sshsig "+key.fp[:len("SHA256:")+12]) {
+								t.Errorf("the header does not name the key: %q", m.Header())
+							}
+						} else if sg.ssh {
 							if m.KeyFP != key.fp || m.KeySource != "pinned" {
 								t.Errorf("key = %q from %q, want %q pinned", m.KeyFP, m.KeySource, key.fp)
 							}

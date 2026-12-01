@@ -46,6 +46,11 @@ type Received struct {
 	// Framed is the text the consumer reads: header, notice and the
 	// prefixed body.
 	Framed string
+	// Check is the broker's check of the signature (sig_check) on a surface
+	// that has no keys of its own and shows the broker's word in place of a
+	// tier: the webhook and the remote MCP. It is empty everywhere else, and
+	// there KeyFP and KeySource are the receiver's own.
+	Check string
 	// escaped says that Framed holds a body escaped for the channel tag.
 	escaped bool
 }

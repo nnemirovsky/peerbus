@@ -148,6 +148,19 @@ func WithWebhookResolver(r webhook.Resolver) Option {
 	}
 }
 
+// WithDeliveryBackoff makes a webhook worker wait d, a fixed pause, after
+// every failed delivery, in place of the doubling backoff with full jitter
+// (1 second up to 5 minutes). A test that drives a webhook through many
+// failures uses it to keep them quick. A value that is not positive changes
+// nothing.
+func WithDeliveryBackoff(d time.Duration) Option {
+	return func(s *Service) {
+		if d > 0 {
+			s.deliver.jitter = func(time.Duration) time.Duration { return d }
+		}
+	}
+}
+
 // brokerKeyTTL is how long the broker serves an answer with keys: shorter than
 // a client's, so a key removed from GitHub stops verifying sooner.
 const brokerKeyTTL = 10 * time.Minute

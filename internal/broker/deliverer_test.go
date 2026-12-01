@@ -213,6 +213,24 @@ func TestWorker_BackoffDoublesToTheCeiling(t *testing.T) {
 	}
 }
 
+func TestWithDeliveryBackoff(t *testing.T) {
+	var s Service
+	s.deliver = defaultDeliverTiming()
+	WithDeliveryBackoff(0)(&s)
+	WithDeliveryBackoff(-time.Second)(&s)
+	for range 20 {
+		if got := s.deliver.jitter(time.Minute); got < 0 || got > time.Minute {
+			t.Fatalf("jitter with no option = %v, want within the ceiling", got)
+		}
+	}
+	WithDeliveryBackoff(3 * time.Millisecond)(&s)
+	for _, ceiling := range []time.Duration{time.Second, 5 * time.Minute} {
+		if got := s.deliver.jitter(ceiling); got != 3*time.Millisecond {
+			t.Errorf("jitter(%v) = %v, want the fixed pause", ceiling, got)
+		}
+	}
+}
+
 func TestDeliverer_InOrderAcrossLogs(t *testing.T) {
 	tb := hookBroker(t)
 	rcv := newReceiver(t)
