@@ -140,7 +140,7 @@ Rules 1 and 2 of plan 1 are unchanged (record consistency, direct-recipient chec
 ### Client and CLI
 
 - Client env (env, then credentials.json where a field exists):
-  - `PEERBUS_SSH_KEY` / `ssh_key`: a path to a private key, a path to a public key, or a fingerprint. Unset → no SSH signing.
+  - `PEERBUS_SSH_KEY` / `ssh_key`: a path to a private key, a path to a public key, or a fingerprint. Unset → no SSH signing. A value that is neither an OpenSSH `SHA256:` fingerprint nor the path of an existing file (holds no control character, no `PRIVATE KEY`, names a file that is not a directory) is refused with the fixed `client.ErrSSHKeySelector`, which never repeats it: the key pasted in place of its path (`PEERBUS_SSH_KEY="$(cat id_ed25519)"`) must not reach a terminal, CI log or adapter log. `status`, `status --json` and `key show` print the setting through `client.ShownSSHKeySelector`, which shows it only when it is a fingerprint or an existing file (added after the chunk C review).
   - `PEERBUS_ACCEPT`: `any` (default) or `signed`; any other value is a usage error (exit 2).
   - `PEERBUS_GITHUB_API_URL`: the GitHub API URL used for a recorded `github` provider (default `https://api.github.com`). It changes the URL only and never turns GitHub lookups on.
 - Signing source (`client.LoadSSHSigner`): when `SSH_AUTH_SOCK` is set and the agent holds the selected key, sign through the agent. The key is matched by public key: from a `.pub` path, from the public half of a private key, from `(*ssh.PassphraseMissingError).PublicKey` (or the `.pub` sibling) for a passphrase-protected private key, or by fingerprint. The agent signer dials `SSH_AUTH_SOCK` again once after a failed sign (long-lived adapters outlive agent restarts). Else, when the value is an unencrypted private key file, sign with it. A passphrase-protected file the agent does not hold is refused with a hint (`ssh-add <file>`); a public key path or fingerprint the agent does not hold is an error at start. RSA keys sign with `rsa-sha2-512`. FIDO keys block each send until touched (documented). Windows: agent only through a unix socket in `SSH_AUTH_SOCK`; the named-pipe agent is not supported (documented).
@@ -374,6 +374,7 @@ Commit: `feat(cli): verify a stored message by id with fresh keys`
 - [x] `status` lines for SSH key, broker require-signed, `PEERBUS_ACCEPT` and the recorded provider (with the `peerbus login` hint when there is none)
 - [x] tests: signed by GitHub signing key, by pin, attested (unknown key), invalid (tampered record served by a proxy) printing no body on stdout in either form, a broker whose attestation says `verified` for a forged message still yields `invalid`, GitHub down gives exit 3 even with a cached entry, `--json` shape
 - [x] **chunk C gate** (as in task 6) - must pass before task 17
+- [x] ➕ after the chunk C review: a key setting that is neither a fingerprint nor an existing file is refused without being repeated, and `status`/`key show` never print it
 - [x] ➕ after the chunk C review: `verify` and `message get` refuse a reply with another id; `sig_check` is shown only as a known value; broker strings in `status`, `verify`, `message get`, `key show` and error lines on stderr are made safe for a terminal
 
 ### Task 17: Adapters sign and verify

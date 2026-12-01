@@ -312,6 +312,46 @@ func TestLoadSSHSignerBadSelector(t *testing.T) {
 	}
 }
 
+// TestLoadSSHSignerNeverRepeatsASelectorThatIsNoKeyFile: a setting that holds
+// the private key itself (or anything that is neither a fingerprint nor an
+// existing file) is refused with a fixed error that repeats none of it, and
+// is not shown by ShownSSHKeySelector.
+func TestLoadSSHSignerNeverRepeatsASelectorThatIsNoKeyFile(t *testing.T) {
+	block, err := ssh.MarshalPrivateKey(newEd25519(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemText := string(pem.EncodeToMemory(block))
+	body := strings.Split(pemText, "\n")[1]
+	kf := writeKey(t, t.TempDir(), "id", newEd25519(t), "")
+	for name, sel := range map[string]string{
+		"pem text":                  pemText,
+		"pem text without newlines": strings.ReplaceAll(pemText, "\n", " "),
+		"base64 body only":          body,
+		"fingerprint prefix":        "SHA256:" + body,
+		"fingerprint with newline":  kf.fp[:20] + "\n" + kf.fp[20:],
+		"missing path":              filepath.Join(t.TempDir(), body[:16]),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := LoadSSHSigner(sel, noEnv)
+			if !errors.Is(err, ErrSSHKeySelector) {
+				t.Fatalf("err = %v, want ErrSSHKeySelector", err)
+			}
+			if strings.Contains(err.Error(), body[:16]) {
+				t.Fatalf("the error repeats the setting: %v", err)
+			}
+			if shown := ShownSSHKeySelector(sel); shown != HiddenSSHKeySelector {
+				t.Fatalf("ShownSSHKeySelector = %q, want it hidden", shown)
+			}
+		})
+	}
+	for _, sel := range []string{kf.priv, kf.pub, kf.fp} {
+		if shown := ShownSSHKeySelector(sel); shown != sel {
+			t.Errorf("ShownSSHKeySelector(%q) = %q, want it shown", sel, shown)
+		}
+	}
+}
+
 func TestLoadSSHSignerReconnectsAfterAgentRestart(t *testing.T) {
 	srv := newAgentServer(t)
 	raw := newEd25519(t)

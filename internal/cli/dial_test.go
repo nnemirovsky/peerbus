@@ -259,6 +259,42 @@ func TestDialSigningKey(t *testing.T) {
 	})
 }
 
+// TestPrivateKeyInTheSettingIsNeverPrinted: PEERBUS_SSH_KEY holding the key
+// itself instead of its path makes every command fail with a fixed message,
+// and status and key show do not repeat the setting either.
+func TestPrivateKeyInTheSettingIsNeverPrinted(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemText := string(pem.EncodeToMemory(block))
+	secretPart := strings.Split(pemText, "\n")[1][:24]
+	k.env.set("SSH_AUTH_SOCK", "")
+	k.env.set(EnvSSHKey, pemText)
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"pull"}, ExitUsage},
+		{[]string{"key", "show"}, ExitUsage},
+		{[]string{"status"}, ExitOK},
+		{[]string{"status", "--json"}, ExitOK},
+	} {
+		r := runCLI(t, k.env, tc.args...).wantCode(t, tc.code)
+		if strings.Contains(r.stdout+r.stderr, secretPart) || strings.Contains(r.stdout+r.stderr, "PRIVATE KEY") {
+			t.Errorf("%v printed the key:\nstdout %s\nstderr %s", tc.args, r.stdout, r.stderr)
+		}
+		if !strings.Contains(r.stdout+r.stderr, "neither a key fingerprint") {
+			t.Errorf("%v does not say why the key is unusable:\nstdout %s\nstderr %s", tc.args, r.stdout, r.stderr)
+		}
+	}
+}
+
 // TestPullAcceptSignedStopsAtAnUncheckedRecord: PEERBUS_ACCEPT=signed holds
 // back a record whose keys could not be fetched: nothing is acked, the command
 // exits 1, and the record comes through once GitHub answers.

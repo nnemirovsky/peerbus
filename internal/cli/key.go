@@ -179,7 +179,8 @@ func (a *app) keyShow(ctx context.Context, args []string) error {
 	}
 	pub := signer.PublicKey()
 	fp := sshsig.Fingerprint(pub)
-	_, _ = fmt.Fprintf(w, "signing key: %s (from the %s)\nsource:      %s\nfingerprint: %s\ntype:        %s\n", r.SSHKey, r.SSHKeyFrom, src, fp, pub.Type())
+	_, _ = fmt.Fprintf(w, "signing key: %s (from the %s)\nsource:      %s\nfingerprint: %s\ntype:        %s\n",
+		client.ShownSSHKeySelector(r.SSHKey), r.SSHKeyFrom, src, fp, pub.Type())
 	_, _ = fmt.Fprintf(w, "published:   %s\n", framing.Field(a.keyPublished(ctx, r, fp)))
 	return nil
 }

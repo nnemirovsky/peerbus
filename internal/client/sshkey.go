@@ -1,6 +1,8 @@
 package client
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/nnemirovsky/peerbus/internal/sshsig"
 	"golang.org/x/crypto/ssh"
@@ -43,6 +46,53 @@ func (s Source) String() string {
 }
 
 const fingerprintPrefix = "SHA256:"
+
+// fingerprintLen is the length of an OpenSSH SHA256 fingerprint: the prefix
+// and the unpadded base64 of 32 bytes.
+const fingerprintLen = len(fingerprintPrefix) + 43
+
+// ErrSSHKeySelector is the error of a key setting that is neither a key
+// fingerprint nor the path of an existing file. The setting is not repeated:
+// a setting that holds the private key itself instead of its path is a
+// common mistake (PEERBUS_SSH_KEY="$(cat id_ed25519)"), and the key must not
+// reach a terminal or a log.
+var ErrSSHKeySelector = errors.New("the ssh key setting is neither a key fingerprint (SHA256:...) nor the path of an existing file " +
+	"(it is not repeated here: it may hold the key itself; set the path of the key file instead)")
+
+// HiddenSSHKeySelector stands in for a key setting that ShownSSHKeySelector
+// does not repeat.
+const HiddenSSHKeySelector = "(not shown: neither a fingerprint nor an existing file)"
+
+// ShownSSHKeySelector returns selector as it may be printed: as it is when it
+// is a key fingerprint or the path of an existing file, HiddenSSHKeySelector
+// otherwise (it may hold the key itself; see ErrSSHKeySelector).
+func ShownSSHKeySelector(selector string) string {
+	if isFingerprint(selector) || isKeyFile(selector) {
+		return selector
+	}
+	return HiddenSSHKeySelector
+}
+
+// isFingerprint reports whether s is an OpenSSH SHA256 fingerprint.
+func isFingerprint(s string) bool {
+	if len(s) != fingerprintLen || !strings.HasPrefix(s, fingerprintPrefix) {
+		return false
+	}
+	b, err := base64.RawStdEncoding.Strict().DecodeString(s[len(fingerprintPrefix):])
+	return err == nil && len(b) == sha256.Size
+}
+
+// isKeyFile reports whether s can be the path of a key file: it holds no
+// control character and names an existing file that is not a directory. A
+// private key pasted in place of its path holds line breaks, or names no
+// file.
+func isKeyFile(s string) bool {
+	if s == "" || strings.ContainsFunc(s, unicode.IsControl) || strings.Contains(s, "PRIVATE KEY") {
+		return false
+	}
+	fi, err := os.Stat(s)
+	return err == nil && !fi.IsDir()
+}
 
 // LoadSSHSigner returns the signer selected by selector and where it signs.
 // selector is a path to a private key, a path to a public key, or a
@@ -107,9 +157,15 @@ func agentReason(sock string, err error) string {
 // resolveSelector turns a selector into the fingerprint of the key to find. When the
 // selector is an unencrypted private key file it also returns its signer.
 // keyPath is set for a private key file, whether or not it is encrypted.
+//
+// A selector that is neither a fingerprint nor the path of an existing file
+// is ErrSSHKeySelector, which does not repeat it.
 func resolveSelector(selector string) (fp string, signer ssh.Signer, keyPath string, err error) {
-	if strings.HasPrefix(selector, fingerprintPrefix) {
+	if isFingerprint(selector) {
 		return selector, nil, "", nil
+	}
+	if !isKeyFile(selector) {
+		return "", nil, "", ErrSSHKeySelector
 	}
 	data, err := os.ReadFile(selector)
 	if err != nil {

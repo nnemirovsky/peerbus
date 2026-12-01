@@ -205,7 +205,9 @@ func (a *app) statusSSH(ctx context.Context, rep *statusReport, r Resolved) {
 		return
 	}
 	g := &rep.Signing
-	g.SSHKey = r.SSHKey
+	// The setting is shown only when it is a fingerprint or names a file:
+	// otherwise it may hold the private key itself.
+	g.SSHKey = client.ShownSSHKeySelector(r.SSHKey)
 	signer, src, err := client.LoadSSHSigner(r.SSHKey, a.getenv)
 	if err != nil {
 		g.SSHError = err.Error()
