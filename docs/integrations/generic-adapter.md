@@ -237,7 +237,7 @@ becomes a `notifications/claude/channel` push that creates a turn in an idle
 session, so there is no `bus_drain`. The tools are the same, minus
 `bus_drain`. Push is on only when the session loaded the server as a channel:
 `PEERBUS_PUSH=1`, or the channel flag for the server (`peerbus`, or
-`PEERBUS_SERVER_NAME`) on the Claude Code process above the adapter. In any
+`PEERBUS_SERVER_NAME`) on the nearest Claude Code process above the adapter. In any
 other session (a plain `claude`, `claude -p`, the Agent SDK) the adapter has
 push off: it attaches nothing, sends no notification, and serves `bus_drain`
 exactly as the generic adapter does. Both variants share one broker, and peers

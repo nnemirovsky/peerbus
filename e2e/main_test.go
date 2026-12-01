@@ -25,9 +25,11 @@ import (
 const buildTimeout = 5 * time.Minute
 
 // peerbusBin is the binary every test runs; TestMain builds it once.
-// chainHelperBin is the stand-in for Claude Code (testdata/chainhelper) that a
-// test puts between itself and an adapter.
-var peerbusBin, chainHelperBin string
+// claudeBin is the stand-in for Claude Code (testdata/chainhelper) that a test
+// puts between itself and an adapter. It is built under the name claude,
+// which is how the adapter recognises Claude Code. wrapperBin is the same
+// program under another name: a launcher the adapter looks through.
+var peerbusBin, claudeBin, wrapperBin string
 
 func TestMain(m *testing.M) {
 	os.Exit(runMain(m))
@@ -63,7 +65,7 @@ func runMain(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "e2e: build ./cmd/peerbus: %v\n", err)
 		return 1
 	}
-	helper := filepath.Join(dir, "chainhelper")
+	helper := filepath.Join(dir, "claude")
 	build = exec.CommandContext(ctx, "go", "build", "-o", helper, "./e2e/testdata/chainhelper")
 	build.Dir = ".."
 	build.Stdout, build.Stderr = os.Stderr, os.Stderr
@@ -71,6 +73,11 @@ func runMain(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "e2e: build ./e2e/testdata/chainhelper: %v\n", err)
 		return 1
 	}
-	peerbusBin, chainHelperBin = bin, helper
+	wrapper := filepath.Join(dir, "launcher")
+	if err := os.Link(helper, wrapper); err != nil {
+		fmt.Fprintf(os.Stderr, "e2e: link the launcher: %v\n", err)
+		return 1
+	}
+	peerbusBin, claudeBin, wrapperBin = bin, helper, wrapper
 	return m.Run()
 }

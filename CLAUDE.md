@@ -253,9 +253,15 @@ credentials file.
   somebody else, and ack it.
 - **The cc adapter attaches and acks only when push is on.** Push is on only
   by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected channel
-  flag naming this server on an ancestor process that is not a `-p`/`--print`
-  run (`adapter.DecidePush`, decided once in `cmd/peerbus/adapter.go` and
-  passed as `Config.Push`). Claude Code drops a push silently when the session
+  flag naming this server on the nearest ancestor that is Claude Code, when
+  that one is not a `-p`/`--print` run (`adapter.DecidePush`, decided once in
+  `cmd/peerbus/adapter.go` and passed as `Config.Push`). The walk ends at the
+  first Claude Code process (`isClaudeCode`: argv[0] named `claude`, or a
+  `node`/`bun`/`deno` running a `claude` script or a file of the npm package)
+  whether or not it is flagged, so a `claude -p` started inside a channel
+  session does not inherit push from it; a channel flag on a process that is
+  not recognised as Claude Code ends it with push off. Whenever detection is
+  in doubt, push is off. Claude Code drops a push silently when the session
   did not load the server as a channel, and the adapter is started from
   `.mcp.json` in every such session, so the default is off. Push on: nothing is
   pushed before `notifications/initialized`, and a push counts as consumed
@@ -329,16 +335,21 @@ credentials file.
   `os.Stdin` does not interrupt a blocked read of a pipe.
 - **Push detection reads the process tree and must stay pure.** The matcher
   (`detectPush`, `scanChannelFlags`) takes a `procReader` and is tested with a
-  fake; the readers are per OS (`procread_linux.go` reads `/proc`, parsing
-  `stat` after the last `)`; `procread_ps.go` runs `ps` for the other unixes;
-  windows has none, so push is off there unless forced). Any read error means
-  "not detected", never a failed start; the log line says why and never prints
-  a command line. A test never leaves the push mode to the process tree: the
-  in-process tests set `Config.Push`, `cmd/peerbus` tests and the `e2e` suite
-  set `PEERBUS_PUSH`, and the e2e detection cases run the adapter under
-  `e2e/testdata/chainhelper`, whose own argv carries the flag (a case that
-  expects no push uses a flag that names another server, which stops the walk
-  at that process).
+  fake; the readers are per OS and must return the exact argument vector
+  (`procread_linux.go` reads `/proc`, parsing `stat` after the last `)`;
+  `procread_darwin.go` reads sysctl `kern.proc.pid` and `kern.procargs2`,
+  parsed by `parseProcArgs2`, which has no build tag so its fixture tests run
+  everywhere; windows and the other unixes have none, so push is off there
+  unless forced). Never rebuild argv from `ps` output: it joins the
+  arguments, and a prompt that holds the flag would read as the flag. Any
+  read error means "not detected", never a failed start; the log line says
+  why and never prints a command line. A test never leaves the push mode to
+  the process tree: the in-process tests set `Config.Push`, `cmd/peerbus`
+  tests and the `e2e` suite set `PEERBUS_PUSH`, and the e2e detection cases
+  run the adapter under `e2e/testdata/chainhelper`, built as `claude` so that
+  it is recognised as Claude Code and ends the walk (a hard link named
+  `launcher` plays a wrapper that is looked through); its own argv carries
+  the options a case wants found.
 - **An adapter is not connected when `initialize` is answered.** The mode
   reaches the broker next to serving MCP. A test that needs the session to
   exist calls a tool first (`bus_peers` waits for the connection); the test

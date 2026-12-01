@@ -14,12 +14,12 @@ import (
 
 // The push mode of the cc adapter. A session that did not load the server as
 // a channel drops every push without a word, so the adapter pushes only when
-// PEERBUS_PUSH says so or when the process above it carries the channel flag
-// for this server (chainhelper plays that process). The suite's own process
-// tree is not trusted to be free of such a flag: a developer runs it from a
-// Claude Code session. A case that expects no push therefore puts a flagged
-// process of its own between the test and the adapter, one that names another
-// server: detection stops at the first process that carries a channel flag, so
+// PEERBUS_PUSH says so or when the nearest Claude Code process above it
+// carries the channel flag for this server (the chainhelper program, built as
+// claude, plays that process). The suite's own process tree is not trusted to
+// be free of such a flag: a developer runs it from a Claude Code session.
+// Every case of detection therefore puts a stand-in of its own between the
+// test and the adapter: detection stops at the first Claude Code process, so
 // nothing above it is looked at.
 
 // detects skips a test of detection where the adapter has none.
@@ -90,19 +90,61 @@ func (h *mcpHost) noticeCount() int {
 }
 
 // TestPushOffWithoutChannelFlag: with no PEERBUS_PUSH and no channel flag
-// that names this server (the process above is flagged for another one, so
-// that nothing further up is looked at), the cc adapter does not attach, a
-// message sent to the session stays unread, bus_drain returns it, and a second
-// bus_drain acks it.
+// that names this server on the nearest Claude Code process, the cc adapter
+// does not attach, a message sent to the session stays unread, bus_drain
+// returns it, and a second bus_drain acks it.
 func TestPushOffWithoutChannelFlag(t *testing.T) {
 	detects(t)
-	b := startBroker(t, withStatic("alice", "bob"))
-	alice := staticUser(t, b, "alice", "sender")
-	bob := staticUser(t, b, "bob", "plain")
-	h := bob.startAdapterAs("cc", nil, []string{"--channels", "plugin:other@example-org"})
-	h.waitStderr("push is off for this session")
-	h.waitStderr("does not name the server")
-	requireDrainAdapter(t, alice, bob, h)
+	tests := []struct {
+		name   string
+		parent []string
+		reason string
+	}{
+		{"no flag", []string{"--model", "opus"}, "no channel flag on Claude Code"},
+		{"a flag for another server", []string{"--channels", "plugin:other@example-org"}, "does not name the server"},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := startBroker(t, withStatic("alice", "bob"))
+			alice := staticUser(t, b, "alice", "sender")
+			bob := staticUser(t, b, "bob", fmt.Sprintf("plain-%d", i))
+			h := bob.startAdapterAs("cc", nil, tc.parent)
+			h.waitStderr("push is off for this session")
+			h.waitStderr(tc.reason)
+			requireDrainAdapter(t, alice, bob, h)
+		})
+	}
+}
+
+// TestPushOffUnderChannelSession: a Claude Code run started from inside a
+// channel session (a `claude -p` in its Bash tool, or a plain `claude`) hosts
+// its own adapter and did not load the channel. The flag of the session above
+// it does not turn push on: the adapter stops at the nearest Claude Code
+// process.
+func TestPushOffUnderChannelSession(t *testing.T) {
+	detects(t)
+	tests := []struct {
+		name   string
+		inner  []string
+		reason string
+	}{
+		{"claude -p", []string{"-p"}, "non-interactive"},
+		{"a plain claude", []string{"--model", "opus"}, "no channel flag on Claude Code"},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := startBroker(t, withStatic("alice", "bob"))
+			alice := staticUser(t, b, "alice", "sender")
+			bob := staticUser(t, b, "bob", fmt.Sprintf("nested-%d", i))
+			// The outer stand-in is the channel session; it runs the inner
+			// one, which runs the adapter.
+			parent := append([]string{"--dangerously-load-development-channels", "server:peerbus", "--exec", claudeBin}, tc.inner...)
+			h := bob.startAdapterAs("cc", nil, parent)
+			h.waitStderr("push is off for this session")
+			h.waitStderr(tc.reason)
+			requireDrainAdapter(t, alice, bob, h)
+		})
+	}
 }
 
 // TestPushEnvBeatsDetectedFlag: PEERBUS_PUSH=0 wins over a channel flag that
@@ -132,7 +174,7 @@ func TestPushDetectedFromChannelFlag(t *testing.T) {
 		{"development flag, server entry", nil, []string{"--dangerously-load-development-channels", "server:peerbus"}},
 		{"channels flag, plugin entry, equals form", nil, []string{"--channels=plugin:peerbus@example-org"}},
 		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--channels", "server:other", "server:notes"}},
-		{"through a wrapper", nil, []string{"--channels", "server:peerbus", "--exec", chainHelperBin, "--wrapper"}},
+		{"through a wrapper", nil, []string{"--channels", "server:peerbus", "--exec", wrapperBin, "--profile", "work"}},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

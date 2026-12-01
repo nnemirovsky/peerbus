@@ -315,7 +315,7 @@ the broker, and this command runs in a second process.
 same configuration as the commands above (stored login, `PEERBUS_URL`,
 `PEERBUS_TOKEN`, `PEERBUS_SESSION`, `PEERBUS_HMAC_SECRET`). The `cc` adapter
 also reads `PEERBUS_PUSH` (`1`/`true`/`on` push, `0`/`false`/`off` no push,
-unset: push when the Claude Code process above it carries the channel flag
+unset: push when the nearest Claude Code process above it carries the channel flag
 for its server) and `PEERBUS_SERVER_NAME` (the key of the server in
 `.mcp.json`, default `peerbus`); with push off it serves `bus_drain`. It exits
 2 for a

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 )
 
@@ -16,9 +17,18 @@ import (
 // SDK, or with channels off by policy. The adapter is started from .mcp.json
 // in every one of those cases, and a push that nobody sees is a message that
 // was acked and lost. So push is opt-in: it is on only when the user said so
-// (PEERBUS_PUSH) or when the Claude Code process above the adapter carries the
-// channel flag for this server. Otherwise the adapter attaches nothing, acks
-// nothing and serves bus_drain like the generic adapter does.
+// (PEERBUS_PUSH) or when the nearest Claude Code process above the adapter
+// carries the channel flag for this server. Otherwise the adapter attaches
+// nothing, acks nothing and serves bus_drain like the generic adapter does.
+//
+// The nearest Claude Code process is the one that started the adapter from
+// its .mcp.json. A Claude Code run started from
+// inside a channel session (a `claude -p` in its Bash tool) has the channel
+// session further up, and that session's flag says nothing about the run
+// in between, which did not load the channel. So the walk ends at the first
+// Claude Code process, flag or not. A process that is not Claude Code (an env,
+// a secret launcher, a shell) is looked through. Whenever the answer is in
+// doubt push is off: off loses nothing, on acks what nobody saw.
 
 const (
 	// EnvPush forces the push mode of the cc adapter: 1, true or on for
@@ -37,6 +47,14 @@ const maxAncestors = 5
 
 // channelFlags are the options of Claude Code that load a server as a channel.
 var channelFlags = []string{"--dangerously-load-development-channels", "--channels"}
+
+// claudeName is the name Claude Code is started as, and the name of the
+// script a JavaScript runtime runs for it.
+const claudeName = "claude"
+
+// claudePackage is the npm package of Claude Code: a runtime that runs a
+// script from inside it is Claude Code too.
+const claudePackage = "@anthropic-ai/claude-code/"
 
 // procReader reads one process: its parent and its argument vector. An error
 // means the process cannot be read (it is gone, or not ours to read).
@@ -104,10 +122,14 @@ func validateServerName(name string) error {
 	return nil
 }
 
-// detectPush walks up from pid, at most maxAncestors processes, and looks for
-// the Claude Code process: the first one whose command line carries a channel
-// flag. Push is on when that flag names server and the run is interactive. Any
-// error ends the walk with push off.
+// detectPush walks up from pid, at most maxAncestors processes, to the
+// nearest Claude Code process (isClaudeCode) and reads its command line. Push
+// is on when it carries a channel flag that names server and the run is
+// interactive. The walk looks through the processes that are not Claude Code
+// and carry no channel flag. Everything else ends it with push off: Claude
+// Code without the flag, a channel flag on a process that is not recognised
+// as Claude Code (its name is all there is to go by, and a guess is not
+// enough to push), an error, or no Claude Code within maxAncestors.
 func detectPush(read procReader, pid int, server string) PushDecision {
 	for range maxAncestors {
 		if pid <= 0 {
@@ -115,20 +137,59 @@ func detectPush(read procReader, pid int, server string) PushDecision {
 		}
 		ppid, argv, err := read(pid)
 		if err != nil {
-			return PushDecision{Reason: fmt.Sprintf("no channel flag found (process %d could not be read)", pid)}
+			return PushDecision{Reason: fmt.Sprintf("no Claude Code process found (process %d could not be read)", pid)}
 		}
-		switch f := scanChannelFlags(argv, server); {
-		case !f.present:
+		f := scanChannelFlags(argv, server)
+		if !isClaudeCode(argv) {
+			if f.present {
+				return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d is on a process that is not recognised as Claude Code", pid)}
+			}
 			pid = ppid
 			continue
+		}
+		switch {
+		case f.nonInteractive:
+			return PushDecision{Reason: fmt.Sprintf("Claude Code on pid %d is a non-interactive run (-p/--print)", pid)}
+		case !f.present:
+			return PushDecision{Reason: fmt.Sprintf("no channel flag on Claude Code (pid %d)", pid)}
 		case !f.names:
 			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the server %q", pid, server)}
-		case f.nonInteractive:
-			return PushDecision{Reason: fmt.Sprintf("channel flag found on pid %d, but it is a non-interactive run (-p/--print)", pid)}
 		}
 		return PushDecision{On: true, Reason: fmt.Sprintf("channel flag found on pid %d", pid)}
 	}
-	return PushDecision{Reason: "no channel flag found"}
+	return PushDecision{Reason: "no Claude Code process found"}
+}
+
+// isClaudeCode reports whether an argument vector is that of Claude Code:
+// argv[0] is named claude (the native build, or the npm one started through
+// its link), or argv[0] is a JavaScript runtime (node, bun, deno) and one of
+// its arguments is a script named claude or a file of the Claude Code npm
+// package. The runtime's own options may come before the script, so every
+// argument is looked at: taking a process for Claude Code that is not one
+// can only end the walk with push off.
+func isClaudeCode(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	name := baseName(argv[0])
+	if name == claudeName {
+		return true
+	}
+	if !strings.HasPrefix(name, "node") && name != "bun" && name != "deno" {
+		return false
+	}
+	for _, arg := range argv[1:] {
+		if baseName(arg) == claudeName || strings.Contains(arg, claudePackage) {
+			return true
+		}
+	}
+	return false
+}
+
+// baseName is the last element of a path in a command line. The readers
+// exist on unix only, where the separator is a slash.
+func baseName(p string) string {
+	return path.Base(p)
 }
 
 // flagScan is what a command line says about channels.

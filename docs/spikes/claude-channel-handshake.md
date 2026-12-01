@@ -110,7 +110,7 @@ flag, `claude -p`, the Agent SDK, channels disabled by policy) drops channel
 notifications without an error (CHANNELS_SCHEMA.md §3), and nothing in the
 handshake tells the server which kind of session it is in. So push is opt-in:
 the adapter pushes only when `PEERBUS_PUSH` says so, or when it finds the
-channel flag for its server on the Claude Code process above it (README,
+channel flag for its server on the nearest Claude Code process above it (README,
 "Wire an adapter"). Without push it declares no `claude/channel` capability,
 attaches nothing and serves `bus_drain`. What detection cannot cover is
 described in the README under "Known limits". The 2026-11-27 re-check notes

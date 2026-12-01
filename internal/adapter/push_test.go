@@ -3,6 +3,8 @@ package adapter
 import (
 	"errors"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -143,11 +145,11 @@ func TestDecidePush_Detection(t *testing.T) {
 			[][]string{{"claude", "--channels", "server:peerbus", "-p", "say hi"}},
 			false, "non-interactive",
 		},
-		{"no flag at all", nil, [][]string{plain, plain}, false, "no channel flag found"},
+		{"no Claude Code at all", nil, [][]string{plain, plain}, false, "no Claude Code process found"},
 		{
-			"no flag in five levels, one above", nil,
+			"no Claude Code in five levels, one above", nil,
 			[][]string{plain, plain, plain, plain, plain, argv("claude --channels server:peerbus")},
-			false, "no channel flag found",
+			false, "no Claude Code process found",
 		},
 		{
 			"flag on the fifth level", nil,
@@ -172,7 +174,7 @@ func TestDecidePush_Detection(t *testing.T) {
 		{
 			"a reader error at level 2", nil,
 			[][]string{plain, nil, argv("claude --channels server:peerbus")},
-			false, "process 101 could not be read",
+			false, "no Claude Code process found (process 101 could not be read)",
 		},
 		{
 			"a reader error at level 1", nil,
@@ -182,7 +184,76 @@ func TestDecidePush_Detection(t *testing.T) {
 		{
 			"the tree ends before five levels", nil,
 			[][]string{plain, plain},
-			false, "no channel flag found",
+			false, "no Claude Code process found",
+		},
+		{
+			"Claude Code without the flag", nil,
+			[][]string{argv("claude --model opus")},
+			false, "no channel flag on Claude Code (pid 100)",
+		},
+		// A Claude Code run started from inside a channel session (its Bash
+		// tool runs `claude -p`) is the host of the adapter, and it did not
+		// load the channel: the flag of the session above it does not count.
+		{
+			"claude -p under a channel session", nil,
+			[][]string{{"claude", "-p", "summarise the diff"}, {"bash", "-c", "claude -p 'summarise the diff'"}, argv("claude --dangerously-load-development-channels server:peerbus")},
+			false, "Claude Code on pid 100 is a non-interactive run",
+		},
+		{
+			"claude --print under a channel session", nil,
+			[][]string{argv("claude --print"), argv("claude --channels server:peerbus")},
+			false, "non-interactive",
+		},
+		{
+			"a plain claude under a channel session", nil,
+			[][]string{argv("claude"), argv("bash -l"), argv("claude --channels server:peerbus")},
+			false, "no channel flag on Claude Code (pid 100)",
+		},
+		{
+			"claude -p through node under a channel session", nil,
+			[][]string{argv("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js -p hi"), argv("claude --channels server:peerbus")},
+			false, "non-interactive",
+		},
+		{
+			"a nested channel session for another server", nil,
+			[][]string{argv("claude --channels server:other"), argv("zsh"), argv("claude --channels server:peerbus")},
+			false, "does not name",
+		},
+		{
+			"a nested channel session for this server", nil,
+			[][]string{argv("claude --channels server:peerbus"), argv("zsh"), argv("claude --channels server:other")},
+			true, "pid 100",
+		},
+		// A prompt is one argument, whatever it says.
+		{
+			"a prompt that holds the flag", nil,
+			[][]string{{"claude", "Explain --channels server:peerbus"}},
+			false, "no channel flag on Claude Code",
+		},
+		{
+			"the flag on a process that is not Claude Code", nil,
+			[][]string{argv("launcher --channels server:peerbus"), argv("claude --channels server:peerbus")},
+			false, "pid 100 is on a process that is not recognised as Claude Code",
+		},
+		{
+			"the full path of the native build", nil,
+			[][]string{argv("/home/alice/.local/bin/claude --channels server:peerbus")},
+			true, "pid 100",
+		},
+		{
+			"node with options before the script", nil,
+			[][]string{argv("/usr/bin/node --max-old-space-size=4096 /usr/local/bin/claude --channels server:peerbus")},
+			true, "pid 100",
+		},
+		{
+			"bun running the npm package", nil,
+			[][]string{argv("bun /opt/node_modules/@anthropic-ai/claude-code/cli.js --channels server:peerbus")},
+			true, "pid 100",
+		},
+		{
+			"a runtime that runs another script is looked through", nil,
+			[][]string{argv("node /srv/app/server.js"), argv("claude --channels server:peerbus")},
+			true, "pid 101",
 		},
 	}
 	for _, tc := range tests {
@@ -238,7 +309,7 @@ func TestDecidePush_Env(t *testing.T) {
 		{"false", map[string]string{EnvPush: "false"}, flagged, false, "PEERBUS_PUSH=false", ""},
 		{"off", map[string]string{EnvPush: "off"}, flagged, false, "PEERBUS_PUSH=off", ""},
 		{"empty means detect: a flag", map[string]string{EnvPush: ""}, flagged, true, "channel flag found", ""},
-		{"unset means detect: no flag", nil, unflagged, false, "no channel flag found", ""},
+		{"unset means detect: no Claude Code", nil, unflagged, false, "no Claude Code process found", ""},
 		{"no detection on this platform", nil, nil, false, "detection is not available on this platform", ""},
 		{"a bad value", map[string]string{EnvPush: "maybe"}, flagged, false, "", `PEERBUS_PUSH must be`},
 		{"a bad value is not detected around", map[string]string{EnvPush: "2"}, nil, false, "", `got "2"`},
@@ -282,16 +353,56 @@ func TestDetectPush_StopsAtTheTop(t *testing.T) {
 	}
 }
 
-func TestSystemProcReader_SeesItsParent(t *testing.T) {
+// TestIsClaudeCode: what counts as a Claude Code process. Taking another
+// process for one only ends the walk with push off; missing one lets the
+// walk reach a channel session further up.
+func TestIsClaudeCode(t *testing.T) {
+	for _, tc := range []struct {
+		argv []string
+		want bool
+	}{
+		{argv("claude"), true},
+		{argv("claude -p hi"), true},
+		{argv("/usr/local/bin/claude --channels server:peerbus"), true},
+		{argv("node /usr/local/bin/claude"), true},
+		{argv("nodejs /usr/local/bin/claude"), true},
+		{argv("node --inspect=127.0.0.1:41000 -r ./hook.js /usr/local/bin/claude"), true},
+		{argv("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"), true},
+		{argv("bun /opt/node_modules/@anthropic-ai/claude-code/cli.js"), true},
+		{argv("deno run -A /x/claude"), true},
+		{nil, false},
+		{argv("bash -l"), false},
+		{argv("env FOO=1 claude"), false},
+		{argv("claude-wrapper --channels server:peerbus"), false},
+		{argv("node /srv/app/server.js"), false},
+		{argv("python3 claude"), false},
+		{[]string{"bash", "-c", "claude -p hi"}, false},
+	} {
+		if got := isClaudeCode(tc.argv); got != tc.want {
+			t.Errorf("isClaudeCode(%q) = %v, want %v", tc.argv, got, tc.want)
+		}
+	}
+}
+
+// TestSystemProcReader_ReadsItself: where there is a reader, it reads this
+// process exactly: the parent the kernel reports and the argument vector the
+// process was started with, argument by argument.
+func TestSystemProcReader_ReadsItself(t *testing.T) {
 	read := systemProcReader()
 	if read == nil {
-		t.Skip("no process reader on this platform")
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			t.Fatalf("no process reader on %s", runtime.GOOS)
+		}
+		t.Skipf("no process reader on %s", runtime.GOOS)
 	}
 	ppid, args, err := read(os.Getpid())
 	if err != nil {
-		t.Skipf("the process table is not readable here: %v", err)
+		t.Fatalf("read(self): %v", err)
 	}
-	if ppid <= 0 || len(args) == 0 {
-		t.Fatalf("read(self) = %d, %v, want a parent and an argument vector", ppid, args)
+	if ppid != os.Getppid() {
+		t.Errorf("ppid = %d, want %d", ppid, os.Getppid())
+	}
+	if !slices.Equal(args, os.Args) {
+		t.Errorf("argv = %q, want %q", args, os.Args)
 	}
 }

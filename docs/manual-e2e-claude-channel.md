@@ -12,8 +12,10 @@
 > the flag of step 3, `claude -p`, the Agent SDK, channels switched off by
 > policy). The adapter is started from `.mcp.json` in all of those cases, so
 > it pushes only when `PEERBUS_PUSH` is `1`, `true` or `on`, or when
-> `PEERBUS_PUSH` is unset and a process above it is Claude Code started with
-> the channel flag for this server (`PEERBUS_SERVER_NAME`, default `peerbus`).
+> `PEERBUS_PUSH` is unset and the nearest Claude Code process above it was
+> started with the channel flag for this server (`PEERBUS_SERVER_NAME`,
+> default `peerbus`). A Claude Code run started from inside a channel session
+> is the nearest one for its own adapter, so it does not inherit push.
 > Otherwise it attaches nothing, acks nothing and serves `bus_drain`. Steps 3
 > to 11 run with push on; steps 12 and 12b check both modes of a session in
 > the same project.
@@ -211,14 +213,19 @@ same project directory, run a plain `claude` (no channel flag, no
 - [ ] The channel session shows no takeover notice and still receives
       messages: the flag-less session did not attach.
 - [ ] Its stderr line says `push is off for this session` and
-      `no channel flag found`. The flag-less session lists `bus_drain` among
-      its tools.
+      `no channel flag on Claude Code`. The flag-less session lists
+      `bus_drain` among its tools.
 - [ ] In the flag-less session ask Claude to call `bus_drain` twice. The first
       call returns the message, in the same framed text as a push. The second
       returns nothing, because the message was returned once, and acks the
       batch (`peerbus status` reports nothing unread).
 - [ ] `claude -p "call bus_peers"` in the same directory leaves the stream of
       the channel session alone as well.
+- [ ] In the channel session, ask Claude to run
+      `claude -p "call bus_peers"` with its Bash tool. The adapter of that
+      inner run logs `push is off for this session` and `non-interactive`,
+      and the channel session shows no takeover notice and still receives
+      messages afterwards.
 
 ## 12b. Push off beats the flag
 

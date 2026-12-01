@@ -160,8 +160,8 @@ For every machine that runs a client or an adapter:
    `bus_drain` returns `{messages, more}` and acknowledges a batch only when
    the host drains again, so the batch of the last drain before a restart is
    returned once more. A `cc` adapter (Claude Code) pushes only in a session
-   that loaded it as a channel: it turns push on when the Claude Code process
-   above it carries `--dangerously-load-development-channels server:peerbus`,
+   that loaded it as a channel: it turns push on when the nearest Claude Code
+   process above it carries `--dangerously-load-development-channels server:peerbus`,
    or when `PEERBUS_PUSH=1` is set on the launch (never in the `env` block of
    `.mcp.json`); in any other session it serves `bus_drain` like the generic
    adapter. In a Claude channel the sender's `source` label is the

@@ -224,15 +224,21 @@ every one of those cases, so it decides once, at start, whether to push:
 | --- | --- |
 | `1`, `true`, `on` | pushes |
 | `0`, `false`, `off` | does not push |
-| unset or empty | pushes when a process above it (up to five levels, so a wrapper such as an env or secret launcher is fine) is Claude Code started with `--dangerously-load-development-channels` or `--channels` naming this server (`server:peerbus`, or `plugin:peerbus@<marketplace>`), and not in print mode (`-p`, `--print`); otherwise it does not push |
+| unset or empty | pushes when the nearest Claude Code process above it (up to five levels, so a wrapper such as an env or secret launcher is fine) was started with `--dangerously-load-development-channels` or `--channels` naming this server (`server:peerbus`, or `plugin:peerbus@<marketplace>`), and not in print mode (`-p`, `--print`); otherwise it does not push |
 | anything else | exits 2 |
 
-An explicit value always wins over detection. Detection reads the command
-lines of the processes above the adapter (`/proc` on Linux, `ps` on macOS and
-the other unixes) and stops at the first one that carries a channel flag. The
-name it looks for is `peerbus`; if you gave the server another key in
-`.mcp.json`, set `PEERBUS_SERVER_NAME` to it. The adapter logs one line to
-stderr at start that says which mode it chose and why.
+An explicit value always wins over detection. Detection reads the argument
+vectors of the processes above the adapter (`/proc` on Linux, `sysctl` on
+macOS; there is none on Windows and the other systems) and stops at the first
+one that is Claude Code, whether or not it carries the flag. A Claude Code
+process is one started as `claude`, or a `node`, `bun` or `deno` that runs a
+script named `claude` or a file of the `@anthropic-ai/claude-code` package.
+Other processes in between (an env, a secret launcher, a shell) are looked
+through, but a channel flag on one of them turns push off, because the
+adapter cannot tell what it is. The server name it looks for is `peerbus`; if
+you gave the server another key in `.mcp.json`, set `PEERBUS_SERVER_NAME` to
+it. The adapter logs one line to stderr at start that says which mode it
+chose and why.
 
 With push on, a message creates a turn in an idle session. The adapter does
 not push anything before Claude Code has sent `notifications/initialized`, and
@@ -242,6 +248,10 @@ serves the same tools plus `bus_drain` with the semantics of the `generic`
 adapter (see below), and its instructions to the session say so. A flag-less
 `claude` in the same project therefore does not take the stream of the
 channel session, and the messages stay unread until somebody drains them.
+That holds for a `claude` or `claude -p` started from inside the channel
+session too (by its Bash tool, say): the nearest Claude Code process above
+its adapter is that run, which carries no flag, so the flag of the session
+further up does not count.
 
 Detection cannot work for every launcher (a wrapper that hides the flag, a
 platform without detection). Then set `PEERBUS_PUSH=1` **on the launch**:
@@ -253,7 +263,10 @@ PEERBUS_PUSH=1 claude --dangerously-load-development-channels server:peerbus
 **Never put `PEERBUS_PUSH` in the `env` block of `.mcp.json`.** Every session
 of the project would then start the adapter with push on, including the ones
 that did not load it as a channel, and that is the defect this setting exists
-to avoid.
+to avoid. A `PEERBUS_PUSH=1` on the launch is inherited by every process the
+session starts, so a `claude` or `claude -p` run from inside that session
+pushes as well and loses what it acks; prefer detection where it works, or
+unset the variable for such runs.
 
 The adapter serves MCP at once and connects to the broker next to it, trying
 again for as long as the broker cannot be reached, so a broker that is
@@ -453,15 +466,22 @@ arrive in a later release.
   whether everything was returned; a short page does not.
 - **The `cc` adapter can only guess whether Claude Code shows what it
   pushes.** It pushes only when `PEERBUS_PUSH` says so or when it sees the
-  channel flag for its server on the Claude Code process above it. Three
-  things remain. Forcing `PEERBUS_PUSH=1` on a session that did not load the
-  server as a channel re-creates the old defect: Claude Code drops the pushes
-  and the adapter acknowledges the messages all the same. Detection is not
-  available on Windows, so there push is on only with `PEERBUS_PUSH=1`. A
-  channel that organisation policy disables cannot be detected: the flag is
-  there, the adapter pushes, and Claude Code still drops the events. Set
-  `PEERBUS_PUSH=0` in such an environment. See
-  [Wire an adapter](#3-wire-an-adapter).
+  channel flag for its server on the nearest Claude Code process above it.
+  What remains:
+  - Forcing `PEERBUS_PUSH=1` on a session that did not load the server as a
+    channel re-creates the old defect: Claude Code drops the pushes and the
+    adapter acknowledges the messages all the same. A `PEERBUS_PUSH=1` set on
+    a launch also passes to every Claude Code run that the session starts
+    (a `claude -p` in its Bash tool), which then does the same.
+  - Detection is not available on Windows or on the unixes other than Linux
+    and macOS, so there push is on only with `PEERBUS_PUSH=1`.
+  - Claude Code is recognised by the name it was started as. One started
+    under another name is not, and push is off for it unless forced.
+  - A channel that organisation policy disables cannot be detected: the flag
+    is there, the adapter pushes, and Claude Code still drops the events. Set
+    `PEERBUS_PUSH=0` in such an environment.
+
+  See [Wire an adapter](#3-wire-an-adapter).
 - **The `generic` adapter can deliver a batch twice.** It acknowledges a batch
   only when the host drains again. The batch of the last drain before the
   adapter ends is returned again by the next start. A host that must not act

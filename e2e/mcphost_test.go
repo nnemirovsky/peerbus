@@ -55,7 +55,7 @@ func (u *user) startAdapter(mode string) *mcpHost {
 
 // startAdapterAs is startAdapter with extra environment variables and, when
 // parent is not empty, a stand-in for Claude Code between the test and the
-// adapter: a process whose own command line is chainhelper plus parent, which
+// adapter: a process whose own command line is claude plus parent, which
 // runs the adapter as its direct child.
 func (u *user) startAdapterAs(mode string, env, parent []string) *mcpHost {
 	u.t.Helper()
@@ -74,7 +74,7 @@ func (u *user) startAdapterAs(mode string, env, parent []string) *mcpHost {
 	s.env = append(s.env, env...)
 	if len(parent) > 0 {
 		s.args = append(append(append([]string(nil), parent...), "--exec", peerbusBin), s.args...)
-		s.bin = chainHelperBin
+		s.bin = claudeBin
 	}
 	s.openStdin = true
 	s.onStdout = func(line string) { h.Line([]byte(line)) }
