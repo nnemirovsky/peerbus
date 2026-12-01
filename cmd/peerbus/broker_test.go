@@ -891,7 +891,11 @@ func TestBrokerServe_NoTokenWarning(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // the broker stops as soon as it has started
 		var out, errb bytes.Buffer
-		serveUntil(ctx, []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb)
+		// exit 0 shows the serve got as far as the warning would be, so no
+		// warning in the with-token run is no early failure
+		if code := serveUntil(ctx, []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 0 {
+			t.Fatalf("with a token = %v: serve exited %d, want 0; stderr:\n%s", withToken, code, errb.String())
+		}
 		if got := strings.Contains(errb.String(), "warning: "+broker.EnvGitHubOrgToken); got == withToken {
 			t.Errorf("with a token = %v: warning printed = %v, stderr:\n%s", withToken, got, errb.String())
 		}
