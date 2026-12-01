@@ -1,7 +1,9 @@
 package broker
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +45,7 @@ var (
 	_ mcp.Bus           = (*mcpBus)(nil)
 	_ mcp.MessageGetter = (*mcpBus)(nil)
 	_ mcp.Webhooks      = (*mcpBus)(nil)
+	_ mcp.AckDrainer    = (*mcpBus)(nil)
 )
 
 // with runs fn under the hold of the caller, for the session of the request,
@@ -207,4 +210,108 @@ func (b *mcpBus) WebhookTest(ctx context.Context) (wire.WebhookTestReply, error)
 		return wire.WebhookTestReply{}, err
 	}
 	return b.s.webhookTestPost(ctx, target)
+}
+
+// maxAckTokenBytes is the most a drain takes of an ack token. A page reaches
+// wire.MaxPullLimit logs at the most, so a real token is far below it.
+const maxAckTokenBytes = 128 << 10
+
+// ackToken is what the ack token of a stateless drain says: the session it is
+// for and, per log, the highest seq of the page it stands for. It is base64url
+// of compact JSON. It needs no MAC: it can do nothing the caller could not do
+// with POST /v2/ack, which applies every fence (the head of the log, the
+// replay of a rewound cursor, the logs the session reads).
+type ackToken struct {
+	Session string          `json:"s"`
+	Acks    []wire.AckEntry `json:"a"`
+}
+
+// encodeAckToken returns the token for the records of a page, "" for none:
+// one entry per log, in the order the logs first appear, with the highest seq.
+func encodeAckToken(session string, page []wire.Message) string {
+	if len(page) == 0 {
+		return ""
+	}
+	tok := ackToken{Session: session}
+	at := make(map[wire.LogRef]int)
+	for _, m := range page {
+		i, ok := at[m.Log]
+		if !ok {
+			at[m.Log] = len(tok.Acks)
+			tok.Acks = append(tok.Acks, wire.AckEntry{Log: m.Log, Seq: m.Seq})
+			continue
+		}
+		tok.Acks[i].Seq = max(tok.Acks[i].Seq, m.Seq)
+	}
+	raw, _ := json.Marshal(tok)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// decodeAckToken returns the acks of a token of the given session. A token
+// that is malformed or was made for another session is an error of the call,
+// which a model reads: it is a client bug, never a reason to ack something.
+func decodeAckToken(token, session string) ([]wire.AckEntry, error) {
+	if token == "" {
+		return nil, nil
+	}
+	errBad := errors.New("the ack is not one this server returned: pass the ack of the previous bus_drain unchanged, or leave it out")
+	if len(token) > maxAckTokenBytes {
+		return nil, errBad
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return nil, errBad
+	}
+	var tok ackToken
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&tok); err != nil || len(tok.Acks) > wire.MaxPullLimit {
+		return nil, errBad
+	}
+	if tok.Session != session {
+		return nil, errors.New("the ack was returned for another session: pass the ack of the previous bus_drain of this session")
+	}
+	return tok.Acks, nil
+}
+
+// drainItem is one message of a stateless drain: the record, the broker's
+// check and the framed text, as a webhook delivery carries them.
+type drainItem struct {
+	Message     wire.Message      `json:"message"`
+	BrokerCheck map[string]string `json:"broker_check"`
+	Text        string            `json:"text"`
+}
+
+// DrainAck acknowledges what the token stands for and returns the next page,
+// both under one hold. The broker is the receiver here, so a record that fails
+// rule 1 is left out of the page; it stays in the token and is acked with the
+// page, as the client library acks an invalid record and moves on.
+func (b *mcpBus) DrainAck(_ context.Context, ack string, limit int) (mcp.AckDrained, error) {
+	return with(b, func(key store.SessionKey) (mcp.AckDrained, error) {
+		acks, err := decodeAckToken(ack, key.Name)
+		if err != nil {
+			return mcp.AckDrained{}, err
+		}
+		if len(acks) > 0 {
+			if _, err := b.s.Ack(b.caller, wire.AckRequest{Session: key.Name, Acks: acks}); err != nil {
+				return mcp.AckDrained{}, err
+			}
+		}
+		page, err := b.s.Pull(b.caller, wire.PullRequest{Session: key.Name, Limit: limit})
+		if err != nil {
+			return mcp.AckDrained{}, err
+		}
+		items := make([]any, 0, len(page.Messages))
+		for _, msg := range page.Messages {
+			surfaced := trust.Surfaced{Message: msg, Result: trust.Classify(msg, key.Peer())}
+			if surfaced.Tier == trust.TierInvalid {
+				b.s.log.Warn("invalid record not returned by the remote mcp", "session", key.Peer(),
+					"id", msg.ID, "reason", surfaced.Note)
+				continue
+			}
+			item := brokerItemOf(surfaced)
+			items = append(items, drainItem{Message: msg, BrokerCheck: item.BrokerCheck, Text: item.Text})
+		}
+		return mcp.AckDrained{Messages: items, More: page.More, Ack: encodeAckToken(key.Name, page.Messages)}, nil
+	})
 }

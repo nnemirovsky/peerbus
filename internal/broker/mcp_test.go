@@ -395,7 +395,7 @@ func TestMCP_Tools(t *testing.T) {
 
 	wantList := []string{
 		"bus_send", "bus_broadcast", "bus_publish", "bus_subscribe", "bus_unsubscribe", "bus_topics", "bus_peers",
-		"bus_message_get", "bus_webhook_set", "bus_webhook_show", "bus_webhook_clear", "bus_webhook_test",
+		"bus_message_get", "bus_webhook_set", "bus_webhook_show", "bus_webhook_clear", "bus_webhook_test", "bus_drain",
 	}
 	if got := tb.listedTools(t, tb.token(t, "alice")); !slices.Equal(got, wantList) {
 		t.Fatalf("tools/list = %v, want %v", got, wantList)
@@ -511,9 +511,9 @@ func TestMCP_Tools(t *testing.T) {
 	}
 	// An unknown tool is a JSON-RPC error, as on stdio.
 	rpc := decodeRPC(t, tb.mcpSend(t, mcpHeaders(tb.token(t, "alice"), "laptop", nil),
-		rpcRequest(1, "tools/call", map[string]any{"name": "bus_drain"})))
+		rpcRequest(1, "tools/call", map[string]any{"name": "bus_no_such_tool"})))
 	if rpc.Error == nil || rpc.Error.Code != -32601 {
-		t.Errorf("bus_drain = %+v, want method not found until the stateless drain exists", rpc)
+		t.Errorf("an unknown tool = %+v, want method not found", rpc)
 	}
 }
 

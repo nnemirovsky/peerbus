@@ -75,6 +75,32 @@ type Webhooks interface {
 	WebhookTest(ctx context.Context) (wire.WebhookTestReply, error)
 }
 
+// AckDrainer is the optional part of a Bus that drains without keeping a
+// batch between two calls, as a bus behind a stateless transport must: it
+// hands back an opaque token for what it returned and acknowledges it when
+// the host passes the token to the next call. A bus that implements it gets
+// the stateless bus_drain tool, which is a table entry of its own next to the
+// stdio one; a bus that is a Drainer and no AckDrainer keeps the stdio tool.
+type AckDrainer interface {
+	// DrainAck acknowledges what the token ack stands for ("" for nothing)
+	// and returns the next page, at most limit messages (0: the bus's own
+	// default). A host that never passes the token gets the same page again.
+	DrainAck(ctx context.Context, ack string, limit int) (AckDrained, error)
+}
+
+// AckDrained is the result of one DrainAck.
+type AckDrained struct {
+	// Messages are the items of the page as the host sees them, each of which
+	// encodes as one JSON object. Invalid records are not among them.
+	Messages []any
+	// More says that the page stopped at its size limit and further messages
+	// are waiting.
+	More bool
+	// Ack is the token for the page, to pass to the next call; "" when the
+	// page held nothing to acknowledge.
+	Ack string
+}
+
 // Drained is the result of one drain.
 type Drained struct {
 	Messages []InboundMessage
@@ -287,12 +313,29 @@ var tools = []tool{
 		needs:       isDrainer,
 		call:        callDrain,
 	},
+	{
+		name: toolDrain,
+		description: "Return {messages, more, ack}: the messages that are waiting for this session. Nothing is acknowledged until you pass the returned 'ack' to the next drain, so a drain that leaves 'ack' out returns the same messages again (delivery is at least once); pass it once the messages are handled. " +
+			"'more' is true when further messages are waiting." + dataNote,
+		props: map[string]any{
+			"ack":   stringProp("the 'ack' of the previous drain, once its messages are handled"),
+			"limit": map[string]any{"type": "integer", "description": "the most messages to return; the broker's own limit when left out"},
+		},
+		needs: isAckDrainer,
+		call:  callDrainAck,
+	},
 }
 
 // isDrainer reports whether the bus can drain (the cc adapter, which pushes,
 // cannot).
 func isDrainer(bus Bus) bool {
 	_, ok := bus.(Drainer)
+	return ok
+}
+
+// isAckDrainer reports whether the bus drains statelessly with an ack token.
+func isAckDrainer(bus Bus) bool {
+	_, ok := bus.(AckDrainer)
 	return ok
 }
 
@@ -609,6 +652,32 @@ func callDrain(ctx context.Context, bus Bus, _ json.RawMessage) (map[string]any,
 		msgs = []InboundMessage{}
 	}
 	return map[string]any{"messages": msgs, "more": d.More}, nil
+}
+
+// callDrainAck passes the ack token and the limit to the bus. It keeps nothing
+// between calls, so a batch may hold several of it: each is a call of its own
+// with its own token.
+func callDrainAck(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
+	var a struct {
+		Ack   string `json:"ack"`
+		Limit int    `json:"limit"`
+	}
+	if err := unmarshalArgs(args, &a); err != nil {
+		return nil, err
+	}
+	d, err := bus.(AckDrainer).DrainAck(ctx, a.Ack, a.Limit)
+	if err != nil {
+		return nil, err
+	}
+	msgs := d.Messages
+	if msgs == nil {
+		msgs = []any{}
+	}
+	out := map[string]any{"messages": msgs, "more": d.More}
+	if d.Ack != "" {
+		out["ack"] = d.Ack
+	}
+	return out, nil
 }
 
 // unmarshalArgs decodes a tools/call arguments object. Absent arguments are

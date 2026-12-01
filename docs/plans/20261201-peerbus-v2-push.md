@@ -331,9 +331,9 @@ Commit: `feat(broker): drain the remote mcp statelessly with an ack token`
 **Files:**
 - Modify: `internal/broker/mcpbus.go`, `internal/broker/mcpbus_test.go`, `internal/mcp/tools.go`, `internal/mcp/core.go`, `internal/mcp/core_test.go`
 
-- [ ] `AckDrainer` and its own `bus_drain {ack?, limit?}` table entry (no `onUndelivered`); the token format with the session; ack then `Pull` under one hold; items from `surface.go` (rule 1, `broker_check`, `text`); invalid records left out of `messages` and kept in the token
-- [ ] tests: drain without ack returns the same page again; with ack advances; a token of another session is refused; a forged token cannot ack past the fence or another login's log; a token from before a rewind does not skip the replay; `more` with a byte-bounded page (`WithPageBytes`); an invalid record is not returned and is acked by the next drain; the stdio `tools/list` golden still matches
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/mcp/...` - must pass before task 11
+- [x] `AckDrainer` and its own `bus_drain {ack?, limit?}` table entry (no `onUndelivered`); the token format with the session; ack then `Pull` under one hold; items from `surface.go` (rule 1, `broker_check`, `text`); invalid records left out of `messages` and kept in the token
+- [x] tests: drain without ack returns the same page again; with ack advances; a token of another session is refused; a forged token cannot ack past the fence or another login's log; a token from before a rewind does not skip the replay; `more` with a byte-bounded page (`WithPageBytes`); an invalid record is not returned and is acked by the next drain; the stdio `tools/list` golden still matches
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/mcp/...` - must pass before task 11
 
 ### Task 11: Stateless MCP revision 2026-07-28
 
