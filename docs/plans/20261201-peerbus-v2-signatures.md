@@ -173,12 +173,12 @@ Commit: `feat(sshsig): sign and verify openssh sshsig blobs over bytes`
 - Create: `internal/sshsig/sshsig.go`, `internal/sshsig/sshsig_test.go`, `internal/sshsig/interop_test.go`
 - Modify: `go.mod`, `go.sum`
 
-- [ ] add `golang.org/x/crypto` (latest release older than two weeks) and record why in the package comment
-- [ ] `Sign(signer ssh.Signer, payload []byte) ([]byte, error)` producing the binary blob with namespace `peerbus` and `sha512`; RSA requires an `ssh.AlgorithmSigner` and signs with `rsa-sha2-512` (call sites wrap a `crypto.Signer` with `ssh.NewSignerFromSigner`)
-- [ ] `Parse(blob) (Sig, error)` and `(Sig) Verify(payload) error` checking magic, version, namespace, reserved, hash name, key type allow-list, RSA size, certificates and `ssh-rsa`/SHA-1 signatures; `Fingerprint(ssh.PublicKey) string`; sentinel errors for each refusal, each wrapping `ErrInvalid` or `ErrUnsupported` as in "Signature"
-- [ ] table-driven tests per key type (ed25519, ecdsa 256/384/521, rsa 2048 with both rsa-sha2 variants), tampered payload, tampered blob, wrong namespace, sha256 accepted, unknown hash, truncated input, certificate, rsa 1024, `ssh-rsa` signature; each refusal asserted in its class (`ErrInvalid` or `ErrUnsupported`)
-- [ ] interop tests: `ssh-keygen -Y sign -n peerbus` output verifies with `Verify`; a peerbus blob, armored, verifies with `ssh-keygen -Y verify -n peerbus` (skip with a reason without `ssh-keygen` and on windows)
-- [ ] run `go test -race -count=1 ./internal/sshsig/...` - must pass before task 2
+- [x] add `golang.org/x/crypto` (latest release older than two weeks) and record why in the package comment
+- [x] `Sign(signer ssh.Signer, payload []byte) ([]byte, error)` producing the binary blob with namespace `peerbus` and `sha512`; RSA requires an `ssh.AlgorithmSigner` and signs with `rsa-sha2-512` (call sites wrap a `crypto.Signer` with `ssh.NewSignerFromSigner`)
+- [x] `Parse(blob) (Sig, error)` and `(Sig) Verify(payload) error` checking magic, version, namespace, reserved, hash name, key type allow-list, RSA size, certificates and `ssh-rsa`/SHA-1 signatures; `Fingerprint(ssh.PublicKey) string`; sentinel errors for each refusal, each wrapping `ErrInvalid` or `ErrUnsupported` as in "Signature"
+- [x] table-driven tests per key type (ed25519, ecdsa 256/384/521, rsa 2048 with both rsa-sha2 variants), tampered payload, tampered blob, wrong namespace, sha256 accepted, unknown hash, truncated input, certificate, rsa 1024, `ssh-rsa` signature; each refusal asserted in its class (`ErrInvalid` or `ErrUnsupported`)
+- [x] interop tests: `ssh-keygen -Y sign -n peerbus` output verifies with `Verify`; a peerbus blob, armored, verifies with `ssh-keygen -Y verify -n peerbus` (skip with a reason without `ssh-keygen` and on windows)
+- [x] run `go test -race -count=1 ./internal/sshsig/...` - must pass before task 2
 
 ### Task 2: Wire additions
 
