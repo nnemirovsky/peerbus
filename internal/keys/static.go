@@ -73,6 +73,10 @@ func (s *Static) Keys(_ context.Context, login, _ string) (Set, error) {
 	return set, nil
 }
 
+// WouldFetch implements Prober: the configuration answers every lookup, so
+// none makes a request.
+func (s *Static) WouldFetch(string, string) bool { return false }
+
 // hasKey reports whether keys holds a key with the fingerprint fp.
 func hasKey(keys []ssh.PublicKey, fp string) bool {
 	for _, k := range keys {

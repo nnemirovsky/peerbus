@@ -339,7 +339,7 @@ func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
 	}{
 		{"a failed refresh is a failed lookup", 0, first, false, true, true},
 		{"the same key inside the minute is held back", 30 * time.Second, first, false, true, false},
-		{"another key asks for itself", 0, other, false, true, true},
+		{"another key is held back by the backoff of the login", 0, other, false, true, false},
 		{"the source answers again: the same key still waits for its minute", 10 * time.Second, first, true, true, false},
 		{"after the minute the refresh decides", 30 * time.Second, first, false, false, true},
 		{"the fresh answer settles another key", time.Second, other, false, false, false},
@@ -581,5 +581,231 @@ func TestCacheSnapshotRoundTrip(t *testing.T) {
 	loaded.Load(snap)
 	if _, err := lookup(t, loaded, "carol"); err != nil || empty.count() != 1 {
 		t.Fatalf("carol: err %v, calls %d (want the source asked once)", err, empty.count())
+	}
+}
+
+// errDown is the error of a source that is down.
+var errDown = errors.New("down")
+
+// TestCacheBackoffAfterFailedFetch checks that a failed request for a login
+// makes the cache answer every lookup of that login that needs the source
+// with a failed lookup, without asking, until FailBackoff has passed: a
+// missing entry, an expired one and a miss alike.
+func TestCacheBackoffAfterFailedFetch(t *testing.T) {
+	held, missing := newKey(t), newKey(t)
+	type step struct {
+		name    string
+		advance time.Duration
+		want    ssh.PublicKey // nil asks for every key
+		asked   bool
+		err     error // nil: the lookup answers
+	}
+	tests := []struct {
+		name  string
+		entry bool // alice's keys were fetched before the source went down
+		age   time.Duration
+		steps []step
+	}{
+		{
+			name: "no entry",
+			steps: []step{
+				{"the first lookup asks and fails", 0, nil, true, errDown},
+				{"every key", 0, nil, false, keys.ErrSourceBackoff},
+				{"a key", 10 * time.Second, missing, false, keys.ErrSourceBackoff},
+				{"another key", 10 * time.Second, newKey(t), false, keys.ErrSourceBackoff},
+				{"after the backoff it asks", keys.DefaultFailBackoff, missing, true, errDown},
+				{"and backs off again", time.Second, newKey(t), false, keys.ErrSourceBackoff},
+			},
+		},
+		{
+			name: "an expired entry", entry: true, age: brokerTTL,
+			steps: []step{
+				{"the first lookup asks, and the stale entry answers", 0, held, true, nil},
+				{"the stale entry still answers", 0, nil, false, nil},
+				{"a key the stale entry lacks", 10 * time.Second, missing, false, keys.ErrSourceBackoff},
+				{"after the backoff it asks", keys.DefaultFailBackoff, missing, true, errDown},
+			},
+		},
+		{
+			name: "a miss", entry: true, age: keys.DefaultMissRefresh,
+			steps: []step{
+				{"the refresh asks and fails", 0, missing, true, keys.ErrKeyUnconfirmed},
+				{"another key", 0, newKey(t), false, keys.ErrSourceBackoff},
+				{"the current entry answers for a key it holds", 0, held, false, nil},
+				{"after the backoff another key asks", keys.DefaultFailBackoff, newKey(t), true, keys.ErrKeyUnconfirmed},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src, clock := newStub(), newClock()
+			c := keys.NewCache(keys.CacheConfig{Source: src, ID: "src", TTL: brokerTTL, Clock: clock.Now})
+			if tt.entry {
+				src.put("alice", held)
+				if _, err := lookup(t, c, "alice"); err != nil {
+					t.Fatal(err)
+				}
+				clock.advance(tt.age)
+			}
+			src.fail(errDown)
+			for _, st := range tt.steps {
+				clock.advance(st.advance)
+				want := ""
+				if st.want != nil {
+					want = ssh.FingerprintSHA256(st.want)
+				}
+				wouldFetch := c.WouldFetch("alice", want)
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				before := src.count()
+				_, err := c.Keys(ctx, "alice", want)
+				cancel()
+				asked := src.count() != before
+				if asked != st.asked || wouldFetch != st.asked {
+					t.Fatalf("%s: source asked %v, WouldFetch %v; want %v", st.name, asked, wouldFetch, st.asked)
+				}
+				if (st.err == nil) != (err == nil) || (st.err != nil && !errors.Is(err, st.err)) {
+					t.Fatalf("%s: err = %v, want %v", st.name, err, st.err)
+				}
+			}
+		})
+	}
+}
+
+// brokerTTL is the positive TTL the broker gives its cache.
+const brokerTTL = 10 * time.Minute
+
+// TestCacheBackoffEndsWithAnAnswer checks that a successful answer ends the
+// backoff of a login: Fresh asks through it, and the next miss asks.
+func TestCacheBackoffEndsWithAnAnswer(t *testing.T) {
+	src, clock := newStub(), newClock()
+	c := newCache(src, clock, "src")
+	src.fail(errDown)
+	if _, err := lookup(t, c, "alice"); !errors.Is(err, errDown) {
+		t.Fatalf("err = %v, want the source's error", err)
+	}
+	if _, err := lookup(t, c, "alice"); !errors.Is(err, keys.ErrSourceBackoff) {
+		t.Fatalf("err = %v, want the backoff", err)
+	}
+	src.fail(nil)
+	src.put("alice", newKey(t))
+	if _, err := lookup(t, c.Fresh(), "alice"); err != nil {
+		t.Fatalf("Fresh: %v", err)
+	}
+	clock.advance(keys.DefaultMissRefresh)
+	if _, asked, err := missKey(t, c, src, newKey(t)); err != nil || !asked {
+		t.Fatalf("a miss after the answer: err %v, source asked %v; want a refresh", err, asked)
+	}
+}
+
+// TestCacheRandomKeysWhileTheSourceFails checks that a sender who signs with
+// a new key nobody has, again and again, while the source fails, costs at
+// most one request per FailBackoff: a failed refresh holds back every key of
+// the login, not only the one it was for.
+func TestCacheRandomKeysWhileTheSourceFails(t *testing.T) {
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	c := newCache(src, clock, "src")
+	if _, err := lookup(t, c, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(keys.DefaultMissRefresh)
+	src.fail(errDown)
+	before := src.count()
+	const step = 5 * time.Second
+	const rounds = 60
+	for i := range rounds {
+		clock.advance(step)
+		if _, _, err := missKey(t, c, src, newKey(t)); !errors.Is(err, keys.ErrKeyUnconfirmed) {
+			t.Fatalf("round %d: err = %v, want a failed lookup", i, err)
+		}
+	}
+	if asked, limit := src.count()-before, 1+int(rounds*step/keys.DefaultFailBackoff); asked > limit {
+		t.Fatalf("source asked %d times, want at most %d", asked, limit)
+	}
+}
+
+// TestCacheBackoffShorterThanMissRefresh checks the two limits apart, as on a
+// client whose MissRefresh is longer than the backoff: after the backoff
+// another key asks, while the key whose refresh failed still waits for its
+// MissRefresh.
+func TestCacheBackoffShorterThanMissRefresh(t *testing.T) {
+	first := newKey(t)
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	c := keys.NewCache(keys.CacheConfig{Source: src, ID: "src", MissRefresh: 10 * time.Minute, Clock: clock.Now})
+	if _, err := lookup(t, c, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(10 * time.Minute)
+	src.fail(errDown)
+	if _, asked, err := missKey(t, c, src, first); !errors.Is(err, keys.ErrKeyUnconfirmed) || !asked {
+		t.Fatalf("the refresh: err %v, source asked %v", err, asked)
+	}
+	clock.advance(keys.DefaultFailBackoff)
+	if _, asked, _ := missKey(t, c, src, first); asked {
+		t.Fatal("the key whose refresh failed asked before its MissRefresh")
+	}
+	if _, asked, _ := missKey(t, c, src, newKey(t)); !asked {
+		t.Fatal("another key did not ask after the backoff")
+	}
+}
+
+// TestCacheWouldFetch checks the answers of WouldFetch against what a lookup
+// does.
+func TestCacheWouldFetch(t *testing.T) {
+	held := newKey(t)
+	src, clock := newStub(), newClock()
+	src.put("alice", held)
+	c := newCache(src, clock, "src")
+	heldFP, otherFP := ssh.FingerprintSHA256(held), ssh.FingerprintSHA256(newKey(t))
+
+	if !c.WouldFetch("Alice", heldFP) {
+		t.Error("no entry: WouldFetch = false")
+	}
+	if _, err := lookup(t, c, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		advance time.Duration
+		want    string
+		fetch   bool
+	}{
+		{"a held key", 0, heldFP, false},
+		{"every key", 0, "", false},
+		{"a miss of a fresh entry", 0, otherFP, false},
+		{"a miss of an entry a minute old", keys.DefaultMissRefresh, otherFP, true},
+		{"a held key of an entry a minute old", 0, heldFP, false},
+		{"an expired entry", keys.DefaultTTL, heldFP, true},
+	}
+	for _, tt := range tests {
+		clock.advance(tt.advance)
+		if got := c.WouldFetch("alice", tt.want); got != tt.fetch {
+			t.Errorf("%s: WouldFetch = %v, want %v", tt.name, got, tt.fetch)
+		}
+	}
+	if src.count() != 1 {
+		t.Errorf("WouldFetch asked the source: calls = %d, want 1", src.count())
+	}
+
+	// A lookup that would join a request in flight starts none.
+	src.gate = make(chan struct{})
+	src.in = make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := lookup(t, c, "alice")
+		done <- err
+	}()
+	select {
+	case <-src.in:
+	case <-time.After(timeout):
+		t.Fatal("the request did not reach the source")
+	}
+	if c.WouldFetch("alice", otherFP) {
+		t.Error("a request in flight: WouldFetch = true")
+	}
+	close(src.gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

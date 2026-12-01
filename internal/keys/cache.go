@@ -32,6 +32,9 @@ const (
 	// DefaultFetchTimeout bounds one request to the source, which runs apart
 	// from the context of any one caller.
 	DefaultFetchTimeout = 30 * time.Second
+	// DefaultFailBackoff is how long, after a request for a login failed,
+	// the cache answers lookups of that login without asking the source.
+	DefaultFailBackoff = time.Minute
 )
 
 // ErrKeyUnconfirmed reports that a lookup could not say whether a key
@@ -39,6 +42,22 @@ const (
 // key was tried less than MissRefresh ago and did not answer. It is not
 // final, and it is never "not known".
 var ErrKeyUnconfirmed = errors.New("keys: the key could not be confirmed")
+
+// ErrSourceBackoff reports that a request for the login failed less than
+// FailBackoff ago, so the source was not asked again. It is not final: the
+// lookup failed, and one after the backoff asks.
+var ErrSourceBackoff = errors.New("keys: the source failed moments ago and is not asked again yet")
+
+// Prober is a Resolver that can tell, without asking anyone, whether a
+// lookup would make a request to its source. The broker charges a caller's
+// lookup budget only for a lookup that would.
+type Prober interface {
+	Resolver
+	// WouldFetch reports whether Keys(ctx, login, want) would start a
+	// request to the source now. A lookup that joins a request in flight
+	// starts none.
+	WouldFetch(login, want string) bool
+}
 
 // CacheConfig configures a Cache. Zero lifetimes take the defaults.
 type CacheConfig struct {
@@ -60,6 +79,9 @@ type CacheConfig struct {
 	MissRefresh time.Duration
 	// FetchTimeout bounds one request to the source.
 	FetchTimeout time.Duration
+	// FailBackoff is how long after a failed request for a login the cache
+	// answers lookups of that login without asking the source.
+	FailBackoff time.Duration
 	// Clock returns the current time. Nil uses time.Now.
 	Clock func() time.Time
 }
@@ -78,11 +100,21 @@ type CacheConfig struct {
 // joins it), and that answer decides. A refresh that fails is a failed
 // lookup (ErrKeyUnconfirmed), and so is a miss of the same key of the same
 // login inside MissRefresh after it, which does not ask again; a miss of
-// another key asks. So a sender that signs with keys nobody has costs at most
-// one request per login per MissRefresh while the source answers, and never
-// makes a lookup fail; the price is that a key added to the source after the
-// entry was fetched, and used before the entry is MissRefresh old, is "not
-// known".
+// another key asks once the backoff of the login (below) is over. So a
+// sender that signs with keys nobody has costs at most one request per login
+// per MissRefresh while the source answers, and never makes a lookup fail;
+// the price is that a key added to the source after the entry was fetched,
+// and used before the entry is MissRefresh old, is "not known".
+//
+// A request for a login that fails starts a backoff of FailBackoff for that
+// login: until it ends, no lookup of the login asks the source. A lookup
+// that needs the source then fails (ErrSourceBackoff; on a miss also
+// ErrKeyUnconfirmed): a missing entry, an expired one that does not settle
+// the question (an expired entry up to StaleTTL old that does is served, as
+// when the source fails), and a miss of any key. So a source that fails costs
+// at most one request per login per FailBackoff, whatever the lookups ask
+// for. A lookup that would join a request in flight still joins it, and a
+// successful answer ends the backoff. Fresh ignores the backoff.
 //
 // Concurrent lookups of one login share one request. That request runs on a
 // context of its own, with the values of the caller that started it but not
@@ -100,6 +132,9 @@ type Cache struct {
 	entries map[string]*cacheEntry
 	refresh map[refreshKey]time.Time
 	flights map[string]*flight
+	// failed holds when the last request for a login failed, while its
+	// backoff lasts.
+	failed map[string]time.Time
 }
 
 // refreshKey names the key of a login a miss refresh was for.
@@ -133,6 +168,9 @@ func NewCache(cfg CacheConfig) *Cache {
 	if cfg.FetchTimeout <= 0 {
 		cfg.FetchTimeout = DefaultFetchTimeout
 	}
+	if cfg.FailBackoff <= 0 {
+		cfg.FailBackoff = DefaultFailBackoff
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
 	}
@@ -148,8 +186,14 @@ func NewCache(cfg CacheConfig) *Cache {
 		entries: make(map[string]*cacheEntry),
 		refresh: make(map[refreshKey]time.Time),
 		flights: make(map[string]*flight),
+		failed:  make(map[string]time.Time),
 	}
 }
+
+var (
+	_ Prober = (*Cache)(nil)
+	_ Prober = (*Static)(nil)
+)
 
 // Keys implements Resolver.
 func (c *Cache) Keys(ctx context.Context, login, want string) (Set, error) {
@@ -158,7 +202,8 @@ func (c *Cache) Keys(ctx context.Context, login, want string) (Set, error) {
 
 // Fresh returns a Resolver over the same entries that always asks the source
 // and never serves a stale entry: when the source fails, so does the lookup.
-// What it fetches is stored.
+// It asks during a backoff too (an explicit re-check), and what it fetches is
+// stored; a failure starts a backoff, an answer ends one.
 func (c *Cache) Fresh() Resolver { return freshView{c} }
 
 type freshView struct{ c *Cache }
@@ -167,62 +212,132 @@ func (f freshView) Keys(ctx context.Context, login, _ string) (Set, error) {
 	return f.c.fetch(ctx, wire.NormalizeLogin(login))
 }
 
-func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
+// WouldFetch implements Prober.
+func (c *Cache) WouldFetch(login, want string) bool {
+	login = wire.NormalizeLogin(login)
 	now := c.cfg.Clock()
 	c.mu.Lock()
-	e := c.entries[login]
-	var cur Set
-	var age time.Duration
-	if e != nil {
-		cur = cloneSet(e.set)
-		age = now.Sub(e.fetched)
+	defer c.mu.Unlock()
+	if _, inFlight := c.flights[login]; inFlight {
+		return false
 	}
-	c.mu.Unlock()
+	return c.decide(now, login, want).step != stepAnswer
+}
 
-	if e == nil {
-		return c.fetch(ctx, login)
+// lookupStep is what a lookup does, as decide works it out.
+type lookupStep int
+
+const (
+	// stepAnswer answers with the decision's set and error and asks nobody.
+	stepAnswer lookupStep = iota
+	// stepFetch asks the source and returns its answer: there is no entry.
+	stepFetch
+	// stepExpired asks the source because the entry expired; when the
+	// source fails, the entry is served if it is stale but settles the
+	// question.
+	stepExpired
+	// stepMiss asks the source because the wanted key is not in an entry
+	// that is at least MissRefresh old.
+	stepMiss
+)
+
+// decision is what a lookup does. set and err are the answer of stepAnswer;
+// set is also the entry stepExpired falls back to when stale is true.
+type decision struct {
+	step  lookupStep
+	set   Set
+	err   error
+	stale bool
+}
+
+// decide works out what a lookup of want for login does at now. It changes
+// nothing. The caller holds c.mu.
+func (c *Cache) decide(now time.Time, login, want string) decision {
+	_, inFlight := c.flights[login]
+	var backoff error
+	if at, ok := c.failed[login]; ok && !inFlight && now.Sub(at) < c.cfg.FailBackoff {
+		backoff = fmt.Errorf("%w: it failed %s ago", ErrSourceBackoff, now.Sub(at).Round(time.Second))
 	}
+	e := c.entries[login]
+	if e == nil {
+		if backoff != nil {
+			return decision{step: stepAnswer, err: backoff}
+		}
+		return decision{step: stepFetch}
+	}
+	cur, age := cloneSet(e.set), now.Sub(e.fetched)
 	ttl := c.cfg.TTL
 	if len(cur.Keys) == 0 {
 		ttl = c.cfg.NegativeTTL
 	}
 	if age >= ttl {
-		set, err := c.fetch(ctx, login)
+		stale := age < c.cfg.StaleTTL && answers(cur, want)
+		switch {
+		case backoff == nil:
+			return decision{step: stepExpired, set: cur, stale: stale}
+		case stale:
+			return decision{step: stepAnswer, set: cur}
+		default:
+			return decision{step: stepAnswer, err: backoff}
+		}
+	}
+	if answers(cur, want) || age < c.cfg.MissRefresh {
+		// A current entry that holds the key answers. One from less than
+		// MissRefresh ago that lacks it is the source's answer for that
+		// moment: asking again would ask about the same moment.
+		return decision{step: stepAnswer, set: cur}
+	}
+	if last, ok := c.refresh[refreshKey{login, want}]; ok && !inFlight && now.Sub(last) < c.cfg.MissRefresh {
+		return decision{step: stepAnswer, err: fmt.Errorf("%w: a refresh for this key was tried %s ago",
+			ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))}
+	}
+	if backoff != nil {
+		return decision{step: stepAnswer, err: fmt.Errorf("%w: %w", ErrKeyUnconfirmed, backoff)}
+	}
+	return decision{step: stepMiss}
+}
+
+func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
+	now := c.cfg.Clock()
+	c.mu.Lock()
+	d := c.decide(now, login, want)
+	if d.step == stepAnswer {
+		c.mu.Unlock()
+		return d.set, d.err
+	}
+	if d.step == stepMiss {
+		for k, t := range c.refresh {
+			if now.Sub(t) >= c.cfg.MissRefresh {
+				delete(c.refresh, k)
+			}
+		}
+		c.refresh[refreshKey{login, want}] = now
+	}
+	// The request starts, or is joined, under the lock the decision was
+	// taken under: a request that ends in between would otherwise be made
+	// again, its answer unseen.
+	f := c.flightLocked(ctx, login)
+	c.mu.Unlock()
+
+	switch d.step {
+	case stepFetch:
+		return wait(ctx, f)
+	case stepExpired:
+		set, err := wait(ctx, f)
 		if err == nil || errors.Is(err, ErrNoSource) {
 			return set, err
 		}
-		if age < c.cfg.StaleTTL && answers(cur, want) {
-			return cur, nil
+		if d.stale {
+			return d.set, nil
 		}
 		return Set{}, err
-	}
-	if answers(cur, want) {
-		return cur, nil
-	}
-	if age < c.cfg.MissRefresh {
-		// The entry is the source's answer from less than MissRefresh ago:
-		// asking again would ask about the same moment.
-		return cur, nil
-	}
-	key := refreshKey{login, want}
-	c.mu.Lock()
-	_, inFlight := c.flights[login]
-	if last, ok := c.refresh[key]; ok && !inFlight && now.Sub(last) < c.cfg.MissRefresh {
-		c.mu.Unlock()
-		return Set{}, fmt.Errorf("%w: a refresh for this key was tried %s ago", ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))
-	}
-	for k, t := range c.refresh {
-		if now.Sub(t) >= c.cfg.MissRefresh {
-			delete(c.refresh, k)
+	default:
+		set, err := wait(ctx, f)
+		if err != nil && !errors.Is(err, ErrNoSource) {
+			return Set{}, fmt.Errorf("%w: %w", ErrKeyUnconfirmed, err)
 		}
+		return set, err
 	}
-	c.refresh[key] = now
-	c.mu.Unlock()
-	set, err := c.fetch(ctx, login)
-	if err != nil && !errors.Is(err, ErrNoSource) {
-		return Set{}, fmt.Errorf("%w: %w", ErrKeyUnconfirmed, err)
-	}
-	return set, err
 }
 
 // answers reports whether cur settles a question about want: it is not
@@ -240,13 +355,25 @@ func answers(cur Set, want string) bool {
 // not end with ctx: only this caller's wait does.
 func (c *Cache) fetch(ctx context.Context, login string) (Set, error) {
 	c.mu.Lock()
+	f := c.flightLocked(ctx, login)
+	c.mu.Unlock()
+	return wait(ctx, f)
+}
+
+// flightLocked returns the request for login in flight, and starts one when
+// there is none. The caller holds c.mu.
+func (c *Cache) flightLocked(ctx context.Context, login string) *flight {
 	f, ok := c.flights[login]
 	if !ok {
 		f = &flight{done: make(chan struct{})}
 		c.flights[login] = f
 		go c.run(context.WithoutCancel(ctx), login, f)
 	}
-	c.mu.Unlock()
+	return f
+}
+
+// wait waits for the answer of f, or for ctx to end.
+func wait(ctx context.Context, f *flight) (Set, error) {
 	select {
 	case <-f.done:
 		return cloneSet(f.set), f.err
@@ -265,10 +392,23 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.FetchTimeout)
 	defer cancel()
 	set, err := c.cfg.Source.Keys(ctx, login, "")
+	now := c.cfg.Clock()
 	c.mu.Lock()
 	delete(c.flights, login)
-	if err == nil {
-		c.entries[login] = &cacheEntry{set: cloneSet(set), fetched: c.cfg.Clock()}
+	switch {
+	case err == nil:
+		c.entries[login] = &cacheEntry{set: cloneSet(set), fetched: now}
+		delete(c.failed, login)
+	case errors.Is(err, ErrNoSource):
+		// A final answer, not a failure: there is nothing to back off from.
+		delete(c.failed, login)
+	default:
+		for l, t := range c.failed {
+			if now.Sub(t) >= c.cfg.FailBackoff {
+				delete(c.failed, l)
+			}
+		}
+		c.failed[login] = now
 	}
 	f.set, f.err = set, err
 	c.mu.Unlock()
