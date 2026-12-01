@@ -28,6 +28,9 @@ const (
 	// DefaultMissRefresh is the shortest time between two refreshes of one
 	// login that a key miss asks for.
 	DefaultMissRefresh = time.Minute
+	// DefaultFetchTimeout bounds one request to the source, which runs apart
+	// from the context of any one caller.
+	DefaultFetchTimeout = 30 * time.Second
 )
 
 // ErrKeyUnconfirmed reports that a lookup could not say whether a key
@@ -52,6 +55,8 @@ type CacheConfig struct {
 	// MissRefresh is the shortest time between two key-miss refreshes of
 	// one login.
 	MissRefresh time.Duration
+	// FetchTimeout bounds one request to the source.
+	FetchTimeout time.Duration
 	// Clock returns the current time. Nil uses time.Now.
 	Clock func() time.Time
 }
@@ -66,7 +71,11 @@ type CacheConfig struct {
 // most once per login per MissRefresh; a miss while that refresh is held back
 // is a failed lookup (ErrKeyUnconfirmed), and "not known" is only ever an
 // answer fetched by the lookup itself. Concurrent lookups of one login share
-// one request.
+// one request. That request runs on a context of its own, with the values of
+// the caller that started it but not its cancellation, bounded by
+// FetchTimeout: a caller whose context ends stops waiting and gets its own
+// context's error, while the others keep waiting and the answer is still
+// stored.
 //
 // A Cache is safe for concurrent use. It does no file I/O: Snapshot and Load
 // carry its entries to and from a store of the caller's.
@@ -104,6 +113,9 @@ func NewCache(cfg CacheConfig) *Cache {
 	}
 	if cfg.MissRefresh <= 0 {
 		cfg.MissRefresh = DefaultMissRefresh
+	}
+	if cfg.FetchTimeout <= 0 {
+		cfg.FetchTimeout = DefaultFetchTimeout
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
@@ -196,31 +208,43 @@ func answers(cur Set, want string) bool {
 }
 
 // fetch asks the source for login, sharing the request with any other
-// lookup of it in flight, and stores a successful answer.
+// lookup of it in flight, and stores a successful answer. The request does
+// not end with ctx: only this caller's wait does.
 func (c *Cache) fetch(ctx context.Context, login string) (Set, error) {
 	c.mu.Lock()
-	if f, ok := c.flights[login]; ok {
-		c.mu.Unlock()
+	f, ok := c.flights[login]
+	if !ok {
+		f = &flight{done: make(chan struct{})}
+		c.flights[login] = f
+		go c.run(context.WithoutCancel(ctx), login, f)
+	}
+	c.mu.Unlock()
+	select {
+	case <-f.done:
+		return cloneSet(f.set), f.err
+	case <-ctx.Done():
 		select {
 		case <-f.done:
 			return cloneSet(f.set), f.err
-		case <-ctx.Done():
+		default:
 			return Set{}, ctx.Err()
 		}
 	}
-	f := &flight{done: make(chan struct{})}
-	c.flights[login] = f
-	c.mu.Unlock()
+}
 
-	f.set, f.err = c.cfg.Source.Keys(ctx, login, "")
+// run makes the request of flight f and stores a successful answer.
+func (c *Cache) run(ctx context.Context, login string, f *flight) {
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.FetchTimeout)
+	defer cancel()
+	set, err := c.cfg.Source.Keys(ctx, login, "")
 	c.mu.Lock()
 	delete(c.flights, login)
-	if f.err == nil {
-		c.entries[login] = &cacheEntry{set: cloneSet(f.set), fetched: c.cfg.Clock()}
+	if err == nil {
+		c.entries[login] = &cacheEntry{set: cloneSet(set), fetched: c.cfg.Clock()}
 	}
+	f.set, f.err = set, err
 	c.mu.Unlock()
 	close(f.done)
-	return cloneSet(f.set), f.err
 }
 
 func cloneSet(s Set) Set {

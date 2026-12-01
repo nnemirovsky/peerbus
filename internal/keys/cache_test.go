@@ -20,8 +20,9 @@ type stubSource struct {
 	sets  map[string]keys.Set
 	err   error
 	calls int
-	gate  chan struct{} // when set, a lookup waits for it to be closed
-	in    chan struct{} // when set, receives once per lookup that started
+	ctx   context.Context // the context of the last lookup
+	gate  chan struct{}   // when set, a lookup waits for it to be closed or for its context to end
+	in    chan struct{}   // when set, receives once per lookup that started
 }
 
 func newStub() *stubSource { return &stubSource{sets: make(map[string]keys.Set)} }
@@ -48,16 +49,27 @@ func (s *stubSource) count() int {
 	return s.calls
 }
 
-func (s *stubSource) Keys(_ context.Context, login, _ string) (keys.Set, error) {
+func (s *stubSource) lastCtx() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ctx
+}
+
+func (s *stubSource) Keys(ctx context.Context, login, _ string) (keys.Set, error) {
 	s.mu.Lock()
 	s.calls++
+	s.ctx = ctx
 	gate, in := s.gate, s.in
 	s.mu.Unlock()
 	if in != nil {
 		in <- struct{}{}
 	}
 	if gate != nil {
-		<-gate
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return keys.Set{}, ctx.Err()
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -391,6 +403,65 @@ func TestCacheCoalescesLookups(t *testing.T) {
 	}
 	if src.count() != 1 {
 		t.Fatalf("source asked %d times, want 1", src.count())
+	}
+}
+
+// TestCacheRequestOutlivesTheCaller checks that the shared request does not
+// run on the context of the caller that started it: when that caller gives
+// up, a lookup that joined the request still gets the answer, and the answer
+// is stored.
+func TestCacheRequestOutlivesTheCaller(t *testing.T) {
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	src.gate = make(chan struct{})
+	src.in = make(chan struct{}, 1)
+	c := newCache(src, clock, "src")
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leader := make(chan error, 1)
+	go func() {
+		_, err := c.Keys(leaderCtx, "alice", "")
+		leader <- err
+	}()
+	select {
+	case <-src.in:
+	case <-time.After(timeout):
+		t.Fatal("the lookup did not reach the source")
+	}
+	cancelLeader()
+	select {
+	case err := <-leader:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("the caller that gave up got %v, want its own context's error", err)
+		}
+	case <-time.After(timeout):
+		t.Fatal("the caller whose context ended kept waiting")
+	}
+	reqCtx := src.lastCtx()
+	if err := reqCtx.Err(); err != nil {
+		t.Fatalf("the request ended with its first caller: %v", err)
+	}
+	if deadline, ok := reqCtx.Deadline(); !ok || deadline.After(time.Now().Add(keys.DefaultFetchTimeout)) {
+		t.Fatalf("the request is not bounded by the fetch timeout: %v, %v", deadline, ok)
+	}
+
+	// The request is still in flight, so this lookup joins it.
+	follower := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		set, err := c.Keys(ctx, "alice", "")
+		if err == nil && len(set.Keys) != 1 {
+			err = errors.New("no key")
+		}
+		follower <- err
+	}()
+	close(src.gate)
+	if err := <-follower; err != nil {
+		t.Fatalf("the lookup that joined the request: %v", err)
+	}
+	if set, err := lookup(t, c, "alice"); err != nil || len(set.Keys) != 1 || src.count() != 1 {
+		t.Fatalf("stored answer = %v, %v, calls %d (want 1)", set, err, src.count())
 	}
 }
 
