@@ -6,7 +6,8 @@ the broker through the same API as the adapters. Output below was produced by
 a real broker, with tokens replaced by placeholders.
 
 Exit codes of every client command: `0` success, `1` a failed operation (an
-API error, the network), `2` a usage or configuration error.
+API error, the network), `2` a usage or configuration error. `verify` adds
+`3`, see [Signing keys](#signing-keys).
 
 ## Configuration
 
@@ -15,16 +16,22 @@ API error, the network), `2` a usage or configuration error.
 | broker URL | `--url` (on `login` and `status`), `PEERBUS_URL`, `credentials.json` |
 | token | `PEERBUS_TOKEN`, `credentials.json` |
 | HMAC secret | `PEERBUS_HMAC_SECRET`, `credentials.json` (shorter than 32 bytes is an error) |
+| SSH signing key | `PEERBUS_SSH_KEY`, `ssh_key` in `credentials.json` (set by `key init`); unset means no SSH signing |
+| accept | `PEERBUS_ACCEPT`: `any` (default) or `signed` |
 | session | `--session` (on `status`), `PEERBUS_SESSION`, the binding of the nearest bound ancestor of the working directory |
 
 The config directory is `$PEERBUS_CONFIG_DIR`, else `os.UserConfigDir()/peerbus`
 (`~/.config/peerbus` on linux). Files are written with mode 0600 in a 0700
 directory:
 
-- `credentials.json`: `{url, token, login, hmac_secret}`
+- `credentials.json`: `{url, token, login, hmac_secret, provider, ssh_key}`;
+  `provider` is the broker's provider as `peerbus login` read it from the
+  broker named in `url`, and it is used only for that broker
 - `sessions.json`: `{"<absolute dir>": "<session name>"}`
+- `pins.json`: the SSH keys pinned for a login on a broker
+- `keys-cache.json`: the GitHub keys a receiver fetched
 
-Commands that change these two files take a lock (`config.lock` in the same
+Commands that change these files take a lock (`config.lock` in the same
 directory), so several agents that run `peerbus session use` at once lose no
 update. A lock left behind by a crashed command is removed after 10 seconds.
 A device-flow login that was started and not finished is kept in a third
@@ -119,6 +126,51 @@ message it shows is verified:
 $ echo "$SECRET" | peerbus hmac set
 the HMAC secret was stored: messages are signed with it
 ```
+
+## Signing keys
+
+```
+peerbus key init [--file PATH] [--comment TEXT]
+peerbus key show
+peerbus key fetch LOGIN [--fresh]
+peerbus key pin LOGIN KEY|@FILE
+peerbus key unpin LOGIN [FINGERPRINT]
+peerbus key pins
+peerbus verify ID [--json]
+```
+
+- `key init` creates an ed25519 key (default `id_ed25519_peerbus` in the
+  config directory, mode 0600, comment `peerbus`; it never overwrites a file),
+  stores it as `ssh_key`, prints the public key and how to add it on GitHub as
+  a signing key.
+- `key show` prints the configured key, where it is held (ssh-agent or a key
+  file), its fingerprint and, when the recorded provider is `github`, whether
+  it is published for your login. On a static broker it says that receivers
+  need a pin.
+- `key fetch LOGIN` prints the keys a receiver would use for LOGIN on the
+  resolved broker, and where each comes from (`pinned`, `github-signing`,
+  `github-auth`). `--fresh` asks the key source again instead of its cache.
+- `key pin` stores a public key (a line, or `@FILE`) for a login on the
+  resolved broker; `key unpin` removes one by fingerprint, or all of the
+  login's; `key pins` lists them. A pin of one broker is not seen for another.
+- `verify ID` reads one stored message, computes its tier with keys fetched
+  fresh (pins, and GitHub when the recorded provider is `github`) and never
+  with what the broker says about it, and prints the tier, the key and the
+  framed text. For an `invalid` message it prints no text and the reason on
+  stderr. `--json` prints the record with `tier`, `tier_note`, `key_fp` and
+  `key_source`, and the framed `text` unless it is `invalid`. Exit `0` when
+  the message is `signed`, `1` when it is `attested` (final) or `invalid`, `2`
+  on a usage or configuration error, `3` when the keys could not be fetched.
+  A reply that answers with another message id is refused. It also verifies an
+  `hmac-sha256` message when a secret is configured.
+
+`PEERBUS_SSH_KEY` (or `ssh_key`) is a path to a private key, a path to a
+public key, or an OpenSSH `SHA256:` fingerprint. When `SSH_AUTH_SOCK` is set
+and the agent holds the key, the agent signs; otherwise an unencrypted private
+key file signs. A passphrase-protected file that the agent does not hold is
+refused with a hint (`ssh-add FILE`). A value that is neither a fingerprint
+nor an existing file is refused without being repeated. With both an SSH key
+and an HMAC secret, SSH signs. See the README for what the tiers prove.
 
 ## Sessions and peers
 
@@ -217,6 +269,13 @@ failed send with the same bytes, so a retry never produces a second message.
 peerbus pull [--follow] [--json] [--no-ack] [--limit N]
 peerbus message get ID [--json]
 ```
+
+`PEERBUS_ACCEPT=signed` makes `pull` (and the stream and the adapters) deliver
+`signed` messages only: a final `attested` message is dropped and
+acknowledged like an `invalid` one, and one whose sender's keys could not be
+fetched stops that log: `pull` prints and acknowledges the other logs, then
+exits 1 naming the message that stays unread. `message get` and `verify`
+print a record whatever the setting.
 
 `pull` prints every unread message across the inbox, the broadcast log and
 the subscribed topics, then acknowledges what it processed:

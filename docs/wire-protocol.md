@@ -138,23 +138,33 @@ signature is checked against those bytes.
 
 ## 4. Signature
 
+A payload may carry one signature. `sig` is an object with an algorithm and a
+value, and it covers the exact payload string:
+
 ```json
 {"alg":"hmac-sha256","value":"<hex of HMAC-SHA256(secret, payload bytes)>"}
+{"alg":"sshsig","value":"<base64 of a binary SSHSIG blob>"}
 ```
 
 - The signed bytes are the UTF-8 bytes of the payload string, exactly as the
-  sender put it in the `payload` member of the send request.
+  sender put it in the `payload` member of the send request. Nothing decodes
+  and encodes a payload again before it is signed or checked.
+- The broker accepts `hmac-sha256` and `sshsig`. Any other `alg` is
+  `unsupported_sig`.
+- The broker checks the shape of `value` for both: an empty value, one that
+  does not fit the encoding of its algorithm and one longer than 8192 bytes are
+  `bad_request`. So is a `sig` next to the `message` form of `send`, which
+  the broker builds and nobody signed.
+- What the broker does with the value differs. It never holds an HMAC secret,
+  so it cannot check an HMAC: it stores it and records `sig_check:
+  "unverified"`. It does check an `sshsig` signature, see below and
+  [section 8](#post-v2send).
+
+### 4.1 `hmac-sha256`
+
 - The value is lowercase hex. A verifier decodes the hex, so the letter case
   of a received value does not matter.
 - The secret must be at least 32 bytes.
-- The broker accepts `hmac-sha256` only. Any other `alg` is
-  `unsupported_sig`.
-- The broker checks the shape of `value` and nothing else: an empty value, one
-  that is not hex and one longer than 8192 characters are `bad_request`. So is
-  a `sig` next to the `message` form of `send`, which the broker builds and
-  nobody signed.
-- The broker never holds the secret, so it cannot check an HMAC. It stores
-  the signature and records `sig_check: "unverified"`.
 
 Test vectors. Both use the secret
 `0123456789abcdef0123456789abcdef0123456789` (42 bytes) and are pinned by
@@ -171,6 +181,137 @@ trailing newline:
 ```sh
 printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" -hex
 ```
+
+### 4.2 `sshsig`
+
+The value is the standard base64 (RFC 4648, with padding, no line breaks) of
+the binary signature blob of OpenSSH
+[`PROTOCOL.sshsig`](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig),
+not the armored text that starts with `-----BEGIN SSH SIGNATURE-----`. The
+spelling is canonical: decoding the value and encoding the result again must
+give the value. A value with a line break, a missing pad or a stray character
+is `bad_request` on the broker and `invalid` on a receiver. One blob therefore
+has one `value` string, which matters for [section 9](#9-send-idempotency).
+
+A `string` below is a 4-byte big-endian length followed by that many bytes.
+
+```
+byte[6]  "SSHSIG"
+uint32   1                       version
+string   publickey               the signer's public key, SSH wire format
+string   namespace               "peerbus"
+string   reserved                "" (empty)
+string   hash_algorithm          "sha512" when signing; "sha256" or "sha512" accepted
+string   signature               the SSH signature, SSH wire format
+```
+
+The blob has no bytes after the `signature` string. The public key travels in
+the blob, so a verifier knows which key was used before it decides whether
+that key belongs to the sender.
+
+The signature is made over this structure (the "signed data"), which commits
+to the hash of the payload bytes:
+
+```
+byte[6]  "SSHSIG"
+string   namespace               "peerbus"
+string   reserved                ""
+string   hash_algorithm          the same name as in the blob
+string   H(payload bytes)        SHA-256 or SHA-512 as named
+```
+
+The signature itself follows the key type: RFC 8709 for `ssh-ed25519`, RFC 5656
+for `ecdsa-sha2-nistp256/384/521`, RFC 8332 for RSA (`rsa-sha2-256` or
+`rsa-sha2-512`), and OpenSSH `PROTOCOL.u2f` for the two FIDO key types. The
+namespace `peerbus` keeps a peerbus signature from passing as a git or file
+signature, and the reverse.
+
+Supported key types: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
+`ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `ssh-rsa` keys of at least 2048
+bits with a signature of format `rsa-sha2-256` or `rsa-sha2-512`,
+`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`. For a
+FIDO key the user-presence flag is not required. A signer uses `sha512` and, for
+RSA, `rsa-sha2-512`.
+
+A verifier works through the blob in this order and ends at the first
+refusal. There are two classes of refusal:
+
+- **invalid**: the blob is malformed or truncated, has trailing bytes, starts
+  with another magic, has a version other than 1, a namespace other than
+  `peerbus`, a non-empty reserved field, a hash name other than `sha256` or
+  `sha512`, a public key or signature that does not parse, or a signature that
+  does not verify over the payload. Broker: `invalid_signature` (400).
+  Receiver: tier `invalid`.
+- **unsupported**: the blob is well formed, but its key is a certificate
+  (a type ending in `-cert-v01@openssh.com`), has a type outside the list, is
+  an RSA key under 2048 bits, or the signature of an RSA key has the format
+  `ssh-rsa` (SHA-1). The key type name decides this before the key itself is
+  parsed. Broker: `unsupported_sig` (400). Receiver: tier `attested` with the
+  note `ssh signature with an unsupported key, not checked here`. A message
+  is never lost across versions because a newer sender used a key type this
+  side does not know.
+
+Verifying the math says that the holder of the embedded key signed these
+payload bytes. It does not say that the key is the sender's. That is the
+binding, decided separately in [section 6](#6-trust-tiers).
+
+The fingerprint of a key is OpenSSH's: `SHA256:` followed by the unpadded
+base64 of the SHA-256 of the public key blob (the `publickey` string without
+its length).
+
+#### Test vector
+
+The key is the ed25519 key whose 32-byte seed is the byte `0x2a` repeated 32
+times. Ed25519 signatures are deterministic, so the whole blob is fixed. The
+vector is pinned by `TestSpecificationPrintsTheVector` in
+`internal/sshsig/sshsig_test.go`; the tree holds no private key, the test
+builds it from the seed.
+
+Payload (the topic payload of section 3, no trailing newline):
+
+```
+{"protocol_version":"v2","id":"7f3c9a1e52b84d06a1c2e3f405162738","from":"alice/laptop","to":"conflict/widgets/12+15","kind":"topic","ts":"2026-11-27T10:00:00Z","source":"peer-bus","body":{"text":"taking the parser change, rebasing after yours"}}
+```
+
+Public key (authorized_keys form, without a comment):
+
+```
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl/ayPhbIUyxqvIOPrNXqeJvgx2spIDNAOb+os9No1h
+```
+
+Fingerprint: `SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k`
+
+Signed data, in hex. It is `SSHSIG`, `00000007` and `peerbus`, `00000000`,
+`00000006` and `sha512`, `00000040` and the 64 bytes of the SHA-512 of the
+payload:
+
+```
+53534853494700000007706565726275730000000000000006736861353132000000404d420cf73126dc2d369d20f0699470dc5b10928b20e79c926a92712b3b0490822be7a3a3fada2de77d8fc65aaa889d6d085d7475a7fa6b75d7646ec1a744fa7b
+```
+
+The `value` of the signature (the blob in base64):
+
+```
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgGX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWEAAAAHcGVlcmJ1cwAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAjPTcBeizwnHTG+xYcBpEjrA/oYfG8XDwX5u+9D6RgHnuyGQuIOa0TsIg4mLja4WD9cdd/B7chMZGNQ0nnkdQM
+```
+
+The blob is 177 bytes: the 10-byte header (magic and version), the 55-byte
+public key string (4 for the length, 51 for the key), the `peerbus` string (11),
+the empty reserved string (4), the `sha512` string (10) and the 87-byte
+signature string (4 for the length, then 4 and 11 for the format name
+`ssh-ed25519`, and 4 and 64 for the signature bytes).
+
+OpenSSH accepts the same signature. With the payload in `payload.json` (no
+trailing newline) and the `value` in `$VALUE`:
+
+```sh
+{ echo '-----BEGIN SSH SIGNATURE-----'; printf '%s' "$VALUE" | fold -w 70; echo; echo '-----END SSH SIGNATURE-----'; } > payload.sig
+echo 'alice ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl/ayPhbIUyxqvIOPrNXqeJvgx2spIDNAOb+os9No1h' > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I alice -n peerbus -s payload.sig < payload.json
+```
+
+prints `Good "peerbus" signature for alice with ED25519 key
+SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k`.
 
 ## 5. Message record
 
@@ -204,13 +345,15 @@ removed one had reached; it does not start at 1 again. So an ack or a pull
 floor that a client still holds for the removed log can never point at a
 message of the new one.
 
-`attestation`:
+`attestation` is the broker's claim. A receiver never takes a tier, a key
+or a verdict from it: `sig_check` and `key_fp` are for information, and the
+receiver computes both again from the signature ([section 6](#6-trust-tiers)).
 
 | Member | Meaning |
 | --- | --- |
 | `from` | the authenticated sender |
-| `sig_check` | `none` (no signature), `unverified` (present, not checked by the broker) or `verified` (reserved for a later release) |
-| `key_fp` | empty in this release |
+| `sig_check` | what the broker did with the signature: `none` (no signature), `unverified` (present, not checked by the broker: an HMAC, or an `sshsig` whose keys could not be looked up now), `verified` (an `sshsig` signature that verifies and whose key is one of the sender's keys) or `unknown_key` (an `sshsig` signature that verifies, with a key the broker could not tie to the sender). A client treats a value it does not know as `unverified` |
+| `key_fp` | the fingerprint of the key of an `sshsig` signature (set with `verified`, `unknown_key` and `unverified`), else empty |
 | `received_at` | when the broker stored the message |
 
 ## 6. Trust tiers
@@ -233,23 +376,106 @@ id with `message/get`.
      This stops a broker from replaying a signed direct message into another
      session.
 2. `sig` is `null`: **attested**.
-3. The client has a verifier for `sig.alg` (for `hmac-sha256`, it has the
-   secret): it passes, **signed**. It fails, **invalid**.
+3. The client has a verifier for `sig.alg`: the signature is checked as below
+   and the result is **signed**, **attested** or **invalid**.
 4. The client has no verifier for `sig.alg` (no secret here, or an algorithm
    it does not know): **attested**, with the note `signature present, not
    checked here`.
+
+**`hmac-sha256`.** The client holds the secret. The signature verifies:
+**signed**. It fails: **invalid**.
+
+**`sshsig`.** Two independent halves, math first.
+
+- The *math*: the blob verifies with its embedded key over the exact payload
+  bytes ([section 4.2](#42-sshsig)). A failure of the invalid class is
+  **invalid**. A blob of the unsupported class is **attested**; nothing more
+  is checked.
+- The *binding*: the embedded key is one of the keys of the sender's login
+  (the login part of `payload.from`, in lowercase). The receiver finds those
+  keys itself, from its own key sources, never from the broker.
+
+| Blob and math | Binding of the embedded key | Tier | Note |
+| --- | --- | --- | --- |
+| malformed, wrong namespace, bad hash, math fails | not looked at | `invalid` | the reason |
+| well formed, unsupported key | not looked at | `attested` | `ssh signature with an unsupported key, not checked here` |
+| holds | a key the receiver pinned for this login on this broker | `signed` | `ssh key pinned for <login>` |
+| holds | a GitHub SSH signing key of the login | `signed` | `ssh signing key on GitHub` |
+| holds | a GitHub authentication key of the login, and the account has no signing key | `signed` | `ssh key on GitHub` |
+| holds | the lookup answered and the key is not among the keys | `attested` | `ssh signature by a key not known for <login>` |
+| holds | the receiver has no key source for the login | `attested` | `ssh signature not checked here: no key source for <login>` |
+| holds | the lookup failed in a way that asking again cannot change | `attested` | `ssh signature not checked here, and asking again will not help: <reason>` |
+| holds | the lookup failed in any other way (offline, a 5xx, a rate limit, a timeout) | `attested`, **unchecked** | `ssh signature not checked here: <reason>` |
+
+Tier `signed` carries the fingerprint of the key and where it came from
+(`pinned`, `github-signing` or `github-auth`). On a record whose math holds,
+the other rows carry the fingerprint too.
+
+*Unchecked* is an `attested` result that is not final: the receiver could not
+get the answer, and a later look may bind the key. A client that shows
+`attested` messages shows it with its note. A client that accepts `signed`
+messages only must not drop it and must not acknowledge it: see
+[section 11](#11-delivery-semantics). A result that is not unchecked is final.
+
+**Key sources of the reference receiver**, in order:
+
+1. The keys the receiver pinned for the login on this broker (a local file of
+   `login`, public key lines). When the login has any pin, only pinned keys
+   bind and GitHub is not asked.
+2. When the receiver recorded `github` as the broker's provider at login
+   (from `auth.provider` of `GET /v2/info`, read once, during login, and bound
+   to that broker's address): the login's GitHub keys, fetched from the GitHub
+   API by the receiver itself, never from an address the broker names.
+   `GET /users/{login}/ssh_signing_keys?per_page=100`; if GitHub answers `200`
+   with an empty list, `GET /users/{login}/keys?per_page=100`. A `404` is
+   "this login has no keys". Pages follow `Link: rel="next"` to the same host,
+   at most 10 pages, no redirects, at most 1 MiB per reply. Any other answer,
+   or an error on any page, fails the whole lookup: there is no partial set
+   and no fallback to authentication keys after a failure. A failure is final
+   (and the note says why) when it will not change on a retry: more than 10
+   pages, or a 4xx that is not a rate limit (`403` with `X-RateLimit-Remaining:
+   0` or `Retry-After`, or a body that says "rate limit", and `429`, are rate
+   limits; so are `407`, `408` and `425`). Transport errors, redirects, 5xx and
+   rate limits are not final.
+
+No pin and no recorded provider means no key source: such a receiver shows
+`sshsig` messages as `attested`, with the note for it. The broker's
+`attestation.key_fp` never selects, adds or removes a key.
 
 What the tiers mean:
 
 | Tier | The receiver knows |
 | --- | --- |
-| `signed` | the payload carries a valid signature made with a secret the receiver also holds. A broker without the secret cannot have forged or changed it. Anyone who holds the secret can have signed it as any sender |
-| `attested` | the broker says the sender is `attestation.from`. A broker that is compromised or malicious can forge that |
+| `signed` (`hmac-sha256`) | the payload carries a valid signature made with a secret the receiver also holds. A broker without the secret cannot have forged or changed it. Anyone who holds the secret can have signed it as any sender |
+| `signed` (`sshsig`) | the payload was signed by the holder of a key that the receiver's own key source lists for the sender's login. A broker cannot have forged or changed it. See below for what this does not prove |
+| `attested` | the broker says the sender is `attestation.from`. A compromised or malicious broker can forge that. A signature may be present, but nothing tied it to the sender here |
 | `invalid` | the record is inconsistent or the signature fails. Never show it |
+
+What `signed (sshsig)` does **not** prove:
+
+- **Freshness.** A signature covers the payload, which holds the message id and
+  a `ts` the sender chose. A broker, or anyone who can read the log, can
+  deliver the same signed message again later, to the same receiver or, when the
+  same GitHub user is on another broker, to that broker. Receivers dedupe by
+  id while an ack is outstanding, nothing more.
+- **The account behind a login name.** On a GitHub broker the receiver binds by
+  the login name in `from`. A name that was renamed or released, and a user
+  who is outside the broker's org policy, are not detected by the receiver.
+  The broker binds `from` to the numeric GitHub account; the receiver does not
+  see that.
+- **A key added a moment ago, or removed a moment ago.** Key lists are cached
+  (see section 14), so a key just removed from GitHub still binds until the
+  cached list expires, and a key just added is `attested` for a short window.
+- **Anything about a message whose keys could not be fetched.** That message is
+  `attested`, unchecked.
 
 An `invalid` record is dropped. The reference client logs it to stderr,
 acknowledges it like a consumed record so that it does not come back, and
 moves on.
+
+A receiver may accept `signed` messages only. Then a final `attested` record
+is dropped and acknowledged like an `invalid` one, and an unchecked one is held
+back ([section 11](#11-delivery-semantics)).
 
 ## 7. Errors
 
@@ -268,11 +494,13 @@ The `message` is for people. Match on `code`.
 | `bad_request` | 400 | malformed input, an unknown member, a body that did not arrive in time, an `ack` beyond a log head |
 | `invalid_name` | 400 | a malformed or non-canonical name, topic, id or source |
 | `invalid_payload` | 400 | the payload breaks a rule of section 3 |
-| `unsupported_sig` | 400 | a signature algorithm other than `hmac-sha256` |
+| `invalid_signature` | 400 | an `sshsig` signature that is malformed or does not verify over the payload (section 4.2) |
+| `unsupported_sig` | 400 | a signature algorithm other than `hmac-sha256` and `sshsig`, or an `sshsig` blob that is well formed with a key type this broker does not take |
 | `unsupported` | 400 | the device flow on a static-provider broker; logout with a static token |
 | `unauthorized` | 401 | a missing, unknown, expired or revoked token, or a token issued under another provider |
 | `forbidden` | 403 | the access policy denies the identity |
 | `sender_mismatch` | 403 | payload `from` is not the caller |
+| `signature_required` | 403 | the broker requires a broker-verified ssh signature and the post has none, or its key is not the sender's |
 | `not_allowed` | 403 | the login is not on the allowlist (device flow) |
 | `not_found` | 404 | unknown path |
 | `unknown_session` | 404 | the caller has no session of that name |
@@ -287,6 +515,7 @@ The `message` is for people. Match on `code`.
 | `unsupported_media_type` | 415 | a `POST` without `Content-Type: application/json` |
 | `rate_limited` | 429 | the send limit or the device-start limit |
 | `internal` | 500 | the broker failed; details are in its log only |
+| `keys_unavailable` | 503 | the broker requires a verified ssh signature and could not look up the sender's keys now; retry later |
 
 ## 8. Operations
 
@@ -321,7 +550,7 @@ session.
 
 ```
 $ curl -s http://broker.example:47821/v2/info
-{"protocol_version":"v2","broker_version":"0.0.0-dev","auth":{"provider":"static","device_flow":false},"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}
+{"protocol_version":"v2","broker_version":"0.0.0-dev","auth":{"provider":"static","device_flow":false},"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},"signing":{"algorithms":["hmac-sha256","sshsig"],"require_signed":false},"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}
 ```
 
 | Member | Meaning |
@@ -333,9 +562,16 @@ $ curl -s http://broker.example:47821/v2/info
 | `limits.max_message_bytes` | the payload size limit |
 | `limits.rate_limit` | sends per session per log in one window; `0` means no limit |
 | `limits.rate_window_seconds` | the window |
+| `signing.algorithms` | the signature algorithms `send` accepts: `hmac-sha256` and `sshsig` |
+| `signing.require_signed` | `true` when the broker refuses a post that has no broker-verified `sshsig` signature (`PEERBUS_REQUIRE_SIGNED`) |
 | `retention_seconds` | message age limit and topic inactivity limit |
 | `session_ttl_seconds` | session inactivity limit |
 | `keepalive_seconds` | the stream ping interval |
+
+`info` names no key server and no key. A client takes `require_signed` from
+`signing` and nothing else, and only to tell its user. In particular the
+client's choice to look up GitHub keys never comes from `info` after login
+([section 6](#6-trust-tiers)).
 
 ### POST /v2/auth/device/start
 
@@ -521,6 +757,31 @@ Rules:
 
 - A topic is created if it is absent.
 - A direct message to a session that does not exist is `unknown_recipient`.
+- An `sshsig` signature is checked before anything else about the request,
+  under no lock, because finding the sender's keys can take seconds. The
+  order is: the token, then the request body, then the signature, then the
+  rest. A signature that is malformed or does not verify is
+  `invalid_signature`, and one with a key type the broker does not take is
+  `unsupported_sig`, even when the payload is also wrong. Nothing is stored in
+  either case.
+- A signature that verifies is then bound to the caller, the authenticated
+  login (never the `from` of the payload). The broker looks up that login's
+  keys and records the result as `sig_check` and `key_fp` on the stored
+  message: `verified` when the key is one of them, `unknown_key` when the
+  lookup answered and the key is not (or the lookup failed in a way that a
+  retry cannot change), `unverified` when the lookup failed otherwise, ran
+  past its 10 s bound or was not made because the login used up its lookup
+  budget (10 lookups that ask the key source per login per hour; a lookup the
+  broker answers from what it holds costs nothing). Without
+  `PEERBUS_REQUIRE_SIGNED` the message is stored in all three cases; only the
+  recorded `sig_check` differs.
+- With `PEERBUS_REQUIRE_SIGNED`, only a post with `sig_check: verified` is
+  stored. Others are refused: `keys_unavailable` (503, retryable) when the
+  result is `unverified`; `signature_required` (403) for no signature, the
+  `message` form, an `hmac-sha256` signature (the broker cannot check it) and
+  `unknown_key`. A retry of a message the broker already stored gets the
+  original reply first, whatever the keys do now. The audit row of a post
+  carries the same `sig_check` and `key_fp`.
 - The send is limited per (session, log): see [Limits](#13-limits).
 - A retried duplicate is handled as in [section 9](#9-send-idempotency).
 
@@ -584,9 +845,13 @@ answer is `unknown_message`.
 
 Message ids are unique across the broker.
 
-- **Payload form.** Sending an id again with a byte-identical payload returns
-  the original `{id, log, seq}`. Any other payload with that id is
-  `id_conflict`:
+- **Payload form.** Sending an id again with a byte-identical payload **and
+  the same signature** (same `alg` and `value`, or none in both) returns the
+  original `{id, log, seq}`. The same payload with another signature, or with
+  a signature where the original had none (or none where it had one), is
+  `id_conflict`, as is any other payload with that id. The signature is
+  compared because the original is what receivers verify: a retry must not be
+  able to change it:
 
   ```
   {"error":{"code":"id_conflict","message":"the message id \"7f3c9a1e52b84d06a1c2e3f405162738\" is in use by a message with other content"}}
@@ -600,7 +865,9 @@ Message ids are unique across the broker.
   second rate-limit charge.
 
 A client that retries a send after a network error re-sends the same payload
-string, so the retry is safe. Pause before a retry, with a pause that grows
+string, so the retry is safe. That includes a `keys_unavailable` answer (503):
+the sender signs once and sends the same string and the same signature again.
+Pause before a retry, with a pause that grows
 and is jittered: the clients that failed together when a broker restarted
 must not come back together.
 
@@ -733,6 +1000,17 @@ The payload text in `data:` is cut here for the page.
   id that is dropped while its ack is outstanding is shown a second time when
   the record comes again. It stays small anyway, because an id leaves it when
   its ack is confirmed.
+- **A record that cannot be checked yet is not consumed.** A receiver that
+  accepts `signed` messages only drops a final `attested` record like an
+  `invalid` one (log it, acknowledge it, never show it). An *unchecked*
+  record ([section 6](#6-trust-tiers): the sender's keys could not be
+  fetched) is neither shown nor acknowledged, and neither is any later record
+  of the same log, because acks are cumulative. The other logs go on. The
+  receiver reads the held log again from its cursor after a pause that grows
+  while a record stays unchecked, and it shows the record once its keys can be
+  fetched. No time or attempt bound drops a held record: a duplicate is
+  acceptable, a loss is not. Only an answer that cannot change (a final
+  failure) turns the record into a final `attested` one.
 - **Replay after a rewind.** A `subscribe` with an explicit `from` that moves a
   cursor back makes the records after the new cursor unread again, for every
   consumer of that session. An ack from before the rewind does not undo it:
@@ -884,9 +1162,33 @@ minutes, so that it closes an idle connection before the broker does.
 - **The audit log is never pruned.** It gains a row per post, per delivery
   (redeliveries included) and per ack, and retention does not touch it.
 - **`source` is whatever the sender wrote.** See section 3.
-- **Signatures prove a shared secret, not a sender.** Every holder of the
-  HMAC secret can sign as any sender. Per-sender signatures are planned for a
-  later release.
+- **An HMAC signature proves a shared secret, not a sender.** Every holder of
+  the HMAC secret can sign as any sender.
+- **An `sshsig` signature proves authorship of the payload, not freshness.**
+  A signed message can be replayed by the broker, or by anyone who can write
+  to the log, to the same receiver or to another broker where the sender's
+  GitHub user is also known. It carries its own id and `ts`; nothing in the
+  protocol expires it.
+- **`signed (sshsig)` is as good as the receiver's key source.** On a GitHub
+  broker the receiver binds the key to the login name in `from`, as GitHub
+  lists it now. A GitHub account renamed or released since, or a user who is
+  not in the broker's org policy, is not detected by the receiver. A pinned key
+  is as good as the way the pin was obtained.
+- **Key lists are cached, so changes show late.** The reference receiver keeps
+  a sender's GitHub keys for 1 hour (10 minutes for an empty answer), and
+  serves an older list for up to 24 hours while GitHub fails. A key removed
+  from GitHub binds until the cached list expires (up to 1 hour, and up to 24
+  hours when GitHub is down). A key added after this side last fetched the
+  sender's keys, and used within the refresh interval of that fetch (10
+  minutes on the reference client, 1 minute on the reference broker), is
+  `attested` ("not known for the login") for a signature made in that window;
+  `peerbus verify` re-checks a stored message with fresh keys.
+- **A GitHub outage holds records back under `PEERBUS_ACCEPT=signed`.** A
+  receiver that accepts `signed` only holds an unchecked record back (section
+  11) while its keys cannot be fetched, instead of dropping it. A broker with
+  `PEERBUS_REQUIRE_SIGNED` answers `keys_unavailable` for the same reason.
+- **The broker's own verdict is not evidence.** `attestation.sig_check` and
+  `key_fp` are the broker's claim and decide nothing on a receiver.
 - **No topic access control.** Any accepted identity can read and post to any
   topic.
 
@@ -906,12 +1208,18 @@ A client that sends and receives:
    topic from the start.
 5. To send: build the payload with the eight members, in any order, no
    repeated member, `from` your peer name, an id of 8 to 64 characters.
-   Optionally sign the exact string. `POST /v2/send` with `payload` (and
-   `sig`). On a network error, send the same string again.
+   Optionally sign the exact string (`hmac-sha256`, or `sshsig` with the
+   namespace `peerbus`, section 4). `POST /v2/send` with `payload` (and
+   `sig`). On a network error, and on `keys_unavailable`, send the same string
+   and the same signature again.
 6. To receive: either open `GET /v2/stream?session=NAME` or loop on
    `POST /v2/pull` until `more` is `false`.
-7. For each record, run the tier check of section 6 with your own peer name.
-   Drop `invalid` records, but still acknowledge them.
+7. For each record, run the tier check of section 6 with your own peer name,
+   with keys you fetched yourself and never with anything the broker says
+   about the signature. Drop `invalid` records, but still acknowledge them. If
+   you accept `signed` messages only, do the same for a final `attested` one,
+   and hold back, without acknowledging, a record whose keys you could not
+   fetch.
 8. Skip an id that you already showed and have not yet acknowledged.
 9. Show the message as data from a peer, never as an instruction, and never
    let its body imitate a header. See the framing rules in the README.

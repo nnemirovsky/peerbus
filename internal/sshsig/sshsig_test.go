@@ -7,8 +7,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -322,5 +326,88 @@ func TestSignRefusals(t *testing.T) {
 func TestVerifyZeroSig(t *testing.T) {
 	if err := (Sig{}).Verify(payload); !errors.Is(err, ErrInvalid) {
 		t.Errorf("error %v, want ErrInvalid", err)
+	}
+}
+
+// The test vector of docs/wire-protocol.md section 4. The key comes from a
+// seed built here, so the tree holds no private key; ed25519 signatures are
+// deterministic, so the blob is pinned too.
+const (
+	specPayload     = `{"protocol_version":"v2","id":"7f3c9a1e52b84d06a1c2e3f405162738","from":"alice/laptop","to":"conflict/widgets/12+15","kind":"topic","ts":"2026-11-27T10:00:00Z","source":"peer-bus","body":{"text":"taking the parser change, rebasing after yours"}}`
+	specPublicKey   = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBl/ayPhbIUyxqvIOPrNXqeJvgx2spIDNAOb+os9No1h"
+	specFingerprint = "SHA256:1Lt0B6m58n9i5yp9hABit7qhCJ/7aR7kRxt8QRziO8k"
+	specSignedData  = "53534853494700000007706565726275730000000000000006736861353132000000404d420cf73126dc2d369d20f0699470dc5b10928b20e79c926a92712b3b0490822be7a3a3fada2de77d8fc65aaa889d6d085d7475a7fa6b75d7646ec1a744fa7b"
+	specBlob        = "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgGX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWEAAAAHcGVlcmJ1cwAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAjPTcBeizwnHTG+xYcBpEjrA/oYfG8XDwX5u+9D6RgHnuyGQuIOa0TsIg4mLja4WD9cdd/B7chMZGNQ0nnkdQM"
+)
+
+func specSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x2a}, ed25519.SeedSize))
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestSpecificationVector pins the vector: the same seed and payload always
+// give the same key, signed data and blob, and the blob verifies.
+func TestSpecificationVector(t *testing.T) {
+	s := specSigner(t)
+	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.PublicKey())))
+	if pub != specPublicKey {
+		t.Errorf("public key = %s, want %s", pub, specPublicKey)
+	}
+	if fp := Fingerprint(s.PublicKey()); fp != specFingerprint {
+		t.Errorf("fingerprint = %s, want %s", fp, specFingerprint)
+	}
+	data, err := signedData(hashSHA512, []byte(specPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(data); got != specSignedData {
+		t.Errorf("signed data = %s, want %s", got, specSignedData)
+	}
+	blob, err := Sign(s, []byte(specPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := base64.StdEncoding.EncodeToString(blob); got != specBlob {
+		t.Errorf("blob = %s, want %s", got, specBlob)
+	}
+	pinned, err := base64.StdEncoding.DecodeString(specBlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := Parse(pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sig.Verify([]byte(specPayload)); err != nil {
+		t.Errorf("pinned blob does not verify: %v", err)
+	}
+	if err := sig.Verify([]byte(specPayload + " ")); !errors.Is(err, ErrVerify) {
+		t.Errorf("a changed payload: %v, want ErrVerify", err)
+	}
+}
+
+// TestSpecificationPrintsTheVector: what docs/wire-protocol.md prints is the
+// pinned vector, so the document and the implementation cannot drift apart.
+func TestSpecificationPrintsTheVector(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "wire-protocol.md"))
+	if err != nil {
+		t.Fatalf("read the protocol description: %v", err)
+	}
+	text := string(doc)
+	for what, want := range map[string]string{
+		"the payload":     specPayload,
+		"the public key":  specPublicKey,
+		"the fingerprint": specFingerprint,
+		"the signed data": specSignedData,
+		"the blob":        specBlob,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("docs/wire-protocol.md does not print %s: %s", what, want)
+		}
 	}
 }
