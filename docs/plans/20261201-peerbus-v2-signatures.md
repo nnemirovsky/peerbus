@@ -199,11 +199,11 @@ Commit: `feat(keys): fetch ssh signing and authentication keys from github`
 - Create: `internal/keys/keys.go`, `internal/keys/keys_test.go`, `internal/keys/github.go`, `internal/keys/github_test.go`
 - Modify: `internal/identity/githubfake/githubfake.go`, `internal/identity/githubfake/githubfake_test.go`
 
-- [ ] `Set`, `Source`, `Resolver`, `ErrNoSource` as in "Key resolution"
-- [ ] `keys.GitHub`: signing keys, then authentication keys only on a 200 with an empty signing list; 404 is an empty set; any error on any page fails the whole lookup; `Link: rel="next"` to the same host only, 10 pages at most; no redirects; 1 MiB bound; no `Authorization` header without a token; unparsable entries skipped
-- [ ] `githubfake`: `GET /users/{login}/ssh_signing_keys` and `GET /users/{login}/keys` (JSON, paginated with `Link`), control API `AddSigningKey`, `AddAuthKey`, `RemoveKey`, the existing request log and `FailNext`/`FailNextAt` reused
-- [ ] tests: both lists, fallback only on an empty signing list, a failed signing-keys request does not fall back to authentication keys, a failure on page 2 gives no partial set, a `next` link to another host refused, the page cap, 404, redirect refused, oversized reply, no `Authorization` header without a token, a token sent when set
-- [ ] run `go test -race -count=1 ./internal/keys/... ./internal/identity/...` - must pass before task 4
+- [x] `Set`, `Source`, `Resolver`, `ErrNoSource` as in "Key resolution"
+- [x] `keys.GitHub`: signing keys, then authentication keys only on a 200 with an empty signing list; 404 is an empty set; any error on any page fails the whole lookup; `Link: rel="next"` to the same host only, 10 pages at most; no redirects; 1 MiB bound; no `Authorization` header without a token; unparsable entries skipped
+- [x] `githubfake`: `GET /users/{login}/ssh_signing_keys` and `GET /users/{login}/keys` (JSON, paginated with `Link`), control API `AddSigningKey`, `AddAuthKey`, `RemoveKey`, the existing request log and `FailNext`/`FailNextAt` reused
+- [x] tests: both lists, fallback only on an empty signing list, a failed signing-keys request does not fall back to authentication keys, a failure on page 2 gives no partial set, a `next` link to another host refused, the page cap, 404, redirect refused, oversized reply, no `Authorization` header without a token, a token sent when set
+- [x] run `go test -race -count=1 ./internal/keys/... ./internal/identity/...` - must pass before task 4
 
 ### Task 4: The key cache
 
