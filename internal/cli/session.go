@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -245,7 +244,7 @@ func (a *app) peers(ctx context.Context, args []string) error {
 	// attached one is seen at every keep-alive of its stream.
 	var req wire.SessionListRequest
 	if !*all {
-		req.ActiveWithinSeconds = int64(client.ActivePeersWindow / time.Second)
+		req.ActiveWithinSeconds = int64(wire.ActivePeersWindow / time.Second)
 	}
 	list, err := c.client.SessionList(ctx, req)
 	if err != nil {

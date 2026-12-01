@@ -118,8 +118,8 @@ func (h hookRequest) decode(t *testing.T) deliveredBody {
 	if err := json.Unmarshal(h.body, &b); err != nil {
 		t.Fatalf("delivery body %s: %v", h.body, err)
 	}
-	if got := h.header.Get("X-Peerbus-Delivery"); got != b.DeliveryID {
-		t.Fatalf("X-Peerbus-Delivery = %q, the body says %q", got, b.DeliveryID)
+	if got := h.header.Get(wire.HeaderDelivery); got != b.DeliveryID {
+		t.Fatalf("%s = %q, the body says %q", wire.HeaderDelivery, got, b.DeliveryID)
 	}
 	return b
 }

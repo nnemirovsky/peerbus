@@ -270,7 +270,7 @@ func (h *hub) attach(key store.SessionKey) (*stream, error) {
 		return nil, wire.Internal("the broker is shutting down")
 	}
 	if h.webhooks[key] != nil {
-		return nil, errWebhookActive()
+		return nil, errWebhookActive(key)
 	}
 	if old := h.streams[key]; old != nil {
 		h.end(old, ending{event: wire.EventReplaced})
@@ -280,11 +280,13 @@ func (h *hub) attach(key store.SessionKey) (*stream, error) {
 	return st, nil
 }
 
-// errWebhookActive is the error of a stream that cannot attach to a session
-// that pushes to a webhook, and the closing event of a stream that a new
-// webhook ended. Both are fatal for a follower.
-func errWebhookActive() *wire.Error {
-	return wire.WebhookActive("this session pushes to a webhook: clear the webhook to follow it with a stream; pull still works")
+// errWebhookActive is the error of a stream that cannot attach to the session
+// of key because it pushes to a webhook, and the closing event of a stream
+// that a new webhook ended. Both are fatal for a follower. The message is
+// framing.WebhookActive in the broker's words, which name no command.
+func errWebhookActive(key store.SessionKey) *wire.Error {
+	return wire.WebhookActive("session " + key.Peer() + " pushes to a webhook, so the broker does not deliver its messages " +
+		"to a stream; clearing the webhook brings delivery back, and pull still works")
 }
 
 // setWebhook makes the webhook with the given generation id the push sink of
@@ -300,7 +302,7 @@ func (h *hub) setWebhook(key store.SessionKey, id string, owner Caller) {
 		return
 	}
 	if st := h.streams[key]; st != nil {
-		h.end(st, ending{event: wire.EventError, err: errWebhookActive()})
+		h.end(st, ending{event: wire.EventError, err: errWebhookActive(key)})
 	}
 	sink := h.webhooks[key]
 	if sink == nil {

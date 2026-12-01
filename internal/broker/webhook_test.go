@@ -617,7 +617,7 @@ func TestWebhook_Test(t *testing.T) {
 		t.Errorf("signature = %q, want %q", reqs[0].header.Get("X-Peerbus-Signature"), want)
 	}
 	for name, want := range map[string]string{
-		"Content-Type": "application/json", "X-Peerbus-Session": "alice/laptop", "X-Peerbus-Delivery": body.DeliveryID,
+		"Content-Type": wire.ContentTypeJSON, wire.HeaderSession: "alice/laptop", wire.HeaderDelivery: body.DeliveryID,
 	} {
 		if got := reqs[0].header.Get(name); got != want {
 			t.Errorf("header %s = %q, want %q", name, got, want)

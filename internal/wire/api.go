@@ -39,7 +39,8 @@ const PathMCP = "/mcp"
 
 // The HTTP names the remote MCP endpoint and the webhook deliveries share.
 // HeaderSession carries the session name of a remote MCP request and, on a
-// webhook delivery, the peer name of the session it is for. MCPSessionParam
+// webhook delivery, the peer name of the session it is for. HeaderDelivery
+// carries the delivery_id of a webhook delivery. MCPSessionParam
 // is the query parameter that names the session when no header does.
 // HeaderMCPProtocolVersion is the header a Model Context Protocol client
 // sends on every request after initialize. HeaderMCPMethod and
@@ -47,6 +48,7 @@ const PathMCP = "/mcp"
 // 2026-07-28 revision.
 const (
 	HeaderSession            = "X-Peerbus-Session"
+	HeaderDelivery           = "X-Peerbus-Delivery"
 	MCPSessionParam          = "session"
 	HeaderMCPProtocolVersion = "MCP-Protocol-Version"
 	HeaderMCPMethod          = "Mcp-Method"
@@ -80,6 +82,22 @@ func BodyLimit(maxMessage int) int { return 6*maxMessage + 65536 }
 // MaxPullLimit is the most records one pull returns. A request that asks for
 // more gets this many, and More in the reply says that some are left.
 const MaxPullLimit = 500
+
+// MinWebhookSecretBytes and MaxWebhookSecretBytes bound the secret of a
+// webhook/set request, in bytes. The HMAC key of a whsec_ secret (its base64
+// part, decoded) must be at least MinWebhookSecretBytes too.
+const (
+	MinWebhookSecretBytes = 16
+	MaxWebhookSecretBytes = 512
+)
+
+// ActivePeersWindow is how recently a session must have been seen to be
+// listed as a peer by default (`peerbus peers`, the bus_peers tool of every
+// adapter and of the remote MCP): a client asks for it with
+// SessionListRequest.ActiveWithinSeconds. A session that nobody has used for
+// longer is still on the broker until its TTL runs out, and whoever read it in
+// a list would write to it and never get an answer.
+const ActivePeersWindow = 24 * time.Hour
 
 // DefaultSource is the payload `source` of a message whose sender names
 // none: the label the client library stamps, and the one the broker fills in

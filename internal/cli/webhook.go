@@ -11,8 +11,9 @@ import (
 )
 
 // maxWebhookSecretStdin bounds what a webhook secret read from stdin may
-// weigh: the broker takes at most 512 bytes, so a longer input is no secret.
-const maxWebhookSecretStdin = 1024
+// weigh: the broker takes at most wire.MaxWebhookSecretBytes, so an input of
+// twice that is no secret.
+const maxWebhookSecretStdin = 2 * wire.MaxWebhookSecretBytes
 
 // webhook implements `peerbus webhook set|show|clear|test`.
 func (a *app) webhook(ctx context.Context, args []string) error {

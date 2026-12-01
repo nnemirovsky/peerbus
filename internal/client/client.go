@@ -37,13 +37,6 @@ const (
 	maxErrorBytes = 64 << 10
 )
 
-// ActivePeersWindow is how recently a session must have been seen to be
-// listed as a peer by default (`peerbus peers`, the bus_peers tool): a client
-// asks for it with SessionListRequest.ActiveWithinSeconds. A session that
-// nobody has used for longer is still on the broker until its TTL runs out,
-// and whoever read it in a list would write to it and never get an answer.
-const ActivePeersWindow = 24 * time.Hour
-
 // Client talks to one broker. The zero value of CallTimeout and HTTP are
 // fine: a call takes at most DefaultCallTimeout and the client uses a plain
 // http.Client with the default transport.

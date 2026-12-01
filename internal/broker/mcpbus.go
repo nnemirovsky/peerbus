@@ -16,10 +16,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// remotePeersWindow is how recently a session must have been seen to be listed
-// by bus_peers: the window the stdio adapters use.
-const remotePeersWindow = 24 * time.Hour
-
 // refusal is an error of the remote bus that is written for its caller (a
 // model reads it), as a *wire.Error is. Any other error a tool meets is a
 // failure of the broker, which the caller learns nothing about (shown).
@@ -167,7 +163,7 @@ func (b *mcpBus) Peers(context.Context) (string, []wire.PeerInfo, error) {
 	}
 	res, err := with(b, func(key store.SessionKey) (result, error) {
 		reply, err := b.s.SessionList(b.caller, wire.SessionListRequest{
-			ActiveWithinSeconds: int64(remotePeersWindow / time.Second),
+			ActiveWithinSeconds: int64(wire.ActivePeersWindow / time.Second),
 		})
 		if err != nil {
 			return result{}, err

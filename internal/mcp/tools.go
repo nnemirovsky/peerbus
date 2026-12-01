@@ -281,7 +281,7 @@ var tools = []tool{
 		required:    []string{"url", "secret"},
 		props: map[string]any{
 			"url":      stringProp("the address to POST deliveries to; it must be one the broker allows"),
-			"secret":   stringProp("the secret that signs every delivery, 16 to 512 characters"),
+			"secret":   stringProp(fmt.Sprintf("the secret that signs every delivery, %d to %d bytes", wire.MinWebhookSecretBytes, wire.MaxWebhookSecretBytes)),
 			"format":   stringProp("github (the default) or standard"),
 			"header":   stringProp("github format: the name of the signature header"),
 			"prefix":   stringProp("github format: the text before the signature"),

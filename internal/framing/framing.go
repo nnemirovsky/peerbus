@@ -53,6 +53,15 @@ const RemoteInstructions = Instructions +
 	"For an independent check of a message run peerbus verify <id>. " +
 	"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
 
+// WebhookActive is the sentence a client gives when the session it follows
+// pushes to a webhook (the error webhook_active): the broker hands the records
+// of the session to the webhook, and clearing it brings delivery back to a
+// follower. The broker's own message says the same without naming a command.
+func WebhookActive(session string) string {
+	return "session " + session + " pushes to a webhook, so the broker does not deliver its messages here; " +
+		"`peerbus webhook clear` brings delivery back"
+}
+
 // Header returns the header line of a surfaced message, without a newline.
 func Header(s trust.Surfaced) string {
 	var b strings.Builder

@@ -25,9 +25,6 @@ const (
 
 	// maxWebhookURLBytes is the longest webhook URL a broker takes.
 	maxWebhookURLBytes = 2048
-	// minWebhookSecretBytes and maxWebhookSecretBytes bound a webhook secret.
-	minWebhookSecretBytes = 16
-	maxWebhookSecretBytes = 512
 	// webhookIDBytes is the number of random bytes of a webhook generation id.
 	webhookIDBytes = 16
 )
@@ -187,8 +184,8 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 		return spec, wire.BadRequest("url: not a valid URL")
 	}
 	spec.url = u
-	if n := len(spec.secret); n < minWebhookSecretBytes || n > maxWebhookSecretBytes {
-		return spec, wire.BadRequest(fmt.Sprintf("secret: must be %d to %d bytes", minWebhookSecretBytes, maxWebhookSecretBytes))
+	if n := len(spec.secret); n < wire.MinWebhookSecretBytes || n > wire.MaxWebhookSecretBytes {
+		return spec, wire.BadRequest(fmt.Sprintf("secret: must be %d to %d bytes", wire.MinWebhookSecretBytes, wire.MaxWebhookSecretBytes))
 	}
 	if spec.sig, err = webhook.NewSignature(req.Format, req.Header, req.Prefix, req.Encoding); err != nil {
 		return spec, wire.BadRequest(err.Error())
@@ -199,8 +196,8 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 	if err != nil {
 		return spec, wire.BadRequest("secret: " + err.Error())
 	}
-	if len(key) < minWebhookSecretBytes {
-		return spec, wire.BadRequest(fmt.Sprintf("secret: the key of a whsec_ secret (its base64 part, decoded) must be at least %d bytes", minWebhookSecretBytes))
+	if len(key) < wire.MinWebhookSecretBytes {
+		return spec, wire.BadRequest(fmt.Sprintf("secret: the key of a whsec_ secret (its base64 part, decoded) must be at least %d bytes", wire.MinWebhookSecretBytes))
 	}
 	if err := s.webhooks.policy.AllowURL(u); err != nil {
 		if errors.Is(err, webhook.ErrDestinationNotAllowed) {
@@ -374,7 +371,7 @@ func (t webhookTarget) headers(body []byte, deliveryID string, now time.Time) ht
 	h := http.Header{}
 	h.Set("Content-Type", wire.ContentTypeJSON)
 	h.Set("User-Agent", "peerbus/"+version.Version)
-	h.Set("X-Peerbus-Delivery", deliveryID)
+	h.Set(wire.HeaderDelivery, deliveryID)
 	h.Set(wire.HeaderSession, t.key.Peer())
 	for name, values := range t.sig.Sign(t.secret, body, deliveryID, now.Unix()) {
 		h[name] = values

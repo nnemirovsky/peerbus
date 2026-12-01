@@ -54,7 +54,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/trust"
-	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // PushMethod is the JSON-RPC notification method the server emits to
@@ -189,7 +188,7 @@ func (s *Server) AnnounceStopped(self, reason string) error {
 func (s *Server) AnnounceWebhookActive(self string) error {
 	return s.notice(self, EventStopped, fmt.Sprintf(
 		"\U000026A0 peerbus stopped delivering messages to session %s: %s. Restart this session after clearing it to receive messages here",
-		self, wire.WebhookActiveMessage(self)))
+		self, framing.WebhookActive(self)))
 }
 
 // AnnounceRecreated tells the session that its session was removed on the
