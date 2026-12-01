@@ -263,16 +263,20 @@ func (s *Store) ListIdentities(provider string) ([]Identity, error) {
 	return out, nil
 }
 
-// SetIdentityChecked records that the admission of login was confirmed at
-// the given time, through via (which may differ from the stored one, for
-// example after a move to another allowed org). ErrUnknownIdentity when the
-// login has no row.
-func (s *Store) SetIdentityChecked(login, via string, at time.Time) error {
+// SetIdentityChecked records that the admission of id was confirmed at the
+// given time, through id.Via (which may differ from the stored one, for
+// example after a move to another allowed org). It changes the row of
+// id.Login only while that row is still id's holder (the same provider and
+// subject): a check of one account is never recorded for the next holder of
+// its name. ErrUnknownIdentity when the login has no row or another holder.
+func (s *Store) SetIdentityChecked(id Identity, at time.Time) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	n, err := execCount(s.db, `UPDATE identities SET via = ?, checked_at = ? WHERE login = ?`,
-		via, toNanos(at), login)
+	n, err := execCount(s.db, `
+		UPDATE identities SET via = ?, checked_at = ?
+		WHERE login = ? AND provider = ? AND subject = ?`,
+		id.Via, toNanos(at), id.Login, id.Provider, id.Subject)
 	if err != nil {
 		return fmt.Errorf("set identity checked: %w", err)
 	}
@@ -385,6 +389,40 @@ func (s *Store) RevokeTokensFor(login string) (revoked, skippedStatic int, err e
 		return 0, 0, fmt.Errorf("revoke tokens for %q: %w", login, err)
 	}
 	return revoked, skippedStatic, nil
+}
+
+// RevokeTokensOf revokes the tokens of id.Login as RevokeTokensFor does, the
+// static ones left alone, but only while the login is still held by id (the
+// same provider and subject), checked in the same transaction. A decision
+// taken about one account (a re-check that found it gone) never reaches the
+// next holder of its name. ErrUnknownIdentity when the login has no row or
+// another holder; nothing is revoked then.
+func (s *Store) RevokeTokensOf(id Identity) (revoked int, err error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	err = withTx(s.db, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM identities WHERE login = ? AND provider = ? AND subject = ?`,
+			id.Login, id.Provider, id.Subject).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrUnknownIdentity
+		}
+		if err != nil {
+			return err
+		}
+		revoked, err = execCount(tx, `
+			UPDATE tokens SET revoked = ?
+			WHERE login = ? AND revoked = 0 AND label <> ?`, toNanos(s.now()), id.Login, Static)
+		return err
+	})
+	if errors.Is(err, ErrUnknownIdentity) {
+		return 0, err
+	}
+	if err != nil {
+		return 0, fmt.Errorf("revoke tokens of %q: %w", id.Login, err)
+	}
+	return revoked, nil
 }
 
 // ListTokens returns every token row of login, revoked and expired ones

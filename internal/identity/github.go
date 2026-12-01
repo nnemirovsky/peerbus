@@ -467,7 +467,7 @@ func (g *GitHub) ownMembership(ctx context.Context, token, org string) (bool, er
 //   - the first org that answers 204 says the login is a member, and the
 //     account that holds the login is then compared with the identity (see
 //     below);
-//   - a 404 from every allowed org puts the login into revoke;
+//   - a 404 from every allowed org puts the identity into revoke;
 //   - any other answer (a network error, 5xx, 401, 403, or the 302 GitHub
 //     sends when the org token's owner is not a member of the org) decides
 //     nothing: the login is in neither list and keeps its access.
@@ -482,14 +482,19 @@ func (g *GitHub) ownMembership(ctx context.Context, token, org string) (bool, er
 //     confirmed with that org as its Via, which differs from the one passed
 //     in when the login moved to another allowed org;
 //   - the account has another id: the login is not this identity's any more
-//     and goes into revoke, as a renamed login that nobody took does (every
-//     org answers 404 for it);
+//     and the identity goes into revoke, as one whose renamed login nobody
+//     took does (every org answers 404 for it);
 //   - anything else decides nothing, as above.
+//
+// Both lists hold identities, not names: the caller applies each entry only
+// while the login is still held by that account (provider and subject), so a
+// login that changed hands while GitHub was asked is not hit by a decision
+// about its former holder.
 //
 // The error joins one warning per org and kind of undecided answer. It is
 // not a failure of the call: confirmed and revoke are valid next to it.
 // Without an org token Recheck fails with ErrUnsupported.
-func (g *GitHub) Recheck(ctx context.Context, identities []Identity) (confirmed []Identity, revoke []string, err error) {
+func (g *GitHub) Recheck(ctx context.Context, identities []Identity) (confirmed, revoke []Identity, err error) {
 	if g.orgToken == "" {
 		return nil, nil, fmt.Errorf("%w: the github membership re-check needs an org token", ErrUnsupported)
 	}
@@ -512,11 +517,11 @@ func (g *GitHub) Recheck(ctx context.Context, identities []Identity) (confirmed 
 				confirmed = append(confirmed, id)
 			case holderOther:
 				g.log.Info("github login is another account's now", "login", id.Login)
-				revoke = append(revoke, id.Login)
+				revoke = append(revoke, id)
 			case holderUnknown:
 			}
 		case left:
-			revoke = append(revoke, id.Login)
+			revoke = append(revoke, id)
 		}
 	}
 	return confirmed, revoke, warnings.join()

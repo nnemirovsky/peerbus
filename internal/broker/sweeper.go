@@ -14,7 +14,7 @@ import (
 // whether the logins it admitted through an org are still members of an
 // allowed org. The GitHub provider has it.
 type membershipChecker interface {
-	Recheck(ctx context.Context, identities []identity.Identity) (confirmed []identity.Identity, revoke []string, err error)
+	Recheck(ctx context.Context, identities []identity.Identity) (confirmed, revoke []identity.Identity, err error)
 }
 
 // Sweep applies the retention rules once, with now as the current time. In
@@ -116,16 +116,24 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 
 	var errs []error
 	now := s.now()
+	// Each entry is applied to the account it was decided about: the store
+	// changes a login only while the identity that was checked still holds
+	// it. The provider asked without any hold, so a login can have changed
+	// hands (Service.admit) since the list was read; the new holder is then
+	// neither confirmed nor revoked by what was found out about the former
+	// one, and the entry has nothing to do (ErrUnknownIdentity), as for a
+	// login that was deleted.
 	for _, id := range confirmed {
-		err := s.store.SetIdentityChecked(id.Login, id.Via, now)
-		// A login that changed hands or was deleted since the list was read
-		// has nothing to record.
+		err := s.store.SetIdentityChecked(storeIdentity(id), now)
 		if err != nil && !errors.Is(err, store.ErrUnknownIdentity) {
 			errs = append(errs, fmt.Errorf("membership re-check: %w", err))
 		}
 	}
-	for _, login := range revoke {
-		revoked, _, err := s.store.RevokeTokensFor(login)
+	for _, id := range revoke {
+		revoked, err := s.store.RevokeTokensOf(storeIdentity(id))
+		if errors.Is(err, store.ErrUnknownIdentity) {
+			continue
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("membership re-check: %w", err))
 			continue
@@ -134,8 +142,8 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		// back on every re-check; only the one that revoked something is an
 		// event.
 		if revoked > 0 {
-			s.auditEvent(tokenRevokeEvent{Login: login, Reason: reasonLeftOrg})
-			s.log.Info("tokens revoked", "login", login, "reason", reasonLeftOrg, "tokens", revoked)
+			s.auditEvent(tokenRevokeEvent{Login: id.Login, Reason: reasonLeftOrg})
+			s.log.Info("tokens revoked", "login", id.Login, "reason", reasonLeftOrg, "tokens", revoked)
 		}
 	}
 	return true, errors.Join(errs...)

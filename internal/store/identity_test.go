@@ -441,10 +441,12 @@ func TestListIdentities(t *testing.T) {
 
 func TestSetIdentityChecked(t *testing.T) {
 	s, _ := openClocked(t)
-	mustIdentity(t, s, "alice", "github")
+	alice := mustIdentity(t, s, "alice", "github")
 
 	at := testEpoch.Add(3 * time.Hour)
-	if err := s.SetIdentityChecked("alice", "org:example-org", at); err != nil {
+	checked := alice
+	checked.Via = "org:example-org"
+	if err := s.SetIdentityChecked(checked, at); err != nil {
 		t.Fatalf("SetIdentityChecked: %v", err)
 	}
 	got, err := s.GetIdentity("alice")
@@ -458,8 +460,38 @@ func TestSetIdentityChecked(t *testing.T) {
 		t.Fatalf("identity = %+v, want first_seen, last_login and subject untouched", got)
 	}
 
-	if err := s.SetIdentityChecked("bob", "user", at); !errors.Is(err, ErrUnknownIdentity) {
+	if err := s.SetIdentityChecked(Identity{Login: "bob", Provider: "github", Subject: "id-bob", Via: "user"}, at); !errors.Is(err, ErrUnknownIdentity) {
 		t.Fatalf("SetIdentityChecked(unknown): got %v, want ErrUnknownIdentity", err)
+	}
+}
+
+// TestSetIdentityChecked_OtherHolder: a check of one account is not recorded
+// on the row of the next holder of the name.
+func TestSetIdentityChecked_OtherHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Identity)
+	}{
+		{"another subject", func(id *Identity) { id.Subject = "id-former-alice" }},
+		{"another provider", func(id *Identity) { id.Provider = Static }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := openClocked(t)
+			alice := mustIdentity(t, s, "alice", "github")
+			former := alice
+			tc.edit(&former)
+			former.Via = "org:example-org"
+			if err := s.SetIdentityChecked(former, testEpoch.Add(time.Hour)); !errors.Is(err, ErrUnknownIdentity) {
+				t.Fatalf("SetIdentityChecked(former holder) = %v, want ErrUnknownIdentity", err)
+			}
+			got, err := s.GetIdentity("alice")
+			if err != nil {
+				t.Fatalf("GetIdentity: %v", err)
+			}
+			if got.Via != "user" || !got.CheckedAt.Equal(alice.CheckedAt) {
+				t.Fatalf("identity = %+v, want the holder's row untouched", got)
+			}
+		})
 	}
 }
 
@@ -646,6 +678,53 @@ func TestRevokeTokensFor(t *testing.T) {
 		if got := mustLookup(t, s, hash); got.Revoked() {
 			t.Fatalf("%s was revoked: %+v", hash, got)
 		}
+	}
+}
+
+// TestRevokeTokensOf: the revoke of a re-check is bound to the account it
+// decided about. While the login is that account's it revokes like
+// RevokeTokensFor; once the login is held by somebody else it revokes
+// nothing.
+func TestRevokeTokensOf(t *testing.T) {
+	s, clock := openClocked(t)
+	alice := mustIdentity(t, s, "alice", "github")
+	mustIdentity(t, s, "bob", "github")
+	mustToken(t, s, Token{Hash: "a1", Login: "alice"})
+	mustToken(t, s, Token{Hash: "a-static", Login: "alice", Label: Static})
+	mustToken(t, s, Token{Hash: "b1", Login: "bob"})
+	clock.Advance(time.Hour)
+
+	for _, tc := range []struct {
+		name string
+		id   Identity
+	}{
+		{"another subject", Identity{Login: "alice", Provider: "github", Subject: "id-former-alice"}},
+		{"another provider", Identity{Login: "alice", Provider: Static, Subject: alice.Subject}},
+		{"a login without a row", Identity{Login: "carol", Provider: "github", Subject: "id-carol"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if n, err := s.RevokeTokensOf(tc.id); !errors.Is(err, ErrUnknownIdentity) || n != 0 {
+				t.Fatalf("RevokeTokensOf = %d, %v, want 0 and ErrUnknownIdentity", n, err)
+			}
+			if got := mustLookup(t, s, "a1"); got.Revoked() {
+				t.Fatalf("the token of the holder was revoked: %+v", got)
+			}
+		})
+	}
+
+	if n, err := s.RevokeTokensOf(alice); err != nil || n != 1 {
+		t.Fatalf("RevokeTokensOf(holder) = %d, %v, want 1 revoked", n, err)
+	}
+	if got := mustLookup(t, s, "a1"); !got.RevokedAt.Equal(testEpoch.Add(time.Hour)) {
+		t.Fatalf("a1 RevokedAt = %v, want %v", got.RevokedAt, testEpoch.Add(time.Hour))
+	}
+	for _, hash := range []string{"a-static", "b1"} {
+		if got := mustLookup(t, s, hash); got.Revoked() {
+			t.Fatalf("%s was revoked: %+v", hash, got)
+		}
+	}
+	if n, err := s.RevokeTokensOf(alice); err != nil || n != 0 {
+		t.Fatalf("RevokeTokensOf(holder) again = %d, %v, want 0 revoked", n, err)
 	}
 }
 

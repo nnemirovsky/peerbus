@@ -128,6 +128,12 @@ func providerIdentity(row store.Identity) identity.Identity {
 	return identity.Identity{Login: row.Login, Provider: row.Provider, Subject: row.Subject, Via: row.Via}
 }
 
+// storeIdentity is the identity row that id names: the login, the account
+// that holds it and how it was admitted.
+func storeIdentity(id identity.Identity) store.Identity {
+	return store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
+}
+
 // newToken makes a login token and the row that stores it: "pbt_" followed
 // by 32 random bytes in unpadded base64url, and its hash. Only the hash is
 // stored, so the returned string is the one copy there is. With a token

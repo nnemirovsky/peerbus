@@ -457,6 +457,60 @@ func TestRecheckMembership_LoginTakenByAnotherAccount(t *testing.T) {
 	wantError(t, tb.whoami(t, bob), wire.CodeUnauthorized)
 }
 
+// TestRecheckMembership_HolderChangedDuringTheCheck: the provider is asked
+// without any hold, so a login can change hands between the list of
+// identities and the end of the re-check. What was decided about the former
+// holder (revoke bob, confirm carol through another org) must not reach the
+// accounts that hold the names when the results are applied.
+func TestRecheckMembership_HolderChangedDuringTheCheck(t *testing.T) {
+	var tb *testBroker
+	newTokens := map[string]string{}
+	tb = newTestBroker(t, withProvider(githubStub(func(ids []identity.Identity) ([]identity.Identity, []identity.Identity, error) {
+		byLogin := map[string]identity.Identity{}
+		for _, id := range ids {
+			byLogin[id.Login] = id
+		}
+		// While GitHub is being asked, other accounts log in under both
+		// names: each gets a fresh token.
+		for i, login := range []string{"bob", "carol"} {
+			raw := TokenPrefix + strings.Repeat(string(rune('k'+i)), 43)
+			_, _, _, err := tb.store.Login(
+				store.Identity{Login: login, Provider: identity.ProviderGitHub, Subject: "9" + login, Via: "org:example-org"},
+				store.Token{Hash: identity.HashToken(raw), Login: login, Label: "device"})
+			if err != nil {
+				t.Errorf("Login(%s): %v", login, err)
+			}
+			newTokens[login] = raw
+		}
+		carol := byLogin["carol"]
+		carol.Via = "org:other-org"
+		return []identity.Identity{carol}, []identity.Identity{byLogin["bob"]}, nil
+	})))
+	for _, id := range []store.Identity{
+		{Login: "bob", Provider: identity.ProviderGitHub, Subject: "2002", Via: "org:example-org"},
+		{Login: "carol", Provider: identity.ProviderGitHub, Subject: "3003", Via: "org:example-org"},
+	} {
+		if _, _, err := tb.store.UpsertIdentity(id); err != nil {
+			t.Fatalf("UpsertIdentity(%s): %v", id.Login, err)
+		}
+	}
+	before := tb.auditEvents(t)
+	tb.recheck(t)
+
+	if who := decodeReply[wire.WhoAmIReply](t, tb.whoami(t, newTokens["bob"])); who.Login != "bob" {
+		t.Errorf("the new holder of bob lost the access: %+v", who)
+	}
+	carol := tb.identityOf(t, "carol")
+	if carol.Subject != "9carol" || carol.Via != "org:example-org" {
+		t.Errorf("the check of the former carol was recorded for the new one: %+v", carol)
+	}
+	if got := tb.auditEvents(t)[len(before):]; slices.ContainsFunc(got, func(ev string) bool {
+		return strings.Contains(ev, `"token_revoke"`) && strings.Contains(ev, `"reason":"left_org"`)
+	}) {
+		t.Errorf("the re-check audited a revocation: %v", got)
+	}
+}
+
 // TestRecheckMembership_Undecided: an answer of GitHub that decides nothing
 // revokes nothing. Nobody loses access because the API is down or the org
 // token cannot see an org.
@@ -553,16 +607,16 @@ func TestRecheckMembership_Skipped(t *testing.T) {
 // recheckStub is a provider whose membership re-check a test writes itself.
 type recheckStub struct {
 	stubProvider
-	recheck func([]identity.Identity) (confirmed []identity.Identity, revoke []string, err error)
+	recheck func([]identity.Identity) (confirmed, revoke []identity.Identity, err error)
 }
 
-func (p recheckStub) Recheck(_ context.Context, ids []identity.Identity) ([]identity.Identity, []string, error) {
+func (p recheckStub) Recheck(_ context.Context, ids []identity.Identity) (confirmed, revoke []identity.Identity, err error) {
 	return p.recheck(ids)
 }
 
 // githubStub returns a provider named like the GitHub one that serves
 // everybody and re-checks memberships with recheck.
-func githubStub(recheck func([]identity.Identity) ([]identity.Identity, []string, error)) recheckStub {
+func githubStub(recheck func([]identity.Identity) ([]identity.Identity, []identity.Identity, error)) recheckStub {
 	return recheckStub{
 		stubProvider: stubProvider{name: identity.ProviderGitHub, allowed: func(identity.Identity) error { return nil }},
 		recheck:      recheck,
@@ -575,7 +629,7 @@ func githubStub(recheck func([]identity.Identity) ([]identity.Identity, []string
 func TestRecheckMembership_StoreFailure(t *testing.T) {
 	t.Run("the identities cannot be read", func(t *testing.T) {
 		called := false
-		tb := newTestBroker(t, withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []string, error) {
+		tb := newTestBroker(t, withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []identity.Identity, error) {
 			called = true
 			return nil, nil, nil
 		})))
@@ -594,13 +648,13 @@ func TestRecheckMembership_StoreFailure(t *testing.T) {
 	t.Run("the results cannot be written", func(t *testing.T) {
 		var tb *testBroker
 		var got []identity.Identity
-		tb = newTestBroker(t, withProvider(githubStub(func(ids []identity.Identity) ([]identity.Identity, []string, error) {
+		tb = newTestBroker(t, withProvider(githubStub(func(ids []identity.Identity) ([]identity.Identity, []identity.Identity, error) {
 			got = ids
 			// The store goes away while the provider is asking.
 			if err := tb.store.Close(); err != nil {
 				t.Errorf("Close: %v", err)
 			}
-			return []identity.Identity{{Login: "alice", Via: "org:example-org"}}, []string{"bob", "carol"}, nil
+			return []identity.Identity{ids[0]}, []identity.Identity{ids[0], ids[1]}, nil
 		})))
 		// The stub is named github, so it gets the identities of that
 		// provider only.
@@ -629,8 +683,9 @@ func TestRecheckMembership_StoreFailure(t *testing.T) {
 	})
 
 	t.Run("a confirmed login that is gone is passed over", func(t *testing.T) {
-		tb := newTestBroker(t, withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []string, error) {
-			return []identity.Identity{{Login: "nobody", Via: "org:example-org"}}, []string{"nobody-else"}, nil
+		tb := newTestBroker(t, withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []identity.Identity, error) {
+			return []identity.Identity{{Login: "nobody", Provider: identity.ProviderGitHub, Subject: "1", Via: "org:example-org"}},
+				[]identity.Identity{{Login: "nobody-else", Provider: identity.ProviderGitHub, Subject: "2"}}, nil
 		})))
 		before := tb.auditEvents(t)
 		tb.recheck(t)
@@ -697,7 +752,7 @@ func TestRunBackground_NoRecheck(t *testing.T) {
 	const interval = 2 * time.Millisecond
 	asked := make(chan struct{}, 1024)
 	tb := newTestBroker(t,
-		withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []string, error) {
+		withProvider(githubStub(func([]identity.Identity) ([]identity.Identity, []identity.Identity, error) {
 			asked <- struct{}{}
 			return nil, nil, identity.ErrUnsupported
 		})),

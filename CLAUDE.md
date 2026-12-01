@@ -222,7 +222,13 @@ credentials file.
   the numeric id (`Subject`); a login name can pass to another account. A
   decision about an identity that is taken by name (the org member check of
   the re-check) is confirmed against the id (`GitHub.holderOf`) before it
-  keeps anybody's access. An answer that decides nothing never revokes.
+  keeps anybody's access. An answer that decides nothing never revokes. The
+  results of a re-check are applied to the account they were decided about:
+  `store.SetIdentityChecked` and `store.RevokeTokensOf` take the identity and
+  change the login only while its row still has that provider and subject, in
+  one statement or transaction, because the provider is asked under no hold
+  and the login can change hands meanwhile. `RevokeTokensFor` (by name) is
+  for the operator command alone.
 - **A minted cc session name is minted once per run** (`ccMode.mint`) and
   tried again as it is while the broker cannot be reached: a create whose
   answer was lost may have been carried out, and another name would leave

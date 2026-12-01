@@ -1200,8 +1200,15 @@ func TestGitHubRecheck(t *testing.T) {
 			if !reflect.DeepEqual(confirmed, tc.wantConfirmed) {
 				t.Errorf("confirmed = %+v, want %+v", confirmed, tc.wantConfirmed)
 			}
-			if !slices.Equal(revoke, tc.wantRevoke) {
-				t.Errorf("revoke = %v, want %v", revoke, tc.wantRevoke)
+			if got := loginsOf(revoke); !slices.Equal(got, tc.wantRevoke) {
+				t.Errorf("revoke = %v, want %v", got, tc.wantRevoke)
+			}
+			// A revoke names the account that was checked, so that the
+			// caller can leave a later holder of the name alone.
+			for _, id := range revoke {
+				if !slices.Contains(tc.identities, id) {
+					t.Errorf("revoke holds %+v, which is not one of the identities checked", id)
+				}
 			}
 			if got := gt.gh.Requests(); !slices.Equal(got, tc.wantRequests) {
 				t.Errorf("requests = %v, want %v", got, tc.wantRequests)
@@ -1234,7 +1241,7 @@ func TestGitHubRecheckUndecided(t *testing.T) {
 
 		// The next run reaches GitHub and decides.
 		_, revoke, err = gt.g.Recheck(testContext(t), []Identity{bob})
-		if err != nil || !slices.Equal(revoke, []string{"bob"}) {
+		if err != nil || !reflect.DeepEqual(revoke, []Identity{bob}) {
 			t.Fatalf("second Recheck: revoke %v, %v, want bob", revoke, err)
 		}
 	})
@@ -1392,4 +1399,13 @@ func TestGitHubRecheckNeedsAnOrgToken(t *testing.T) {
 	if n := len(gt.gh.Requests()); n != 0 {
 		t.Fatalf("%d requests were sent", n)
 	}
+}
+
+// loginsOf returns the logins of ids, in order.
+func loginsOf(ids []Identity) []string {
+	var out []string
+	for _, id := range ids {
+		out = append(out, id.Login)
+	}
+	return out
 }

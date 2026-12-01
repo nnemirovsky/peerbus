@@ -75,7 +75,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"SetIdentityChecked": func() error {
-			return s.SetIdentityChecked("alice", "user", testEpoch)
+			return s.SetIdentityChecked(Identity{Login: "alice", Provider: "github", Subject: "1", Via: "user"}, testEpoch)
 		},
 		"CreateToken": func() error {
 			_, err := s.CreateToken(Token{Hash: "h1", Login: "alice"})
@@ -94,6 +94,10 @@ func nonAuditCalls(s *Store) map[string]func() error {
 		},
 		"RevokeTokensFor": func() error {
 			_, _, err := s.RevokeTokensFor("alice")
+			return err
+		},
+		"RevokeTokensOf": func() error {
+			_, err := s.RevokeTokensOf(Identity{Login: "alice", Provider: "github", Subject: "1"})
 			return err
 		},
 		"ListTokens": func() error {
