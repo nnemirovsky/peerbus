@@ -77,6 +77,7 @@ func (s *Service) SessionEnsure(caller Caller, req wire.SessionEnsureRequest) (w
 		return wire.SessionEnsureReply{}, fmt.Errorf("session ensure: %w", err)
 	}
 	key := sess.Key()
+	sink := s.hub.sink(key)
 	if created {
 		s.auditEvent(sessionCreateEvent{Session: key.Peer()})
 		s.log.Info("session created", "session", key.Peer())
@@ -86,7 +87,8 @@ func (s *Service) SessionEnsure(caller Caller, req wire.SessionEnsureRequest) (w
 			Name:       sess.Name,
 			CreatedAt:  sess.Created,
 			LastSeenAt: sess.LastSeen,
-			Attached:   s.hub.attached(key),
+			Attached:   sink != "",
+			Sink:       sink,
 		},
 		Created: created,
 	}, nil
@@ -111,9 +113,11 @@ func (s *Service) SessionList(_ Caller, req wire.SessionListRequest) (wire.Sessi
 	reply := wire.SessionListReply{Sessions: make([]wire.PeerInfo, 0, len(sessions))}
 	for _, sess := range sessions {
 		key := sess.Key()
+		sink := s.hub.sink(key)
 		reply.Sessions = append(reply.Sessions, wire.PeerInfo{
 			Name:       key.Peer(),
-			Attached:   s.hub.attached(key),
+			Attached:   sink != "",
+			Sink:       sink,
 			LastSeenAt: sess.LastSeen,
 		})
 	}

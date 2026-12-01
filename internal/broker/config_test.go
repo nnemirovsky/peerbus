@@ -24,6 +24,7 @@ var allEnv = []string{
 	EnvGitHubClientID, EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers,
 	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL, EnvStaticKeys, EnvRequireSigned,
 	EnvTokenTTL, EnvRetention, EnvSessionTTL, EnvRateLimit, EnvRateWindow, EnvMaxMessageBytes,
+	EnvWebhookAllow, EnvWebhookKey,
 }
 
 // setEnv clears every variable LoadConfig reads, so the environment of the

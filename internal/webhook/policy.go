@@ -20,6 +20,11 @@ type Policy struct {
 	nets     []netip.Prefix
 }
 
+// Empty reports whether the policy lists nothing, so it allows nothing.
+func (p *Policy) Empty() bool {
+	return len(p.names) == 0 && len(p.suffixes) == 0 && len(p.nets) == 0
+}
+
 // notPublic holds the ranges a host allowed only by name may not reach, on top
 // of what netip.Addr.IsGlobalUnicast already refuses (loopback, link-local,
 // multicast, unspecified).

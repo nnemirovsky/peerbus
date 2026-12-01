@@ -251,11 +251,11 @@ Commit: `feat(broker): register, show, clear and test a session webhook`
 - Modify: `internal/broker/config.go`, `internal/broker/http.go`, `internal/broker/stream.go`, `internal/broker/sessions.go`, `internal/broker/service.go`, `internal/broker/audit.go`, `internal/wire/api.go`, `internal/wire/errors.go` and their tests
 - Create: `internal/broker/webhook.go`, `internal/broker/webhook_test.go`
 
-- [ ] config `PEERBUS_WEBHOOK_ALLOW`, `PEERBUS_WEBHOOK_KEY` (key required with an allowlist, fatal otherwise); wire paths, types (`WebhookInfo`, `SessionInfo.Sink`) and error codes
-- [ ] the four operations per "Webhook record and API"; `afterHold` in `http.go`; `webhook/test` POSTs after the hold through the Task 2 client; URL display redaction; the set and test rate limits; the three audit events
-- [ ] the hub's webhook sinks per "Push sink" (marks only; the worker comes in Task 6): `setWebhook`, `clearWebhook`, `attach` refusal, `closeSession`, `activeWebhook`, loading at `NewService`, `session/list` `sink`
-- [ ] tests: each operation, every validation error (none quotes the URL or secret), `webhooks_disabled`, `destination_not_allowed`, secret never returned, sink rule both ways (set ends a stream with the `webhook_active` error event; attach refused), an interleaving of attach and set through the stream hooks leaves one sink, a disabled or inactive webhook does not block a stream, inactive reasons (no key, wrong key, allowlist changed) shown by `show` and nothing persisted, a second login cannot touch the webhook, `test` reports a classified status without counting a failure, `test` against a receiver that blocks while a `DevicePoll` hand-over completes, rate limits, audit rows
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/wire/...` - must pass before task 5
+- [x] config `PEERBUS_WEBHOOK_ALLOW`, `PEERBUS_WEBHOOK_KEY` (key required with an allowlist, fatal otherwise); wire paths, types (`WebhookInfo`, `SessionInfo.Sink`) and error codes
+- [x] the four operations per "Webhook record and API"; `afterHold` in `http.go`; `webhook/test` POSTs after the hold through the Task 2 client; URL display redaction; the set and test rate limits; the three audit events
+- [x] the hub's webhook sinks per "Push sink" (marks only; the worker comes in Task 6): `setWebhook`, `clearWebhook`, `attach` refusal, `closeSession`, `activeWebhook`, loading at `NewService`, `session/list` `sink`
+- [x] tests: each operation, every validation error (none quotes the URL or secret), `webhooks_disabled`, `destination_not_allowed`, secret never returned, sink rule both ways (set ends a stream with the `webhook_active` error event; attach refused), an interleaving of attach and set through the stream hooks leaves one sink, a disabled or inactive webhook does not block a stream, inactive reasons (no key, wrong key, allowlist changed) shown by `show` and nothing persisted, a second login cannot touch the webhook, `test` reports a classified status without counting a failure, `test` against a receiver that blocks while a `DevicePoll` hand-over completes, rate limits, audit rows
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/wire/...` - must pass before task 5
 
 ### Task 5: Followers stop on webhook_active
 

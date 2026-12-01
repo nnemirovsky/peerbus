@@ -20,6 +20,10 @@ const (
 	auditDeliver       = "deliver"
 	auditAck           = "ack"
 	auditMigrate       = "migrate"
+
+	auditWebhookSet     = "webhook_set"
+	auditWebhookClear   = "webhook_clear"
+	auditWebhookDisable = "webhook_disable"
 )
 
 // The ways a message reaches a session, as a deliver event names them.
@@ -161,6 +165,34 @@ type migrateEvent struct {
 }
 
 func (migrateEvent) kind() string { return auditMigrate }
+
+// webhookSetEvent records that a session registered a webhook. Host is the
+// host of its URL and nothing else: the path and the query can hold a token.
+type webhookSetEvent struct {
+	Session string `json:"session"`
+	Host    string `json:"host"`
+	Format  string `json:"format"`
+}
+
+func (webhookSetEvent) kind() string { return auditWebhookSet }
+
+// webhookClearEvent records that a session's webhook was removed by its
+// owner.
+type webhookClearEvent struct {
+	Session string `json:"session"`
+}
+
+func (webhookClearEvent) kind() string { return auditWebhookClear }
+
+// webhookDisableEvent records that the broker stopped delivering to a
+// session's webhook. Reason is one of the classified phrases of
+// webhook.ErrorClass, or "token no longer works".
+type webhookDisableEvent struct {
+	Session string `json:"session"`
+	Reason  string `json:"reason"`
+}
+
+func (webhookDisableEvent) kind() string { return auditWebhookDisable }
 
 // auditEvent appends one event to the audit log through the broker's single
 // appender. The event is a compact JSON object: the member "event" with the

@@ -1333,13 +1333,13 @@ func TestHub_AttachDetach(t *testing.T) {
 		t.Fatal("a new hub holds a stream")
 	}
 
-	first, ok := h.attach(laptop)
-	if !ok || !h.attached(laptop) || h.attached(desk) || h.idle() {
-		t.Fatalf("attach: ok %v, attached %v", ok, h.attached(laptop))
+	first, err := h.attach(laptop)
+	if err != nil || !h.attached(laptop) || h.attached(desk) || h.idle() {
+		t.Fatalf("attach: err %v, attached %v", err, h.attached(laptop))
 	}
-	second, ok := h.attach(laptop)
-	if !ok || h.size() != 1 {
-		t.Fatalf("second attach: ok %v, %d streams", ok, h.size())
+	second, err := h.attach(laptop)
+	if err != nil || h.size() != 1 {
+		t.Fatalf("second attach: err %v, %d streams", err, h.size())
 	}
 	select {
 	case <-first.done:
@@ -1393,7 +1393,7 @@ func TestHub_AttachDetach(t *testing.T) {
 	default:
 		t.Fatal("shutdown did not end the stream")
 	}
-	if _, ok := h.attach(desk); ok || !h.idle() {
+	if _, err := h.attach(desk); err == nil || !h.idle() {
 		t.Error("a hub that was shut down took a stream")
 	}
 	h.shutdown()
@@ -1409,9 +1409,9 @@ func TestHub_Notify(t *testing.T) {
 	}
 	streams := map[string]*stream{}
 	for peer, key := range keys {
-		st, ok := h.attach(key)
-		if !ok {
-			t.Fatal("attach refused")
+		st, err := h.attach(key)
+		if err != nil {
+			t.Fatalf("attach refused: %v", err)
 		}
 		streams[peer] = st
 	}

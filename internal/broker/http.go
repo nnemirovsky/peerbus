@@ -114,6 +114,10 @@ func newAPI(s *Service) *api {
 		wire.PathAck:           operation(a, s.Ack),
 		wire.PathMessageGet:    operation(a, s.MessageGet),
 		wire.PathStream:        http.HandlerFunc(a.serveStream),
+		wire.PathWebhookSet:    operation(a, s.WebhookSet),
+		wire.PathWebhookShow:   operation(a, s.WebhookShow),
+		wire.PathWebhookClear:  operation(a, s.WebhookClear),
+		wire.PathWebhookTest:   afterHold(a, s.webhookTestPrepare, s.webhookTestPost),
 	}
 	return a
 }
@@ -233,29 +237,8 @@ func serve[Req, Prep, Resp any](
 	op func(context.Context, Caller, Req, Prep) (Resp, error),
 ) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.allowMethod(w, r, http.MethodPost) {
-			return
-		}
-		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
-			a.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
-			return
-		}
-		var caller Caller
-		if authenticated {
-			var err error
-			caller, err = a.s.Authenticate(r.Context(), bearerToken(r))
-			if err != nil {
-				a.writeError(w, r, err)
-				return
-			}
-		}
-		limit := openBodyLimit
-		if authenticated {
-			limit = wire.BodyLimit(a.s.cfg.MaxMessageBytes)
-		}
-		var req Req
-		if err := a.decodeBody(w, r, limit, &req); err != nil {
-			a.writeError(w, r, err)
+		caller, req, ok := readRequest[Req](a, w, r, authenticated)
+		if !ok {
 			return
 		}
 		prep, err := prepare(r.Context(), caller, req)
@@ -272,6 +255,68 @@ func serve[Req, Prep, Resp any](
 		}
 		a.writeJSON(w, http.StatusOK, resp)
 	})
+}
+
+// afterHold returns the HTTP handler of an authenticated operation that has
+// work to do after its hold is released: op runs under the hold of the caller
+// and returns what after needs, and after gets the context of the HTTP
+// request and runs once the hold has ended. A network call to a destination
+// the caller chose (a webhook test) belongs in after, because the hold stops
+// a hand-over of a login (Service.admit) and, through its pending writer,
+// every hold that comes after it. An error of op is the error of the call.
+func afterHold[Req, Mid, Resp any](
+	a *api,
+	op func(Caller, Req) (Mid, error),
+	after func(context.Context, Mid) (Resp, error),
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, req, ok := readRequest[Req](a, w, r, true)
+		if !ok {
+			return
+		}
+		mid, err := run(a.s, true, caller, func() (Mid, error) { return op(caller, req) })
+		if err != nil {
+			a.writeError(w, r, err)
+			return
+		}
+		resp, err := after(r.Context(), mid)
+		if err != nil {
+			a.writeError(w, r, err)
+			return
+		}
+		a.writeJSON(w, http.StatusOK, resp)
+	})
+}
+
+// readRequest does what every POST operation does before its work: it
+// enforces the method and the content type, with authenticated checks the
+// bearer token, and decodes the body into a Req. When it fails it has written
+// the reply, and ok is false.
+func readRequest[Req any](a *api, w http.ResponseWriter, r *http.Request, authenticated bool) (caller Caller, req Req, ok bool) {
+	if !a.allowMethod(w, r, http.MethodPost) {
+		return caller, req, false
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
+		a.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
+		return caller, req, false
+	}
+	if authenticated {
+		var err error
+		caller, err = a.s.Authenticate(r.Context(), bearerToken(r))
+		if err != nil {
+			a.writeError(w, r, err)
+			return caller, req, false
+		}
+	}
+	limit := openBodyLimit
+	if authenticated {
+		limit = wire.BodyLimit(a.s.cfg.MaxMessageBytes)
+	}
+	if err := a.decodeBody(w, r, limit, &req); err != nil {
+		a.writeError(w, r, err)
+		return caller, req, false
+	}
+	return caller, req, true
 }
 
 // run calls op, for an authenticated operation under a hold of the caller: it

@@ -155,3 +155,22 @@ func TestAllowAddr(t *testing.T) {
 		t.Error("an address outside every CIDR is allowed by name")
 	}
 }
+
+func TestPolicyEmpty(t *testing.T) {
+	for list, want := range map[string]bool{
+		"":                          true,
+		"  ":                        true,
+		"hooks.example":             false,
+		"*.example":                 false,
+		"203.0.113.0/24":            false,
+		"hooks.example, 10.0.0.0/8": false,
+	} {
+		p, err := ParsePolicy(list)
+		if err != nil {
+			t.Fatalf("ParsePolicy(%q): %v", list, err)
+		}
+		if got := p.Empty(); got != want {
+			t.Errorf("ParsePolicy(%q).Empty() = %v, want %v", list, got, want)
+		}
+	}
+}
