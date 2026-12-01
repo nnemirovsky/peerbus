@@ -363,9 +363,9 @@ func (s *Service) ackRow(key store.SessionKey, row store.MessageRow) error {
 // settle records the result of a POST. It takes the owner's hold again, and
 // reads the webhook row by id: a row that is gone (replaced, cleared, handed
 // over) means nothing is acked and nothing recorded, and the record comes
-// again to whatever sink the session has next. On a 2xx the record is acked.
-// Otherwise the failure is counted, and the webhook is disabled on a 410 or by
-// the disable rule.
+// again to whatever sink the session has next. On a 2xx the delivery and the
+// success are recorded and then the record is acked. Otherwise the failure is
+// counted, and the webhook is disabled on a 410 or by the disable rule.
 func (w *worker) settle(p *posting, status int, postErr error) outcome {
 	s := w.s
 	release, err := s.hold(p.owner)
@@ -387,13 +387,18 @@ func (w *worker) settle(p *posting, status int, postErr error) outcome {
 	now := s.now()
 	class := webhook.ErrorClass(postErr, status)
 	if class == "" {
-		if err := s.ackRow(w.key, p.row); err != nil {
-			s.log.Warn("webhook delivery not acked", "session", w.key.Peer(), "err", err)
-			return outBackoff
-		}
+		// The delivery and its result are recorded before the ack, as a
+		// record is delivered before it is acked on every other way out:
+		// whoever sees the record acked sees the delivery in the audit log
+		// and the webhook's success. An ack that fails leaves the record for
+		// the next POST, which is a delivery of its own.
 		s.delivered(p.row.ID, w.key.Peer(), viaWebhook)
 		if _, err := s.store.RecordWebhookResult(p.id, true, "", now); err != nil {
 			s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
+		}
+		if err := s.ackRow(w.key, p.row); err != nil {
+			s.log.Warn("webhook delivery not acked", "session", w.key.Peer(), "err", err)
+			return outBackoff
 		}
 		w.page = w.page[1:]
 		w.fails = 0
@@ -415,15 +420,16 @@ func (w *worker) settle(p *posting, status int, postErr error) outcome {
 }
 
 // disableWebhook disables the webhook of the given generation with a reason,
-// removes its sink and records the event. A generation that is gone is left
-// alone, so a late disable cannot touch the webhook that replaced it. rawURL
-// is shown in the log redacted, when it is known.
+// records the event and then removes its sink, so whoever sees the sink gone
+// sees the event. A generation that is gone is left alone, so a late disable
+// cannot touch the webhook that replaced it. rawURL is shown in the log
+// redacted, when it is known.
 func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) {
+	defer s.hub.clearWebhook(key, id)
 	disabled, err := s.store.DisableWebhook(id, reason, s.now())
 	if err != nil {
 		s.log.Warn("webhook not disabled", "session", key.Peer(), "err", err)
 	}
-	s.hub.clearWebhook(key, id)
 	if !disabled {
 		return
 	}

@@ -79,6 +79,16 @@ func (r *receiver) blockRequests(t *testing.T) (entered <-chan struct{}, unblock
 	return enter, unblock
 }
 
+// waitEntered waits until a request arrived at a receiver that blocks them.
+func waitEntered(t *testing.T, entered <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(streamTimeout):
+		t.Fatal("the POST never arrived")
+	}
+}
+
 // deliveredBody is the body of a message delivery.
 type deliveredBody struct {
 	Type        string            `json:"type"`
@@ -221,6 +231,8 @@ func TestDeliverer_InOrderAcrossLogs(t *testing.T) {
 	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
 	reqs := rcv.waitRequests(t, 5)
 	waitUntil(t, "every record acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	// The audit event of an ack is written after the ack is applied.
+	waitUntil(t, "every ack audited", func() bool { return len(eventsOf(tb.auditEvents(t), auditAck)) >= 5 })
 	if got := hookIDs(t, rcv.requests()); !slices.Equal(got, want) {
 		t.Errorf("delivered ids = %v, want the order of a pull: %v", got, want)
 	}
@@ -501,7 +513,7 @@ func TestDeliverer_SetDuringAPostThatGets410(t *testing.T) {
 	tb.runBackground(t)
 	id := tb.mailTo(t, "in flight")
 	tb.mustSetHook(t, "alice", "laptop", old.hookURL())
-	<-entered
+	waitEntered(t, entered)
 
 	tb.mustSetHook(t, "alice", "laptop", fresh.hookURL())
 	unblock()
@@ -605,6 +617,9 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 
 			tt.after(t, tb, token)
 			waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+			// The sink goes last, after the disable is audited.
+			key := store.SessionKey{Login: "alice", Name: "laptop"}
+			waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
 			if got := tb.hookRow(t, "alice", "laptop").DisabledReason; got != "token no longer works" {
 				t.Errorf("disabled reason = %q", got)
 			}
@@ -732,11 +747,7 @@ func TestDeliverer_SlowReceiverDoesNotDelayAHandOver(t *testing.T) {
 	decodeReply[wire.SendReply](t, tb.post(t, wire.PathSend, token, wire.SendRequest{Session: "desk", Message: &wire.SendMessage{
 		Kind: wire.KindDirect, To: "alice/laptop", Body: textBody("slow"),
 	}}))
-	select {
-	case <-entered:
-	case <-time.After(streamTimeout):
-		t.Fatal("the POST never arrived")
-	}
+	waitEntered(t, entered)
 
 	start := time.Now()
 	tb.handOverAlice(t)
@@ -752,11 +763,7 @@ func TestDeliverer_RunBackgroundReturnsWithAPostInFlight(t *testing.T) {
 	stop := tb.runBackground(t)
 	tb.mailTo(t, "stuck")
 	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
-	select {
-	case <-entered:
-	case <-time.After(streamTimeout):
-		t.Fatal("the POST never arrived")
-	}
+	waitEntered(t, entered)
 	start := time.Now()
 	stop()
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
@@ -802,7 +809,7 @@ func TestDeliverer_RewindDuringAPostDropsTheKeptPage(t *testing.T) {
 		tb.sendText(t, "bob", "desk", topicName, "three").ID,
 	}
 	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
-	<-entered
+	waitEntered(t, entered)
 
 	tb.mustSubscribe(t, "alice", "laptop", topicName, wire.FromStart)
 	unblock()
