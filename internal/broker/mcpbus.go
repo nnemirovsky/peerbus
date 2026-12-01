@@ -19,11 +19,39 @@ import (
 // by bus_peers: the window the stdio adapters use.
 const remotePeersWindow = 24 * time.Hour
 
+// refusal is an error of the remote bus that is written for its caller (a
+// model reads it), as a *wire.Error is. Any other error a tool meets is a
+// failure of the broker, which the caller learns nothing about (shown).
+type refusal struct{ msg string }
+
+func (r *refusal) Error() string { return r.msg }
+
+// refuse returns a refusal with the formatted text.
+func refuse(format string, args ...any) error {
+	return &refusal{msg: fmt.Sprintf(format, args...)}
+}
+
 // errNoRemoteSession is the tool error of a call that came without a session.
 // A model reads it, so it says what to do.
-var errNoRemoteSession = errors.New("this request names no session: send the header " +
+var errNoRemoteSession error = &refusal{msg: "this request names no session: send the header " +
 	wire.HeaderSession + " with a session name of your choice (or add ?" + wire.MCPSessionParam +
-	"=NAME to the address of this server) on every request, then call the tool again")
+	"=NAME to the address of this server) on every request, then call the tool again"}
+
+// shown is the error a remote caller sees for err: an API error or a refusal
+// as it is, and for anything else (a store that failed) the fixed internal
+// message, with err logged at Error, as api.writeError does for the API.
+func (b *mcpBus) shown(err error) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *wire.Error
+	var r *refusal
+	if errors.As(err, &apiErr) || errors.As(err, &r) {
+		return err
+	}
+	b.s.log.Error("request failed", "path", wire.PathMCP, "login", b.caller.Login, "err", err)
+	return wire.Internal(internalMessage)
+}
 
 // mcpBus is the bus behind one request of the remote MCP: the tools of the
 // stdio adapters, over the Service, for the caller of the request and the
@@ -51,8 +79,15 @@ var (
 // with runs fn under the hold of the caller, for the session of the request,
 // which it creates when it is not there yet. A hold that fails (the token was
 // revoked, the login changed hands, the policy no longer allows it) is the
-// error of the call.
+// error of the call. The error goes through shown, so a failure of the broker
+// is logged and reaches the caller as "internal" only.
 func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (T, error) {
+	v, err := held(b, fn)
+	return v, b.shown(err)
+}
+
+// held is with without the mapping of the error.
+func held[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (T, error) {
 	var none T
 	if b.session == "" {
 		return none, errNoRemoteSession
@@ -166,7 +201,7 @@ func (b *mcpBus) GetMessage(_ context.Context, id string) (map[string]any, error
 		}
 		surfaced := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "")}
 		if surfaced.Tier == trust.TierInvalid {
-			return nil, fmt.Errorf("message %s failed the broker's checks and is not shown: %s", wire.Echo(id), surfaced.Note)
+			return nil, refuse("message %s failed the broker's checks and is not shown: %s", wire.Echo(id), surfaced.Note)
 		}
 		item := brokerItemOf(surfaced)
 		return map[string]any{"message": msg, "broker_check": item.BrokerCheck, "text": item.Text}, nil
@@ -209,7 +244,8 @@ func (b *mcpBus) WebhookTest(ctx context.Context) (wire.WebhookTestReply, error)
 	if err != nil {
 		return wire.WebhookTestReply{}, err
 	}
-	return b.s.webhookTestPost(ctx, target)
+	reply, err := b.s.webhookTestPost(ctx, target)
+	return reply, b.shown(err)
 }
 
 // maxAckTokenBytes is the most a drain takes of an ack token. A page reaches
@@ -254,7 +290,7 @@ func decodeAckToken(token, session string) ([]wire.AckEntry, error) {
 	if token == "" {
 		return nil, nil
 	}
-	errBad := errors.New("the ack is not one this server returned: pass the ack of the previous bus_drain unchanged, or leave it out")
+	errBad := refuse("the ack is not one this server returned: pass the ack of the previous bus_drain unchanged, or leave it out")
 	if len(token) > maxAckTokenBytes {
 		return nil, errBad
 	}
@@ -269,7 +305,7 @@ func decodeAckToken(token, session string) ([]wire.AckEntry, error) {
 		return nil, errBad
 	}
 	if tok.Session != session {
-		return nil, errors.New("the ack was returned for another session: pass the ack of the previous bus_drain of this session")
+		return nil, refuse("the ack was returned for another session: pass the ack of the previous bus_drain of this session")
 	}
 	return tok.Acks, nil
 }

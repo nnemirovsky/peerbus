@@ -953,3 +953,48 @@ func TestMCP_BatchLimits(t *testing.T) {
 		t.Errorf("the reply is %d bytes, above %d", len(r.body), limit)
 	}
 }
+
+// TestMCP_BrokerFailureIsInternal: a tool that meets a failure of the broker
+// (here a closed store) tells the remote caller only "internal", as the API
+// does, and the failure is logged; the bus's own refusals keep their text.
+func TestMCP_BrokerFailureIsInternal(t *testing.T) {
+	tb := newTestBroker(t)
+	if err := tb.store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	bus := &mcpBus{s: tb.svc, caller: Caller{Login: "alice"}, session: "laptop"}
+	core := newMCPCore()
+	internal := wire.Internal(internalMessage).Error()
+	for name, args := range map[string]map[string]any{
+		"bus_topics":       {},
+		"bus_peers":        {},
+		"bus_send":         {"to": "bob/desk", "body": "x"},
+		"bus_drain":        {},
+		"bus_message_get":  {"id": "m1"},
+		"bus_webhook_show": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, _ := json.Marshal(rpcRequest(1, "tools/call", map[string]any{"name": name, "arguments": args}))
+			reply, ok := core.Handle(t.Context(), bus, raw)
+			var rpc rpcReply
+			if !ok || json.Unmarshal(reply, &rpc) != nil || rpc.Error != nil {
+				t.Fatalf("reply %s", reply)
+			}
+			if out := outcomeOf(t, rpc.Result); !out.isError || out.text != internal {
+				t.Fatalf("%s on a closed store = %+v, want only %q", name, out, internal)
+			}
+		})
+	}
+	if log := tb.log.String(); !strings.Contains(log, "request failed") || !strings.Contains(log, wire.PathMCP) ||
+		!strings.Contains(log, store.ErrClosed.Error()) {
+		t.Errorf("the failure was not logged: %s", log)
+	}
+
+	// A refusal of the bus is written for its caller and passes unchanged.
+	bus.session = ""
+	raw, _ := json.Marshal(rpcRequest(1, "tools/call", map[string]any{"name": "bus_peers"}))
+	reply, _ := core.Handle(t.Context(), bus, raw)
+	if !strings.Contains(string(reply), wire.HeaderSession) {
+		t.Errorf("the no-session refusal lost its text: %s", reply)
+	}
+}
