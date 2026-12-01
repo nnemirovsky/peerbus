@@ -481,7 +481,7 @@ const providerGitHub = "github"
 // every lookup that asked GitHub, so the next process starts with the answer,
 // or, when the request failed, with the failure backoff it started: a short
 // process (`pull`, `verify` in a loop) then does not ask GitHub again inside
-// the minute either.
+// that backoff either (a minute, ten for a final failure).
 type savingResolver struct {
 	cache *keys.Cache
 	dir   string

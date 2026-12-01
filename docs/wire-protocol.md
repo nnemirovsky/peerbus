@@ -1258,8 +1258,11 @@ minutes, so that it closes an idle connection before the broker does.
   `attested` ("not known for the login") for a signature made in that window;
   `peerbus verify` re-checks a stored message with fresh keys. After a failed
   request the reference receiver and broker ask GitHub nothing about that
-  login for 1 minute; the client keeps that backoff in its key cache file, so
-  a new process inside the minute does not ask either.
+  login for 1 minute, and after a final failure (section 6) for 10 minutes,
+  like an empty answer; the client keeps that backoff in its key cache file,
+  so a new process inside it does not ask either. A sender who fixes what
+  made the failure final (a list of more than 100 keys) is `attested` on such
+  a side until those 10 minutes are over.
 - **A GitHub outage holds records back under `PEERBUS_ACCEPT=signed`.** A
   receiver that accepts `signed` only holds an unchecked record back (section
   11) while its keys cannot be fetched, instead of dropping it. A stream

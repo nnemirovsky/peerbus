@@ -335,9 +335,10 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 - **The cache bounds what a sender can make a lookup cost.** `keys.Cache`
   answers a miss from an entry younger than `MissRefresh` as final "not known"
   (the new-key window: 10 minutes on a client, 1 minute on the broker), starts
-  a one-minute failure backoff per login, and the broker charges lookups that
-  would ask the source to a per-login budget (10 per hour). Do not add a
-  second, unbounded way to reach GitHub.
+  a one-minute failure backoff per login (a final failure, `ErrLookupFinal`,
+  is an answer and backs off for the negative TTL, 10 minutes), and the broker
+  charges lookups that would ask the source to a per-login budget (10 per
+  hour). Do not add a second, unbounded way to reach GitHub.
 - **A client works as the login the broker names** (`whoami`, through
   `client.BrokerLogin`), not the one in the credentials file: the adapters and
   the commands that send or receive.

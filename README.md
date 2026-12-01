@@ -646,10 +646,11 @@ set.
   sender's keys, and it does not guess. Such a receiver sees nothing from the
   held log until GitHub answers, and a broker with `PEERBUS_REQUIRE_SIGNED`
   answers `keys_unavailable` to posts. The broker and the client both back off
-  for a minute after a failed request (the client keeps the backoff in
-  `keys-cache.json`, so a new `peerbus pull` inside the minute does not ask
-  either), a lookup reads one page of each key list (at most two requests; a
-  sender with more than 100 keys in a list is `attested`, never checked) and
+  for a minute after a failed request, and for 10 minutes after one that
+  cannot change (the client keeps the backoff in `keys-cache.json`, so a new
+  `peerbus pull` inside it does not ask either), a lookup reads one page of
+  each key list (at most two requests; a sender with more than 100 keys in a
+  list is `attested`, never checked) and
   the broker allows 10 key lookups per login per hour that ask GitHub, so an
   outage or a sender cannot use up the GitHub quota (60 requests
   an hour without a token; the broker warns at start when a GitHub broker has

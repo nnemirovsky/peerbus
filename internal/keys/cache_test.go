@@ -364,7 +364,10 @@ func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
 // TestCacheFinalFailureStaysFinal: a request that fails for good
 // (ErrLookupFinal) is final for the lookup that made it and for every lookup
 // its backoff answers, missing entry and key miss alike, while a stale entry
-// that holds the key still binds; a failure that can change never is.
+// that holds the key still binds. Its backoff lasts NegativeTTL, like an
+// answer of "no keys", so the source is asked for the login once per
+// NegativeTTL; a failure that can change is never final and is asked again
+// after FailBackoff.
 func TestCacheFinalFailureStaysFinal(t *testing.T) {
 	held, other := newKey(t), newKey(t)
 	finalErr := fmt.Errorf("%w: github ssh_signing_keys of alice lists more than 100 keys", keys.ErrLookupFinal)
@@ -378,6 +381,18 @@ func TestCacheFinalFailureStaysFinal(t *testing.T) {
 			if !errors.Is(err, keys.ErrLookupFinal) || asked != (i == 0) {
 				t.Fatalf("%s: err %v, asked %v; want a final failure", name, err, asked)
 			}
+		}
+		clock.advance(keys.DefaultFailBackoff)
+		if _, asked, err := missKey(t, c, src, held); !errors.Is(err, keys.ErrLookupFinal) || asked {
+			t.Fatalf("past FailBackoff: err %v, asked %v; want the final failure without a request", err, asked)
+		}
+		clock.advance(keys.DefaultNegativeTTL - keys.DefaultFailBackoff - time.Second)
+		if _, asked, err := missKey(t, c, src, held); !errors.Is(err, keys.ErrLookupFinal) || asked {
+			t.Fatalf("inside NegativeTTL: err %v, asked %v; want the final failure without a request", err, asked)
+		}
+		clock.advance(time.Second)
+		if _, asked, err := missKey(t, c, src, held); !errors.Is(err, keys.ErrLookupFinal) || !asked {
+			t.Fatalf("after NegativeTTL: err %v, asked %v; want a new request", err, asked)
 		}
 	})
 	t.Run("a miss of a stale entry", func(t *testing.T) {
@@ -435,10 +450,12 @@ func TestCacheFinalFailureStaysFinal(t *testing.T) {
 		if !errors.Is(err, keys.ErrLookupFinal) || !errors.Is(err, keys.ErrKeyUnconfirmed) || asked {
 			t.Fatalf("the same key after the backoff: err %v, asked %v; want a final failure without a request", err, asked)
 		}
-		// a later failure that can change is no longer final for it
+		// a later failure that can change (an explicit re-check, which asks
+		// inside the backoff) is no longer final for it
 		src.fail(errors.New("answered 503 Service Unavailable"))
-		if _, asked, _ := missKey(t, c, src, newKey(t)); !asked {
-			t.Fatal("another key did not ask after the backoff")
+		before := src.count()
+		if _, err := c.Fresh().Keys(context.Background(), "alice", ""); err == nil || src.count() != before+1 {
+			t.Fatalf("the re-check: err %v, %d requests; want one that fails", err, src.count()-before)
 		}
 		if _, _, err := missKey(t, c, src, other); err == nil || errors.Is(err, keys.ErrLookupFinal) {
 			t.Fatalf("after a failure that can change: err %v, want a failure that is not final", err)
@@ -452,6 +469,10 @@ func TestCacheFinalFailureStaysFinal(t *testing.T) {
 			if _, _, err := missKey(t, c, src, held); err == nil || errors.Is(err, keys.ErrLookupFinal) {
 				t.Fatalf("%s: err %v, want a failure that is not final", name, err)
 			}
+		}
+		clock.advance(keys.DefaultFailBackoff)
+		if _, asked, err := missKey(t, c, src, held); err == nil || errors.Is(err, keys.ErrLookupFinal) || !asked {
+			t.Fatalf("after FailBackoff: err %v, asked %v; want a new request that fails, not finally", err, asked)
 		}
 	})
 }
@@ -909,16 +930,18 @@ func TestCacheWouldFetch(t *testing.T) {
 
 // TestCacheSnapshotCarriesTheBackoff: a failure backoff that lasts goes
 // through Snapshot and Load, so a cache loaded inside it asks the source
-// nothing until it is over, a final failure stays final, and a backoff that
-// is over or that a later answer ended is left out.
+// nothing until it is over (FailBackoff, NegativeTTL for a final failure), a
+// final failure stays final, and a backoff that is over or that a later
+// answer ended is left out.
 func TestCacheSnapshotCarriesTheBackoff(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		err   error
 		final bool
+		lasts time.Duration
 	}{
-		{"a failure", errDown, false},
-		{"a final failure", fmt.Errorf("%w: answered 410 Gone", keys.ErrLookupFinal), true},
+		{"a failure", errDown, false, keys.DefaultFailBackoff},
+		{"a final failure", fmt.Errorf("%w: answered 410 Gone", keys.ErrLookupFinal), true, keys.DefaultNegativeTTL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			clock := newClock()
@@ -937,7 +960,7 @@ func TestCacheSnapshotCarriesTheBackoff(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			clock.advance(keys.DefaultFailBackoff - time.Second)
+			clock.advance(tt.lasts - time.Second)
 			fresh := newStub()
 			loaded := newCache(fresh, clock, "src")
 			loaded.Load(snap)

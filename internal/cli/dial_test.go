@@ -251,41 +251,64 @@ func TestDialMissRefreshIsTenMinutes(t *testing.T) {
 }
 
 // TestDialKeepsTheFailureBackoffAcrossProcesses: a failed GitHub request is
-// saved with the key cache, so a process that starts inside the minute after
-// it (a `pull` or a `verify` run in a loop) asks GitHub nothing and reports
-// the keys as unavailable; after the minute it asks.
+// saved with the key cache, so a process that starts inside its backoff (a
+// `pull` or a `verify` run in a loop) asks GitHub nothing and reports what the
+// first one did; after the backoff it asks. The backoff of a failure that can
+// change is a minute and its keys are unavailable (unchecked); that of a
+// final failure (a 4xx that is no rate limit) lasts the negative TTL, ten
+// minutes, like an answer of "no keys", and the message is final attested.
 func TestDialKeepsTheFailureBackoffAcrossProcesses(t *testing.T) {
-	k := newKeyEnv(t, "github")
-	signer, pub := newTestSSHSigner(t)
-	k.gh.AddSigningKey("bob", pub)
-	rec := k.bobSends(signer, "hi")
-	classify := func() trust.Result {
-		t.Helper()
-		return trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...)
-	}
-	k.gh.FailNext(http.StatusServiceUnavailable)
-	if res := classify(); res.Tier != trust.TierAttested || !res.Unchecked {
-		t.Fatalf("first process: %+v, want unchecked", res)
-	}
-	asked := k.githubRequests()
-	if asked == 0 {
-		t.Fatal("the first process did not ask GitHub")
-	}
+	for _, tt := range []struct {
+		name   string
+		status int
+		final  bool
+		lasts  time.Duration
+	}{
+		{"a failure that can change", http.StatusServiceUnavailable, false, keys.DefaultFailBackoff},
+		{"a final failure", http.StatusGone, true, keys.DefaultNegativeTTL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := newKeyEnv(t, "github")
+			signer, pub := newTestSSHSigner(t)
+			k.gh.AddSigningKey("bob", pub)
+			rec := k.bobSends(signer, "hi")
+			classify := func() trust.Result {
+				t.Helper()
+				return trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...)
+			}
+			failed := func(res trust.Result) bool {
+				return res.Tier == trust.TierAttested && res.Unchecked != tt.final
+			}
+			k.gh.FailNext(tt.status)
+			if res := classify(); !failed(res) {
+				t.Fatalf("first process: %+v, want attested, unchecked %v", res, !tt.final)
+			}
+			asked := k.githubRequests()
+			if asked == 0 {
+				t.Fatal("the first process did not ask GitHub")
+			}
 
-	k.env.clock.Advance(keys.DefaultFailBackoff - time.Second)
-	if res := classify(); res.Tier != trust.TierAttested || !res.Unchecked {
-		t.Fatalf("second process inside the backoff: %+v, want unchecked", res)
-	}
-	if n := k.githubRequests(); n != asked {
-		t.Fatalf("the second process asked GitHub inside the backoff (%d requests, was %d)", n, asked)
-	}
+			for _, step := range []time.Duration{keys.DefaultFailBackoff - time.Second, tt.lasts - keys.DefaultFailBackoff} {
+				if step == 0 {
+					continue
+				}
+				k.env.clock.Advance(step)
+				if res := classify(); !failed(res) {
+					t.Fatalf("a process inside the backoff: %+v, want attested, unchecked %v", res, !tt.final)
+				}
+				if n := k.githubRequests(); n != asked {
+					t.Fatalf("a process asked GitHub inside the backoff (%d requests, was %d)", n, asked)
+				}
+			}
 
-	k.env.clock.Advance(time.Second)
-	if res := classify(); res.Tier != trust.TierSigned {
-		t.Fatalf("third process after the backoff: %+v, want signed", res)
-	}
-	if n := k.githubRequests(); n == asked {
-		t.Fatal("the process after the backoff did not ask GitHub")
+			k.env.clock.Advance(time.Second)
+			if res := classify(); res.Tier != trust.TierSigned {
+				t.Fatalf("the process after the backoff: %+v, want signed", res)
+			}
+			if n := k.githubRequests(); n == asked {
+				t.Fatal("the process after the backoff did not ask GitHub")
+			}
+		})
 	}
 }
 

@@ -33,7 +33,9 @@ const (
 	// from the context of any one caller.
 	DefaultFetchTimeout = 30 * time.Second
 	// DefaultFailBackoff is how long, after a request for a login failed,
-	// the cache answers lookups of that login without asking the source.
+	// the cache answers lookups of that login without asking the source. A
+	// failure that is final (ErrLookupFinal) is an answer, and its backoff
+	// lasts DefaultNegativeTTL, as an answer of "no keys" does.
 	DefaultFailBackoff = time.Minute
 )
 
@@ -44,8 +46,9 @@ const (
 var ErrKeyUnconfirmed = errors.New("keys: the key could not be confirmed")
 
 // ErrSourceBackoff reports that a request for the login failed less than
-// FailBackoff ago, so the source was not asked again. It is not final: the
-// lookup failed, and one after the backoff asks.
+// FailBackoff ago (NegativeTTL for a final failure), so the source was not
+// asked again. On its own it is not final: the lookup failed, and one after
+// the backoff asks. The backoff of a final failure wraps that failure too.
 var ErrSourceBackoff = errors.New("keys: the source failed moments ago and is not asked again yet")
 
 // Prober is a Resolver that can tell, without asking anyone, whether a
@@ -111,11 +114,13 @@ type CacheConfig struct {
 // at most one source lookup per login per FailBackoff, whatever the lookups
 // ask for (a lookup of keys.GitHub makes at most two requests). A lookup that would join a request in flight still joins it, and a
 // successful answer ends the backoff. Fresh ignores the backoff. A request
-// whose error wraps ErrLookupFinal starts the backoff too, and every lookup
-// of the login the backoff answers then wraps that error as well, as does
-// the refresh limit of a key of the login for the rest of its MissRefresh
-// (longer than the backoff on a client): the answer it stands for cannot
-// change by asking again, so neither can the lookup's.
+// whose error wraps ErrLookupFinal is an answer that cannot change by asking
+// again, so it is kept like an answer of "no keys": its backoff lasts
+// NegativeTTL, not FailBackoff, and every lookup of the login the backoff
+// answers wraps that error as well, as does the refresh limit of a key of the
+// login for the rest of its MissRefresh. So a sender whose keys GitHub
+// refuses for good (a list longer than one page) costs at most one source
+// lookup per login per NegativeTTL, like a sender with no keys.
 //
 // Concurrent lookups of one login share one request. That request runs on a
 // context of its own, with the values of the caller that started it but not
@@ -145,6 +150,16 @@ type Cache struct {
 type failure struct {
 	at    time.Time
 	final error
+}
+
+// lasts is how long the backoff of f lasts: FailBackoff, or NegativeTTL when
+// f is final, since a final failure is an answer that asking again within
+// the window of an answer of "no keys" would only repeat.
+func (f failure) lasts() time.Duration {
+	if f.final != nil {
+		return DefaultNegativeTTL
+	}
+	return DefaultFailBackoff
 }
 
 // refreshKey names the key of a login a miss refresh was for.
@@ -263,7 +278,7 @@ type decision struct {
 func (c *Cache) decide(now time.Time, login, want string) decision {
 	_, inFlight := c.flights[login]
 	var backoff error
-	if f, ok := c.failed[login]; ok && !inFlight && now.Sub(f.at) < DefaultFailBackoff {
+	if f, ok := c.failed[login]; ok && !inFlight && now.Sub(f.at) < f.lasts() {
 		backoff = fmt.Errorf("%w: it failed %s ago", ErrSourceBackoff, now.Sub(f.at).Round(time.Second))
 		if f.final != nil {
 			// the answer the backoff stands for is final: so is this one
@@ -436,7 +451,7 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 		delete(c.failed, login)
 	default:
 		for l, f := range c.failed {
-			if now.Sub(f.at) >= DefaultFailBackoff {
+			if now.Sub(f.at) >= f.lasts() {
 				delete(c.failed, l)
 			}
 		}
@@ -509,7 +524,7 @@ func (c *Cache) Snapshot() Snapshot {
 		logins[login] = es
 	}
 	for login, f := range c.failed {
-		if now.Sub(f.at) >= DefaultFailBackoff {
+		if now.Sub(f.at) >= f.lasts() {
 			continue
 		}
 		es, ok := logins[login]
