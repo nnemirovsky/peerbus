@@ -101,13 +101,14 @@ type Empty struct{}
 
 // InfoReply is the reply of GET /v2/info, the one call that needs no token.
 type InfoReply struct {
-	ProtocolVersion   string     `json:"protocol_version"`
-	BrokerVersion     string     `json:"broker_version"`
-	Auth              InfoAuth   `json:"auth"`
-	Limits            InfoLimits `json:"limits"`
-	RetentionSeconds  int64      `json:"retention_seconds"`
-	SessionTTLSeconds int64      `json:"session_ttl_seconds"`
-	KeepaliveSeconds  int        `json:"keepalive_seconds"`
+	ProtocolVersion   string      `json:"protocol_version"`
+	BrokerVersion     string      `json:"broker_version"`
+	Auth              InfoAuth    `json:"auth"`
+	Limits            InfoLimits  `json:"limits"`
+	Signing           InfoSigning `json:"signing"`
+	RetentionSeconds  int64       `json:"retention_seconds"`
+	SessionTTLSeconds int64       `json:"session_ttl_seconds"`
+	KeepaliveSeconds  int         `json:"keepalive_seconds"`
 }
 
 // InfoAuth says how a client logs in to this broker.
@@ -123,6 +124,14 @@ type InfoLimits struct {
 	MaxMessageBytes   int   `json:"max_message_bytes"`
 	RateLimit         int   `json:"rate_limit"`
 	RateWindowSeconds int64 `json:"rate_window_seconds"`
+}
+
+// InfoSigning says which signature algorithms this broker takes and whether it
+// refuses a post without a broker-verified SSH signature. It names no key
+// server: a client takes nothing from it but RequireSigned.
+type InfoSigning struct {
+	Algorithms    []string `json:"algorithms"`
+	RequireSigned bool     `json:"require_signed"`
 }
 
 // DeviceStartReply is the reply of auth/device/start. The user opens

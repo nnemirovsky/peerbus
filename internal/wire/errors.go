@@ -29,6 +29,9 @@ const (
 	CodeUnsupportedMediaType = "unsupported_media_type"
 	CodeRateLimited          = "rate_limited"
 	CodeInternal             = "internal"
+	CodeInvalidSignature     = "invalid_signature"
+	CodeSignatureRequired    = "signature_required"
+	CodeKeysUnavailable      = "keys_unavailable"
 )
 
 // statusByCode is the one place that ties an error code to its HTTP status.
@@ -55,6 +58,9 @@ var statusByCode = map[string]int{
 	CodeUnsupportedMediaType: http.StatusUnsupportedMediaType,
 	CodeRateLimited:          http.StatusTooManyRequests,
 	CodeInternal:             http.StatusInternalServerError,
+	CodeInvalidSignature:     http.StatusBadRequest,
+	CodeSignatureRequired:    http.StatusForbidden,
+	CodeKeysUnavailable:      http.StatusServiceUnavailable,
 }
 
 // StatusOf returns the HTTP status of an error code, and 500 for a code this
@@ -183,3 +189,14 @@ func RateLimited(message string, retryAfterSeconds int) *Error {
 
 // Internal reports that the broker failed.
 func Internal(message string) *Error { return newError(CodeInternal, message) }
+
+// InvalidSignature reports a signature that is malformed or does not verify.
+func InvalidSignature(message string) *Error { return newError(CodeInvalidSignature, message) }
+
+// SignatureRequired reports a post without a broker-verified SSH signature on
+// a broker that requires one.
+func SignatureRequired(message string) *Error { return newError(CodeSignatureRequired, message) }
+
+// KeysUnavailable reports that the sender's keys could not be looked up. It
+// is a server error, so a client retries it.
+func KeysUnavailable(message string) *Error { return newError(CodeKeysUnavailable, message) }

@@ -38,6 +38,9 @@ func TestErrorConstructors(t *testing.T) {
 		{UnsupportedMediaType("m"), "unsupported_media_type", 415},
 		{RateLimited("m", 7), "rate_limited", 429},
 		{Internal("m"), "internal", 500},
+		{InvalidSignature("m"), "invalid_signature", 400},
+		{SignatureRequired("m"), "signature_required", 403},
+		{KeysUnavailable("m"), "keys_unavailable", 503},
 	}
 	seen := map[string]bool{}
 	for _, tc := range cases {
@@ -167,6 +170,20 @@ func TestIsCode(t *testing.T) {
 	} {
 		if got := IsCode(tc.err, tc.codes...); got != tc.want {
 			t.Errorf("%s: IsCode = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestKeysUnavailableIsRetryable: client.Retryable repeats a call that
+// failed with a status of 500 or more, so a lookup that failed for the
+// moment must be one, and a refusal that will not change must not be.
+func TestKeysUnavailableIsRetryable(t *testing.T) {
+	if got := KeysUnavailable("m").Status; got < http.StatusInternalServerError {
+		t.Fatalf("keys_unavailable status = %d, want a server error", got)
+	}
+	for _, err := range []*Error{InvalidSignature("m"), SignatureRequired("m")} {
+		if err.Status >= http.StatusInternalServerError {
+			t.Fatalf("%s status = %d, want a client error", err.Code, err.Status)
 		}
 	}
 }

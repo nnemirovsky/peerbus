@@ -59,7 +59,7 @@ func TestInfo(t *testing.T) {
 			SessionTTLSeconds: 2592000,
 			KeepaliveSeconds:  20,
 		}
-		if got := tb.svc.Info(); got != want {
+		if got := tb.svc.Info(); !reflect.DeepEqual(got, want) {
 			t.Errorf("Info() = %+v, want %+v", got, want)
 		}
 	})
@@ -82,7 +82,7 @@ func TestInfo(t *testing.T) {
 			SessionTTLSeconds: 7200,
 			KeepaliveSeconds:  1,
 		}
-		if got := tb.svc.Info(); got != want {
+		if got := tb.svc.Info(); !reflect.DeepEqual(got, want) {
 			t.Errorf("Info() = %+v, want %+v", got, want)
 		}
 	})

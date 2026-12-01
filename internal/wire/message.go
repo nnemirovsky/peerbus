@@ -1,10 +1,53 @@
 package wire
 
-import "time"
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+)
 
 // AlgHMAC is the signature algorithm of a shared-secret signature: the
 // lowercase hex of HMAC-SHA256(secret, payload bytes).
 const AlgHMAC = "hmac-sha256"
+
+// AlgSSHSig is the signature algorithm of an SSH key signature: the standard
+// padded base64 of the binary OpenSSH SSHSIG blob (namespace "peerbus") over
+// the payload bytes.
+const AlgSSHSig = "sshsig"
+
+// MaxSigValueLen is the longest sig.value, in bytes of the encoded text, a
+// broker accepts.
+const MaxSigValueLen = 8192
+
+// ValidSigValue checks the encoding of a signature value for its algorithm:
+// non-empty hex for AlgHMAC, canonical standard padded base64 for AlgSSHSig,
+// at most MaxSigValueLen bytes either way. Canonical means that decoding and
+// encoding again gives the same text, so one signature has one spelling (Go's
+// decoder skips line breaks, which would give a blob many).
+func ValidSigValue(alg, value string) error {
+	if value == "" {
+		return errors.New("the value is empty")
+	}
+	if len(value) > MaxSigValueLen {
+		return fmt.Errorf("the value is longer than %d bytes", MaxSigValueLen)
+	}
+	switch alg {
+	case AlgHMAC:
+		if _, err := hex.DecodeString(value); err != nil {
+			return errors.New("the value is not hex")
+		}
+	case AlgSSHSig:
+		raw, err := base64.StdEncoding.DecodeString(value)
+		if err != nil || base64.StdEncoding.EncodeToString(raw) != value {
+			return errors.New("the value is not canonical standard base64")
+		}
+	default:
+		return fmt.Errorf("unknown signature algorithm %q", alg)
+	}
+	return nil
+}
 
 // The values of Attestation.SigCheck: what the broker did with a signature.
 const (
@@ -15,6 +58,9 @@ const (
 	SigCheckUnverified = "unverified"
 	// SigCheckVerified: the broker checked the signature and it holds.
 	SigCheckVerified = "verified"
+	// SigCheckUnknownKey: the signature holds, but the key is not one of the
+	// sender's keys.
+	SigCheckUnknownKey = "unknown_key"
 )
 
 // LogRef names one log. Every message is appended to exactly one: a topic

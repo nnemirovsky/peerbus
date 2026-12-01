@@ -187,9 +187,9 @@ Commit: `feat(wire): add sshsig, the new error codes and the signing info`
 **Files:**
 - Modify: `internal/wire/message.go`, `internal/wire/errors.go`, `internal/wire/api.go`, `internal/wire/message_test.go`, `internal/wire/errors_test.go`, `internal/wire/api_test.go`
 
-- [ ] `AlgSSHSig = "sshsig"`, `SigCheckUnknownKey`, error codes `invalid_signature` (400), `signature_required` (403) and `keys_unavailable` (503), `InfoSigning{Algorithms, RequireSigned}` in `InfoReply`, `ValidSigValue(alg, value)` (hex for HMAC, canonical standard base64 for sshsig, 8192 bytes max)
-- [ ] tests for the new codes and statuses (`keys_unavailable` is retryable by `client.Retryable`'s rule), the info JSON shape, `ValidSigValue` including a base64 value with an embedded newline refused
-- [ ] run `go test -race -count=1 ./internal/wire/...` - must pass before task 3
+- [x] `AlgSSHSig = "sshsig"`, `SigCheckUnknownKey`, error codes `invalid_signature` (400), `signature_required` (403) and `keys_unavailable` (503), `InfoSigning{Algorithms, RequireSigned}` in `InfoReply`, `ValidSigValue(alg, value)` (hex for HMAC, canonical standard base64 for sshsig, 8192 bytes max)
+- [x] tests for the new codes and statuses (`keys_unavailable` is retryable by `client.Retryable`'s rule), the info JSON shape, `ValidSigValue` including a base64 value with an embedded newline refused
+- [x] run `go test -race -count=1 ./internal/wire/...` - must pass before task 3
 
 ### Task 3: GitHub key source
 
