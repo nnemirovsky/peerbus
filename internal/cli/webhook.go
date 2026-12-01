@@ -150,15 +150,7 @@ func (a *app) webhookTest(ctx context.Context, args []string) error {
 // from the broker, so each goes through framing.Field. The secret is not in
 // it: the broker never returns one.
 func (a *app) printWebhook(h wire.WebhookInfo) {
-	w := a.stdout()
-	p := func(format string, args ...any) {
-		for i, arg := range args {
-			if s, ok := arg.(string); ok {
-				args[i] = framing.Field(s)
-			}
-		}
-		_, _ = fmt.Fprintf(w, format, args...)
-	}
+	p := fieldPrinter(a.stdout())
 	p("url:      %s\n", h.URL)
 	p("format:   %s\n", h.Format)
 	if h.Header != "" {

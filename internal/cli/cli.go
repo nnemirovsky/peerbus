@@ -687,6 +687,22 @@ func jsonLine(v any) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+// fieldPrinter returns a Printf to w for the human form of a report whose
+// values came from outside (a broker's answers and error messages, a key
+// server's answer): every string argument goes through framing.Field, so
+// none may start a line of its own or act on a terminal. Write errors are
+// ignored, as for every other line a command prints.
+func fieldPrinter(w io.Writer) func(format string, args ...any) {
+	return func(format string, args ...any) {
+		for i, arg := range args {
+			if s, ok := arg.(string); ok {
+				args[i] = framing.Field(s)
+			}
+		}
+		_, _ = fmt.Fprintf(w, format, args...)
+	}
+}
+
 // errInterrupted is what readInput returns when the command was told to stop
 // while it was waiting for input.
 var errInterrupted = errors.New("interrupted while waiting for input")
