@@ -37,11 +37,14 @@ const (
 //
 // It asks for the account's SSH signing keys. Only when GitHub answers that
 // the account has none (a 200 with an empty list) does it ask for the
-// authentication keys, which GitHub also serves to anybody. A 404 means the
-// login is not a GitHub account and is an empty Set. Anything else, on any
-// page of either list, fails the whole lookup: no partial Set, and never a
-// fall back to authentication keys because the signing keys could not be
-// read.
+// authentication keys, which GitHub also serves to anybody. What decides is
+// the list GitHub sent, not the keys that parsed: a signing list whose every
+// entry is skipped is an empty Set, never a reason to take the authentication
+// keys. A 404 on the signing list means the login is not a GitHub account and
+// is an empty Set, with no second request. Anything else, on any page of
+// either list, fails the whole lookup (a body of null included): no partial
+// Set, and never a fall back to authentication keys because the signing keys
+// could not be read.
 //
 // The zero value is not usable: APIURL is required.
 type GitHub struct {
@@ -71,8 +74,11 @@ func (g *GitHub) Keys(ctx context.Context, login, _ string) (Set, error) {
 		return Set{}, err
 	}
 	var set Set
-	if len(signing) > 0 {
-		for _, k := range signing {
+	if !signing.found {
+		return set, nil
+	}
+	if signing.listed > 0 {
+		for _, k := range signing.keys {
 			set.Add(k, SourceGitHubSigning)
 		}
 		return set, nil
@@ -81,49 +87,60 @@ func (g *GitHub) Keys(ctx context.Context, login, _ string) (Set, error) {
 	if err != nil {
 		return Set{}, err
 	}
-	for _, k := range auth {
+	for _, k := range auth.keys {
 		set.Add(k, SourceGitHubAuth)
 	}
 	return set, nil
 }
 
+// keyList is what one key list of a login held.
+type keyList struct {
+	// keys is the entries that parsed.
+	keys []ssh.PublicKey
+	// listed counts every entry GitHub listed, the skipped ones included.
+	listed int
+	// found is false when the first page was a 404.
+	found bool
+}
+
 // list reads every page of one key list of login. A 404 on the first page
-// is an empty list.
-func (g *GitHub) list(ctx context.Context, login, kind string) ([]ssh.PublicKey, error) {
+// is a list that was not found.
+func (g *GitHub) list(ctx context.Context, login, kind string) (keyList, error) {
 	base, err := url.Parse(g.APIURL)
 	if err != nil || base.Host == "" {
-		return nil, fmt.Errorf("keys: github api url %q is not an address", g.APIURL)
+		return keyList{}, fmt.Errorf("keys: github api url %q is not an address", g.APIURL)
 	}
 	next := fmt.Sprintf("%s/users/%s/%s?per_page=%d", strings.TrimRight(g.APIURL, "/"), url.PathEscape(login), kind, perPage)
-	var out []ssh.PublicKey
+	out := keyList{found: true}
 	for page := 1; ; page++ {
 		if page > maxPages {
-			return nil, fmt.Errorf("keys: github %s of %s run over %d pages", kind, login, maxPages)
+			return keyList{}, fmt.Errorf("keys: github %s of %s run over %d pages", kind, login, maxPages)
 		}
 		entries, link, found, err := g.page(ctx, next)
 		if err != nil {
-			return nil, fmt.Errorf("keys: github %s of %s: %w", kind, login, err)
+			return keyList{}, fmt.Errorf("keys: github %s of %s: %w", kind, login, err)
 		}
 		if !found {
 			if page == 1 {
-				return nil, nil
+				return keyList{}, nil
 			}
-			return nil, fmt.Errorf("keys: github %s of %s: page %d is gone", kind, login, page)
+			return keyList{}, fmt.Errorf("keys: github %s of %s: page %d is gone", kind, login, page)
 		}
+		out.listed += len(entries)
 		for _, e := range entries {
 			key, _, _, _, perr := ssh.ParseAuthorizedKey([]byte(e.Key))
 			if perr != nil {
 				g.log().Warn("skipping a key github listed that does not parse", "login", login, "list", kind, "id", e.ID)
 				continue
 			}
-			out = append(out, key)
+			out.keys = append(out.keys, key)
 		}
 		if link == "" {
 			return out, nil
 		}
 		target, err := base.Parse(link)
 		if err != nil || target.Scheme != base.Scheme || target.Host != base.Host {
-			return nil, fmt.Errorf("keys: github %s of %s: next page %q is not on %s", kind, login, link, base.Host)
+			return keyList{}, fmt.Errorf("keys: github %s of %s: next page %q is not on %s", kind, login, link, base.Host)
 		}
 		next = target.String()
 	}
@@ -167,6 +184,11 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 	}
 	if err := json.Unmarshal(body, &entries); err != nil {
 		return nil, "", false, fmt.Errorf("reply is not a key list: %w", err)
+	}
+	// An empty array leaves entries an empty slice, a null leaves it nil: a
+	// null is not GitHub's answer that the list is empty.
+	if entries == nil {
+		return nil, "", false, errors.New("reply is null, not a key list")
 	}
 	return entries, nextLink(resp.Header.Values("Link")), true, nil
 }

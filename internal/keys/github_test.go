@@ -131,10 +131,56 @@ func TestGitHubFallbackOnlyOnEmptySigningList(t *testing.T) {
 }
 
 func TestGitHubNotFoundIsEmpty(t *testing.T) {
-	_, gh := newFake(t)
+	fake, gh := newFake(t)
 	set, err := lookup(t, gh, "nobody")
 	if err != nil || len(set.Keys) != 0 {
 		t.Fatalf("got %v, %v; want an empty set", fingerprints(set), err)
+	}
+	// A 404 on the signing list is final: the authentication list is not
+	// asked.
+	if got := fake.Requests(); !slices.Equal(got, []string{"GET /users/nobody/ssh_signing_keys"}) {
+		t.Fatalf("requests = %v", got)
+	}
+}
+
+// TestGitHubFallbackDecidedByTheListedEntries checks that the authentication
+// keys are taken only when GitHub listed no signing key at all, not when the
+// signing keys it listed failed to parse or its answer was not a list.
+func TestGitHubFallbackDecidedByTheListedEntries(t *testing.T) {
+	auth := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(newKey(t))))
+	tests := []struct {
+		name    string
+		signing string
+		wantErr bool
+	}{
+		{"every listed signing key is skipped", `[{"id":1,"key":"ssh-ed25519 not-base64"},{"id":2,"key":"sk-future-key AAAA"}]`, false},
+		{"a signing list of null", `null`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var paths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				paths = append(paths, r.URL.Path)
+				mu.Unlock()
+				if strings.HasSuffix(r.URL.Path, "/ssh_signing_keys") {
+					_, _ = w.Write([]byte(tt.signing))
+					return
+				}
+				_, _ = fmt.Fprintf(w, `[{"id":9,"key":%q}]`, auth)
+			}))
+			t.Cleanup(srv.Close)
+			set, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
+			if (err != nil) != tt.wantErr || len(set.Keys) != 0 {
+				t.Fatalf("got %v, %v; want no keys (error %v)", fingerprints(set), err, tt.wantErr)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(paths, []string{"/users/alice/ssh_signing_keys"}) {
+				t.Fatalf("requests = %v, want the signing list only", paths)
+			}
+		})
 	}
 }
 
@@ -239,6 +285,9 @@ func TestGitHubRefusals(t *testing.T) {
 		}},
 		{"a reply that is not a list", func(string) http.HandlerFunc {
 			return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"message":"hi"}`)) }
+		}},
+		{"a reply of null", func(string) http.HandlerFunc {
+			return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`null`)) }
 		}},
 		{"a forbidden answer", func(string) http.HandlerFunc {
 			return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }
