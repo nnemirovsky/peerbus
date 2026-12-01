@@ -3,11 +3,13 @@ package mcp_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/mcp"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // TestStdioToolsListGolden pins the tools/list reply of the stdio server for
@@ -163,5 +165,79 @@ func TestCoreGatesToolsOnTheBus(t *testing.T) {
 	draining, _ := handle(t, c, drainBus{fakeBus: &fakeBus{}}, list)
 	if strings.Contains(plain, "bus_drain") || !strings.Contains(draining, "bus_drain") {
 		t.Fatalf("bus_drain gating:\n%s\n%s", plain, draining)
+	}
+}
+
+// remoteBus is a bus that has the optional message lookup and the webhook
+// tools, and records what the tools passed it.
+type remoteBus struct {
+	*fakeBus
+	gotID  string
+	gotSet wire.WebhookSetRequest
+}
+
+func (b *remoteBus) GetMessage(_ context.Context, id string) (map[string]any, error) {
+	b.gotID = id
+	return map[string]any{"message": map[string]any{"id": id}, "text": "framed"}, nil
+}
+
+func (b *remoteBus) WebhookSet(_ context.Context, req wire.WebhookSetRequest) (wire.WebhookInfo, error) {
+	b.gotSet = req
+	return wire.WebhookInfo{URL: "https://hooks.example/…", State: wire.WebhookStateActive}, nil
+}
+
+func (b *remoteBus) WebhookShow(context.Context) (wire.WebhookInfo, error) {
+	return wire.WebhookInfo{}, errors.New("no webhook")
+}
+
+func (b *remoteBus) WebhookClear(context.Context) error { return nil }
+
+func (b *remoteBus) WebhookTest(context.Context) (wire.WebhookTestReply, error) {
+	return wire.WebhookTestReply{Status: 0, Error: "timeout"}, nil
+}
+
+// TestCoreOffersTheRemoteTools: bus_message_get and the bus_webhook_* tools
+// exist for a bus that implements MessageGetter and Webhooks, and for no
+// other: for any other bus they are unknown tools.
+func TestCoreOffersTheRemoteTools(t *testing.T) {
+	c := mcp.NewCore()
+	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	remote := &remoteBus{fakeBus: &fakeBus{}}
+	plain, _ := handle(t, c, &fakeBus{}, list)
+	full, _ := handle(t, c, remote, list)
+	names := []string{"bus_message_get", "bus_webhook_set", "bus_webhook_show", "bus_webhook_clear", "bus_webhook_test"}
+	for _, name := range names {
+		if strings.Contains(plain, name) || !strings.Contains(full, name) {
+			t.Errorf("%s gating:\nplain %s\nfull  %s", name, plain, full)
+		}
+		call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`
+		if reply, _ := handle(t, c, &fakeBus{}, call); !strings.Contains(reply, `"code":-32601`) {
+			t.Errorf("%s on a plain bus = %s, want method not found", name, reply)
+		}
+	}
+
+	get, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_message_get","arguments":{"id":"m1"}}}`)
+	if remote.gotID != "m1" || !strings.Contains(get, `"text":"framed"`) || strings.Contains(get, `"isError":true`) {
+		t.Errorf("message_get: id %q, reply %s", remote.gotID, get)
+	}
+	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_message_get","arguments":{}}}`); !strings.Contains(reply, `"isError":true`) {
+		t.Errorf("message_get without an id = %s, want an in-band error", reply)
+	}
+
+	set, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_set","arguments":{"url":"https://hooks.example/a","secret":"abcdefghijklmnop","format":"standard"}}}`)
+	if want := (wire.WebhookSetRequest{URL: "https://hooks.example/a", Secret: "abcdefghijklmnop", Format: "standard"}); remote.gotSet != want || strings.Contains(set, "abcdefghijklmnop") {
+		t.Errorf("webhook_set: passed %+v, reply %s", remote.gotSet, set)
+	}
+	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_set","arguments":{"url":"https://hooks.example/a"}}}`); !strings.Contains(reply, `"isError":true`) {
+		t.Errorf("webhook_set without a secret = %s", reply)
+	}
+	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_show"}}`); !strings.Contains(reply, `"isError":true`) || !strings.Contains(reply, "no webhook") {
+		t.Errorf("webhook_show = %s, want the bus error in-band", reply)
+	}
+	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_clear"}}`); !strings.Contains(reply, `"cleared":true`) {
+		t.Errorf("webhook_clear = %s", reply)
+	}
+	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_test"}}`); !strings.Contains(reply, `"error":"timeout"`) {
+		t.Errorf("webhook_test = %s", reply)
 	}
 }

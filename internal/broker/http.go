@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -68,6 +69,9 @@ func (a *api) limitBodyTime(w http.ResponseWriter, r *http.Request, size int) {
 type api struct {
 	s      *Service
 	routes map[string]http.Handler
+	// mcp is the protocol core of the remote MCP endpoint, nil when it is
+	// switched off.
+	mcp *mcp.Core
 }
 
 // Handler returns the HTTP API of the service: one route per operation under
@@ -118,6 +122,10 @@ func newAPI(s *Service) *api {
 		wire.PathWebhookShow:   operation(a, s.WebhookShow),
 		wire.PathWebhookClear:  operation(a, s.WebhookClear),
 		wire.PathWebhookTest:   afterHold(a, s.webhookTestPrepare, s.webhookTestPost),
+	}
+	if !s.cfg.DisableMCP {
+		a.mcp = newMCPCore()
+		a.routes[wire.PathMCP] = http.HandlerFunc(a.serveMCP)
 	}
 	return a
 }
@@ -429,14 +437,20 @@ func (a *api) writeJSON(w http.ResponseWriter, status int, v any) {
 		buf.Reset()
 		buf.WriteString(`{"error":{"code":"` + wire.CodeInternal + `","message":"` + internalMessage + `"}}` + "\n")
 	}
+	a.writeBody(w, status, buf.Bytes())
+}
+
+// writeBody writes body, which is JSON, as the reply with the given status:
+// the headers of a JSON reply and the write deadline of writeJSON.
+func (a *api) writeBody(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", wire.ContentTypeJSON)
 	noStore(w.Header())
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	// A writer without deadlines (a test recorder) has no client that could
 	// stall.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, buf.Len())))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, len(body))))
 	w.WriteHeader(status)
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		a.s.log.Debug("reply not written", "bytes", buf.Len(), "err", err)
+	if _, err := w.Write(body); err != nil {
+		a.s.log.Debug("reply not written", "bytes", len(body), "err", err)
 	}
 }

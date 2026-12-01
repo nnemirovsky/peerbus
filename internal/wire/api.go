@@ -33,6 +33,22 @@ const (
 	PathWebhookTest   = "/v2/webhook/test"
 )
 
+// PathMCP is the path of the remote MCP endpoint of a broker. It is not part
+// of the /v2 API: it speaks JSON-RPC, as the Model Context Protocol asks.
+const PathMCP = "/mcp"
+
+// The HTTP names the remote MCP endpoint and the webhook deliveries share.
+// HeaderSession carries the session name of a remote MCP request and, on a
+// webhook delivery, the peer name of the session it is for. MCPSessionParam
+// is the query parameter that names the session when no header does.
+// HeaderMCPProtocolVersion is the header a Model Context Protocol client
+// sends on every request after initialize.
+const (
+	HeaderSession            = "X-Peerbus-Session"
+	MCPSessionParam          = "session"
+	HeaderMCPProtocolVersion = "MCP-Protocol-Version"
+)
+
 // The values of the HTTP headers the API uses: the media type of every
 // request and reply body, the media type of the event stream, and the scheme
 // of the Authorization header that carries a login token.

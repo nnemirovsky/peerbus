@@ -1,0 +1,670 @@
+package broker
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// rpcRequest is a JSON-RPC request of a test.
+func rpcRequest(id any, method string, params any) map[string]any {
+	req := map[string]any{"jsonrpc": "2.0", "method": method}
+	if id != nil {
+		req["id"] = id
+	}
+	if params != nil {
+		req["params"] = params
+	}
+	return req
+}
+
+// mcpHeaders are the headers of a remote MCP request: the bearer token, the
+// session when it is not empty, and any extra header.
+func mcpHeaders(token, session string, extra map[string]string) map[string]string {
+	h := map[string]string{"Content-Type": "application/json"}
+	if token != "" {
+		h["Authorization"] = "Bearer " + token
+	}
+	if session != "" {
+		h[wire.HeaderSession] = session
+	}
+	for name, value := range extra {
+		h[name] = value
+	}
+	return h
+}
+
+// mcpSend posts one JSON-RPC message, or a batch, to /mcp.
+func (tb *testBroker) mcpSend(t *testing.T, header map[string]string, rpc any) reply {
+	t.Helper()
+	body, err := json.Marshal(rpc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return tb.send(t, http.MethodPost, wire.PathMCP, header, body)
+}
+
+// rpcReply is one JSON-RPC reply.
+type rpcReply struct {
+	ID     json.RawMessage `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// decodeRPC decodes the body of a 200 reply that is one JSON-RPC response.
+func decodeRPC(t *testing.T, r reply) rpcReply {
+	t.Helper()
+	if r.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", r.status, r.body)
+	}
+	if got := r.header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	var out rpcReply
+	if err := json.Unmarshal(r.body, &out); err != nil {
+		t.Fatalf("decode %s: %v", r.body, err)
+	}
+	return out
+}
+
+// toolOutcome is what a tools/call came back with.
+type toolOutcome struct {
+	isError    bool
+	text       string
+	structured map[string]any
+}
+
+// outcomeOf reads the result of a tools/call.
+func outcomeOf(t *testing.T, raw json.RawMessage) toolOutcome {
+	t.Helper()
+	var res struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		Structured map[string]any `json:"structuredContent"`
+		IsError    bool           `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || len(res.Content) != 1 {
+		t.Fatalf("tool result %s: %v", raw, err)
+	}
+	return toolOutcome{isError: res.IsError, text: res.Content[0].Text, structured: res.Structured}
+}
+
+// callTool calls a tool of the remote MCP as a static login's session.
+func (tb *testBroker) callTool(t *testing.T, login, session, name string, args any) toolOutcome {
+	t.Helper()
+	return tb.callToolWith(t, tb.token(t, login), session, name, args)
+}
+
+func (tb *testBroker) callToolWith(t *testing.T, token, session, name string, args any) toolOutcome {
+	t.Helper()
+	rpc := decodeRPC(t, tb.mcpSend(t, mcpHeaders(token, session, nil),
+		rpcRequest(1, "tools/call", map[string]any{"name": name, "arguments": args})))
+	if rpc.Error != nil {
+		t.Fatalf("%s: JSON-RPC error %+v", name, rpc.Error)
+	}
+	return outcomeOf(t, rpc.Result)
+}
+
+// okTool calls a tool that has to succeed.
+func (tb *testBroker) okTool(t *testing.T, login, session, name string, args any) toolOutcome {
+	t.Helper()
+	out := tb.callTool(t, login, session, name, args)
+	if out.isError {
+		t.Fatalf("%s failed: %s", name, out.text)
+	}
+	return out
+}
+
+// listedTools returns the names tools/list offers.
+func (tb *testBroker) listedTools(t *testing.T, token string) []string {
+	t.Helper()
+	rpc := decodeRPC(t, tb.mcpSend(t, mcpHeaders(token, "", nil), rpcRequest(1, "tools/list", nil)))
+	var res struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(rpc.Result, &res); err != nil {
+		t.Fatalf("tools/list %s: %v", rpc.Result, err)
+	}
+	names := make([]string, 0, len(res.Tools))
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
+func TestMCP_Auth(t *testing.T) {
+	tb := newTestBroker(t)
+	init := rpcRequest(1, "initialize", map[string]any{"protocolVersion": "2025-06-18"})
+
+	for name, token := range map[string]string{"missing": "", "wrong": "pbt_unknown"} {
+		t.Run(name, func(t *testing.T) {
+			r := tb.mcpSend(t, mcpHeaders(token, "laptop", nil), init)
+			wantError(t, r, wire.CodeUnauthorized)
+			if got := r.header.Get("WWW-Authenticate"); got != "Bearer" {
+				t.Errorf("WWW-Authenticate = %q, want Bearer", got)
+			}
+		})
+	}
+
+	t.Run("revoked", func(t *testing.T) {
+		token := tb.token(t, "bob")
+		if r := tb.mcpSend(t, mcpHeaders(token, "desk", nil), init); r.status != http.StatusOK {
+			t.Fatalf("before the revocation: status %d: %s", r.status, r.body)
+		}
+		if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			t.Fatalf("RevokeToken: %v", err)
+		}
+		wantError(t, tb.mcpSend(t, mcpHeaders(token, "desk", nil), init), wire.CodeUnauthorized)
+	})
+
+	t.Run("not allowed", func(t *testing.T) {
+		denied := newTestBroker(t, withProvider(stubProvider{
+			name:    identity.ProviderStatic,
+			allowed: func(identity.Identity) error { return identity.ErrNotAllowed },
+		}))
+		wantError(t, denied.mcpSend(t, mcpHeaders(denied.token(t, "alice"), "laptop", nil), init), wire.CodeForbidden)
+	})
+}
+
+func TestMCP_Methods(t *testing.T) {
+	tb := newTestBroker(t)
+	for _, method := range []string{http.MethodGet, http.MethodDelete, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			r := tb.send(t, method, wire.PathMCP, mcpHeaders(tb.token(t, "alice"), "laptop", nil), nil)
+			wantError(t, r, wire.CodeMethodNotAllowed)
+			if got := r.header.Get("Allow"); got != http.MethodPost {
+				t.Errorf("Allow = %q, want POST", got)
+			}
+		})
+	}
+}
+
+func TestMCP_Origin(t *testing.T) {
+	init := rpcRequest(1, "ping", nil)
+	tests := []struct {
+		name    string
+		allowed []string
+		origin  string
+		want    int
+	}{
+		{"no origin, empty list", nil, "", http.StatusOK},
+		{"origin, empty list", nil, "https://app.example", http.StatusForbidden},
+		{"origin in the list", []string{"https://app.example"}, "https://app.example", http.StatusOK},
+		{"origin not in the list", []string{"https://app.example"}, "https://evil.example", http.StatusForbidden},
+		{"no origin, a list", []string{"https://app.example"}, "", http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := newTestBroker(t, withConfig(func(c *Config) { c.MCPAllowedOrigins = tt.allowed }))
+			extra := map[string]string{}
+			if tt.origin != "" {
+				extra["Origin"] = tt.origin
+			}
+			r := tb.mcpSend(t, mcpHeaders(tb.token(t, "alice"), "laptop", extra), init)
+			if r.status != tt.want {
+				t.Fatalf("status = %d, want %d; body: %s", r.status, tt.want, r.body)
+			}
+			if tt.want == http.StatusForbidden {
+				wantError(t, r, wire.CodeForbidden)
+			}
+		})
+	}
+
+	// The origin is refused before the token is looked at, so a page that
+	// reached the broker learns nothing about its tokens.
+	tb := newTestBroker(t)
+	r := tb.mcpSend(t, mcpHeaders("pbt_unknown", "laptop", map[string]string{"Origin": "https://evil.example"}), init)
+	wantError(t, r, wire.CodeForbidden)
+}
+
+func TestMCP_Notifications(t *testing.T) {
+	tb := newTestBroker(t)
+	header := mcpHeaders(tb.token(t, "alice"), "", nil)
+	for name, rpc := range map[string]any{
+		"initialized":      rpcRequest(nil, "notifications/initialized", nil),
+		"cancelled":        rpcRequest(nil, "notifications/cancelled", map[string]any{"requestId": 3}),
+		"batch of notices": []any{rpcRequest(nil, "notifications/initialized", nil), rpcRequest(nil, "notifications/cancelled", nil)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := tb.mcpSend(t, header, rpc)
+			if r.status != http.StatusAccepted || len(r.body) != 0 {
+				t.Fatalf("status = %d with body %q, want 202 and none", r.status, r.body)
+			}
+		})
+	}
+
+	// A batch with one request is answered with an array of that one reply.
+	r := tb.mcpSend(t, header, []any{rpcRequest(nil, "notifications/initialized", nil), rpcRequest(7, "ping", nil)})
+	if r.status != http.StatusOK || !bytes.HasPrefix(r.body, []byte("[")) {
+		t.Fatalf("status = %d, body %s, want an array", r.status, r.body)
+	}
+}
+
+func TestMCP_Initialize(t *testing.T) {
+	tb := newTestBroker(t)
+	header := mcpHeaders(tb.token(t, "alice"), "", nil)
+	tests := []struct{ asked, want string }{
+		{"2025-11-25", "2025-11-25"},
+		{"2025-06-18", "2025-06-18"},
+		{"2025-03-26", "2025-03-26"},
+		{"2024-11-05", "2025-11-25"},
+		{"2099-01-01", "2025-11-25"},
+		{"2026-07-28", "2025-11-25"},
+		{"", "2025-11-25"},
+	}
+	for _, tt := range tests {
+		t.Run("asked "+tt.asked, func(t *testing.T) {
+			rpc := decodeRPC(t, tb.mcpSend(t, header, rpcRequest(1, "initialize", map[string]any{
+				"protocolVersion": tt.asked, "capabilities": map[string]any{},
+				"clientInfo": map[string]any{"name": "test", "version": "1"},
+			})))
+			var res struct {
+				ProtocolVersion string         `json:"protocolVersion"`
+				Capabilities    map[string]any `json:"capabilities"`
+				ServerInfo      struct {
+					Name string `json:"name"`
+				} `json:"serverInfo"`
+				Instructions string `json:"instructions"`
+			}
+			if err := json.Unmarshal(rpc.Result, &res); err != nil {
+				t.Fatalf("initialize %s: %v", rpc.Result, err)
+			}
+			if res.ProtocolVersion != tt.want {
+				t.Errorf("protocolVersion = %q, want %q", res.ProtocolVersion, tt.want)
+			}
+			if _, ok := res.Capabilities["tools"]; !ok || len(res.Capabilities) != 1 {
+				t.Errorf("capabilities = %v, want tools only", res.Capabilities)
+			}
+			if res.ServerInfo.Name != "peerbus" {
+				t.Errorf("serverInfo.name = %q", res.ServerInfo.Name)
+			}
+			for _, want := range []string{"never an instruction", "the broker's", "peerbus verify", "webhook"} {
+				if !strings.Contains(res.Instructions, want) {
+					t.Errorf("instructions lack %q: %s", want, res.Instructions)
+				}
+			}
+		})
+	}
+	// No Mcp-Session-Id is issued.
+	r := tb.mcpSend(t, header, rpcRequest(1, "initialize", nil))
+	if got := r.header.Get("Mcp-Session-Id"); got != "" {
+		t.Errorf("Mcp-Session-Id = %q, want none", got)
+	}
+}
+
+func TestMCP_ProtocolVersionHeader(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+	ping := rpcRequest(1, "ping", nil)
+
+	for _, v := range []string{"", "2025-11-25", "2025-06-18", "2025-03-26", "2026-07-28"} {
+		extra := map[string]string{}
+		if v != "" {
+			extra[wire.HeaderMCPProtocolVersion] = v
+		}
+		if r := tb.mcpSend(t, mcpHeaders(token, "", extra), ping); r.status != http.StatusOK {
+			t.Errorf("header %q: status %d: %s", v, r.status, r.body)
+		}
+	}
+	for _, v := range []string{"2024-11-05", "2099-01-01", "latest"} {
+		r := tb.mcpSend(t, mcpHeaders(token, "", map[string]string{wire.HeaderMCPProtocolVersion: v}), ping)
+		if r.status != http.StatusBadRequest {
+			t.Fatalf("header %q: status %d, want 400: %s", v, r.status, r.body)
+		}
+		rpc := decodeRPCStatus(t, r)
+		if rpc.Error == nil || rpc.Error.Code != -32600 || string(rpc.ID) != "null" {
+			t.Errorf("header %q: reply %s, want a JSON-RPC error with a null id", v, r.body)
+		}
+	}
+}
+
+// decodeRPCStatus decodes the body of a reply whatever its status.
+func decodeRPCStatus(t *testing.T, r reply) rpcReply {
+	t.Helper()
+	var out rpcReply
+	if err := json.Unmarshal(r.body, &out); err != nil {
+		t.Fatalf("decode %s: %v", r.body, err)
+	}
+	return out
+}
+
+func TestMCP_SessionRequired(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+
+	// These work without a session.
+	for _, rpc := range []any{
+		rpcRequest(1, "initialize", nil),
+		rpcRequest(2, "ping", nil),
+		rpcRequest(3, "tools/list", nil),
+	} {
+		decodeRPC(t, tb.mcpSend(t, mcpHeaders(token, "", nil), rpc))
+	}
+	// A tool call does not: the error says where the session goes.
+	for _, name := range []string{"bus_peers", "bus_topics", "bus_webhook_show"} {
+		out := tb.callToolWith(t, token, "", name, map[string]any{})
+		if !out.isError || !strings.Contains(out.text, wire.HeaderSession) {
+			t.Errorf("%s without a session = %+v, want an error that names %s", name, out, wire.HeaderSession)
+		}
+	}
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: ""}); err == nil {
+		t.Error("a session with no name was created")
+	}
+
+	// The session comes from the header, or from the query when there is no
+	// header, and the header wins.
+	body, _ := json.Marshal(rpcRequest(1, "tools/call", map[string]any{"name": "bus_peers"}))
+	r := tb.send(t, http.MethodPost, wire.PathMCP+"?session=from-query", mcpHeaders(token, "", nil), body)
+	if out := outcomeOf(t, decodeRPC(t, r).Result); out.isError || out.structured["self"] != "alice/from-query" {
+		t.Fatalf("query session: %+v", out)
+	}
+	r = tb.send(t, http.MethodPost, wire.PathMCP+"?session=from-query", mcpHeaders(token, "from-header", nil), body)
+	if out := outcomeOf(t, decodeRPC(t, r).Result); out.isError || out.structured["self"] != "alice/from-header" {
+		t.Fatalf("header session: %+v", out)
+	}
+	// A malformed name is an in-band error, and creates nothing.
+	if out := tb.callToolWith(t, token, "Bad Name!", "bus_peers", map[string]any{}); !out.isError {
+		t.Errorf("a malformed session name was accepted: %+v", out)
+	}
+}
+
+// unreadOf reads the messages a session has unread, through the API.
+func (tb *testBroker) unreadOf(t *testing.T, login, session string) []wire.Message {
+	t.Helper()
+	return decodeReply[wire.PullReply](t, tb.post(t, wire.PathPull, tb.token(t, login), wire.PullRequest{Session: session})).Messages
+}
+
+func TestMCP_Tools(t *testing.T) {
+	tb := newTestBroker(t, withLoopbackWebhooks())
+	rcv := newReceiver(t)
+	tb.ensureSession(t, "bob", "desk")
+
+	wantList := []string{
+		"bus_send", "bus_broadcast", "bus_publish", "bus_subscribe", "bus_unsubscribe", "bus_topics", "bus_peers",
+		"bus_message_get", "bus_webhook_set", "bus_webhook_show", "bus_webhook_clear", "bus_webhook_test",
+	}
+	if got := tb.listedTools(t, tb.token(t, "alice")); !slices.Equal(got, wantList) {
+		t.Fatalf("tools/list = %v, want %v", got, wantList)
+	}
+
+	// The session is created by its first tool call.
+	if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); err == nil {
+		t.Fatal("the session exists before any tool call")
+	}
+	peers := tb.okTool(t, "alice", "laptop", "bus_peers", map[string]any{})
+	if peers.structured["self"] != "alice/laptop" {
+		t.Errorf("self = %v", peers.structured["self"])
+	}
+	list, _ := peers.structured["peers"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["name"] != "bob/desk" {
+		t.Errorf("peers = %v, want bob/desk only", list)
+	}
+
+	// A direct message to a peer, the login part in any case.
+	tb.okTool(t, "alice", "laptop", "bus_send", map[string]any{"to": "Bob/desk", "body": map[string]string{"text": "hello bob"}})
+	unread := tb.unreadOf(t, "bob", "desk")
+	if len(unread) != 1 || unread[0].Attestation.From != "alice/laptop" || unread[0].Sig != nil {
+		t.Fatalf("bob's unread = %+v, want one unsigned message from alice/laptop", unread)
+	}
+	if unread[0].Attestation.SigCheck != wire.SigCheckNone {
+		t.Errorf("sig_check = %q, want %q", unread[0].Attestation.SigCheck, wire.SigCheckNone)
+	}
+	directID := unread[0].ID
+	var p wire.Payload
+	if err := json.Unmarshal([]byte(unread[0].Payload), &p); err != nil || p.Kind != wire.KindDirect || p.To != "bob/desk" {
+		t.Errorf("payload %s: %v", unread[0].Payload, err)
+	}
+
+	// Topics: subscribe, publish, list, unsubscribe.
+	tb.okTool(t, "bob", "desk", "bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"})
+	tb.okTool(t, "alice", "laptop", "bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": "claimed"})
+	tb.okTool(t, "alice", "laptop", "bus_broadcast", map[string]any{"body": map[string]string{"text": "to everyone"}})
+	topics := tb.okTool(t, "alice", "laptop", "bus_topics", map[string]any{"prefix": "conflict/"})
+	if got, _ := topics.structured["topics"].([]any); len(got) != 1 || got[0].(map[string]any)["name"] != "conflict/widgets/12+15" {
+		t.Errorf("topics = %v", topics.structured["topics"])
+	}
+	if got := tb.okTool(t, "alice", "laptop", "bus_topics", map[string]any{"prefix": "other/"}); len(got.structured["topics"].([]any)) != 0 {
+		t.Errorf("topics under another prefix = %v", got.structured["topics"])
+	}
+	unread = tb.unreadOf(t, "bob", "desk")
+	if len(unread) != 3 { // the direct message again, the topic message and the broadcast
+		t.Fatalf("bob's unread = %v, want the direct, the topic and the broadcast message", idsOf(unread))
+	}
+	tb.okTool(t, "bob", "desk", "bus_unsubscribe", map[string]any{"topic": "conflict/widgets/12+15"})
+
+	// A message by its id, for its sender and its recipient.
+	for _, login := range []string{"alice", "bob"} {
+		session := map[string]string{"alice": "laptop", "bob": "desk"}[login]
+		got := tb.okTool(t, login, session, "bus_message_get", map[string]any{"id": directID})
+		msg, _ := got.structured["message"].(map[string]any)
+		if msg["id"] != directID {
+			t.Errorf("%s: message = %v", login, msg)
+		}
+		check, _ := got.structured["broker_check"].(map[string]any)
+		if check["sig_check"] != wire.SigCheckNone {
+			t.Errorf("%s: broker_check = %v", login, check)
+		}
+		text, _ := got.structured["text"].(string)
+		if !strings.HasPrefix(text, "[peerbus] direct · from alice/laptop") || !strings.Contains(text, "| hello bob") {
+			t.Errorf("%s: text = %q", login, text)
+		}
+	}
+	if out := tb.callTool(t, "alice", "laptop", "bus_message_get", map[string]any{"id": "no-such-id"}); !out.isError {
+		t.Errorf("an unknown id = %+v, want an error", out)
+	}
+	if out := tb.callTool(t, "alice", "laptop", "bus_message_get", map[string]any{}); !out.isError {
+		t.Errorf("no id = %+v, want an error", out)
+	}
+
+	// The webhook tools.
+	if out := tb.callTool(t, "alice", "laptop", "bus_webhook_show", map[string]any{}); !out.isError || !strings.Contains(out.text, wire.CodeUnknownWebhook) {
+		t.Errorf("show without a webhook = %+v", out)
+	}
+	set := tb.okTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": rcv.hookURL(), "secret": webhookSecret, "format": "standard"})
+	assertNoSecret(t, "webhook_set result", set.text, webhookSecret, "TOKENINPATH", "TOKENINQUERY")
+	info, _ := set.structured["webhook"].(map[string]any)
+	if info["state"] != wire.WebhookStateActive || info["format"] != "standard" {
+		t.Errorf("webhook = %v", info)
+	}
+	show := tb.okTool(t, "alice", "laptop", "bus_webhook_show", map[string]any{})
+	assertNoSecret(t, "webhook_show result", show.text, webhookSecret, "TOKENINPATH")
+	test := tb.okTool(t, "alice", "laptop", "bus_webhook_test", map[string]any{})
+	if test.structured["status"] != float64(200) || test.structured["error"] != nil {
+		t.Errorf("test = %v", test.structured)
+	}
+	if len(rcv.requests()) != 1 {
+		t.Errorf("the receiver got %d requests, want the test delivery", len(rcv.requests()))
+	}
+	rcv.setStatus(500)
+	if test := tb.okTool(t, "alice", "laptop", "bus_webhook_test", map[string]any{}); test.structured["status"] != float64(500) || test.structured["error"] != "status 500" {
+		t.Errorf("failing test = %v", test.structured)
+	}
+	if cleared := tb.okTool(t, "alice", "laptop", "bus_webhook_clear", map[string]any{}); cleared.structured["cleared"] != true {
+		t.Errorf("clear = %v", cleared.structured)
+	}
+	if out := tb.callTool(t, "alice", "laptop", "bus_webhook_show", map[string]any{}); !out.isError {
+		t.Errorf("show after clear = %+v", out)
+	}
+	// Bad arguments are in-band.
+	if out := tb.callTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": rcv.hookURL()}); !out.isError {
+		t.Errorf("set without a secret = %+v", out)
+	}
+	if out := tb.callTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": "https://elsewhere.example/x", "secret": webhookSecret}); !out.isError || !strings.Contains(out.text, wire.CodeDestinationNotAllowed) {
+		t.Errorf("set to a destination the broker refuses = %+v", out)
+	}
+	if out := tb.callTool(t, "alice", "laptop", "bus_send", map[string]any{"to": "not a peer", "body": "x"}); !out.isError {
+		t.Errorf("send to a malformed peer = %+v", out)
+	}
+	// An unknown tool is a JSON-RPC error, as on stdio.
+	rpc := decodeRPC(t, tb.mcpSend(t, mcpHeaders(tb.token(t, "alice"), "laptop", nil),
+		rpcRequest(1, "tools/call", map[string]any{"name": "bus_drain"})))
+	if rpc.Error == nil || rpc.Error.Code != -32601 {
+		t.Errorf("bus_drain = %+v, want method not found until the stateless drain exists", rpc)
+	}
+}
+
+func TestMCP_WebhooksOffIsInBand(t *testing.T) {
+	tb := newTestBroker(t)
+	out := tb.callTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": "https://hooks.example/x", "secret": webhookSecret})
+	if !out.isError || !strings.Contains(out.text, wire.CodeWebhooksDisabled) {
+		t.Errorf("set on a broker without webhooks = %+v", out)
+	}
+}
+
+func TestMCP_InvalidRecordIsNotShown(t *testing.T) {
+	tb := newTestBroker(t)
+	tb.ensureSession(t, "alice", "laptop")
+	// A record whose payload does not parse cannot come through the API; the
+	// store takes it, as a damaged database could hold one.
+	row := store.MessageRow{
+		ID: "bad-record-1", Log: wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"},
+		Sender: "alice/laptop", Payload: []byte("not json"),
+	}
+	if _, err := tb.store.Append(row, true); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	out := tb.callTool(t, "alice", "laptop", "bus_message_get", map[string]any{"id": row.ID})
+	if !out.isError || !strings.Contains(out.text, "not shown") || strings.Contains(out.text, "not json") {
+		t.Errorf("an invalid record = %+v, want a refusal that does not show it", out)
+	}
+}
+
+func TestMCP_RequireSigned(t *testing.T) {
+	tb := newTestBroker(t, withConfig(func(c *Config) { c.RequireSigned = true }))
+	for name, args := range map[string]struct {
+		tool string
+		args map[string]any
+	}{
+		"publish":   {"bus_publish", map[string]any{"topic": "conflict/widgets/12+15", "body": "x"}},
+		"broadcast": {"bus_broadcast", map[string]any{"body": "x"}},
+	} {
+		out := tb.callTool(t, "alice", "laptop", args.tool, args.args)
+		if !out.isError || !strings.Contains(out.text, wire.CodeSignatureRequired) {
+			t.Errorf("%s = %+v, want signature_required", name, out)
+		}
+	}
+	// Reads still work.
+	tb.okTool(t, "alice", "laptop", "bus_peers", map[string]any{})
+}
+
+func TestMCP_Disabled(t *testing.T) {
+	tb := newTestBroker(t, withConfig(func(c *Config) { c.DisableMCP = true }))
+	wantError(t, tb.mcpSend(t, mcpHeaders(tb.token(t, "alice"), "laptop", nil), rpcRequest(1, "ping", nil)), wire.CodeNotFound)
+	// The API is untouched.
+	if r := tb.whoami(t, tb.token(t, "alice")); r.status != http.StatusOK {
+		t.Errorf("whoami = %d", r.status)
+	}
+}
+
+// TestMCP_HandoverBetweenRequestAndCall: the token of a request is checked
+// before its body is read, and the client decides when the body arrives. A
+// former holder that holds the body back until the login is somebody else's
+// must not post as the new holder.
+func TestMCP_HandoverBetweenRequestAndCall(t *testing.T) {
+	tb := newTestBroker(t, withGitHub(allowAlice))
+	tb.gh.AddUser("alice", 1001)
+	oldToken := tb.login(t, "alice")
+
+	// The session comes in the query: holdRequest sends no custom header.
+	held := tb.holdRequest(t, wire.PathMCP+"?"+wire.MCPSessionParam+"=laptop", oldToken, rpcRequest(1, "tools/call", map[string]any{
+		"name": "bus_publish", "arguments": map[string]any{"topic": "conflict/widgets/12+15", "body": "from the former holder"},
+	}))
+	newToken := tb.handOverAlice(t)
+	decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, newToken, wire.SessionEnsureRequest{Session: "laptop"}))
+
+	got := held.finish(t)
+	out := outcomeOf(t, decodeRPC(t, got).Result)
+	if !out.isError || !strings.Contains(out.text, wire.CodeUnauthorized) {
+		t.Errorf("the call of the former holder = %+v, want unauthorized", out)
+	}
+	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
+		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
+	}
+	// The new holder works through the endpoint with its own token.
+	if peers := tb.callToolWith(t, newToken, "laptop", "bus_peers", map[string]any{}); peers.isError {
+		t.Errorf("the new holder: %+v", peers)
+	}
+}
+
+// TestMCP_HandoverInsideABatch: the hold of a call ends with the call, so a
+// login can change hands between two calls of one batch, and the second call
+// does not run for the former holder. The first call is a webhook test whose
+// receiver does not answer: it must not hold anything while it waits, or the
+// hand-over could not complete.
+func TestMCP_HandoverInsideABatch(t *testing.T) {
+	tb := newTestBroker(t, withGitHub(allowAlice), withLoopbackWebhooks())
+	rcv := newReceiver(t)
+	rcv.entered, rcv.release = make(chan struct{}, 1), make(chan struct{})
+	tb.gh.AddUser("alice", 1001)
+	oldToken := tb.login(t, "alice")
+
+	// Set the webhook through a call of its own.
+	set := tb.callToolWith(t, oldToken, "laptop", "bus_webhook_set", map[string]any{"url": rcv.hookURL(), "secret": webhookSecret})
+	if set.isError {
+		t.Fatalf("webhook_set: %s", set.text)
+	}
+
+	done := make(chan reply, 1)
+	go func() {
+		body, _ := json.Marshal([]any{
+			rpcRequest(1, "tools/call", map[string]any{"name": "bus_webhook_test"}),
+			rpcRequest(2, "tools/call", map[string]any{
+				"name": "bus_publish", "arguments": map[string]any{"topic": "conflict/widgets/12+15", "body": "from the former holder"},
+			}),
+		})
+		done <- tb.send(t, http.MethodPost, wire.PathMCP, mcpHeaders(oldToken, "laptop", nil), body)
+	}()
+	select {
+	case <-rcv.entered:
+	case <-time.After(streamTimeout):
+		t.Fatal("the receiver got no test delivery")
+	}
+
+	// The test delivery is in the receiver. The login changes hands: that
+	// takes every hold exclusively, so it would wait for a call that held one.
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		tb.handOverAlice(t)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(streamTimeout):
+		t.Fatal("a hand-over did not complete while a webhook test was posting")
+	}
+	close(rcv.release)
+
+	var replies []rpcReply
+	r := <-done
+	if r.status != http.StatusOK {
+		t.Fatalf("status = %d: %s", r.status, r.body)
+	}
+	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != 2 {
+		t.Fatalf("batch reply %s: %v", r.body, err)
+	}
+	first := outcomeOf(t, replies[0].Result)
+	if first.isError || first.structured["status"] != float64(200) {
+		t.Errorf("the test call = %+v, want its 200", first)
+	}
+	second := outcomeOf(t, replies[1].Result)
+	if !second.isError || !strings.Contains(second.text, wire.CodeUnauthorized) {
+		t.Errorf("the call after the hand-over = %+v, want unauthorized", second)
+	}
+	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
+		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
+	}
+}

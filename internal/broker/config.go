@@ -38,6 +38,8 @@ const (
 	EnvMaxMessageBytes    = "PEERBUS_MAX_MESSAGE_BYTES"
 	EnvWebhookAllow       = "PEERBUS_WEBHOOK_ALLOW"
 	EnvWebhookKey         = "PEERBUS_WEBHOOK_KEY"
+	EnvMCP                = "PEERBUS_MCP"
+	EnvMCPAllowedOrigins  = "PEERBUS_MCP_ALLOWED_ORIGINS"
 )
 
 // EnvLegacyTokens is the v1 name of the static-token list. A broker that
@@ -153,6 +155,14 @@ type Config struct {
 	// never log it.
 	WebhookKey string
 
+	// DisableMCP switches the remote MCP endpoint (wire.PathMCP) off. It is
+	// on by default, so the zero Config serves it; PEERBUS_MCP=0 sets this.
+	DisableMCP bool
+	// MCPAllowedOrigins lists the Origin values the remote MCP accepts. A
+	// request without an Origin header is always fine; with this list empty,
+	// one that has an Origin is refused.
+	MCPAllowedOrigins []string
+
 	// keepAlive, sweepInterval, writeTimeout, readTimeout and pageBytes are
 	// knobs for tests, fixed in a real broker: the time between two
 	// keep-alive pings on an event stream, the time between two retention
@@ -183,6 +193,9 @@ func LoadConfig(base Config) (Config, error) {
 	cfg := base
 	loadText(&cfg)
 	if err := loadRequireSigned(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := loadMCP(&cfg); err != nil {
 		return Config{}, err
 	}
 	if err := loadDurations(&cfg); err != nil {
@@ -234,6 +247,7 @@ func loadText(c *Config) {
 		{EnvGitHubAllowedOrgs, &c.GitHubAllowedOrgs},
 		{EnvGitHubAllowedUsers, &c.GitHubAllowedUsers},
 		{EnvGitHubDeniedUsers, &c.GitHubDeniedUsers},
+		{EnvMCPAllowedOrigins, &c.MCPAllowedOrigins},
 	} {
 		if s := os.Getenv(v.env); s != "" {
 			*v.dst = splitList(s)
@@ -253,6 +267,21 @@ func loadRequireSigned(c *Config) error {
 		return fmt.Errorf("broker config: %s: %w", EnvRequireSigned, err)
 	}
 	c.RequireSigned = on
+	return nil
+}
+
+// loadMCP replaces the remote MCP switch of c with its variable, when that is
+// set and not empty.
+func loadMCP(c *Config) error {
+	s := os.Getenv(EnvMCP)
+	if s == "" {
+		return nil
+	}
+	on, err := ParseSwitch(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvMCP, err)
+	}
+	c.DisableMCP = !on
 	return nil
 }
 

@@ -318,11 +318,11 @@ Commit: `feat(broker): serve the bus tools over http at /mcp with bearer auth`
 - Create: `internal/broker/mcp.go`, `internal/broker/mcp_test.go`, `internal/broker/mcpbus.go`, `internal/broker/mcpbus_test.go`
 - Modify: `internal/broker/http.go`, `internal/broker/config.go`, `internal/broker/webhook.go`, `internal/wire/api.go`, `internal/mcp/tools.go`, `internal/mcp/core.go` and their tests
 
-- [ ] config `PEERBUS_MCP`, `PEERBUS_MCP_ALLOWED_ORIGINS`; `wire.PathMCP` routed in `newAPI` when on
-- [ ] `POST /mcp` per "Remote MCP": `Authenticate` before the body, 401 with `WWW-Authenticate`, `Origin` rule, 405 with `Allow` for other methods, deadlines, `202` for notification-only bodies, `MCP-Protocol-Version` handling, replies through `framing.JSON`
-- [ ] `mcpBus` over `Service`: one hold per tool call, session ensured inside it, unsigned sends; `bus_message_get` and the webhook tools as new table entries gated on `MessageGetter` and `Webhooks`; `bus_webhook_test` posts after the hold; classic `initialize` with the remote version list and `instructions`
-- [ ] tests: auth missing, wrong, revoked; session missing; `Origin` cases; `GET`/`DELETE`; `202` for `notifications/initialized`; version negotiation (each supported, unsupported → `2025-11-25`) and the header (unsupported → 400, absent accepted); every tool through HTTP; `signature_required` on a require-signed broker; a hand-over between two requests and between two tool calls of one batch; `bus_webhook_test` against a blocking receiver does not delay `admit`; `PEERBUS_MCP=0` gives 404
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/mcp/...` - must pass before task 10
+- [x] config `PEERBUS_MCP`, `PEERBUS_MCP_ALLOWED_ORIGINS`; `wire.PathMCP` routed in `newAPI` when on
+- [x] `POST /mcp` per "Remote MCP": `Authenticate` before the body, 401 with `WWW-Authenticate`, `Origin` rule, 405 with `Allow` for other methods, deadlines, `202` for notification-only bodies, `MCP-Protocol-Version` handling, replies through `framing.JSON`
+- [x] `mcpBus` over `Service`: one hold per tool call, session ensured inside it, unsigned sends; `bus_message_get` and the webhook tools as new table entries gated on `MessageGetter` and `Webhooks`; `bus_webhook_test` posts after the hold; classic `initialize` with the remote version list and `instructions`
+- [x] tests: auth missing, wrong, revoked; session missing; `Origin` cases; `GET`/`DELETE`; `202` for `notifications/initialized`; version negotiation (each supported, unsupported → `2025-11-25`) and the header (unsupported → 400, absent accepted); every tool through HTTP; `signature_required` on a require-signed broker; a hand-over between two requests and between two tool calls of one batch; `bus_webhook_test` against a blocking receiver does not delay `admit`; `PEERBUS_MCP=0` gives 404
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/mcp/...` - must pass before task 10
 
 ### Task 10: Stateless drain with an ack token
 

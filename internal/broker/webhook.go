@@ -430,7 +430,7 @@ func (t webhookTarget) headers(body []byte, deliveryID string, now time.Time) ht
 	h.Set("Content-Type", wire.ContentTypeJSON)
 	h.Set("User-Agent", "peerbus/"+version.Version)
 	h.Set("X-Peerbus-Delivery", deliveryID)
-	h.Set("X-Peerbus-Session", t.key.Peer())
+	h.Set(wire.HeaderSession, t.key.Peer())
 	for name, values := range webhook.Sign(t.format, t.secret, t.header, t.prefix, t.encoding, body, deliveryID, now.Unix()) {
 		h[name] = values
 	}
