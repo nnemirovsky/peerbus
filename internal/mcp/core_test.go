@@ -140,8 +140,8 @@ func TestCoreUsesTheBusOfEachCall(t *testing.T) {
 func TestCoreOptions(t *testing.T) {
 	c := mcp.NewCore(
 		mcp.WithVersions([]string{"2025-11-25", "2025-06-18"}, "2025-11-25"),
-		mcp.WithCoreInstructions("rules"),
-		mcp.WithCoreServerName("remote"),
+		mcp.WithInstructions("rules"),
+		mcp.WithServerName("remote"),
 	)
 	for _, tc := range []struct{ asked, want string }{
 		{"2025-06-18", "2025-06-18"}, {"2025-11-25", "2025-11-25"}, {"1999-01-01", "2025-11-25"}, {"", "2025-11-25"},

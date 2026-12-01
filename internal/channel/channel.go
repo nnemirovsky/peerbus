@@ -119,8 +119,8 @@ type pushOnly struct{ mcp.Bus }
 // claude/channel experimental capability and the standard tools capability
 // and serves the bus_* tools (without bus_drain) over bus. Extra options (for
 // example mcp.WithInstructions) are applied after the defaults.
-func NewServer(bus mcp.Bus, in io.Reader, w io.Writer, opts ...mcp.ServerOption) *Server {
-	all := append([]mcp.ServerOption{
+func NewServer(bus mcp.Bus, in io.Reader, w io.Writer, opts ...mcp.CoreOption) *Server {
+	all := append([]mcp.CoreOption{
 		mcp.WithServerName(ServerName),
 		// CHANNELS_SCHEMA.md §1: the experimental["claude/channel"] value is
 		// always {} (not claude/channel/permission, see the package doc).

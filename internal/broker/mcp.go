@@ -36,7 +36,7 @@ const (
 func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
-		mcp.WithCoreInstructions(framing.RemoteInstructions),
+		mcp.WithInstructions(framing.RemoteInstructions),
 		mcp.WithRemote(remoteBatchMembers, remoteBatchReplyBytes),
 	)
 }

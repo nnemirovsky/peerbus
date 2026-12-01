@@ -106,11 +106,14 @@ type batchState struct {
 // of a batch.
 type batchKey struct{}
 
-// Core is the transport-independent half of the MCP server: the dispatch of
-// initialize, ping, tools/list and tools/call against the table of tools. It
-// holds no connection and no per-client state, so one Core serves any number
-// of buses and transports; the bus is a parameter of every call. The stdio
-// Server and the broker's HTTP endpoint both run on it.
+// Core is the half of the MCP server that holds no connection: the dispatch
+// of initialize, ping, tools/list and tools/call against the table of tools.
+// It holds no per-client state, so one Core serves any number of buses and
+// transports; the bus is a parameter of every call. The stdio Server and the
+// broker's HTTP endpoint both run on it. Handle is the same for every
+// transport; HandleHTTP adds what the HTTP transport needs, the
+// MCP-Protocol-Version header check and the HTTP status of a reply, which
+// the stateless revision prescribes (stateless.go).
 type Core struct {
 	versions     []string
 	fallback     string
@@ -143,15 +146,38 @@ func WithVersions(supported []string, fallback string) CoreOption {
 	}
 }
 
-// WithCoreInstructions sets the `instructions` member of the initialize
-// result.
-func WithCoreInstructions(text string) CoreOption {
+// WithInstructions sets the `instructions` member of the initialize result
+// (and of server/discover): the rules text a client puts in front of its
+// model.
+func WithInstructions(text string) CoreOption {
 	return func(c *Core) { c.instructions = text }
 }
 
-// WithCoreServerName sets the serverInfo.name of the initialize result.
-func WithCoreServerName(name string) CoreOption {
+// WithServerName sets the serverInfo.name advertised at initialize.
+func WithServerName(name string) CoreOption {
 	return func(c *Core) { c.serverName = name }
+}
+
+// channelCapabilityKey is the experimental capability key Claude Code's
+// channels feature registers its push-wake listener under. It is fixed by
+// the claude/channel schema (CHANNELS_SCHEMA.md); the cc adapter is the
+// only caller and there is exactly one value, so this is a parameterless
+// option rather than an open map.
+const channelCapabilityKey = "claude/channel"
+
+// WithChannelCapability advertises experimental["claude/channel"]={} in the
+// initialize result's `capabilities` object (in addition to the
+// always-present `tools`). The cc adapter uses this so Claude Code
+// registers its claude/channel push-wake listener. The generic adapter
+// never sets it (tools-only).
+func WithChannelCapability() CoreOption {
+	return func(c *Core) {
+		c.extraCaps = map[string]any{
+			"experimental": map[string]any{
+				channelCapabilityKey: map[string]any{},
+			},
+		}
+	}
 }
 
 // WithRemote makes the core the one of a remote HTTP transport. It answers

@@ -35,6 +35,11 @@ const (
 	// resultComplete is the resultType of an ordinary result.
 	resultComplete = "complete"
 
+	// The cacheScope of a cacheable result: one any client may share, and
+	// one that holds what this caller may do.
+	cachePublic  = "public"
+	cachePrivate = "private"
+
 	// The sentinel a header value that is no plain ASCII is wrapped in.
 	base64Prefix = "=?base64?"
 	base64Suffix = "?="
@@ -71,8 +76,14 @@ func metaOf(params json.RawMessage) map[string]json.RawMessage {
 	return p.Meta
 }
 
-// allVersions lists the revisions the core speaks, the stateless one first.
+// allVersions lists the revisions the core speaks: with WithRemote the
+// stateless one first, then the classic ones. Every list a client is shown
+// (server/discover, the error of an unsupported revision, the refusal of an
+// unknown MCP-Protocol-Version header) comes from here.
 func (c *Core) allVersions() []string {
+	if !c.remote {
+		return slices.Clone(c.versions)
+	}
 	return append([]string{StatelessVersion}, c.versions...)
 }
 
@@ -98,12 +109,8 @@ func (c *Core) HandleHTTP(ctx context.Context, bus Bus, raw []byte, h RequestHea
 	single := len(trimmed) > 0 && trimmed[0] != '[' && json.Unmarshal(trimmed, &req) == nil
 	shaped := c.remote && single && statelessShaped(req)
 	if h.ProtocolVersion != "" && !c.speaks(h.ProtocolVersion) && !shaped {
-		spoken := slices.Clone(c.versions)
-		if c.remote {
-			spoken = append(spoken, StatelessVersion)
-		}
 		return encode(errorOf(nil, errInvalidRequest, "unsupported MCP-Protocol-Version: this server speaks "+
-			strings.Join(spoken, ", "), nil)), http.StatusBadRequest, true
+			strings.Join(c.allVersions(), ", "), nil)), http.StatusBadRequest, true
 	}
 	if !single || !c.remote || (!shaped && h.ProtocolVersion != StatelessVersion) {
 		reply, ok = c.Handle(ctx, bus, raw)
@@ -157,11 +164,11 @@ func (c *Core) handleStateless(ctx context.Context, bus Bus, req rpcRequest, h *
 			"supportedVersions": c.allVersions(),
 			"capabilities":      map[string]any{"tools": map[string]any{}},
 			"instructions":      c.instructions,
-		}, true, "public"))
+		}, true, cachePublic))
 	case methodToolsList:
 		// The tools a bus offers depend on the caller, so the list is not
 		// shared and is not held back from a change.
-		return resultOf(req.ID, c.statelessResult(toolsList(bus), true, "private"))
+		return resultOf(req.ID, c.statelessResult(toolsList(bus), true, cachePrivate))
 	case methodToolsCall:
 		return c.statelessToolsCall(ctx, bus, req)
 	default:

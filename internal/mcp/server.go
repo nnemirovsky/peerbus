@@ -160,59 +160,21 @@ func onUndelivered(ctx context.Context, fn func()) {
 	}
 }
 
-// ServerOption configures a Server at construction. The options of the
-// initialize result set the Server's core.
-type ServerOption func(*Server)
-
-// WithServerName overrides the serverInfo.name advertised at initialize.
-func WithServerName(name string) ServerOption {
-	return func(s *Server) { s.core.serverName = name }
-}
-
-// channelCapabilityKey is the experimental capability key Claude Code's
-// channels feature registers its push-wake listener under. It is fixed by
-// the claude/channel schema (CHANNELS_SCHEMA.md); the cc adapter is the
-// only caller and there is exactly one value, so this is a parameterless
-// option rather than an open map.
-const channelCapabilityKey = "claude/channel"
-
-// WithChannelCapability advertises experimental["claude/channel"]={} in the
-// initialize result's `capabilities` object (in addition to the
-// always-present `tools`). The cc adapter uses this so Claude Code
-// registers its claude/channel push-wake listener. The generic adapter
-// never sets it (tools-only).
-func WithChannelCapability() ServerOption {
-	return func(s *Server) {
-		s.core.extraCaps = map[string]any{
-			"experimental": map[string]any{
-				channelCapabilityKey: map[string]any{},
-			},
-		}
-	}
-}
-
-// WithInstructions adds an `instructions` member to the initialize result:
-// the rules text a client puts in front of its model.
-func WithInstructions(text string) ServerOption {
-	return func(s *Server) { s.core.instructions = text }
-}
-
 // NewServer builds a Server reading framed JSON-RPC from in and writing
 // newline-delimited JSON-RPC to out, delegating tool calls to bus. A bus that
-// is also a Drainer gets the bus_drain tool.
-func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Server {
-	s := &Server{
+// is also a Drainer gets the bus_drain tool. The options configure the
+// Server's core, after its default serverInfo.name "peerbus-generic-adapter";
+// WithRemote belongs to an HTTP transport, and the stdio server is never given
+// it.
+func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...CoreOption) *Server {
+	return &Server{
 		bus:         bus,
 		in:          bufio.NewReader(in),
 		out:         bufio.NewWriter(out),
-		core:        NewCore(WithCoreServerName("peerbus-generic-adapter")),
+		core:        NewCore(append([]CoreOption{WithServerName("peerbus-generic-adapter")}, opts...)...),
 		initialized: make(chan struct{}),
 		running:     make(map[string]*runningCall),
 	}
-	for _, o := range opts {
-		o(s)
-	}
-	return s
 }
 
 // handle answers one request on the stdio server: the core's answer, after

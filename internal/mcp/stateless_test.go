@@ -41,7 +41,7 @@ func loadFixture(t *testing.T, name string) fixture {
 func statelessCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions([]string{"2025-11-25", "2025-06-18", "2025-03-26"}, "2025-11-25"),
-		mcp.WithCoreInstructions("rules"),
+		mcp.WithInstructions("rules"),
 		mcp.WithRemote(0, 0),
 	)
 }
@@ -328,6 +328,12 @@ func TestUnsupportedHeader(t *testing.T) {
 		if refused == shaped {
 			t.Errorf("%s: status %d, reply %s; stateless shape %v", raw, status, reply, shaped)
 		}
+	}
+	// The refusal lists the revisions in the order server/discover does.
+	reply, _, _ := c.HandleHTTP(context.Background(), &fakeBus{}, []byte(`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`),
+		headersFor("1900-01-01", "", ""))
+	if want := "this server speaks 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"; !strings.Contains(string(reply), want) {
+		t.Errorf("refusal %s does not say %q", reply, want)
 	}
 	// A supported header is no refusal.
 	if reply, status, _ := c.HandleHTTP(context.Background(), &fakeBus{}, []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`),

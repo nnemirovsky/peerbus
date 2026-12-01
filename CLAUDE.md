@@ -90,12 +90,13 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/cli` — the client commands, config files and the config lock;
   `cli.Dial`, the start-up every client process shares.
 - `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and
-  the handler of each) and two users of it: `mcp.Core`, the transport-
-  independent JSON-RPC dispatch (`Handle`, `HandleHTTP`, which also checks
-  the `MCP-Protocol-Version` header; options `WithVersions`,
-  `WithCoreInstructions`, `WithCoreServerName` and `WithRemote`: the
-  stateless revision, responses ignored and the batch bounds, the broker's
-  alone), and the stdio `Server`, which
+  the handler of each) and two users of it: `mcp.Core`, the JSON-RPC
+  dispatch that holds no connection (`Handle`; `HandleHTTP`, which also
+  checks the `MCP-Protocol-Version` header and gives the HTTP status; one
+  option type, `CoreOption`, for every setting: `WithVersions`,
+  `WithInstructions`, `WithServerName`, `WithChannelCapability` and
+  `WithRemote`, the last the stateless revision, responses ignored and the
+  batch bounds, the broker's alone), and the stdio `Server`, which
   keeps its read loop, call queue, cancellation and `Undelivered` bookkeeping
   and calls the core. Tools are offered by optional interfaces of the bus:
   `Drainer` (stdio `bus_drain`), `AckDrainer` (stateless `bus_drain`),
