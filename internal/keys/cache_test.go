@@ -195,92 +195,167 @@ func TestCacheStaleEntryLackingWantIsFailedLookup(t *testing.T) {
 	}
 }
 
+// missKey looks up want for alice and reports the set, whether the source
+// was asked, and the error.
+func missKey(t *testing.T, c *keys.Cache, src *stubSource, want ssh.PublicKey) (keys.Set, bool, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	before := src.count()
+	set, err := c.Keys(ctx, "alice", ssh.FingerprintSHA256(want))
+	return set, src.count() != before, err
+}
+
 func TestCacheMissRefresh(t *testing.T) {
 	old, added := newKey(t), newKey(t)
-	src, clock := newStub(), newClock()
-	src.put("alice", old)
-	c := newCache(src, clock, "src")
-	if _, err := lookup(t, c, "alice"); err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name  string
+		after time.Duration
+		found bool
+	}{
+		// The entry is the source's answer from less than a minute ago: the
+		// miss is final, and the source is not asked.
+		{"a key added inside the minute after the fetch is not known", keys.DefaultMissRefresh - time.Second, false},
+		// An entry a minute old is asked again, and the new key binds.
+		{"a key added later binds through the refresh", keys.DefaultMissRefresh, true},
+		{"a key added within the hour binds through the refresh", keys.DefaultTTL - time.Second, true},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	want := ssh.FingerprintSHA256(added)
-
-	// The key is added on GitHub after the cached lookup.
-	src.put("alice", old, added)
-	clock.advance(10 * time.Second)
-	set, err := c.Keys(ctx, "alice", want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, ok := set.Find(want); !ok {
-		t.Fatal("the miss refresh did not find the new key")
-	}
-	if src.count() != 2 {
-		t.Fatalf("calls = %d, want 2", src.count())
-	}
-	// The key is now cached, so asking again costs nothing.
-	if _, err := c.Keys(ctx, "alice", want); err != nil || src.count() != 2 {
-		t.Fatalf("err %v, calls %d", err, src.count())
-	}
-}
-
-func TestCacheSecondMissInsideTheMinute(t *testing.T) {
-	known, unknown := newKey(t), newKey(t)
-	src, clock := newStub(), newClock()
-	src.put("alice", known)
-	c := newCache(src, clock, "src")
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	want := ssh.FingerprintSHA256(unknown)
-
-	// The first lookup fetches and finds the key not known.
-	set, err := c.Keys(ctx, "alice", want)
-	if err != nil || len(set.Keys) != 1 {
-		t.Fatalf("first lookup = %v, %v", set, err)
-	}
-	// The first miss refresh answers, and the key is still not known.
-	clock.advance(time.Second)
-	if set, err = c.Keys(ctx, "alice", want); err != nil || len(set.Keys) != 1 {
-		t.Fatalf("refresh = %v, %v", set, err)
-	}
-	if src.count() != 2 {
-		t.Fatalf("calls = %d, want 2", src.count())
-	}
-	// A second miss inside the minute is a failed lookup, not "not known".
-	clock.advance(30 * time.Second)
-	_, err = c.Keys(ctx, "alice", want)
-	if !errors.Is(err, keys.ErrKeyUnconfirmed) {
-		t.Fatalf("err = %v, want ErrKeyUnconfirmed", err)
-	}
-	if src.count() != 2 {
-		t.Fatalf("a held-back refresh asked the source: calls = %d", src.count())
-	}
-	// After the minute the refresh decides.
-	clock.advance(time.Minute)
-	set, err = c.Keys(ctx, "alice", want)
-	if err != nil || len(set.Keys) != 1 {
-		t.Fatalf("decisive refresh = %v, %v", set, err)
-	}
-	if src.count() != 3 {
-		t.Fatalf("calls = %d, want 3", src.count())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src, clock := newStub(), newClock()
+			src.put("alice", old)
+			c := newCache(src, clock, "src")
+			if _, err := lookup(t, c, "alice"); err != nil {
+				t.Fatal(err)
+			}
+			// The key is added on GitHub after the cached lookup.
+			src.put("alice", old, added)
+			clock.advance(tt.after)
+			set, asked, err := missKey(t, c, src, added)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, ok := set.Find(ssh.FingerprintSHA256(added)); ok != tt.found || asked != tt.found {
+				t.Fatalf("found %v, source asked %v; want %v", ok, asked, tt.found)
+			}
+			if !tt.found {
+				return
+			}
+			// The key is now cached, so asking again costs nothing.
+			if _, asked, err := missKey(t, c, src, added); err != nil || asked {
+				t.Fatalf("err %v, source asked %v", err, asked)
+			}
+		})
 	}
 }
 
-func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
+// TestCacheRandomKeysNeverFailALookup checks that a sender who signs with a
+// new key nobody has, again and again, gets a final "not known" each time
+// while the source answers: never a failed lookup, which would hold the
+// record back on a receiver that accepts signed messages only, and at most
+// one request per minute.
+func TestCacheRandomKeysNeverFailALookup(t *testing.T) {
 	src, clock := newStub(), newClock()
 	src.put("alice", newKey(t))
 	c := newCache(src, clock, "src")
 	if _, err := lookup(t, c, "alice"); err != nil {
 		t.Fatal(err)
 	}
+	const step = 20 * time.Second
+	const rounds = 30
+	for i := range rounds {
+		clock.advance(step)
+		set, _, err := missKey(t, c, src, newKey(t))
+		if err != nil || len(set.Keys) != 1 {
+			t.Fatalf("round %d: %v, %v; want the key not known", i, fingerprints(set), err)
+		}
+	}
+	if limit := 1 + int(rounds*step/keys.DefaultMissRefresh); src.count() > limit {
+		t.Fatalf("source asked %d times, want at most %d", src.count(), limit)
+	}
+}
+
+// TestCacheMissJoinsARefreshInFlight checks that a miss of a key whose
+// refresh is still running joins that refresh instead of being held back.
+func TestCacheMissJoinsARefreshInFlight(t *testing.T) {
+	unknown := newKey(t)
+	want := ssh.FingerprintSHA256(unknown)
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	c := newCache(src, clock, "src")
+	if _, err := lookup(t, c, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(keys.DefaultMissRefresh)
+	src.gate = make(chan struct{})
+	src.in = make(chan struct{}, 1)
+
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := missKey(t, c, src, unknown)
+		first <- err
+	}()
+	select {
+	case <-src.in:
+	case <-time.After(timeout):
+		t.Fatal("the refresh did not reach the source")
+	}
+	// The refresh is in flight until the gate opens. A miss that joins it
+	// waits on its own context, which has already ended here, so it reports
+	// that context's error; a miss held back would report no context error.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.Keys(ended, "alice", want)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the joined wait to end with its context", err)
+	}
+	close(src.gate)
+	if err := <-first; err != nil {
+		t.Fatalf("the refresh: err = %v, want the key not known", err)
+	}
+	if src.count() != 2 {
+		t.Fatalf("calls = %d, want 2", src.count())
+	}
+}
+
+func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
+	first, other := newKey(t), newKey(t)
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	c := newCache(src, clock, "src")
+	if _, err := lookup(t, c, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(keys.DefaultMissRefresh)
 	src.fail(errors.New("down"))
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	_, err := c.Keys(ctx, "alice", ssh.FingerprintSHA256(newKey(t)))
-	if !errors.Is(err, keys.ErrKeyUnconfirmed) {
-		t.Fatalf("err = %v, want ErrKeyUnconfirmed", err)
+
+	steps := []struct {
+		name    string
+		advance time.Duration
+		key     ssh.PublicKey
+		recover bool
+		wantErr bool
+		asked   bool
+	}{
+		{"a failed refresh is a failed lookup", 0, first, false, true, true},
+		{"the same key inside the minute is held back", 30 * time.Second, first, false, true, false},
+		{"another key asks for itself", 0, other, false, true, true},
+		{"the source answers again: the same key still waits for its minute", 10 * time.Second, first, true, true, false},
+		{"after the minute the refresh decides", 30 * time.Second, first, false, false, true},
+		{"the fresh answer settles another key", time.Second, other, false, false, false},
+	}
+	for _, st := range steps {
+		clock.advance(st.advance)
+		if st.recover {
+			src.fail(nil)
+		}
+		set, asked, err := missKey(t, c, src, st.key)
+		if st.wantErr != errors.Is(err, keys.ErrKeyUnconfirmed) || asked != st.asked {
+			t.Fatalf("%s: err %v, source asked %v", st.name, err, asked)
+		}
+		if !st.wantErr && len(set.Keys) != 1 {
+			t.Fatalf("%s: set %v", st.name, fingerprints(set))
+		}
 	}
 }
 

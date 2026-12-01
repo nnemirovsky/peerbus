@@ -25,8 +25,9 @@ const (
 	// DefaultStaleTTL is how long an entry may be served when the source
 	// fails.
 	DefaultStaleTTL = 24 * time.Hour
-	// DefaultMissRefresh is the shortest time between two refreshes of one
-	// login that a key miss asks for.
+	// DefaultMissRefresh is how old an entry must be before a key miss asks
+	// the source again, and the shortest time between two such refreshes for
+	// one key of one login.
 	DefaultMissRefresh = time.Minute
 	// DefaultFetchTimeout bounds one request to the source, which runs apart
 	// from the context of any one caller.
@@ -34,8 +35,9 @@ const (
 )
 
 // ErrKeyUnconfirmed reports that a lookup could not say whether a key
-// belongs to a login: the source could not be reached, or it was asked too
-// recently to ask again. It is not final, and it is never "not known".
+// belongs to a login: the source could not be reached, or a refresh for that
+// key was tried less than MissRefresh ago and did not answer. It is not
+// final, and it is never "not known".
 var ErrKeyUnconfirmed = errors.New("keys: the key could not be confirmed")
 
 // CacheConfig configures a Cache. Zero lifetimes take the defaults.
@@ -52,8 +54,9 @@ type CacheConfig struct {
 	NegativeTTL time.Duration
 	// StaleTTL is how long an entry may be served when the source fails.
 	StaleTTL time.Duration
-	// MissRefresh is the shortest time between two key-miss refreshes of
-	// one login.
+	// MissRefresh is how old an entry must be before a key miss refreshes
+	// it, and the shortest time between two refreshes for one key of one
+	// login.
 	MissRefresh time.Duration
 	// FetchTimeout bounds one request to the source.
 	FetchTimeout time.Duration
@@ -66,16 +69,26 @@ type CacheConfig struct {
 // An answer with keys is served for TTL, an empty answer for NegativeTTL.
 // When the source fails, an entry up to StaleTTL old is served, but only if
 // it settles the question: an entry that lacks the wanted key is a failed
-// lookup, because a stale answer cannot say a key is not known. A wanted key
-// that is not in a current entry makes the cache ask the source again, at
-// most once per login per MissRefresh; a miss while that refresh is held back
-// is a failed lookup (ErrKeyUnconfirmed), and "not known" is only ever an
-// answer fetched by the lookup itself. Concurrent lookups of one login share
-// one request. That request runs on a context of its own, with the values of
-// the caller that started it but not its cancellation, bounded by
-// FetchTimeout: a caller whose context ends stops waiting and gets its own
-// context's error, while the others keep waiting and the answer is still
-// stored.
+// lookup, because a stale answer cannot say a key is not known.
+//
+// A wanted key that is not in a current entry is a miss. An entry fetched
+// less than MissRefresh ago is the source's answer for that moment, so the
+// miss is final ("not known") and costs no request. An older entry makes the
+// cache ask the source again (a miss of a login whose request is in flight
+// joins it), and that answer decides. A refresh that fails is a failed
+// lookup (ErrKeyUnconfirmed), and so is a miss of the same key of the same
+// login inside MissRefresh after it, which does not ask again; a miss of
+// another key asks. So a sender that signs with keys nobody has costs at most
+// one request per login per MissRefresh while the source answers, and never
+// makes a lookup fail; the price is that a key added to the source after the
+// entry was fetched, and used before the entry is MissRefresh old, is "not
+// known".
+//
+// Concurrent lookups of one login share one request. That request runs on a
+// context of its own, with the values of the caller that started it but not
+// its cancellation, bounded by FetchTimeout: a caller whose context ends
+// stops waiting and gets its own context's error, while the others keep
+// waiting and the answer is still stored.
 //
 // A Cache is safe for concurrent use. It does no file I/O: Snapshot and Load
 // carry its entries to and from a store of the caller's.
@@ -85,9 +98,12 @@ type Cache struct {
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
-	refresh map[string]time.Time
+	refresh map[refreshKey]time.Time
 	flights map[string]*flight
 }
+
+// refreshKey names the key of a login a miss refresh was for.
+type refreshKey struct{ login, want string }
 
 type cacheEntry struct {
 	set     Set
@@ -130,7 +146,7 @@ func NewCache(cfg CacheConfig) *Cache {
 		cfg:     cfg,
 		id:      id,
 		entries: make(map[string]*cacheEntry),
-		refresh: make(map[string]time.Time),
+		refresh: make(map[refreshKey]time.Time),
 		flights: make(map[string]*flight),
 	}
 }
@@ -161,7 +177,6 @@ func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
 		cur = cloneSet(e.set)
 		age = now.Sub(e.fetched)
 	}
-	last, refreshed := c.refresh[login]
 	c.mu.Unlock()
 
 	if e == nil {
@@ -184,11 +199,24 @@ func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
 	if answers(cur, want) {
 		return cur, nil
 	}
-	if refreshed && now.Sub(last) < c.cfg.MissRefresh {
-		return Set{}, fmt.Errorf("%w: refreshed %s ago", ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))
+	if age < c.cfg.MissRefresh {
+		// The entry is the source's answer from less than MissRefresh ago:
+		// asking again would ask about the same moment.
+		return cur, nil
 	}
+	key := refreshKey{login, want}
 	c.mu.Lock()
-	c.refresh[login] = now
+	_, inFlight := c.flights[login]
+	if last, ok := c.refresh[key]; ok && !inFlight && now.Sub(last) < c.cfg.MissRefresh {
+		c.mu.Unlock()
+		return Set{}, fmt.Errorf("%w: a refresh for this key was tried %s ago", ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))
+	}
+	for k, t := range c.refresh {
+		if now.Sub(t) >= c.cfg.MissRefresh {
+			delete(c.refresh, k)
+		}
+	}
+	c.refresh[key] = now
 	c.mu.Unlock()
 	set, err := c.fetch(ctx, login)
 	if err != nil && !errors.Is(err, ErrNoSource) {
