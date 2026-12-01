@@ -280,17 +280,19 @@ func UpdateKeyCache(ctx context.Context, dir string, fn func(keys.Snapshot)) err
 	})
 }
 
-// MergeKeyCache adds the entries of from to into. For an entry both hold, the
-// one fetched later wins.
+// MergeKeyCache adds the entries of from to into. For an entry both hold,
+// the answer fetched later and the failure that happened later win
+// (keys.MergeEntry).
 func MergeKeyCache(into, from keys.Snapshot) {
 	for id, logins := range from {
 		if into[id] == nil {
 			into[id] = make(map[string]keys.EntrySnapshot, len(logins))
 		}
 		for login, e := range logins {
-			if old, ok := into[id][login]; !ok || e.Fetched.After(old.Fetched) {
-				into[id][login] = e
+			if old, ok := into[id][login]; ok {
+				e = keys.MergeEntry(old, e)
 			}
+			into[id][login] = e
 		}
 	}
 }

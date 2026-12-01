@@ -59,7 +59,9 @@ type Prober interface {
 	WouldFetch(login, want string) bool
 }
 
-// CacheConfig configures a Cache. Zero lifetimes take the defaults.
+// CacheConfig configures a Cache. Zero durations take the defaults. The
+// other lifetimes are the same everywhere: DefaultNegativeTTL,
+// DefaultStaleTTL, DefaultFetchTimeout and DefaultFailBackoff.
 type CacheConfig struct {
 	// Source is the resolver the cache wraps. Required.
 	Source Resolver
@@ -69,27 +71,20 @@ type CacheConfig struct {
 	ID string
 	// TTL is how long an answer with keys is served.
 	TTL time.Duration
-	// NegativeTTL is how long an empty answer is served.
-	NegativeTTL time.Duration
-	// StaleTTL is how long an entry may be served when the source fails.
-	StaleTTL time.Duration
 	// MissRefresh is how old an entry must be before a key miss refreshes
 	// it, and the shortest time between two refreshes for one key of one
 	// login.
 	MissRefresh time.Duration
-	// FetchTimeout bounds one request to the source.
-	FetchTimeout time.Duration
-	// FailBackoff is how long after a failed request for a login the cache
-	// answers lookups of that login without asking the source.
-	FailBackoff time.Duration
 	// Clock returns the current time. Nil uses time.Now.
 	Clock func() time.Time
 }
 
 // Cache is a Resolver that remembers the answers of another one.
 //
-// An answer with keys is served for TTL, an empty answer for NegativeTTL.
-// When the source fails, an entry up to StaleTTL old is served, but only if
+// An answer with keys is served for TTL, an empty answer for
+// DefaultNegativeTTL (NegativeTTL below; StaleTTL, FetchTimeout and
+// FailBackoff are the other Default constants). When the source fails, an
+// entry up to StaleTTL old is served, but only if
 // it settles the question: an entry that lacks the wanted key is a failed
 // lookup, because a stale answer cannot say a key is not known.
 //
@@ -126,7 +121,9 @@ type CacheConfig struct {
 // waiting and the answer is still stored.
 //
 // A Cache is safe for concurrent use. It does no file I/O: Snapshot and Load
-// carry its entries to and from a store of the caller's.
+// carry its entries and the failure backoffs that last to and from a store
+// of the caller's, so a process that starts within the backoff of another
+// does not ask the source again either.
 type Cache struct {
 	cfg CacheConfig
 	id  string
@@ -166,20 +163,8 @@ func NewCache(cfg CacheConfig) *Cache {
 	if cfg.TTL <= 0 {
 		cfg.TTL = DefaultTTL
 	}
-	if cfg.NegativeTTL <= 0 {
-		cfg.NegativeTTL = DefaultNegativeTTL
-	}
-	if cfg.StaleTTL <= 0 {
-		cfg.StaleTTL = DefaultStaleTTL
-	}
 	if cfg.MissRefresh <= 0 {
 		cfg.MissRefresh = DefaultMissRefresh
-	}
-	if cfg.FetchTimeout <= 0 {
-		cfg.FetchTimeout = DefaultFetchTimeout
-	}
-	if cfg.FailBackoff <= 0 {
-		cfg.FailBackoff = DefaultFailBackoff
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = time.Now
@@ -265,7 +250,7 @@ type decision struct {
 func (c *Cache) decide(now time.Time, login, want string) decision {
 	_, inFlight := c.flights[login]
 	var backoff error
-	if f, ok := c.failed[login]; ok && !inFlight && now.Sub(f.at) < c.cfg.FailBackoff {
+	if f, ok := c.failed[login]; ok && !inFlight && now.Sub(f.at) < DefaultFailBackoff {
 		backoff = fmt.Errorf("%w: it failed %s ago", ErrSourceBackoff, now.Sub(f.at).Round(time.Second))
 		if f.final != nil {
 			// the answer the backoff stands for is final: so is this one
@@ -282,10 +267,10 @@ func (c *Cache) decide(now time.Time, login, want string) decision {
 	cur, age := cloneSet(e.set), now.Sub(e.fetched)
 	ttl := c.cfg.TTL
 	if len(cur.Keys) == 0 {
-		ttl = c.cfg.NegativeTTL
+		ttl = DefaultNegativeTTL
 	}
 	if age >= ttl {
-		stale := age < c.cfg.StaleTTL && answers(cur, want)
+		stale := age < DefaultStaleTTL && answers(cur, want)
 		switch {
 		case backoff == nil:
 			return decision{step: stepExpired, set: cur, stale: stale}
@@ -406,7 +391,7 @@ func wait(ctx context.Context, f *flight) (Set, error) {
 
 // run makes the request of flight f and stores a successful answer.
 func (c *Cache) run(ctx context.Context, login string, f *flight) {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.FetchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, DefaultFetchTimeout)
 	defer cancel()
 	set, err := c.cfg.Source.Keys(ctx, login, "")
 	now := c.cfg.Clock()
@@ -421,7 +406,7 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 		delete(c.failed, login)
 	default:
 		for l, f := range c.failed {
-			if now.Sub(f.at) >= c.cfg.FailBackoff {
+			if now.Sub(f.at) >= DefaultFailBackoff {
 				delete(c.failed, l)
 			}
 		}
@@ -444,16 +429,43 @@ func cloneSet(s Set) Set {
 // It is keyed by source id, then by login.
 type Snapshot map[string]map[string]EntrySnapshot
 
-// EntrySnapshot is one cached answer. Keys holds authorized_keys lines and
-// Sources the source of each, in the same order.
+// EntrySnapshot is what a Cache holds for one login: the cached answer and
+// the failure backoff, either of which may be missing. Keys holds
+// authorized_keys lines and Sources the source of each, in the same order;
+// Fetched is zero when there is no answer. Failed is when the last request
+// failed, zero when no backoff lasts, and FailedFinal the reason when that
+// failure was final (ErrLookupFinal).
 type EntrySnapshot struct {
-	Keys    []string  `json:"keys"`
-	Sources []Source  `json:"sources"`
-	Fetched time.Time `json:"fetched"`
+	Keys        []string  `json:"keys"`
+	Sources     []Source  `json:"sources"`
+	Fetched     time.Time `json:"fetched,omitzero"`
+	Failed      time.Time `json:"failed,omitzero"`
+	FailedFinal string    `json:"failed_final,omitempty"`
 }
 
-// Snapshot returns the entries of the cache.
+// MergeEntry returns what into and from say together: the answer fetched
+// later, and the failure that happened later, which a later answer ends.
+func MergeEntry(into, from EntrySnapshot) EntrySnapshot {
+	out := into
+	if from.Fetched.After(out.Fetched) {
+		out.Keys, out.Sources, out.Fetched = from.Keys, from.Sources, from.Fetched
+	}
+	if from.Failed.After(out.Failed) {
+		out.Failed, out.FailedFinal = from.Failed, from.FailedFinal
+	}
+	if !out.Failed.After(out.Fetched) {
+		out.Failed, out.FailedFinal = time.Time{}, ""
+	}
+	if out.Keys == nil {
+		out.Keys, out.Sources = []string{}, []Source{}
+	}
+	return out
+}
+
+// Snapshot returns the entries of the cache and the failure backoffs that
+// last.
 func (c *Cache) Snapshot() Snapshot {
+	now := c.cfg.Clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	logins := make(map[string]EntrySnapshot, len(c.entries))
@@ -465,17 +477,41 @@ func (c *Cache) Snapshot() Snapshot {
 		}
 		logins[login] = es
 	}
+	for login, f := range c.failed {
+		if now.Sub(f.at) >= DefaultFailBackoff {
+			continue
+		}
+		es, ok := logins[login]
+		if !ok {
+			es = EntrySnapshot{Keys: []string{}, Sources: []Source{}}
+		}
+		es.Failed = f.at
+		if f.final != nil {
+			es.FailedFinal = f.final.Error()
+		}
+		logins[login] = es
+	}
 	return Snapshot{c.id: logins}
 }
 
+// finalReason is a final failure read back from a Snapshot: its text, and
+// ErrLookupFinal for errors.Is.
+type finalReason string
+
+func (f finalReason) Error() string { return string(f) }
+func (f finalReason) Unwrap() error { return ErrLookupFinal }
+
 // Load adds the entries of snap that belong to this cache's source. An entry
 // the cache already holds is replaced only by a newer one; an entry that does
-// not parse is skipped.
+// not parse is skipped. A failure is taken when it is newer than the answer
+// and the failure the cache holds for that login, so the backoff it started
+// lasts in this process too.
 func (c *Cache) Load(snap Snapshot) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for login, es := range snap[c.id] {
-		if len(es.Keys) != len(es.Sources) {
+		c.loadFailureLocked(login, es)
+		if es.Fetched.IsZero() || len(es.Keys) != len(es.Sources) {
 			continue
 		}
 		if old, ok := c.entries[login]; ok && !es.Fetched.After(old.fetched) {
@@ -493,6 +529,28 @@ func (c *Cache) Load(snap Snapshot) {
 		}
 		if ok {
 			c.entries[login] = &cacheEntry{set: set, fetched: es.Fetched}
+			if f, failed := c.failed[login]; failed && !f.at.After(es.Fetched) {
+				delete(c.failed, login) // the answer came after the failure
+			}
 		}
 	}
+}
+
+// loadFailureLocked takes the failure of es for login when it is the latest
+// thing known of that login. The caller holds c.mu.
+func (c *Cache) loadFailureLocked(login string, es EntrySnapshot) {
+	if es.Failed.IsZero() || !es.Failed.After(es.Fetched) {
+		return
+	}
+	if e, ok := c.entries[login]; ok && !es.Failed.After(e.fetched) {
+		return
+	}
+	if f, ok := c.failed[login]; ok && !es.Failed.After(f.at) {
+		return
+	}
+	fl := failure{at: es.Failed}
+	if es.FailedFinal != "" {
+		fl.final = finalReason(es.FailedFinal)
+	}
+	c.failed[login] = fl
 }

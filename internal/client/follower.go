@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -16,6 +17,12 @@ const (
 	DefaultMinBackoff = 100 * time.Millisecond
 	// DefaultMaxBackoff is the longest pause between two attaches.
 	DefaultMaxBackoff = 5 * time.Second
+	// DefaultHeldPause is the shortest pause before a log held back is read
+	// again: the failure backoff of the key cache, during which a lookup of
+	// the same login fails again without asking the key source, so reading
+	// the log sooner would only make the broker send it (and write a
+	// deliver audit row for each record) once more for nothing.
+	DefaultHeldPause = keys.DefaultFailBackoff
 )
 
 // Follower keeps the event stream of one session attached and hands every
@@ -27,9 +34,9 @@ const (
 // not be looked up) holds back its own log: it is not acked, and the records
 // behind it in that log are skipped (neither handed to the handler nor
 // acked), while the records of every other log are consumed as usual. After
-// a pause of the backoff the follower closes the stream and attaches again at
-// once, so the log held back is read again from its cursor; the pause grows
-// while records stay unchecked. When the handler fails, the follower
+// a pause the follower closes the stream and attaches again at once, so the
+// log held back is read again from its cursor; the pause is the backoff,
+// which grows while records stay unchecked, and at least HeldPause. When the handler fails, the follower
 // forgets the id, acks nothing, processes nothing behind the record, closes
 // the stream and attaches again, so the broker sends everything from the
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
@@ -63,6 +70,9 @@ type Follower struct {
 	// MinBackoff and MaxBackoff bound the jittered exponential pause
 	// between attaches. Zero means 100 ms and 5 s.
 	MinBackoff, MaxBackoff time.Duration
+	// HeldPause is the shortest pause before a log held back is read again.
+	// Zero means DefaultHeldPause.
+	HeldPause time.Duration
 }
 
 // Run follows the session until it must stop. It returns nil after a
@@ -169,7 +179,7 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 			case errors.As(err, &unchecked):
 				held.Hold(unchecked)
 				if pause == nil {
-					pause = time.AfterFunc(backoff.Next(), func() {
+					pause = time.AfterFunc(f.heldPause(backoff), func() {
 						reread.Store(true)
 						_ = stream.Close()
 					})
@@ -179,6 +189,16 @@ func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp
 			}
 		}
 	}
+}
+
+// heldPause returns the pause before a log held back is read again: the
+// next pause of backoff, and at least HeldPause.
+func (f *Follower) heldPause(backoff *Backoff) time.Duration {
+	least := f.HeldPause
+	if least <= 0 {
+		least = DefaultHeldPause
+	}
+	return max(backoff.Next(), least)
 }
 
 // consume handles one record: it classifies it, runs the handler for a

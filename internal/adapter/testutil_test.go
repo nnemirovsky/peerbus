@@ -52,6 +52,9 @@ func ccCfgFor(t testing.TB, b *brokertest.Broker, login, session string) Config 
 	t.Helper()
 	cfg := cfgFor(t, b, login, session)
 	cfg.Push = true
+	// a held log is read again soon, not after the real minute of the
+	// default
+	cfg.HeldPause = 20 * time.Millisecond
 	return cfg
 }
 

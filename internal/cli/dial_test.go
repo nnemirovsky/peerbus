@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -50,7 +51,7 @@ func newKeyEnv(t *testing.T, provider string) *keyEnv {
 
 func (k *keyEnv) dial() Dialed {
 	k.t.Helper()
-	d, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+	d, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd, k.env.clock.Now)
 	if err != nil {
 		k.t.Fatal(err)
 	}
@@ -210,12 +211,89 @@ func TestDialSavesTheKeyCache(t *testing.T) {
 	}
 }
 
+// TestDialMissRefreshIsTenMinutes: on a client, a key miss inside ten
+// minutes of the last fetch of the sender's keys is final and asks GitHub
+// nothing (a sender that signs with fresh keys cannot use up the quota of an
+// unauthenticated receiver); after ten minutes the miss asks again, and a
+// key added on GitHub meanwhile binds. The clock is the one Dial was given.
+func TestDialMissRefreshIsTenMinutes(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	listed, listedPub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", listedPub)
+	d := k.dial()
+	classify := func(rec wire.Message) trust.Result {
+		t.Helper()
+		return trust.ClassifyContext(context.Background(), rec, "alice/laptop", d.Verifiers...)
+	}
+	if res := classify(k.bobSends(listed, "first")); res.Tier != trust.TierSigned {
+		t.Fatalf("first message: %+v", res)
+	}
+	asked := k.githubRequests()
+
+	added, addedPub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", addedPub)
+	rec := k.bobSends(added, "with a new key")
+	k.env.clock.Advance(clientMissRefresh - time.Second)
+	if res := classify(rec); res.Tier != trust.TierAttested || res.Unchecked {
+		t.Fatalf("inside the window: %+v, want attested and final", res)
+	}
+	if n := k.githubRequests(); n != asked {
+		t.Fatalf("a miss inside the window asked GitHub (%d requests, was %d)", n, asked)
+	}
+	k.env.clock.Advance(time.Second)
+	if res := classify(rec); res.Tier != trust.TierSigned {
+		t.Fatalf("after the window: %+v, want signed through the refresh", res)
+	}
+	if n := k.githubRequests(); n == asked {
+		t.Fatal("a miss after the window did not ask GitHub")
+	}
+}
+
+// TestDialKeepsTheFailureBackoffAcrossProcesses: a failed GitHub request is
+// saved with the key cache, so a process that starts inside the minute after
+// it (a `pull` or a `verify` run in a loop) asks GitHub nothing and reports
+// the keys as unavailable; after the minute it asks.
+func TestDialKeepsTheFailureBackoffAcrossProcesses(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	signer, pub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", pub)
+	rec := k.bobSends(signer, "hi")
+	classify := func() trust.Result {
+		t.Helper()
+		return trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...)
+	}
+	k.gh.FailNext(http.StatusServiceUnavailable)
+	if res := classify(); res.Tier != trust.TierAttested || !res.Unchecked {
+		t.Fatalf("first process: %+v, want unchecked", res)
+	}
+	asked := k.githubRequests()
+	if asked == 0 {
+		t.Fatal("the first process did not ask GitHub")
+	}
+
+	k.env.clock.Advance(keys.DefaultFailBackoff - time.Second)
+	if res := classify(); res.Tier != trust.TierAttested || !res.Unchecked {
+		t.Fatalf("second process inside the backoff: %+v, want unchecked", res)
+	}
+	if n := k.githubRequests(); n != asked {
+		t.Fatalf("the second process asked GitHub inside the backoff (%d requests, was %d)", n, asked)
+	}
+
+	k.env.clock.Advance(time.Second)
+	if res := classify(); res.Tier != trust.TierSigned {
+		t.Fatalf("third process after the backoff: %+v, want signed", res)
+	}
+	if n := k.githubRequests(); n == asked {
+		t.Fatal("the process after the backoff did not ask GitHub")
+	}
+}
+
 func TestDialCorruptPinsStopTheStart(t *testing.T) {
 	k := newKeyEnv(t, "github")
 	if err := os.WriteFile(filepath.Join(k.env.configDir(), pinsFile), []byte("[1]"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+	_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd, k.env.clock.Now)
 	a := &app{env: Env{Stderr: &strings.Builder{}}}
 	var ce *ConfigError
 	if !errors.As(err, &ce) || a.report(err) != ExitUsage {
@@ -251,7 +329,7 @@ func TestDialSigningKey(t *testing.T) {
 	})
 	t.Run("an unusable key is a usage error", func(t *testing.T) {
 		k.env.set(EnvSSHKey, filepath.Join(t.TempDir(), "missing"))
-		_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+		_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd, k.env.clock.Now)
 		a := &app{env: Env{Stderr: &strings.Builder{}}}
 		if err == nil || a.report(err) != ExitUsage {
 			t.Fatalf("Dial = %v, want a usage error", err)
@@ -314,6 +392,15 @@ func TestPullAcceptSignedStopsAtAnUncheckedRecord(t *testing.T) {
 		t.Fatalf("unread = %d, want 1: an unchecked record is never acked", len(left))
 	}
 
+	// the next run inside the failure backoff saved by the first asks
+	// GitHub nothing and still holds the message back
+	asked := k.githubRequests()
+	runCLI(t, k.env, "pull").wantCode(t, ExitFailed)
+	if n := k.githubRequests(); n != asked {
+		t.Fatalf("a pull inside the backoff asked GitHub (%d requests, was %d)", n, asked)
+	}
+
+	k.env.clock.Advance(keys.DefaultFailBackoff)
 	r = runCLI(t, k.env, "pull").wantCode(t, ExitOK)
 	if !strings.Contains(r.stdout, "| held") || !strings.Contains(r.stdout, "signed") {
 		t.Fatalf("after the recovery: %+v", r)

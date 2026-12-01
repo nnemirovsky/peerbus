@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -875,5 +876,94 @@ func TestCacheWouldFetch(t *testing.T) {
 	close(src.gate)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCacheSnapshotCarriesTheBackoff: a failure backoff that lasts goes
+// through Snapshot and Load, so a cache loaded inside it asks the source
+// nothing until it is over, a final failure stays final, and a backoff that
+// is over or that a later answer ended is left out.
+func TestCacheSnapshotCarriesTheBackoff(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		err   error
+		final bool
+	}{
+		{"a failure", errDown, false},
+		{"a final failure", fmt.Errorf("%w: answered 410 Gone", keys.ErrLookupFinal), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clock := newClock()
+			src := newStub()
+			src.err = tt.err
+			c := newCache(src, clock, "src")
+			if _, err := lookup(t, c, "alice"); !errors.Is(err, tt.err) {
+				t.Fatalf("err = %v, want %v", err, tt.err)
+			}
+			raw, err := json.Marshal(c.Snapshot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snap keys.Snapshot
+			if err := json.Unmarshal(raw, &snap); err != nil {
+				t.Fatal(err)
+			}
+
+			clock.advance(keys.DefaultFailBackoff - time.Second)
+			fresh := newStub()
+			loaded := newCache(fresh, clock, "src")
+			loaded.Load(snap)
+			_, err = lookup(t, loaded, "alice")
+			if !errors.Is(err, keys.ErrSourceBackoff) || errors.Is(err, keys.ErrLookupFinal) != tt.final {
+				t.Fatalf("inside the backoff: err = %v, want a backoff (final %v)", err, tt.final)
+			}
+			if fresh.count() != 0 {
+				t.Fatalf("the loaded cache asked the source %d times inside the backoff", fresh.count())
+			}
+			if again := loaded.Snapshot()["src"]["alice"]; again.Failed.IsZero() || (again.FailedFinal != "") != tt.final {
+				t.Fatalf("the loaded backoff is not saved again: %+v", again)
+			}
+
+			clock.advance(time.Second)
+			if _, err := lookup(t, loaded, "alice"); err != nil || fresh.count() != 1 {
+				t.Fatalf("after the backoff: err %v, %d requests; want one that answers", err, fresh.count())
+			}
+			if after := loaded.Snapshot()["src"]["alice"]; !after.Failed.IsZero() {
+				t.Fatalf("an answer did not end the saved backoff: %+v", after)
+			}
+		})
+	}
+}
+
+// TestMergeEntry: the answer fetched later and the failure that happened
+// later win, and an answer after the failure ends it.
+func TestMergeEntry(t *testing.T) {
+	at := func(s int) time.Time { return time.Unix(int64(s), 0).UTC() }
+	answer := func(s int, key string) keys.EntrySnapshot {
+		return keys.EntrySnapshot{Keys: []string{key}, Sources: []keys.Source{keys.SourceGitHubSigning}, Fetched: at(s)}
+	}
+	failed := func(e keys.EntrySnapshot, s int, final string) keys.EntrySnapshot {
+		e.Failed, e.FailedFinal = at(s), final
+		return e
+	}
+	tests := []struct {
+		name       string
+		into, from keys.EntrySnapshot
+		want       keys.EntrySnapshot
+	}{
+		{"the later answer wins", answer(1, "a"), answer(2, "b"), answer(2, "b")},
+		{"an older answer loses", answer(2, "b"), answer(1, "a"), answer(2, "b")},
+		{"a failure after the answer stays", answer(1, "a"), failed(keys.EntrySnapshot{}, 2, "gone"), failed(answer(1, "a"), 2, "gone")},
+		{"an answer after the failure ends it", failed(answer(1, "a"), 2, ""), answer(3, "c"), answer(3, "c")},
+		{"a failure before the answer is dropped", answer(3, "c"), failed(answer(1, "a"), 2, "gone"), answer(3, "c")},
+		{"the later failure wins", failed(answer(1, "a"), 2, ""), failed(answer(1, "a"), 4, "gone"), failed(answer(1, "a"), 4, "gone")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := keys.MergeEntry(tt.into, tt.from)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }

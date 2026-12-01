@@ -264,7 +264,7 @@ func (a *app) keyFetch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	lookup, freshLookup, err := keyLookups(r)
+	lookup, freshLookup, err := keyLookups(r, a.env.Clock)
 	if err != nil {
 		return err
 	}

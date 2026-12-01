@@ -391,14 +391,14 @@ func TestDial(t *testing.T) {
 		{"a short secret", map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: "short"}, "shorter than 32 bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Dial(Flags{}, with(tc.vars), "")
+			_, err := Dial(Flags{}, with(tc.vars), "", nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || a.report(err) != ExitUsage {
 				t.Fatalf("Dial = %v, want a usage error holding %q", err, tc.want)
 			}
 		})
 	}
 
-	d, err := Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvSession: "work"}), "")
+	d, err := Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvSession: "work"}), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +408,7 @@ func TestDial(t *testing.T) {
 	if d.Signer != nil || len(d.Verifiers) != 1 || d.Verifiers[0].Alg() != wire.AlgSSHSig {
 		t.Fatalf("without a secret there is a signer or a verifier other than the SSH one: %+v", d)
 	}
-	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "")
+	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

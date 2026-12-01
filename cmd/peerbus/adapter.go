@@ -70,7 +70,7 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 
 	// the configuration every client process needs, resolved as the CLI
 	// commands resolve it
-	d, err := cli.Dial(cli.Flags{}, getenv, env.Cwd)
+	d, err := cli.Dial(cli.Flags{}, getenv, env.Cwd, env.Clock)
 	if err != nil {
 		return usage("%v", err)
 	}

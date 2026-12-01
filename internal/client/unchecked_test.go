@@ -309,6 +309,46 @@ func TestFollowerHoldsBackAnUncheckedRecordUntilItCanBeChecked(t *testing.T) {
 	}
 }
 
+// TestFollowerHeldPauseIsAtLeastHeldPause: a log held back is read again
+// after HeldPause at the soonest, however short the backoff: while the key
+// cache backs off, a sooner read would only make the broker send the held log
+// once more. The default is the cache's failure backoff.
+func TestFollowerHeldPauseIsAtLeastHeldPause(t *testing.T) {
+	if client.DefaultHeldPause != keys.DefaultFailBackoff {
+		t.Fatalf("DefaultHeldPause = %v, want the failure backoff of the key cache, %v", client.DefaultHeldPause, keys.DefaultFailBackoff)
+	}
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	bobKey := newSSHIdentity(t)
+	res := newFakeResolver(map[string]sshIdentity{"bob": bobKey})
+	res.setDown(true)
+	sendSigned(t, bob, bobKey, "held")
+
+	const heldPause = 300 * time.Millisecond
+	h := newHarness(t, alice, nil)
+	h.f.HeldPause = heldPause
+	h.f.Receiver.Accept = client.AcceptSigned
+	h.f.Receiver.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: res}}
+	h.start()
+	select {
+	case <-h.connected:
+	case <-time.After(testTimeout):
+		t.Fatal("the follower did not attach")
+	}
+	first := time.Now()
+	select {
+	case <-h.connected:
+		if gap := time.Since(first); gap < heldPause {
+			t.Fatalf("the held log was read again after %v, want at least %v", gap, heldPause)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("the follower did not attach again to read the held log")
+	}
+	if n := res.calls.Load(); n < 1 {
+		t.Fatalf("the record was looked up %d times", n)
+	}
+}
+
 // TestFollowerDropsAFinalAttestedRecordUnderAcceptSigned: a record that is
 // definitely not signed is acked and never handed to the handler, and the
 // signed one behind it is.

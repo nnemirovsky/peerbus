@@ -72,6 +72,10 @@ type Config struct {
 	// Logger receives the adapter's diagnostics. It must not write to
 	// stdout, which is the MCP channel. Nil means none are written.
 	Logger *slog.Logger
+	// HeldPause is the shortest pause before the cc adapter reads a log it
+	// holds back again (client.Follower.HeldPause). Zero means
+	// client.DefaultHeldPause; tests in other packages shorten it.
+	HeldPause time.Duration
 
 	// What follows are knobs for tests; zero means the default.
 

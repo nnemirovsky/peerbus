@@ -328,6 +328,8 @@ type cliDriver struct {
 	cfg  driverConfig
 	vars map[string]string
 	cwd  string
+	// clock is the broker's: the key cache of each command runs on it.
+	clock func() time.Time
 }
 
 func startCLI(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
@@ -366,7 +368,7 @@ func newCLIDriver(t testing.TB, b *brokertest.Broker, cfg driverConfig) *cliDriv
 			t.Fatalf("save the credentials: %v", err)
 		}
 	}
-	d := &cliDriver{t: t, cfg: cfg, vars: vars, cwd: t.TempDir()}
+	d := &cliDriver{t: t, cfg: cfg, vars: vars, cwd: t.TempDir(), clock: b.Now}
 	for login, list := range cfg.pins {
 		for _, key := range list {
 			file := filepath.Join(t.TempDir(), "pin.pub")
@@ -393,6 +395,7 @@ func (d *cliDriver) run(ctx context.Context, stdout io.Writer, args ...string) (
 		Stderr: &errBuf,
 		Getenv: func(k string) string { return d.vars[k] },
 		Cwd:    d.cwd,
+		Clock:  d.clock,
 	})
 	return errBuf.String(), code
 }
@@ -729,6 +732,9 @@ func adapterConfig(t testing.TB, b *brokertest.Broker, cfg driverConfig) adapter
 		Signer:    signer,
 		Verifiers: verifiers,
 		Accept:    cfg.accept,
+		// a log held back is read again soon, not after the minute of the
+		// key cache's backoff: the tests move the cache's clock by hand
+		HeldPause: 20 * time.Millisecond,
 	}
 }
 

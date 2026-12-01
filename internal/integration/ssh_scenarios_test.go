@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,10 +25,11 @@ var sshLogins = []string{"alice", "bob", "carol"}
 // reads, beyond the failure backoff of a cache.
 const pastBackoff = 2 * time.Minute
 
-// recovering are the surfaces whose receiver reads the clock of the test: the
-// CLI builds its key cache on the real clock, so a long-running `pull
-// --follow` backs off for a real minute after a failed lookup, and only the
-// separate runs of `pull` start without that backoff.
+// recovering are the surfaces that read a held log again soon enough for a
+// test: a long-running `pull --follow` waits client.DefaultHeldPause, a real
+// minute, before it reads a held log again (the CLI has no knob for it, while
+// the cc driver shortens it), and the separate runs of `pull` and the drains
+// read it at once.
 var recovering = []factory{ccFactory, cliFactory, genericFactory}
 
 // holders are the surfaces that can hold a log back: the stream and the
@@ -355,8 +357,13 @@ func lookAfterRecovery(t testing.TB, r Driver, want int) []Received {
 	t.Helper()
 	switch d := r.(type) {
 	case streamDriver:
-		brokertest.Eventually(t, testTimeout, "the held messages to be pushed", func() bool { return d.pushed() >= want })
-		return d.take()
+		// what the stream showed before was taken: count what comes now
+		var got []Received
+		brokertest.Eventually(t, testTimeout, "the held messages to be pushed", func() bool {
+			got = append(got, d.take()...)
+			return len(got) >= want
+		})
+		return got
 	case *cliDriver:
 		rs, stderr, code := d.receiveRaw()
 		if code != cli.ExitOK {
@@ -385,29 +392,46 @@ func TestScenarioGitHubFailsThenRecovers(t *testing.T) {
 }
 
 func githubFailsThenRecovers(t *testing.T, rf factory) {
-	{
-		f := githubBroker(t, sshLogins)
-		key := registerKey(t, f, "alice")
-		px := newGHProxy(t, f.b)
-		px.fail(503, "")
-		r := rf.start(t, f.b, driverConfig{login: "bob", session: "r", accept: client.AcceptSigned, github: px})
-		mustSubscribe(t, r, scenarioTopic, "")
-		postAll(t, signingSender(t, f, "alice", "s1", key), scenarioTopic, "not lost")
+	f := githubBroker(t, sshLogins)
+	key := registerKey(t, f, "alice")
+	marker := newSSHKey(t)
+	px := newGHProxy(t, f.b)
+	px.fail(503, "")
+	r := rf.start(t, f.b, driverConfig{
+		login: "bob", session: "r", accept: client.AcceptSigned, github: px,
+		// carol's pinned key needs no GitHub: her message is the marker
+		pins: map[string][]ssh.PublicKey{"carol": {marker.pub}},
+	})
+	mustSubscribe(t, r, scenarioTopic, "")
+	postAll(t, signingSender(t, f, "alice", "s1", key), scenarioTopic, "not lost")
 
-		if got := lookWhileDown(t, r, px); len(got) != 0 {
-			t.Fatalf("the receiver showed %+v while it could not check the key", got)
+	got := lookWhileDown(t, r, px)
+	if sd, ok := r.(streamDriver); ok {
+		// A stream hands the records over one at a time: once a message
+		// that came after the held one is shown, the held one was
+		// examined, so what the stream showed and acked is final.
+		if err := signingSender(t, f, "carol", "s1", marker).Direct("bob/r", text("marker")); err != nil {
+			t.Fatal(err)
 		}
-		if c := f.b.Cursor("bob", "r", topicRef(scenarioTopic)); c != 0 {
-			t.Fatalf("cursor = %d, want 0: a message that could not be checked is never acked", c)
-		}
+		brokertest.Eventually(t, testTimeout, "the marker to be shown", func() bool {
+			got = append(got, sd.take()...)
+			return slices.ContainsFunc(got, func(m Received) bool { return m.Body() == "marker" })
+		})
+		got = slices.DeleteFunc(got, func(m Received) bool { return m.Body() == "marker" })
+	}
+	if len(got) != 0 {
+		t.Fatalf("the receiver showed %+v while it could not check the key", got)
+	}
+	if c := f.b.Cursor("bob", "r", topicRef(scenarioTopic)); c != 0 {
+		t.Fatalf("cursor = %d, want 0: a message that could not be checked is never acked", c)
+	}
 
-		px.heal()
-		f.b.Advance(pastBackoff)
-		m := wantOne(t, "after the recovery", lookAfterRecovery(t, r, 1))
-		wantTier(t, m, trust.TierSigned, "")
-		if m.Body() != "not lost" || m.KeyFP != key.fp {
-			t.Fatalf("got %q by %q, want the held message by %q", m.Body(), m.KeyFP, key.fp)
-		}
+	px.heal()
+	f.b.Advance(pastBackoff)
+	m := wantOne(t, "after the recovery", lookAfterRecovery(t, r, 1))
+	wantTier(t, m, trust.TierSigned, "")
+	if m.Body() != "not lost" || m.KeyFP != key.fp {
+		t.Fatalf("got %q by %q, want the held message by %q", m.Body(), m.KeyFP, key.fp)
 	}
 }
 
@@ -540,8 +564,9 @@ func TestScenarioNewKeyBindsThroughMissRefresh(t *testing.T) {
 			name = "after the entry aged"
 		}
 		t.Run(name, func(t *testing.T) {
-			// the clients with the clock of the test
-			for _, rf := range []factory{apiFactory, ccFactory, genericFactory} {
+			// every surface: the key caches of the clients, the CLI's
+			// included, run on the clock of the broker
+			for _, rf := range []factory{apiFactory, cliFactory, cliFollowFactory, ccFactory, genericFactory} {
 				t.Run(rf.name, func(t *testing.T) {
 					f := githubBroker(t, sshLogins)
 					first := registerKey(t, f, "alice")
@@ -577,22 +602,32 @@ func TestScenarioNewKeyBindsThroughMissRefresh(t *testing.T) {
 // for the broker asks nobody for keys, even when it is given a GitHub API URL:
 // a signature whose math holds has no key source and is attested, until a pin
 // binds the key.
+//
+// It runs on the CLI surfaces only: they start through cli.Dial with the
+// credentials file and the environment, where the provider gate is. The api
+// and adapter drivers build their verifiers in the harness and would pass
+// whatever the gate did; TestDialNeverAsksGitHubWithoutTheRecord and
+// TestAdapterStartLogNamesTheKeySource cover the start-up of the adapters.
 func TestScenarioNoProviderStaysPinsOnly(t *testing.T) {
-	forEachReceiver(t, func(t *testing.T, rf factory) {
-		f := githubBroker(t, sshLogins)
-		key := registerKey(t, f, "alice")
-		px := newGHProxy(t, f.b)
-		r := rf.start(t, f.b, driverConfig{login: "bob", session: "r", apiURLOnly: px, verifySSH: true})
-		mustSubscribe(t, r, scenarioTopic, "")
-		postAll(t, signingSender(t, f, "alice", "s1", key), scenarioTopic, "on GitHub, not pinned")
+	for _, rf := range []factory{cliFactory, cliFollowFactory} {
+		t.Run(rf.name, func(t *testing.T) { noProviderStaysPinsOnly(t, rf) })
+	}
+}
 
-		m := wantOne(t, "the message", r.Receive(testTimeout))
-		wantTier(t, m, trust.TierAttested, "ssh signature not checked here: no key source for alice")
-		if m.KeyFP != key.fp {
-			t.Fatalf("key_fp = %q, want %q", m.KeyFP, key.fp)
-		}
-		if n := px.calls(); n != 0 {
-			t.Fatalf("GitHub was asked %d times by a receiver with no recorded provider", n)
-		}
-	})
+func noProviderStaysPinsOnly(t *testing.T, rf factory) {
+	f := githubBroker(t, sshLogins)
+	key := registerKey(t, f, "alice")
+	px := newGHProxy(t, f.b)
+	r := rf.start(t, f.b, driverConfig{login: "bob", session: "r", apiURLOnly: px, verifySSH: true})
+	mustSubscribe(t, r, scenarioTopic, "")
+	postAll(t, signingSender(t, f, "alice", "s1", key), scenarioTopic, "on GitHub, not pinned")
+
+	m := wantOne(t, "the message", r.Receive(testTimeout))
+	wantTier(t, m, trust.TierAttested, "ssh signature not checked here: no key source for alice")
+	if m.KeyFP != key.fp {
+		t.Fatalf("key_fp = %q, want %q", m.KeyFP, key.fp)
+	}
+	if n := px.calls(); n != 0 {
+		t.Fatalf("GitHub was asked %d times by a receiver with no recorded provider", n)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -539,4 +540,81 @@ func writeKeyFile(t *testing.T) (path, fingerprint string) {
 		t.Fatal(err)
 	}
 	return path, ssh.FingerprintSHA256(signer.PublicKey())
+}
+
+// TestAdapterAcceptReachesTheReceivers: PEERBUS_ACCEPT of the shipped
+// adapter reaches the receiver of its mode. Under signed, an unsigned message
+// is never handed to the host and is acked all the same (the generic adapter
+// acks a batch at the next drain); under any it is handed over attested.
+func TestAdapterAcceptReachesTheReceivers(t *testing.T) {
+	const body = "an unsigned message from bob"
+	for _, tc := range []struct {
+		accept string
+		shown  bool
+	}{{"signed", false}, {"any", true}} {
+		t.Run(tc.accept, func(t *testing.T) {
+			b := brokertest.New(t)
+			ctx := context.Background()
+			alice := client.New(b.URL(), b.Token("alice"))
+			if _, err := alice.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := alice.Subscribe(ctx, wire.SubscribeRequest{Session: "work", Topic: "accept/topic"}); err != nil {
+				t.Fatal(err)
+			}
+			bob := client.New(b.URL(), b.Token("bob"))
+			if _, err := bob.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "desk"}); err != nil {
+				t.Fatal(err)
+			}
+			s := &client.Sender{Client: bob, Session: "desk", Peer: "bob/desk"}
+			if _, err := s.Send(ctx, wire.KindTopic, "accept/topic", []byte(`"`+body+`"`)); err != nil {
+				t.Fatal(err)
+			}
+
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work", cli.EnvAccept: tc.accept,
+			}
+			in := newHeldStdin(t)
+			env, _, errb := adapterEnv(t, vars, in)
+			out := &lineWriter{lines: make(chan string, 16)}
+			env.Stdout = out
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan int, 1)
+			go func() { done <- adapterRun(runCtx, []string{"--adapter=generic"}, env) }()
+
+			drain := func(id int) string {
+				t.Helper()
+				in.lines <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"bus_drain"}}`+"\n", id)
+				select {
+				case line := <-out.lines:
+					return line
+				case code := <-done:
+					t.Fatalf("the adapter ended with exit %d (stderr=%q)", code, errb.String())
+				case <-time.After(10 * time.Second):
+					t.Fatalf("no answer to bus_drain (stderr=%q)", errb.String())
+				}
+				return ""
+			}
+			first := drain(1)
+			if strings.Contains(first, body) != tc.shown {
+				t.Fatalf("PEERBUS_ACCEPT=%s: first drain = %q, shown %v", tc.accept, first, !tc.shown)
+			}
+			if tc.shown && !strings.Contains(first, `"tier":"attested"`) {
+				t.Fatalf("first drain = %q, want the message attested", first)
+			}
+			second := drain(2)
+			if strings.Contains(second, body) {
+				t.Fatalf("second drain = %q, the message came again", second)
+			}
+			b.WaitCursor("alice", "work", wire.LogRef{Kind: wire.KindTopic, Name: "accept/topic"}, 1)
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adapter did not end")
+			}
+		})
+	}
 }

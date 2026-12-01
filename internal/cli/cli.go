@@ -394,10 +394,6 @@ type Dialed struct {
 	Accept client.Accept
 }
 
-// sshLookupTimeout bounds the key lookup of one signature on a receiver, well
-// under the idle watchdog of the stream.
-const sshLookupTimeout = trust.DefaultSSHTimeout
-
 // clientMissRefresh is how old a cached entry must be before a key miss asks
 // GitHub again on a client. It is longer than the broker's, so a sender that
 // signs with fresh keys cannot use up the quota of an unauthenticated client.
@@ -407,8 +403,9 @@ const clientMissRefresh = 10 * time.Minute
 // package and the adapters share it) and builds what the process works with.
 // It needs a broker address and a token and says how to get them when one is
 // missing. Every error it returns is a usage or configuration error: the
-// process exits 2 with it.
-func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
+// process exits 2 with it. clock is the source of time of the key cache
+// (cli.Env.Clock); nil means time.Now.
+func Dial(flags Flags, getenv func(string) string, cwd string, clock func() time.Time) (Dialed, error) {
 	r, err := Resolve(flags, getenv, cwd)
 	if err != nil {
 		return Dialed{Resolved: r}, err
@@ -436,10 +433,12 @@ func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
 		}
 		d.Signer, d.SSHSource, d.SSHFingerprint = signer, src, signer.Fingerprint()
 	}
-	if d.Keys, d.FreshKeys, err = keyLookups(r); err != nil {
+	if d.Keys, d.FreshKeys, err = keyLookups(r, clock); err != nil {
 		return d, err
 	}
-	d.Verifiers = append(verifiers, trust.SSHVerifier{Keys: d.Keys, Timeout: sshLookupTimeout})
+	// the lookup of one signature is bound by trust.DefaultSSHTimeout, well
+	// under the idle watchdog of the stream
+	d.Verifiers = append(verifiers, trust.SSHVerifier{Keys: d.Keys})
 	return d, nil
 }
 
@@ -447,8 +446,8 @@ func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
 // receiver's pins for the broker first, then, when the provider recorded at
 // login for this broker is github, the cached GitHub keys. Nothing but that
 // record turns GitHub on; the broker's own answers never do. The second
-// lookup always asks GitHub.
-func keyLookups(r Resolved) (lookup, fresh keys.Resolver, err error) {
+// lookup always asks GitHub. clock is the cache's source of time.
+func keyLookups(r Resolved, clock func() time.Time) (lookup, fresh keys.Resolver, err error) {
 	if _, err := LoadPins(r.ConfigDir); err != nil { // a corrupt file stops the start
 		return nil, nil, err
 	}
@@ -467,6 +466,7 @@ func keyLookups(r Resolved) (lookup, fresh keys.Resolver, err error) {
 	cache := keys.NewCache(keys.CacheConfig{
 		Source:      &keys.GitHub{APIURL: r.GitHubAPIURL},
 		MissRefresh: clientMissRefresh,
+		Clock:       clock,
 	})
 	cache.Load(LoadKeyCache(r.ConfigDir))
 	saved := &savingResolver{cache: cache, dir: r.ConfigDir}
@@ -478,7 +478,10 @@ func keyLookups(r Resolved) (lookup, fresh keys.Resolver, err error) {
 const providerGitHub = "github"
 
 // savingResolver is a keys.Cache that saves itself to keys-cache.json after
-// every lookup that asked GitHub, so the next process starts with the answer.
+// every lookup that asked GitHub, so the next process starts with the answer,
+// or, when the request failed, with the failure backoff it started: a short
+// process (`pull`, `verify` in a loop) then does not ask GitHub again inside
+// the minute either.
 type savingResolver struct {
 	cache *keys.Cache
 	dir   string
@@ -500,7 +503,8 @@ func (s *savingResolver) Keys(ctx context.Context, login, want string) (keys.Set
 	} else {
 		set, err = s.cache.Keys(ctx, login, want)
 	}
-	if asks && err == nil {
+	if asks && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// the caller's own context ending says nothing about GitHub
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 		defer cancel()
 		snap := s.cache.Snapshot()
@@ -545,7 +549,7 @@ type conn struct {
 // connect resolves the configuration and builds a client. It needs a
 // broker address and a token and says how to get them when one is missing.
 func (a *app) connect() (*conn, error) {
-	d, err := Dial(Flags{}, a.getenv, a.env.Cwd)
+	d, err := Dial(Flags{}, a.getenv, a.env.Cwd, a.env.Clock)
 	if err != nil {
 		return nil, err
 	}
