@@ -126,12 +126,11 @@ func BuildPayload(p Payload) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPayload, err)
 	}
-	out := make([]byte, 0, len(head)+len(`,"body":`)+len(p.Body))
-	out = append(out, head[:len(head)-1]...) // without the closing brace
-	out = append(out, `,"`+memberBody+`":`...)
+	// head is ours: its closing brace gives way to the body. No capacity is
+	// computed ahead, so no sum of lengths can overflow.
+	out := append(head[:len(head)-1], `,"`+memberBody+`":`...)
 	out = append(out, p.Body...)
-	out = append(out, '}')
-	return out, nil
+	return append(out, '}'), nil
 }
 
 // ParsePayload decodes and validates a payload text. It rejects:
