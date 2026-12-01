@@ -832,7 +832,7 @@ Rules:
   either case. Three requests are not checked first, because their signature
   cannot be checked at all, and get the answer of the rest of the checks: an
   empty `payload` (`bad_request`), a payload over `max_message_bytes`
-  (`payload_too_large`) and a `sig.value` that is not the canonical base64 of
+  (`too_large`) and a `sig.value` that is not the canonical base64 of
   section 4.2 or is longer than 8192 bytes (`bad_request`). A `sig` next to the
   `message` form is `bad_request` too, as section 4 says.
 - A signature that verifies is then bound to the caller, the authenticated
