@@ -9,6 +9,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -228,5 +229,53 @@ func TestNewGeneric_RejectsBadConfig(t *testing.T) {
 	noLogin.Login = ""
 	if _, err := newGeneric(noLogin); err != nil {
 		t.Fatalf("newGeneric without a stored login: %v", err)
+	}
+}
+
+// TestInboundCarriesTheReceiversKey: key_fp and key_source of a drained
+// message come from the receiver's own result, not from the attestation.
+func TestInboundCarriesTheReceiversKey(t *testing.T) {
+	payload, err := wire.BuildPayload(wire.Payload{
+		ProtocolVersion: wire.ProtocolVersion,
+		ID:              "7f3c9a1e52b84d06a1c2e3f405162738",
+		From:            "alice/laptop",
+		To:              "team/widgets",
+		Kind:            wire.KindTopic,
+		TS:              "2026-11-27T10:00:00Z",
+		Source:          "peerbus",
+		Body:            json.RawMessage(`"hi"`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := wire.Message{ID: "7f3c9a1e52b84d06a1c2e3f405162738", Payload: string(payload)}
+	msg.Attestation.KeyFP = "SHA256:claimedbythebroker"
+	p, err := wire.ParsePayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := trust.Result{
+		Tier: trust.TierSigned, SigAlg: wire.AlgSSHSig, Payload: p,
+		KeyFP: "SHA256:abcdefghijklmnopqrstuvwxyz", KeySource: "pinned",
+	}
+	got := inbound(trust.Surfaced{Message: msg, Result: res})
+	if got.KeyFP != res.KeyFP || got.KeySource != "pinned" {
+		t.Fatalf("inbound key = %q, %q", got.KeyFP, got.KeySource)
+	}
+	if !strings.Contains(got.Text, "tier signed (sshsig SHA256:abcdefghijkl)") {
+		t.Errorf("text = %q", got.Text)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"key_fp":"SHA256:abcdefghijklmnopqrstuvwxyz"`) || !strings.Contains(string(raw), `"key_source":"pinned"`) {
+		t.Errorf("json = %s", raw)
+	}
+
+	got = inbound(trust.Surfaced{Message: msg, Result: trust.Result{Tier: trust.TierAttested, Payload: p}})
+	raw, _ = json.Marshal(got)
+	if strings.Contains(string(raw), "key_fp") || strings.Contains(string(raw), "key_source") || strings.Contains(string(raw), "claimedbythebroker") {
+		t.Errorf("an unsigned message carries a key: %s", raw)
 	}
 }

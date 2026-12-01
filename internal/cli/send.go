@@ -191,7 +191,7 @@ func (a *app) message(ctx context.Context, args []string) error {
 	// The JSON form is the one place an invalid record can be looked at, and
 	// it never goes out without its tier. It has no framed text: that is what
 	// an agent is shown, and an invalid record is shown to nobody.
-	rec := pullRecord{Message: msg, Tier: s.Tier, TierNote: s.Note}
+	rec := pullRecord{Message: msg, Tier: s.Tier, TierNote: s.Note, KeyFP: s.KeyFP, KeySource: s.KeySource}
 	if !invalid {
 		rec.Text = framing.Text(s)
 	}

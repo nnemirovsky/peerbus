@@ -321,9 +321,9 @@ Commit: `feat(framing): show the ssh key fingerprint and source in the header an
 **Files:**
 - Modify: `internal/framing/framing.go`, `internal/framing/framing_test.go`, `internal/mcp/tools.go`, `internal/adapter/bus.go`, `internal/adapter/bus_test.go`, `internal/cli/pull.go`, `internal/cli/pull_test.go`
 
-- [ ] header and meta per "Framing", from `Result.KeyFP`/`KeySource` only; `key_fp`/`key_source` in `pull --json` records and in `mcp.InboundMessage` (filled by `adapter.inbound`); meta keys stay identifiers
-- [ ] tests for each tier line and the meta set, the fingerprint cut after the `SHA256:` prefix, a record whose `attestation.key_fp` differs from the receiver's result showing the receiver's
-- [ ] run `go test -race -count=1 ./internal/framing/... ./internal/mcp/... ./internal/adapter/... ./internal/cli/...` - must pass before task 13
+- [x] header and meta per "Framing", from `Result.KeyFP`/`KeySource` only; `key_fp`/`key_source` in `pull --json` records and in `mcp.InboundMessage` (filled by `adapter.inbound`); meta keys stay identifiers
+- [x] tests for each tier line and the meta set, the fingerprint cut after the `SHA256:` prefix, a record whose `attestation.key_fp` differs from the receiver's result showing the receiver's
+- [x] run `go test -race -count=1 ./internal/framing/... ./internal/mcp/... ./internal/adapter/... ./internal/cli/...` - must pass before task 13
 
 ### Task 13: Credentials record the provider at login
 

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -213,7 +215,7 @@ func TestPullJSONShape(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"id", "log", "seq", "payload", "sig", "attestation", "tier", "tier_note", "text"} {
+	for _, key := range []string{"id", "log", "seq", "payload", "sig", "attestation", "tier", "tier_note", "key_fp", "key_source", "text"} {
 		if _, ok := rec[key]; !ok {
 			t.Errorf("record lacks %q: %s", key, lines[0])
 		}
@@ -663,4 +665,57 @@ func TestFollowWithoutASessionIsAUsageError(t *testing.T) {
 	b := brokertest.New(t)
 	env := user(t, b, "alice")
 	runCLI(t, env, "pull", "--follow").wantCode(t, 2)
+}
+
+// TestPrinterJSONShowsTheReceiversKey: the key_fp of a record the CLI prints
+// is the receiver's result; the attestation inside the record keeps the
+// broker's claim, which differs.
+func TestPrinterJSONShowsTheReceiversKey(t *testing.T) {
+	payload, err := wire.BuildPayload(wire.Payload{
+		ProtocolVersion: wire.ProtocolVersion,
+		ID:              "7f3c9a1e52b84d06a1c2e3f405162738",
+		From:            "alice/laptop",
+		To:              "team/widgets",
+		Kind:            wire.KindTopic,
+		TS:              "2026-11-27T10:00:00Z",
+		Source:          "peerbus",
+		Body:            json.RawMessage(`"hi"`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := wire.ParsePayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := wire.Message{ID: p.ID, Payload: string(payload)}
+	msg.Attestation.KeyFP = "SHA256:claimedbythebroker"
+	s := trust.Surfaced{Message: msg, Result: trust.Result{
+		Tier: trust.TierSigned, SigAlg: wire.AlgSSHSig, Payload: p,
+		KeyFP: "SHA256:abcdefghijklmnopqrstuvwxyz", KeySource: "github-signing",
+	}}
+	var out bytes.Buffer
+	if err := (&printer{w: &out, asJSON: true}).print(s); err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		KeyFP       string `json:"key_fp"`
+		KeySource   string `json:"key_source"`
+		Text        string `json:"text"`
+		Attestation struct {
+			KeyFP string `json:"key_fp"`
+		} `json:"attestation"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.KeyFP != "SHA256:abcdefghijklmnopqrstuvwxyz" || rec.KeySource != "github-signing" {
+		t.Errorf("record key = %q, %q", rec.KeyFP, rec.KeySource)
+	}
+	if rec.Attestation.KeyFP != "SHA256:claimedbythebroker" {
+		t.Errorf("attestation key_fp = %q, the broker's claim must stay as it was", rec.Attestation.KeyFP)
+	}
+	if !strings.Contains(rec.Text, "tier signed (sshsig SHA256:abcdefghijkl)") || strings.Contains(rec.Text, "claimedbythebroker") {
+		t.Errorf("text = %q", rec.Text)
+	}
 }

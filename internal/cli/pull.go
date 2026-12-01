@@ -19,7 +19,11 @@ type pullRecord struct {
 	wire.Message
 	Tier     trust.Tier `json:"tier"`
 	TierNote string     `json:"tier_note"`
-	Text     string     `json:"text"`
+	// KeyFP and KeySource are the receiver's own result. The record's
+	// attestation.key_fp is the broker's claim and decides nothing.
+	KeyFP     string `json:"key_fp"`
+	KeySource string `json:"key_source"`
+	Text      string `json:"text"`
 }
 
 // printer writes surfaced messages to stdout, each with one Write, so a
@@ -33,7 +37,7 @@ type printer struct {
 func (p *printer) print(s trust.Surfaced) error {
 	var out []byte
 	if p.asJSON {
-		rec, err := jsonLine(pullRecord{Message: s.Message, Tier: s.Tier, TierNote: s.Note, Text: framing.Text(s)})
+		rec, err := jsonLine(pullRecord{Message: s.Message, Tier: s.Tier, TierNote: s.Note, KeyFP: s.KeyFP, KeySource: s.KeySource, Text: framing.Text(s)})
 		if err != nil {
 			return fmt.Errorf("encode the record: %w", err)
 		}

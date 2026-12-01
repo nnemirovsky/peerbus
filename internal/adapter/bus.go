@@ -158,15 +158,17 @@ func (b *apiBus) Peers(ctx context.Context) (string, []wire.PeerInfo, error) {
 func inbound(s trust.Surfaced) mcp.InboundMessage {
 	p := s.Payload
 	m := mcp.InboundMessage{
-		ID:       s.Message.ID,
-		From:     p.From,
-		Source:   p.Source,
-		Kind:     string(p.Kind),
-		TS:       p.TS,
-		Tier:     string(s.Tier),
-		TierNote: s.Note,
-		Body:     p.Body,
-		Text:     framing.Text(s),
+		ID:        s.Message.ID,
+		From:      p.From,
+		Source:    p.Source,
+		Kind:      string(p.Kind),
+		TS:        p.TS,
+		Tier:      string(s.Tier),
+		TierNote:  s.Note,
+		KeyFP:     s.KeyFP,
+		KeySource: s.KeySource,
+		Body:      p.Body,
+		Text:      framing.Text(s),
 	}
 	if p.Kind == wire.KindTopic {
 		m.Topic = p.To
