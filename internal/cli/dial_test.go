@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -468,4 +469,93 @@ func writeWeakRSAKey(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// gatedKeys is a key source whose lookups wait for gate and then answer with
+// set and err; in receives once per lookup that started.
+type gatedKeys struct {
+	gate chan struct{}
+	in   chan struct{}
+	set  keys.Set
+	err  error
+}
+
+func (g *gatedKeys) Keys(context.Context, string, string) (keys.Set, error) {
+	g.in <- struct{}{}
+	<-g.gate
+	return g.set, g.err
+}
+
+// TestSavingResolverSavesAnAnswerThatOutlivesTheLookup: a lookup whose
+// deadline (the 5 s bound of a receiver) ends before GitHub answers leaves
+// the request running; the save waits for it, so the answer or the failure
+// backoff it starts reaches keys-cache.json and the next process does not
+// ask again. A failure that wraps a deadline of the request itself is
+// GitHub's answer and is saved too.
+func TestSavingResolverSavesAnAnswerThatOutlivesTheLookup(t *testing.T) {
+	_, pub := newTestSSHSigner(t)
+	var answer keys.Set
+	answer.Add(pub, keys.SourceGitHubSigning)
+	for _, tt := range []struct {
+		name    string
+		err     error
+		expired bool
+		check   func(keys.EntrySnapshot) bool
+	}{
+		{"an answer after the deadline", nil, true, func(e keys.EntrySnapshot) bool {
+			return !e.Fetched.IsZero() && len(e.Keys) == 1
+		}},
+		{"a failure after the deadline", errors.New("answered 503 Service Unavailable"), true, func(e keys.EntrySnapshot) bool {
+			return !e.Failed.IsZero() && e.FailedFinal == ""
+		}},
+		{"a final failure after the deadline", fmt.Errorf("%w: answered 410 Gone", keys.ErrLookupFinal), true, func(e keys.EntrySnapshot) bool {
+			return !e.Failed.IsZero() && e.FailedFinal != ""
+		}},
+		{"a request that timed out on its own", fmt.Errorf("github: %w", context.DeadlineExceeded), false, func(e keys.EntrySnapshot) bool {
+			return !e.Failed.IsZero()
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := &gatedKeys{gate: make(chan struct{}), in: make(chan struct{}, 1), set: answer, err: tt.err}
+			cache := keys.NewCache(keys.CacheConfig{Source: src, ID: "src"})
+			waiting := make(chan struct{}, 1)
+			s := &savingResolver{cache: cache, dir: dir, waiting: func() { waiting <- struct{}{} }}
+			ctx := context.Background()
+			if tt.expired {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Unix(0, 0))
+				defer cancel()
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.Keys(ctx, "bob", "")
+				done <- err
+			}()
+			select {
+			case <-src.in:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the lookup did not reach the source")
+			}
+			if tt.expired {
+				select {
+				case <-waiting:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the save does not wait for the request that outlived the lookup")
+				}
+			}
+			close(src.gate)
+			select {
+			case err := <-done:
+				if tt.expired && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("lookup err = %v, want its own deadline", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the lookup did not return")
+			}
+			if e, ok := LoadKeyCache(dir)["src"]["bob"]; !ok || !tt.check(e) {
+				t.Fatalf("keys-cache.json holds %+v (present %v), want the outcome of the request", e, ok)
+			}
+		})
+	}
 }

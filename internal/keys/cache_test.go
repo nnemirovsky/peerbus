@@ -1018,3 +1018,50 @@ func TestMergeEntry(t *testing.T) {
 		})
 	}
 }
+
+// TestCacheSettled: Settled is closed at once when no request for the login
+// is in flight, and while one is, only once it has ended and its answer is
+// stored.
+func TestCacheSettled(t *testing.T) {
+	src, clock := newStub(), newClock()
+	src.put("alice", newKey(t))
+	c := newCache(src, clock, "src")
+	select {
+	case <-c.Settled("alice"):
+	default:
+		t.Fatal("nothing in flight: Settled is not closed")
+	}
+
+	src.gate = make(chan struct{})
+	src.in = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Keys(ctx, "alice", "")
+		done <- err
+	}()
+	select {
+	case <-src.in:
+	case <-time.After(timeout):
+		t.Fatal("the request did not reach the source")
+	}
+	cancel() // the caller gives up; the request goes on
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the caller's own", err)
+	}
+	settled := c.Settled("Alice")
+	select {
+	case <-settled:
+		t.Fatal("Settled is closed while the request is in flight")
+	default:
+	}
+	close(src.gate)
+	select {
+	case <-settled:
+	case <-time.After(timeout):
+		t.Fatal("Settled is not closed after the request ended")
+	}
+	if e := c.Snapshot()["src"]["alice"]; e.Fetched.IsZero() || len(e.Keys) != 1 {
+		t.Fatalf("after Settled the answer is not stored: %+v", e)
+	}
+}

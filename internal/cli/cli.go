@@ -481,11 +481,17 @@ const providerGitHub = "github"
 // every lookup that asked GitHub, so the next process starts with the answer,
 // or, when the request failed, with the failure backoff it started: a short
 // process (`pull`, `verify` in a loop) then does not ask GitHub again inside
-// that backoff either (a minute, ten for a final failure).
+// that backoff either (a minute, ten for a final failure). A lookup whose
+// deadline (the 5 s bound of trust.SSHVerifier) ends before GitHub answers
+// leaves the request running in the cache; the save waits for it, up to
+// saveTimeout, so a slow answer or failure is not kept in memory only.
 type savingResolver struct {
 	cache *keys.Cache
 	dir   string
 	fresh bool
+	// waiting, when set, is called before the save waits for a request
+	// that outlived the lookup's deadline. Tests only.
+	waiting func()
 }
 
 // saveTimeout bounds the wait for the config lock after a lookup.
@@ -503,14 +509,30 @@ func (s *savingResolver) Keys(ctx context.Context, login, want string) (keys.Set
 	} else {
 		set, err = s.cache.Keys(ctx, login, want)
 	}
-	if asks && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// the caller's own context ending says nothing about GitHub
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
-		defer cancel()
-		snap := s.cache.Snapshot()
-		if serr := UpdateKeyCache(sctx, s.dir, func(into keys.Snapshot) { MergeKeyCache(into, snap) }); serr != nil {
-			slog.Warn("cannot save the key cache", "err", serr)
+	if !asks {
+		return set, err
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	switch cerr := ctx.Err(); {
+	case errors.Is(cerr, context.DeadlineExceeded):
+		// The lookup's deadline ended, not GitHub's answer: the request
+		// runs on in the cache. Wait for it to be stored, then save it.
+		if s.waiting != nil {
+			s.waiting()
 		}
+		select {
+		case <-s.cache.Settled(login):
+		case <-sctx.Done():
+			return set, err
+		}
+	case cerr != nil:
+		// the caller gave up (the process is ending): no answer to save
+		return set, err
+	}
+	snap := s.cache.Snapshot()
+	if serr := UpdateKeyCache(sctx, s.dir, func(into keys.Snapshot) { MergeKeyCache(into, snap) }); serr != nil {
+		slog.Warn("cannot save the key cache", "err", serr)
 	}
 	return set, err
 }

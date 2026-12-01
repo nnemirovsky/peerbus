@@ -418,6 +418,28 @@ func (c *Cache) flightLocked(ctx context.Context, login string) *flight {
 	return f
 }
 
+// Settled returns a channel that is closed once no request for login is in
+// flight: at once when there is none, else when the one in flight has ended
+// and its outcome is stored. A caller whose context ended while it waited
+// for a request waits on it to see that outcome before it takes a Snapshot.
+func (c *Cache) Settled(login string) <-chan struct{} {
+	login = wire.NormalizeLogin(login)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.flights[login]; ok {
+		return f.done
+	}
+	return closedChan
+}
+
+// closedChan is a closed channel, what Settled returns when nothing is in
+// flight.
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // wait waits for the answer of f, or for ctx to end.
 func wait(ctx context.Context, f *flight) (Set, error) {
 	select {
