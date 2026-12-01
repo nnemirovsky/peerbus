@@ -369,10 +369,10 @@ Commit: `feat(cli): verify a stored message by id with fresh keys`
 - Create: `internal/cli/verify.go`, `internal/cli/verify_test.go`
 - Modify: `internal/cli/cli.go`, `internal/cli/status.go`, `internal/cli/status_test.go`
 
-- [ ] `verify` per "Client and CLI": fresh keys, exit codes 0/1/2/3, no framed body for `invalid`, `--json`; the broker's `attestation` is shown for information only and never decides the tier
-- [ ] `status` lines for SSH key, broker require-signed, `PEERBUS_ACCEPT` and the recorded provider (with the `peerbus login` hint when there is none)
-- [ ] tests: signed by GitHub signing key, by pin, attested (unknown key), invalid (tampered record served by a proxy) printing no body on stdout in either form, a broker whose attestation says `verified` for a forged message still yields `invalid`, GitHub down gives exit 3 even with a cached entry, `--json` shape
-- [ ] **chunk C gate** (as in task 6) - must pass before task 17
+- [x] `verify` per "Client and CLI": fresh keys, exit codes 0/1/2/3, no framed body for `invalid`, `--json`; the broker's `attestation` is shown for information only and never decides the tier
+- [x] `status` lines for SSH key, broker require-signed, `PEERBUS_ACCEPT` and the recorded provider (with the `peerbus login` hint when there is none)
+- [x] tests: signed by GitHub signing key, by pin, attested (unknown key), invalid (tampered record served by a proxy) printing no body on stdout in either form, a broker whose attestation says `verified` for a forged message still yields `invalid`, GitHub down gives exit 3 even with a cached entry, `--json` shape
+- [x] **chunk C gate** (as in task 6) - must pass before task 17
 
 ### Task 17: Adapters sign and verify
 

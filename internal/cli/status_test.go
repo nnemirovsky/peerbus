@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -422,4 +423,73 @@ func TestStoredTokenIsNotSentToAnotherBroker(t *testing.T) {
 	delete(env.vars, EnvURL)
 	delete(env.vars, EnvToken)
 	runCLI(t, env, "topic", "list").wantCode(t, 0)
+}
+
+// TestStatusSigningLines: the SSH key, the broker's require-signed switch,
+// PEERBUS_ACCEPT and the recorded provider each have a line, and the JSON
+// form carries the same.
+func TestStatusSigningLines(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	k.env.set("SSH_AUTH_SOCK", "")
+	k.env.set(EnvAccept, "signed")
+	runCLI(t, k.env, "key", "init").wantCode(t, ExitOK)
+	creds, err := LoadCredentials(k.env.configDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, _, err := client.LoadSSHSigner(creds.SSHKey, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.gh.AddUser("alice", 1)
+	k.gh.AddSigningKey("alice", signer.PublicKey())
+
+	r := runCLI(t, k.env, "status").wantCode(t, ExitOK)
+	for _, want := range []string{
+		"ssh key:  SHA256:",
+		"(key file ",
+		"published: yes, as an SSH signing key of alice on GitHub",
+		"signing:  sshsig",
+		"require-signed (broker): no",
+		"accept:   signed (PEERBUS_ACCEPT)",
+		"provider: github (recorded at login)",
+	} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+
+	rep := statusJSON(t, k.env)
+	g := rep.Signing
+	if g.SSHFingerprint == "" || !strings.HasPrefix(g.SSHSource, "key file") || g.Accept != "signed" || g.Provider != "github" ||
+		rep.Broker.RequireSigned == nil || *rep.Broker.RequireSigned {
+		t.Errorf("signing = %+v, broker = %+v", g, rep.Broker)
+	}
+}
+
+// TestStatusWithoutKeyOrProvider: no key and no recorded provider say how to
+// get them.
+func TestStatusWithoutKeyOrProvider(t *testing.T) {
+	k := newKeyEnv(t, "")
+	r := runCLI(t, k.env, "status").wantCode(t, ExitOK)
+	for _, want := range []string{
+		"ssh key:  none: run `peerbus key init`",
+		"accept:   any (PEERBUS_ACCEPT)",
+		"provider: none recorded: pins only; run `peerbus login` to enable GitHub keys",
+	} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+}
+
+// TestStatusRequireSignedBroker: the broker's switch is shown.
+func TestStatusRequireSignedBroker(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithConfig(func(c *broker.Config) { c.RequireSigned = true }))
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	r := runCLI(t, env, "status").wantCode(t, ExitOK)
+	if !strings.Contains(r.stdout, "require-signed (broker): yes") {
+		t.Errorf("status output:\n%s", r.stdout)
+	}
 }

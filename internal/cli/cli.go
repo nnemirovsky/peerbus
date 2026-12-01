@@ -198,6 +198,10 @@ func commands() []command {
 		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{
+			name: "verify", usage: "verify ID [--json]",
+			summary: "check a stored message against fresh keys of its sender", run: (*app).verify,
+		},
+		{
 			name:    "pull",
 			usage:   "pull [--follow] [--json] [--no-ack] [--limit N]",
 			summary: "print unread messages and ack them", run: (*app).pull,
