@@ -204,11 +204,10 @@ func encodeEvent(kind string, fields any) ([]byte, error) {
 	if len(body) <= len(`{}`) || body[0] != '{' {
 		return head, nil
 	}
-	event := make([]byte, 0, len(head)+len(body))
-	event = append(event, head[:len(head)-1]...)
-	event = append(event, ',')
-	event = append(event, body[1:]...)
-	return event, nil
+	// head is ours: its closing brace gives way to the members of body. No
+	// capacity is computed ahead, so no sum of lengths can overflow.
+	event := append(head[:len(head)-1], ',')
+	return append(event, body[1:]...), nil
 }
 
 // recordHandover records what a login lost when it changed hands: in the
