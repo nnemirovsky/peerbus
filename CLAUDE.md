@@ -87,12 +87,12 @@ before changing behaviour. Do not duplicate the protocol here.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
 Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
-`trust` ← `framing`; `sshsig`, `wire`, `trust` ← `client`; `store`,
+`trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `store`,
 `identity`, `audit`, `wire`, `sshsig`, `keys` ← `broker`; `framing` ← `mcp`;
 `mcp`, `framing` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
-`broker` ← `cmd/peerbus`. `sshsig` imports no package of this module. `broker` never imports `client`. `mcptest` is imported by tests
-only.
+`broker` ← `cmd/peerbus`. `sshsig` imports no package of this module.
+`broker` never imports `client`. `mcptest` is imported by tests only.
 
 ## Build / test / run
 
@@ -142,28 +142,33 @@ Broker env (`internal/broker/config.go`): `PEERBUS_LISTEN` (default
 static provider only, every login must be in `PEERBUS_STATIC_TOKENS`) and
 `PEERBUS_REQUIRE_SIGNED` (`1`/`true`/`on` or `0`/`false`/`off`; anything else
 is fatal). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
-`PEERBUS_GITHUB_ORG_TOKEN` (`serve` warns when it is unset). Both providers or
-neither, and `PEERBUS_TOKENS` (v1), are fatal config errors. The broker never reads `PEERBUS_HMAC_SECRET`; `serve` warns
-when it is set. `token` and `audit verify` read `--db`, not `PEERBUS_DB`.
+`PEERBUS_GITHUB_ORG_TOKEN` (`serve` warns when it is unset; a 401, or a 403
+that is no rate limit, of a lookup with the token is a refused token, not
+final, logged at Warn like a final lookup failure). Both providers or neither,
+and `PEERBUS_TOKENS` (v1), are fatal config errors. The broker never reads
+`PEERBUS_HMAC_SECRET`; `serve` warns when it is set. `token` and `audit
+verify` read `--db`, not `PEERBUS_DB`.
 
 Client env: `PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
 `PEERBUS_HMAC_SECRET` (at least 32 bytes), `PEERBUS_SESSION`,
 `PEERBUS_SSH_KEY` (a key file path, a public key path or a `SHA256:`
 fingerprint of a key in ssh-agent; SSH beats HMAC when both are set),
 `PEERBUS_ACCEPT` (`any` or `signed`, anything else exit 2) and
-`PEERBUS_GITHUB_API_URL` (the client's own GitHub API address; it never turns
-GitHub lookups on). The cc adapter
-also reads `PEERBUS_PUSH` (see the invariant on push; set it on the launch,
-never in the `env` block of `.mcp.json`) and `PEERBUS_SERVER_NAME` (the key of
-the server in `.mcp.json`, default `peerbus`, which the channel flag names).
-`PEERBUS_NAME` (v1) is an exit-2 error in an adapter; the CLI commands do not
-read it. Adapters fail fast (exit 2) on a missing broker address, token or
-(generic) session, a short HMAC secret, a missing or unknown `--adapter`, and
-(cc) a `PEERBUS_PUSH` that is none of `1`/`true`/`on`/`0`/`false`/`off`. They do not
-need the broker at start: a mode serves MCP at once and connects next to it,
-with retries, and exits 1 only on an answer that will not change (a refused
-token). There is no token flag: a token comes from `PEERBUS_TOKEN` or the
-credentials file.
+`PEERBUS_GITHUB_API_URL` (the client's own GitHub API address; it beats the
+one `peerbus login --github-api-url` recorded and never turns GitHub lookups
+on). The cc adapter also reads `PEERBUS_PUSH` (see the invariant on push; set
+it on the launch, never in the `env` block of `.mcp.json`) and
+`PEERBUS_SERVER_NAME` (the key of the server in `.mcp.json`, default
+`peerbus`, which the channel flag names). `PEERBUS_NAME` (v1) is an exit-2
+error in an adapter; the CLI commands do not read it. Adapters fail fast
+(exit 2) on a missing broker address, token or (generic) session, a short
+HMAC secret, a `PEERBUS_SSH_KEY` that cannot sign (its value is never
+repeated), a `PEERBUS_ACCEPT` that is not `any` or `signed`, a missing or
+unknown `--adapter`, and (cc) a `PEERBUS_PUSH` that is none of
+`1`/`true`/`on`/`0`/`false`/`off`. They do not need the broker at start: a
+mode serves MCP at once and connects next to it, with retries, and exits 1
+only on an answer that will not change (a refused token). There is no token
+flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 
 ## Load-bearing invariants — do NOT break
 
@@ -280,7 +285,13 @@ credentials file.
   with `creds.URL`; nothing reads `info` for it afterwards. Without it (old
   credentials, env-only clients, another broker) a receiver uses pins only.
   `logout` keeps it. A pin of one broker is invisible for another; the
-  GitHub API URL is the client's own.
+  GitHub API URL is the client's own: `PEERBUS_GITHUB_API_URL`, else the
+  `github_api_url` that `saveLogin` recorded from the user's own
+  `--github-api-url` or environment (never from the broker, for a `github`
+  provider only, bound to the URL like `provider`), else github.com. With a
+  `github` provider and github.com, `status` and the adapter start log warn
+  (`cli.DescribeKeys`, the one wording of both): a GitHub Enterprise broker
+  needs the receiver's own address.
 - **`pins.json` and `keys-cache.json` change only through `cli.UpdatePins` /
   `cli.UpdateKeyCache`**, under the config lock. A corrupt `keys-cache.json` is
   ignored with a warning and rewritten; a corrupt `pins.json` is a
@@ -302,14 +313,18 @@ credentials file.
   an `invalid` one. The unchecked one (`trust.Result.Unchecked`: the keys could
   not be fetched) is a `*client.UncheckedError`, never acked, and holds back
   its own log only (`client.Holdback`): the follower skips later records of
-  that log and re-attaches after its backoff, `pull` and the generic drain read
+  that log and re-attaches after its backoff, and no sooner than
+  `client.DefaultHeldPause` (the key cache's failure backoff, so an outage
+  does not make the broker resend the held log, with its audit rows, every few
+  seconds), `pull` and the generic drain read
   the other logs with a floor that leaves the held log out
   (`Receiver.FilterHeld`).
 - **A signed message is never lost.** No time or attempt bound drops a held
   record. Only a lookup failure that cannot change (`keys.ErrLookupFinal`: a key
-  list over the page limit, a 4xx that is not a rate limit) makes it final
-  `attested`; the broker maps the same failure to `unknown_key`, not
-  `unverified`.
+  list over the page limit, a 4xx that is not a rate limit, and a 401 or plain
+  403 only when no token was sent) makes it final `attested`; the broker maps
+  the same failure to `unknown_key`, not `unverified`. A refused token
+  (`keys.ErrTokenRefused`) is not final.
 - **A key setting that is no fingerprint or file is never repeated.**
   `client.ErrSSHKeySelector` is a fixed message, so a private key pasted in
   place of its path cannot reach a log. `status` and `key show` print the
@@ -456,6 +471,21 @@ credentials file.
   `-race` its `TestMain` builds the binary with the race detector too.
 - A test must be able to fail: when you fix or add one for a behaviour, break
   the behaviour once and see the test fail.
+- A fake that blocks (a resolver that waits for its context) also gives up
+  on a deadline of its own with a distinct error, so a lost bound fails the
+  test instead of hanging the package.
+- The `ssh-keygen` interop tests (`internal/sshsig/interop_test.go`) skip
+  when `ssh-keygen` is not on `PATH` and on windows.
+  `TestSpecificationPrintsTheVector` pins the test vector of
+  `docs/wire-protocol.md` section 4.2: a change to the format updates both.
+  Key material is generated in the test or built from a `bytes.Repeat` seed;
+  FIDO signatures are built by hand (`skBlob`). The e2e suite serves an
+  in-test ssh-agent (`agent.ServeAgent`) on a unix socket under
+  `os.MkdirTemp("", "pb")`.
+- Key caches run on the clock of the test: the broker's
+  (`brokertest`), and a client's through `cli.Dial`'s clock (`cli.Env.Clock`).
+  A held log is read again after `client.DefaultHeldPause` (a real minute);
+  tests shorten it with `Follower.HeldPause` / `adapter.Config.HeldPause`.
 
 ## Commit convention
 
