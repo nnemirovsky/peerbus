@@ -74,6 +74,12 @@ type statusSigning struct {
 	// Provider is the provider recorded at `peerbus login` for this broker;
 	// empty means pins only.
 	Provider string `json:"provider,omitempty"`
+	// SenderKeys says where the keys of senders come from, GitHubAPIURL is
+	// the GitHub API address they are looked up at (for a github provider)
+	// and KeyWarning is set when that is github.com (see KeyDescription).
+	SenderKeys   string `json:"sender_keys"`
+	GitHubAPIURL string `json:"github_api_url,omitempty"`
+	KeyWarning   string `json:"key_warning,omitempty"`
 }
 
 // status implements `peerbus status`. It reports what it can and exits 0
@@ -92,9 +98,13 @@ func (a *app) status(ctx context.Context, args []string) error {
 	if err != nil {
 		rep.Problems = append(rep.Problems, err.Error())
 	}
-	rep.Signing = statusSigning{HMAC: r.HMACSecret != "", From: r.HMACFrom, Accept: "any", Provider: r.Provider}
-	if r.Accept == client.AcceptSigned {
-		rep.Signing.Accept = "signed"
+	desc := DescribeKeys(r, "", "")
+	rep.Signing = statusSigning{
+		HMAC: r.HMACSecret != "", From: r.HMACFrom, Accept: desc.Accept, Provider: r.Provider,
+		SenderKeys: desc.SenderKeys, KeyWarning: desc.Warning,
+	}
+	if r.Provider == providerGitHub {
+		rep.Signing.GitHubAPIURL = r.GitHubAPIURL
 	}
 
 	c := client.New(r.URL, r.Token)
@@ -314,9 +324,13 @@ func (a *app) printStatus(rep statusReport) {
 	}
 	p("accept:   %s (%s)\n", g.Accept, EnvAccept)
 	if g.Provider == "" {
-		p("provider: none recorded: pins only; run `peerbus login` to enable GitHub keys\n")
+		p("provider: none recorded\n")
 	} else {
 		p("provider: %s (recorded at login)\n", g.Provider)
+	}
+	p("sender keys: %s\n", g.SenderKeys)
+	if g.KeyWarning != "" {
+		p("warning:  %s\n", g.KeyWarning)
 	}
 }
 

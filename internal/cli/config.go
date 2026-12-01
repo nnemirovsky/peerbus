@@ -103,6 +103,12 @@ type Credentials struct {
 	Provider string `json:"provider,omitempty"`
 	// SSHKey is the signing key (see EnvSSHKey).
 	SSHKey string `json:"ssh_key,omitempty"`
+	// GitHubAPIURL is the GitHub API address recorded at `peerbus login`
+	// from the user's own --github-api-url or PEERBUS_GITHUB_API_URL, never
+	// from the broker: the address a receiver asks for the keys of the
+	// broker's GitHub accounts (a GitHub Enterprise instance). Like Provider
+	// it belongs to URL and logout leaves it. Empty means github.com.
+	GitHubAPIURL string `json:"github_api_url,omitempty"`
 }
 
 // LoadCredentials reads credentials.json from dir. A missing file is the
@@ -184,8 +190,12 @@ type Resolved struct {
 	// Accept is what PEERBUS_ACCEPT asks for.
 	Accept client.Accept
 	// GitHubAPIURL is the GitHub API address for key lookups: the client's
-	// own, never the broker's. It does not turn lookups on; Provider does.
-	GitHubAPIURL string
+	// own, never the broker's (PEERBUS_GITHUB_API_URL, then the address
+	// recorded at login for URL, then github.com). GitHubAPIURLFrom says
+	// which; it is empty for the default. It does not turn lookups on;
+	// Provider does.
+	GitHubAPIURL     string
+	GitHubAPIURLFrom string
 	// Login is the login recorded in the credentials file next to the
 	// token; it is empty when the token came from elsewhere.
 	Login string
@@ -207,7 +217,9 @@ type Resolved struct {
 
 // Resolve works out the configuration. URL: flag, then PEERBUS_URL, then
 // credentials.json. Token: PEERBUS_TOKEN, then credentials.json. HMAC secret:
-// PEERBUS_HMAC_SECRET, then credentials.json. Session: flag, then
+// PEERBUS_HMAC_SECRET, then credentials.json. GitHub API address:
+// PEERBUS_GITHUB_API_URL, then the one recorded at login for the resolved
+// broker, then github.com. Session: flag, then
 // PEERBUS_SESSION, then the binding of the nearest bound ancestor of cwd.
 //
 // The token of credentials.json belongs to the broker whose address is stored
@@ -253,9 +265,13 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 		r.Provider = creds.Provider
 	}
 	r.SSHKey, r.SSHKeyFrom = pick(candidate{getenv(EnvSSHKey), SourceEnv}, candidate{creds.SSHKey, SourceFile})
-	r.GitHubAPIURL = keys.DefaultGitHubAPIURL
-	if v := getenv(EnvGitHubAPIURL); v != "" {
-		r.GitHubAPIURL = v
+	recordedAPI := candidate{creds.GitHubAPIURL, SourceFile}
+	if !sameBroker(r.URL, creds.URL) {
+		recordedAPI.value = "" // recorded for another broker
+	}
+	r.GitHubAPIURL, r.GitHubAPIURLFrom = pick(candidate{getenv(EnvGitHubAPIURL), SourceEnv}, recordedAPI)
+	if r.GitHubAPIURL == "" {
+		r.GitHubAPIURL = keys.DefaultGitHubAPIURL
 	}
 	switch strings.ToLower(strings.TrimSpace(getenv(EnvAccept))) {
 	case "", "any":

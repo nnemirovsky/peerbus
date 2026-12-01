@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,6 +24,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // adapterEnv builds the Env of an adapter run from a map of variables.
@@ -71,7 +77,8 @@ func TestAdapterFailFast(t *testing.T) {
 		{"cc: bad PEERBUS_PUSH", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "maybe"}, `PEERBUS_PUSH must be`},
 		{"cc: bad PEERBUS_SERVER_NAME", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "", "PEERBUS_SERVER_NAME": "a b"}, `PEERBUS_SERVER_NAME`},
 		{"unknown PEERBUS_ACCEPT", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
-		{"unusable ssh key", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_SSH_KEY": "-----BEGIN PRIVATE KEY-----"}, "PEERBUS_SSH_KEY"},
+		{"unusable ssh key", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_SSH_KEY": pastedKey}, "PEERBUS_SSH_KEY"},
+		{"cc: a private key pasted in place of its path", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SSH_KEY": pastedKey}, "PEERBUS_SSH_KEY"},
 		{"cc: unknown PEERBUS_ACCEPT", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
 		{"cc: ssh key that is no file", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SSH_KEY": "/no/such/key"}, "PEERBUS_SSH_KEY"},
 		{"secret of the right length is not an error by itself", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": long}, "needs a session"},
@@ -88,9 +95,24 @@ func TestAdapterFailFast(t *testing.T) {
 			if out.Len() != 0 {
 				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
 			}
+			// the key setting is never repeated: it may be the key itself
+			if key := tc.vars["PEERBUS_SSH_KEY"]; key != "" {
+				for _, part := range append(strings.Split(key, "\n"), "PRIVATE KEY") {
+					if part = strings.TrimSpace(part); len(part) > 4 && strings.Contains(errb.String(), part) {
+						t.Fatalf("stderr = %q repeats the key setting (%q)", errb.String(), part)
+					}
+				}
+			}
 		})
 	}
 }
+
+// pastedKey is what PEERBUS_SSH_KEY holds when a private key is pasted in
+// place of its path. The marker lines are split so no scanner takes the
+// source for a key; the body is not a key either.
+var pastedKey = "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n" +
+	strings.Repeat("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB", 2) + "\n" +
+	"-----END OPENSSH " + "PRIVATE KEY-----\n"
 
 // TestAdapterStoredLoginIsNotSentToAnotherBroker: a stored login belongs to
 // the broker that issued it. With PEERBUS_URL naming another address and no
@@ -409,21 +431,53 @@ func TestAdapterCCPushOff(t *testing.T) {
 	}
 }
 
-// TestAdapterStartLogNamesTheKeySource: the start log says where the adapter
-// takes the keys of its senders from, and what it accepts, so a receiver with
-// pins only is not taken for one that asks GitHub.
+// TestAdapterStartLogNamesTheKeySource: the start log says how the adapter
+// signs, where it takes the keys of its senders from and what it accepts, in
+// the words of `peerbus status`, so a receiver with pins only is not taken
+// for one that asks GitHub, and one that asks github.com for a GitHub
+// Enterprise broker is warned.
 func TestAdapterStartLogNamesTheKeySource(t *testing.T) {
+	keyFile, keyFP := writeKeyFile(t)
+	secret := strings.Repeat("s", 32)
 	tests := []struct {
 		name     string
 		provider string
 		vars     map[string]string
 		want     []string
+		notWant  []string
 	}{
-		{"pins only", "", nil, []string{"pins only", "run `peerbus login` to enable GitHub keys", "accept=any"}},
+		{
+			"pins only", "", nil,
+			[]string{"pins only", "run `peerbus login` to enable GitHub keys", "accept=any", "signing=none"},
+			[]string{"github.com"},
+		},
+		{
+			"static recorded", "static", nil,
+			[]string{"pins only (the static provider", "peerbus key pin"},
+			[]string{"run `peerbus login`", "github.com"},
+		},
 		{
 			"github recorded", "github",
 			map[string]string{cli.EnvGitHubAPIURL: "https://github.example/api", cli.EnvAccept: "signed"},
 			[]string{"pins, then GitHub (https://github.example/api)", "accept=signed"},
+			[]string{"level=WARN"},
+		},
+		{
+			"github recorded, looked up on github.com", "github", nil,
+			[]string{"pins, then GitHub (https://api.github.com)", "level=WARN", "GitHub Enterprise", cli.EnvGitHubAPIURL},
+			nil,
+		},
+		{
+			"signing with an ssh key file", "",
+			map[string]string{cli.EnvSSHKey: keyFile, cli.EnvHMACSecret: secret},
+			[]string{`signing="ssh ` + keyFP + ` (key file `},
+			[]string{"signing=hmac-sha256"},
+		},
+		{
+			"signing with an hmac secret", "",
+			map[string]string{cli.EnvHMACSecret: secret},
+			[]string{"signing=hmac-sha256"},
+			nil,
 		},
 	}
 	for _, tc := range tests {
@@ -455,6 +509,34 @@ func TestAdapterStartLogNamesTheKeySource(t *testing.T) {
 					t.Errorf("stderr = %q, want it to contain %q", errb.String(), w)
 				}
 			}
+			for _, w := range tc.notWant {
+				if strings.Contains(errb.String(), w) {
+					t.Errorf("stderr = %q, want it not to contain %q", errb.String(), w)
+				}
+			}
 		})
 	}
+}
+
+// writeKeyFile writes a new unencrypted ed25519 private key in the OpenSSH
+// format (0600) and returns its path and fingerprint.
+func writeKeyFile(t *testing.T) (path, fingerprint string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, ssh.FingerprintSHA256(signer.PublicKey())
 }

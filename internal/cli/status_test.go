@@ -12,6 +12,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -477,15 +478,20 @@ func TestStatusSigningLines(t *testing.T) {
 		"require-signed (broker): no",
 		"accept:   signed (PEERBUS_ACCEPT)",
 		"provider: github (recorded at login)",
+		"sender keys: pins, then GitHub (" + k.gh.URL() + ")",
 	} {
 		if !strings.Contains(r.stdout, want) {
 			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
 		}
 	}
+	if strings.Contains(r.stdout, "warning:") {
+		t.Errorf("a warning with the GitHub API address set:\n%s", r.stdout)
+	}
 
 	rep := statusJSON(t, k.env)
 	g := rep.Signing
 	if g.SSHFingerprint == "" || !strings.HasPrefix(g.SSHSource, "key file") || g.Accept != "signed" || g.Provider != "github" ||
+		g.GitHubAPIURL != k.gh.URL() || !strings.HasPrefix(g.SenderKeys, "pins, then GitHub") || g.KeyWarning != "" ||
 		rep.Broker.RequireSigned == nil || *rep.Broker.RequireSigned {
 		t.Errorf("signing = %+v, broker = %+v", g, rep.Broker)
 	}
@@ -499,11 +505,42 @@ func TestStatusWithoutKeyOrProvider(t *testing.T) {
 	for _, want := range []string{
 		"ssh key:  none: run `peerbus key init`",
 		"accept:   any (PEERBUS_ACCEPT)",
-		"provider: none recorded: pins only; run `peerbus login` to enable GitHub keys",
+		"provider: none recorded",
+		"sender keys: pins only (no provider recorded: run `peerbus login` to enable GitHub keys)",
 	} {
 		if !strings.Contains(r.stdout, want) {
 			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
 		}
+	}
+}
+
+// TestStatusWarnsOfGitHubDotCom: with a github provider recorded and the keys
+// looked up on github.com, status says plainly that a GitHub Enterprise
+// broker needs the receiver's own PEERBUS_GITHUB_API_URL; the address
+// recorded at login silences it.
+func TestStatusWarnsOfGitHubDotCom(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	delete(k.env.vars, EnvGitHubAPIURL)
+	r := runCLI(t, k.env, "status").wantCode(t, ExitOK)
+	for _, want := range []string{"sender keys: pins, then GitHub (https://api.github.com)", "warning:  ", "GitHub Enterprise", EnvGitHubAPIURL} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	if rep := statusJSON(t, k.env); rep.Signing.KeyWarning == "" || rep.Signing.GitHubAPIURL != keys.DefaultGitHubAPIURL {
+		t.Errorf("signing = %+v, want the warning and the default address", rep.Signing)
+	}
+
+	err := UpdateCredentials(context.Background(), k.env.configDir(), func(c *Credentials) error {
+		c.GitHubAPIURL = "https://github.example/api/v3"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = runCLI(t, k.env, "status").wantCode(t, ExitOK)
+	if strings.Contains(r.stdout, "warning:") || !strings.Contains(r.stdout, "pins, then GitHub (https://github.example/api/v3)") {
+		t.Errorf("with the address recorded at login:\n%s", r.stdout)
 	}
 }
 

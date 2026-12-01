@@ -15,7 +15,6 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/adapter"
 	"github.com/nnemirovsky/peerbus/internal/cli"
-	"github.com/nnemirovsky/peerbus/internal/client"
 )
 
 // envName is the variable of peerbus v1 that named the adapter. v2 names a
@@ -119,22 +118,11 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 
 // logKeys says at start where the adapter signs from and where it takes the
 // keys of its senders from, so a receiver that checks nothing against GitHub
-// is not a surprise.
+// is not a surprise. The words are the ones of `peerbus status`.
 func logKeys(logger *slog.Logger, d cli.Dialed) {
-	signing := "none"
-	switch {
-	case d.SSHFingerprint != "":
-		signing = "ssh " + d.SSHFingerprint + " (" + d.SSHSource.String() + ")"
-	case d.Signer != nil:
-		signing = "hmac-sha256"
+	desc := cli.DescribeKeys(d.Resolved, d.SSHFingerprint, d.SSHSource.String())
+	logger.Info("signing and verification", "signing", desc.Signing, "sender_keys", desc.SenderKeys, "accept", desc.Accept)
+	if desc.Warning != "" {
+		logger.Warn(desc.Warning)
 	}
-	source := "pins only (run `peerbus login` to enable GitHub keys)"
-	if d.Provider == "github" {
-		source = "pins, then GitHub (" + d.GitHubAPIURL + ")"
-	}
-	accept := "any"
-	if d.Accept == client.AcceptSigned {
-		accept = "signed"
-	}
-	logger.Info("signing and verification", "signing", signing, "sender_keys", source, "accept", accept)
 }

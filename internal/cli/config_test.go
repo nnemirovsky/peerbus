@@ -204,6 +204,9 @@ func TestResolveSigningSettings(t *testing.T) {
 		{"a flag naming another broker does not inherit it", nil, Flags{URL: "http://other"}, stored, "", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
 		{"an environment-only configuration has none", map[string]string{EnvURL: "http://env", EnvToken: "t"}, Flags{}, Credentials{}, "", "", "", keys.DefaultGitHubAPIURL, client.AcceptAny},
 		{"the API URL alone is no provider", map[string]string{EnvGitHubAPIURL: "http://gh.example"}, Flags{}, Credentials{URL: "http://file", Token: "t"}, "", "", "", "http://gh.example", client.AcceptAny},
+		{"the API URL recorded at login", nil, Flags{}, withAPI(stored, "https://ghe.example/api/v3"), "github", "SHA256:file", SourceFile, "https://ghe.example/api/v3", client.AcceptAny},
+		{"the environment API URL beats the recorded one", map[string]string{EnvGitHubAPIURL: "https://env.example"}, Flags{}, withAPI(stored, "https://ghe.example/api/v3"), "github", "SHA256:file", SourceFile, "https://env.example", client.AcceptAny},
+		{"the recorded API URL of another broker is not used", map[string]string{EnvURL: "http://other"}, Flags{}, withAPI(stored, "https://ghe.example/api/v3"), "", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
 		{"the environment key beats the file", map[string]string{EnvSSHKey: "/keys/id"}, Flags{}, stored, "github", "/keys/id", SourceEnv, keys.DefaultGitHubAPIURL, client.AcceptAny},
 		{"accept signed", map[string]string{EnvAccept: "Signed"}, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptSigned},
 		{"accept any", map[string]string{EnvAccept: "any"}, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
@@ -439,4 +442,10 @@ func TestRenameOverRetries(t *testing.T) {
 	if err := renameOver(failing(1, &calls), false, "a", "b"); !errors.Is(err, busy) || calls != 1 {
 		t.Fatalf("no retry = %v after %d calls, want the error after 1", err, calls)
 	}
+}
+
+// withAPI returns c with a GitHub API address recorded.
+func withAPI(c Credentials, api string) Credentials {
+	c.GitHubAPIURL = api
+	return c
 }

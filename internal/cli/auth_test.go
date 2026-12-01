@@ -689,6 +689,63 @@ func TestLoginRecordsTheProvider(t *testing.T) {
 	})
 }
 
+// TestLoginRecordsTheGitHubAPIURL: the GitHub API address of a GitHub
+// Enterprise broker is recorded at login from the user's own flag or
+// environment, never from the broker, for a github provider only, and a
+// login again to the same broker keeps it.
+func TestLoginRecordsTheGitHubAPIURL(t *testing.T) {
+	const ghe = "https://github.example/api/v3"
+	t.Run("the flag of a start-and-finish login", func(t *testing.T) {
+		b := githubBroker(t)
+		env := newCLIEnv(t)
+		r := runCLI(t, env, "login", "--url", b.URL(), "--start", "--github-api-url", ghe+"/").wantCode(t, 0)
+		b.GitHub().Approve(userCode(t, r.stdout), "alice")
+		runCLI(t, env, "login", "--finish").wantCode(t, 0)
+		if got := mustCreds(t, env); got.GitHubAPIURL != ghe {
+			t.Fatalf("github api url = %q, want %q", got.GitHubAPIURL, ghe)
+		}
+		// a login again without it keeps it
+		b.GitHub().Approve(startLogin(t, env, b.URL()), "alice")
+		runCLI(t, env, "login", "--finish").wantCode(t, 0)
+		if got := mustCreds(t, env); got.GitHubAPIURL != ghe {
+			t.Fatalf("after a login again: github api url = %q, want %q", got.GitHubAPIURL, ghe)
+		}
+	})
+	t.Run("the environment of a device-flow login", func(t *testing.T) {
+		b := githubBroker(t)
+		env := newCLIEnv(t)
+		env.set(EnvGitHubAPIURL, ghe)
+		var acted bool
+		env.onSleep = func(stderr string) {
+			if !acted {
+				acted = true
+				b.GitHub().Approve(userCode(t, stderr), "alice")
+			}
+		}
+		runCLI(t, env, "login", "--url", b.URL()).wantCode(t, 0)
+		if got := mustCreds(t, env); got.GitHubAPIURL != ghe {
+			t.Fatalf("github api url = %q, want %q", got.GitHubAPIURL, ghe)
+		}
+	})
+	t.Run("not for a static broker", func(t *testing.T) {
+		b := brokertest.New(t)
+		env := newCLIEnv(t)
+		env.stdin = b.Token("alice") + "\n"
+		runCLI(t, env, "login", "--url", b.URL(), "--token-stdin", "--github-api-url", ghe).wantCode(t, 0)
+		if got := mustCreds(t, env); got.GitHubAPIURL != "" {
+			t.Fatalf("github api url = %q on a static broker, want none", got.GitHubAPIURL)
+		}
+	})
+	t.Run("an address that is no URL", func(t *testing.T) {
+		env := newCLIEnv(t)
+		r := runCLI(t, env, "login", "--url", "http://broker.example", "--github-api-url", "github.example")
+		r.wantCode(t, 2)
+		if !strings.Contains(r.stderr, "http or https URL") {
+			t.Fatalf("stderr = %q", r.stderr)
+		}
+	})
+}
+
 // TestLogoutKeepsTheProvider: the provider belongs to the broker address, not
 // to the token.
 func TestLogoutKeepsTheProvider(t *testing.T) {
