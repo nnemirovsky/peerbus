@@ -415,8 +415,8 @@ Commit: `docs(plans): complete the push and remote mcp plan`
 
 Commit: `docs: final pass for push and the remote mcp`
 
-- [ ] re-read README, CLAUDE.md, wire spec and guides against the final code, fix drift from review rounds
-- [ ] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
+- [x] re-read README, CLAUDE.md, wire spec and guides against the final code, fix drift from review rounds (checked env vars, error codes, API paths, file and package names and the CLI command list against the code; no drift found)
+- [x] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
 
 ## Post-Completion
 
