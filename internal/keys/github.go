@@ -42,7 +42,10 @@ const (
 // the list GitHub sent, not the keys that parsed: a signing list whose every
 // entry is skipped is an empty Set, never a reason to take the authentication
 // keys. A 404 on the signing list means the login is not a GitHub account and
-// is an empty Set, with no second request. Anything else, on any page of
+// is an empty Set, with no second request. A 401, or a 403 that is no rate
+// limit, fails for good without a token and wraps ErrTokenRefused (not
+// final) with one, because the lists are public and only the token can be
+// what GitHub refuses. Anything else, on any page of
 // either list, fails the whole lookup (a body of null included): no partial
 // Set, and never a fall back to authentication keys because the signing keys
 // could not be read.
@@ -187,6 +190,16 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 		if secondaryRateLimit(resp) {
 			return nil, "", false, errors.New("rate limited by GitHub")
 		}
+		if g.Token != "" {
+			// The lists are public: a refusal of a request with a token is
+			// about the token, and fixing it changes the answer.
+			return nil, "", false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
+		}
+		return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
+	case http.StatusUnauthorized:
+		if g.Token != "" {
+			return nil, "", false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
+		}
 		return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
 	default:
 		if refusedForGood(resp.StatusCode) {
@@ -229,7 +242,7 @@ func rateLimitNote(resp *http.Response) string {
 	return "rate limited by GitHub"
 }
 
-// refusedForGood reports whether a status (not 200, 403, 404 or 429) is a
+// refusedForGood reports whether a status (not 200, 401, 403, 404 or 429) is a
 // refusal that asking again does not change: a 4xx, except the ones that
 // are about this side's network or timing (407, 408, 425). A redirect, which
 // is not followed, and a 5xx can change.

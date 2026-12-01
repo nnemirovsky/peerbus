@@ -355,19 +355,27 @@ func TestGitHubFailureIsFinalOnlyWhenAskingAgainCannotHelp(t *testing.T) {
 		headers map[string]string
 		body    string
 		final   bool
+		token   string
+		refused bool
 	}{
-		{"401", http.StatusUnauthorized, nil, "", true},
-		{"403 without a rate limit", http.StatusForbidden, nil, `{"message":"Must have admin rights"}`, true},
-		{"410", http.StatusGone, nil, "", true},
-		{"422", http.StatusUnprocessableEntity, nil, "", true},
-		{"403 rate limit by header", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}, "", false},
-		{"403 secondary rate limit", http.StatusForbidden, nil, `{"message":"You have exceeded a secondary rate limit."}`, false},
-		{"429 without headers", http.StatusTooManyRequests, nil, "", false},
-		{"407", http.StatusProxyAuthRequired, nil, "", false},
-		{"408", http.StatusRequestTimeout, nil, "", false},
-		{"500", http.StatusInternalServerError, nil, "", false},
-		{"503", http.StatusServiceUnavailable, nil, "", false},
-		{"302", http.StatusFound, map[string]string{"Location": "/elsewhere"}, "", false},
+		{"401", http.StatusUnauthorized, nil, "", true, "", false},
+		{"403 without a rate limit", http.StatusForbidden, nil, `{"message":"Must have admin rights"}`, true, "", false},
+		{"410", http.StatusGone, nil, "", true, "", false},
+		{"422", http.StatusUnprocessableEntity, nil, "", true, "", false},
+		{"403 rate limit by header", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}, "", false, "", false},
+		{"403 secondary rate limit", http.StatusForbidden, nil, `{"message":"You have exceeded a secondary rate limit."}`, false, "", false},
+		{"429 without headers", http.StatusTooManyRequests, nil, "", false, "", false},
+		{"407", http.StatusProxyAuthRequired, nil, "", false, "", false},
+		{"408", http.StatusRequestTimeout, nil, "", false, "", false},
+		{"500", http.StatusInternalServerError, nil, "", false, "", false},
+		{"503", http.StatusServiceUnavailable, nil, "", false, "", false},
+		{"302", http.StatusFound, map[string]string{"Location": "/elsewhere"}, "", false, "", false},
+		// With a token, a 401 or a plain 403 is about the token, which the
+		// operator can fix: not final.
+		{"401 with a token", http.StatusUnauthorized, nil, `{"message":"Bad credentials"}`, false, "ghp_expired", true},
+		{"403 with a token", http.StatusForbidden, nil, `{"message":"Resource not accessible"}`, false, "ghp_narrow", true},
+		{"403 rate limit with a token", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}, "", false, "ghp_busy", false},
+		{"410 with a token", http.StatusGone, nil, "", true, "ghp_fine", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -378,12 +386,15 @@ func TestGitHubFailureIsFinalOnlyWhenAskingAgainCannotHelp(t *testing.T) {
 				_, _ = w.Write([]byte(tt.body))
 			}))
 			defer srv.Close()
-			_, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
+			_, err := lookup(t, &keys.GitHub{APIURL: srv.URL, Token: tt.token}, "alice")
 			if err == nil || errors.Is(err, keys.ErrNoSource) {
 				t.Fatalf("err = %v, want a failed lookup", err)
 			}
 			if got := errors.Is(err, keys.ErrLookupFinal); got != tt.final {
 				t.Fatalf("err = %v: final %v, want %v", err, got, tt.final)
+			}
+			if got := errors.Is(err, keys.ErrTokenRefused); got != tt.refused {
+				t.Fatalf("err = %v: token refused %v, want %v", err, got, tt.refused)
 			}
 		})
 	}

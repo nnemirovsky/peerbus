@@ -50,6 +50,13 @@ var ErrNoSource = errors.New("keys: no key source for the login")
 // does not wrap it.
 var ErrLookupFinal = errors.New("keys: the lookup cannot succeed by asking again")
 
+// ErrTokenRefused reports that a source refused a lookup made with a token
+// (a 401, or a 403 that is no rate limit): the token has expired, was
+// revoked or lacks a right. It is not final, because fixing the token makes
+// the next lookup succeed, and it is a problem of the operator, not of the
+// sender, so the broker logs it as a warning.
+var ErrTokenRefused = errors.New("keys: the source refused the token")
+
 // Set is the keys of one login. Source names the source of each key by its
 // fingerprint.
 type Set struct {

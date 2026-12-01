@@ -96,11 +96,21 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 	defer cancel()
 	set, err := s.keys.Keys(lctx, caller.Login, fp)
 	switch {
-	case errors.Is(err, keys.ErrNoSource), errors.Is(err, keys.ErrLookupFinal):
+	case errors.Is(err, keys.ErrNoSource):
+		return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
+	case errors.Is(err, keys.ErrLookupFinal):
 		// No key can bind, now or on a retry: a lookup that failed for good
 		// (a key list over the page limit) is no outage to answer with
-		// keys_unavailable, which a sender retries.
+		// keys_unavailable, which a sender retries. The operator hears why
+		// the post is stored unknown_key, once per request to the source
+		// (the answers of the backoff after it say the same thing again).
+		s.logLookupFailure("key lookup failed for good; the post is stored unknown_key", caller.Login, err)
 		return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
+	case errors.Is(err, keys.ErrTokenRefused):
+		// The broker's own token: the operator's problem, not the sender's.
+		s.logLookupFailure("the key source refused the broker's token ("+EnvGitHubOrgToken+
+			"); posts are stored unverified until it is fixed", caller.Login, err)
+		return sigBinding{check: wire.SigCheckUnverified, keyFP: fp}, nil
 	case err != nil:
 		s.log.Debug("key lookup failed", "login", caller.Login, "err", err)
 		return sigBinding{check: wire.SigCheckUnverified, keyFP: fp}, nil
@@ -109,6 +119,17 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 		return sigBinding{check: wire.SigCheckVerified, keyFP: fp}, nil
 	}
 	return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
+}
+
+// logLookupFailure logs a lookup failure the operator should hear about at
+// Warn, and at Debug when the cache answered from its failure backoff, which
+// repeats the answer of a request already logged.
+func (s *Service) logLookupFailure(msg, login string, err error) {
+	if errors.Is(err, keys.ErrSourceBackoff) {
+		s.log.Debug(msg, "login", login, "err", err)
+		return
+	}
+	s.log.Warn(msg, "login", login, "err", err)
 }
 
 // lookupAllowed reports whether a lookup of the key fp for login may go to

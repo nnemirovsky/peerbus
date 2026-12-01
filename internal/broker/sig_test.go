@@ -461,3 +461,58 @@ func TestSend_SlowKeyLookupHoldsNothing(t *testing.T) {
 		t.Errorf("post events = %v, want bob's and then alice's verified post", posts)
 	}
 }
+
+// TestSend_KeySourceRefusal: a 401 from GitHub is about the broker's own
+// token when it sends one, which the operator can fix: the post is stored
+// unverified (keys_unavailable under require-signed), not unknown_key, and
+// the operator hears of it at warn level. Without a token the same answer is
+// final: unknown_key, and a warning that says so.
+func TestSend_KeySourceRefusal(t *testing.T) {
+	alice := newSSHSigner(t)
+	tests := []struct {
+		name      string
+		token     string
+		require   bool
+		wantCheck string
+		wantCode  string
+		wantLog   string
+	}{
+		{"with a token", "ghp_expired", false, wire.SigCheckUnverified, "", "refused the broker's token"},
+		{"with a token under require-signed", "ghp_expired", true, "", wire.CodeKeysUnavailable, "refused the broker's token"},
+		{"without a token", "", false, wire.SigCheckUnknownKey, "", "failed for good"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := newTestBroker(t, withGitHub(allowPeers), withConfig(func(c *Config) {
+				c.GitHubOrgToken = tt.token
+				c.RequireSigned = tt.require
+			}))
+			tb.gh.AddUser("alice", 1001)
+			tb.gh.AddSigningKey("alice", alice.PublicKey())
+			token := tb.login(t, "alice")
+			decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, token,
+				wire.SessionEnsureRequest{Session: "laptop"}))
+			tb.gh.FailNextAt("/users/alice/", http.StatusUnauthorized)
+
+			payload := alicePayload(t, tt.name)
+			r := tb.post(t, wire.PathSend, token, wire.SendRequest{Session: "laptop", Payload: payload, Sig: sshSig(t, alice, payload)})
+			if tt.wantCode != "" {
+				wantError(t, r, tt.wantCode)
+			} else {
+				sent := decodeReply[wire.SendReply](t, r)
+				if check, _ := tb.storedCheck(t, sent.ID); check != tt.wantCheck {
+					t.Errorf("sig_check = %q, want %q", check, tt.wantCheck)
+				}
+			}
+			var warned bool
+			for _, line := range strings.Split(tb.log.String(), "\n") {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, tt.wantLog) && strings.Contains(line, "401") {
+					warned = true
+				}
+			}
+			if !warned {
+				t.Errorf("no warning containing %q and the status in the log:\n%s", tt.wantLog, tb.log.String())
+			}
+		})
+	}
+}
