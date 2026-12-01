@@ -189,9 +189,11 @@ the binary signature blob of OpenSSH
 [`PROTOCOL.sshsig`](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig),
 not the armored text that starts with `-----BEGIN SSH SIGNATURE-----`. The
 spelling is canonical: decoding the value and encoding the result again must
-give the value. A value with a line break, a missing pad or a stray character
-is `bad_request` on the broker and `invalid` on a receiver. One blob therefore
-has one `value` string, which matters for [section 9](#9-send-idempotency).
+give the value. A value with a line break, a missing pad, pad bits that are not
+zero or a stray character, and one longer than 8192 bytes, is `bad_request` on
+the broker and `invalid` on a receiver, which checks the spelling before it
+decodes anything. One blob therefore has one `value` string, which matters for
+[section 9](#9-send-idempotency).
 
 A `string` below is a 4-byte big-endian length followed by that many bytes.
 
@@ -205,9 +207,13 @@ string   hash_algorithm          "sha512" when signing; "sha256" or "sha512" acc
 string   signature               the SSH signature, SSH wire format
 ```
 
-The blob has no bytes after the `signature` string. The public key travels in
-the blob, so a verifier knows which key was used before it decides whether
-that key belongs to the sender.
+The blob has no bytes after the `signature` string, and the `signature`
+string has none after the signature: for a FIDO key it ends with the flags
+byte and the counter of `PROTOCOL.u2f`, for every other key with the signature
+blob. OpenSSH refuses such bytes too ("unexpected bytes remain after
+decoding"), and without the rule one blob would verify under many spellings.
+The public key travels in the blob, so a verifier knows which key was used
+before it decides whether that key belongs to the sender.
 
 The signature is made over this structure (the "signed data"), which commits
 to the hash of the payload bytes:
@@ -230,26 +236,44 @@ Supported key types: `ssh-ed25519`, `ecdsa-sha2-nistp256`,
 `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`, `ssh-rsa` keys of at least 2048
 bits with a signature of format `rsa-sha2-256` or `rsa-sha2-512`,
 `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`. For a
-FIDO key the user-presence flag is not required. A signer uses `sha512` and, for
-RSA, `rsa-sha2-512`.
+FIDO key the user-presence flag must be set, as OpenSSH requires by default: a
+signature of a key made with `-O no-touch-required`, whose flag is clear, does
+not verify (`invalid`). A signer uses `sha512` and, for RSA, `rsa-sha2-512`.
+
+There are two classes of refusal:
+
+- **invalid**: the blob is malformed or does not verify. Broker:
+  `invalid_signature` (400). Receiver: tier `invalid`.
+- **unsupported**: the blob is well formed, but it uses a key or a signature
+  this side does not take. Broker: `unsupported_sig` (400). Receiver: tier
+  `attested` with the note `ssh signature with an unsupported key, not checked
+  here`. A message is never lost across versions because a newer sender used a
+  key type this side does not know.
 
 A verifier works through the blob in this order and ends at the first
-refusal. There are two classes of refusal:
+refusal. The order decides the class of a blob with two defects (a
+certificate with a wrong namespace is invalid; an unsupported key type with a
+signature that does not parse is unsupported), so an implementation follows
+it exactly:
 
-- **invalid**: the blob is malformed or truncated, has trailing bytes, starts
-  with another magic, has a version other than 1, a namespace other than
-  `peerbus`, a non-empty reserved field, a hash name other than `sha256` or
-  `sha512`, a public key or signature that does not parse, or a signature that
-  does not verify over the payload. Broker: `invalid_signature` (400).
-  Receiver: tier `invalid`.
-- **unsupported**: the blob is well formed, but its key is a certificate
-  (a type ending in `-cert-v01@openssh.com`), has a type outside the list, is
-  an RSA key under 2048 bits, or the signature of an RSA key has the format
-  `ssh-rsa` (SHA-1). The key type name decides this before the key itself is
-  parsed. Broker: `unsupported_sig` (400). Receiver: tier `attested` with the
-  note `ssh signature with an unsupported key, not checked here`. A message
-  is never lost across versions because a newer sender used a key type this
-  side does not know.
+1. The value is the canonical base64 of the blob (above). Invalid.
+2. The magic is `SSHSIG`. Invalid.
+3. The version is 1. Invalid.
+4. The five strings are all there and nothing follows the last one. Invalid.
+5. The namespace is `peerbus`. Invalid.
+6. The reserved field is empty. Invalid.
+7. The hash name is `sha256` or `sha512`. Invalid.
+8. The key type name, the first string of the public key, is no certificate
+   (a type ending in `-cert-v01@openssh.com`) and is on the list above.
+   Unsupported. This is decided before the key itself is parsed.
+9. The public key parses. Invalid.
+10. An RSA key has at least 2048 bits. Unsupported.
+11. The `signature` string parses, with nothing after the signature but the
+    flags and counter of a FIDO key. Invalid.
+12. The signature of an RSA key is not of the format `ssh-rsa` (SHA-1).
+    Unsupported.
+13. The signature verifies over the signed data (below) with the embedded key;
+    for a FIDO key the user-presence flag is set. Invalid.
 
 Verifying the math says that the holder of the embedded key signed these
 payload bytes. It does not say that the key is the sender's. That is the
@@ -425,18 +449,59 @@ messages only must not drop it and must not acknowledge it: see
 2. When the receiver recorded `github` as the broker's provider at login
    (from `auth.provider` of `GET /v2/info`, read once, during login, and bound
    to that broker's address): the login's GitHub keys, fetched from the GitHub
-   API by the receiver itself, never from an address the broker names.
-   `GET /users/{login}/ssh_signing_keys?per_page=100`; if GitHub answers `200`
-   with an empty list, `GET /users/{login}/keys?per_page=100`. A `404` is
-   "this login has no keys". Pages follow `Link: rel="next"` to the same host,
-   at most 10 pages, no redirects, at most 1 MiB per reply. Any other answer,
-   or an error on any page, fails the whole lookup: there is no partial set
-   and no fallback to authentication keys after a failure. A failure is final
-   (and the note says why) when it will not change on a retry: more than 10
-   pages, or a 4xx that is not a rate limit (`403` with `X-RateLimit-Remaining:
-   0` or `Retry-After`, or a body that says "rate limit", and `429`, are rate
-   limits; so are `407`, `408` and `425`). Transport errors, redirects, 5xx and
-   rate limits are not final.
+   API by the receiver itself, never from an address the broker names. The API
+   address is the receiver's own: `PEERBUS_GITHUB_API_URL`, else the address
+   the user gave at `peerbus login` (`--github-api-url`, or
+   `PEERBUS_GITHUB_API_URL` at that moment), recorded with the provider and
+   bound to the same broker, else `https://api.github.com`. **A receiver of a
+   GitHub Enterprise broker must set it to that instance's API**: otherwise it
+   checks the Enterprise login `alice` against the keys of the github.com
+   account `alice`, which may be somebody else's, and a broker that controls
+   that account can forge `signed` messages. The reference client says so in
+   `peerbus status` and in the adapter's start log when the address is
+   github.com.
+
+   The GitHub rules, all of which a receiver must follow to bind what the
+   reference one binds:
+
+   - `GET {api}/users/{login}/ssh_signing_keys?per_page=100`. A `200` whose
+     list has entries is the set (`github-signing`). A `200` with an empty
+     list, and only that, leads to `GET {api}/users/{login}/keys?per_page=100`
+     (`github-auth`). The fallback is decided by the entries GitHub *listed*,
+     not by the ones that parsed: a signing list whose every entry is skipped
+     binds nothing and never falls back to the authentication keys.
+   - Each entry is an object whose `key` member is an authorized_keys line
+     (`<type> <base64>`). An entry whose `key` does not parse is skipped, never
+     a failure.
+   - A reply that is not a JSON array of entries fails the lookup (not final),
+     and so does a body of `null`, which is not an empty list.
+   - A `404` on the first page of the signing list is final and empty (the
+     login is not a GitHub account), with no request for the authentication
+     keys; a `404` on the first page of the authentication list is an empty
+     set. A `404` on a later page of either list fails the lookup (not final:
+     the list changed while it was read).
+   - Pages follow `Link: rel="next"` to the scheme and host of the API address
+     only, at most 10 pages. No redirect is followed; at most 1 MiB is read of
+     a reply. Any other answer, or an error, on any page of either list fails
+     the whole lookup: there is no partial set and no fallback to
+     authentication keys after a failure.
+   - A failure is final (and the note says why) when asking again will not
+     change it: more than 10 pages, or a 4xx that is not one of these. A `429`,
+     and a `403` with `X-RateLimit-Remaining: 0` or a `Retry-After` header, or
+     whose body says "rate limit" (GitHub's secondary limit), are rate limits.
+     `407`, `408` and `425` are about this side's network and timing. A
+     receiver that sends a token treats a `401`, and a `403` that is no rate
+     limit, as a refusal of its token, which the token's owner can fix (the
+     reference receiver sends none; the broker sends `PEERBUS_GITHUB_ORG_TOKEN`
+     when it has one). None of these, and no transport error, redirect or 5xx,
+     is final.
+   - The embedded key binds when its fingerprint (section 4.2) is the
+     fingerprint of one of the keys of the set.
+   - The reference receiver bounds the lookup of one signature by 5 seconds; a
+     lookup that runs out is a failure that is not final.
+   - Lists are cached; when a wanted key is not in a cached list, the age of
+     the list decides whether the miss is final or asks GitHub again (section
+     14, "Key lists are cached").
 
 No pin and no recorded provider means no key source: such a receiver shows
 `sshsig` messages as `attested`, with the note for it. The broker's
@@ -763,7 +828,12 @@ Rules:
   rest. A signature that is malformed or does not verify is
   `invalid_signature`, and one with a key type the broker does not take is
   `unsupported_sig`, even when the payload is also wrong. Nothing is stored in
-  either case.
+  either case. Three requests are not checked first, because their signature
+  cannot be checked at all, and get the answer of the rest of the checks: an
+  empty `payload` (`bad_request`), a payload over `max_message_bytes`
+  (`payload_too_large`) and a `sig.value` that is not the canonical base64 of
+  section 4.2 or is longer than 8192 bytes (`bad_request`). A `sig` next to the
+  `message` form is `bad_request` too, as section 4 says.
 - A signature that verifies is then bound to the caller, the authenticated
   login (never the `from` of the payload). The broker looks up that login's
   keys and records the result as `sig_check` and `key_fp` on the stored
@@ -1182,11 +1252,18 @@ minutes, so that it closes an idle connection before the broker does.
   sender's keys, and used within the refresh interval of that fetch (10
   minutes on the reference client, 1 minute on the reference broker), is
   `attested` ("not known for the login") for a signature made in that window;
-  `peerbus verify` re-checks a stored message with fresh keys.
+  `peerbus verify` re-checks a stored message with fresh keys. After a failed
+  request the reference receiver and broker ask GitHub nothing about that
+  login for 1 minute; the client keeps that backoff in its key cache file, so
+  a new process inside the minute does not ask either.
 - **A GitHub outage holds records back under `PEERBUS_ACCEPT=signed`.** A
   receiver that accepts `signed` only holds an unchecked record back (section
-  11) while its keys cannot be fetched, instead of dropping it. A broker with
-  `PEERBUS_REQUIRE_SIGNED` answers `keys_unavailable` for the same reason.
+  11) while its keys cannot be fetched, instead of dropping it. A stream
+  receiver reads the held log again from its cursor, no sooner than 1 minute
+  after the hold (the backoff above), and each read makes the broker deliver
+  the held records again, one `deliver` audit row each; the audit log is never
+  pruned. A broker with `PEERBUS_REQUIRE_SIGNED` answers `keys_unavailable`
+  for the same reason.
 - **The broker's own verdict is not evidence.** `attestation.sig_check` and
   `key_fp` are the broker's claim and decide nothing on a receiver.
 - **No topic access control.** Any accepted identity can read and post to any
