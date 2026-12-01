@@ -577,6 +577,28 @@ func TestAdapterRefusesAKeyThatCannotSign(t *testing.T) {
 	}
 }
 
+// TestAdapterRefusesABadGitHubAPIURL: a PEERBUS_GITHUB_API_URL that is no
+// http or https URL with a host stops either mode at start with exit 2, like
+// every other bad client setting, instead of a start whose every key lookup
+// fails and holds signed messages back.
+func TestAdapterRefusesABadGitHubAPIURL(t *testing.T) {
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			vars := map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", cli.EnvGitHubAPIURL: "github.example/api/v3"}
+			env, out, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=" + mode}, env); code != 2 {
+				t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
+			}
+			if msg := errb.String(); !strings.Contains(msg, "GitHub API address") {
+				t.Fatalf("stderr = %q, want it to say what is wrong with the GitHub API address", msg)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
+			}
+		})
+	}
+}
+
 // TestAdapterAcceptReachesTheReceivers: PEERBUS_ACCEPT of the shipped
 // adapter reaches the receiver of its mode. Under signed, an unsigned message
 // is never handed to the host and is acked all the same (the generic adapter

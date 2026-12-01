@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,9 +79,8 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 		o.githubAPIURL = a.getenv(EnvGitHubAPIURL)
 	}
 	if o.githubAPIURL != "" {
-		u, err := url.Parse(o.githubAPIURL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return o, usagef("the GitHub API address must be an http or https URL, like https://github.example/api/v3")
+		if !validGitHubAPIURL(o.githubAPIURL) {
+			return o, usagef("%s", errGitHubAPIURL)
 		}
 		o.githubAPIURL = strings.TrimRight(o.githubAPIURL, "/")
 	}

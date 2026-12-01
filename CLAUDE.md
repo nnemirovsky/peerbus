@@ -156,14 +156,15 @@ fingerprint of a key in ssh-agent; SSH beats HMAC when both are set),
 `PEERBUS_ACCEPT` (`any` or `signed`, anything else exit 2) and
 `PEERBUS_GITHUB_API_URL` (the client's own GitHub API address; it beats the
 one `peerbus login --github-api-url` recorded and never turns GitHub lookups
-on). The cc adapter also reads `PEERBUS_PUSH` (see the invariant on push; set
+on; one that is no http or https URL with a host is exit 2). The cc adapter also reads `PEERBUS_PUSH` (see the invariant on push; set
 it on the launch, never in the `env` block of `.mcp.json`) and
 `PEERBUS_SERVER_NAME` (the key of the server in `.mcp.json`, default
 `peerbus`, which the channel flag names). `PEERBUS_NAME` (v1) is an exit-2
 error in an adapter; the CLI commands do not read it. Adapters fail fast
 (exit 2) on a missing broker address, token or (generic) session, a short
 HMAC secret, a `PEERBUS_SSH_KEY` that cannot sign (its value is never
-repeated), a `PEERBUS_ACCEPT` that is not `any` or `signed`, a missing or
+repeated), a `PEERBUS_ACCEPT` that is not `any` or `signed`, a GitHub API
+address that is no http or https URL with a host, a missing or
 unknown `--adapter`, and (cc) a `PEERBUS_PUSH` that is none of
 `1`/`true`/`on`/`0`/`false`/`off`. They do not need the broker at start: a
 mode serves MCP at once and connects next to it, with retries, and exits 1

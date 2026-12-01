@@ -252,6 +252,51 @@ func TestResolveUnknownAccept(t *testing.T) {
 	runCLI(t, env, "peers").wantCode(t, ExitUsage)
 }
 
+// TestResolveRefusesABadGitHubAPIURL: a GitHub API address that is no http
+// or https URL with a host, from the environment or the credentials file, is
+// a configuration error, as it is for `login`: every key lookup at it would
+// fail in a way that can change and hold every signed message back. Every
+// command reports it with exit code 2.
+func TestResolveRefusesABadGitHubAPIURL(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		env   string
+		creds string
+		from  string
+	}{
+		{"no scheme in the environment", "github.example/api/v3", "", SourceEnv},
+		{"another scheme in the environment", "ftp://github.example/api/v3", "", SourceEnv},
+		{"no host in the environment", "https:///api/v3", "", SourceEnv},
+		{"no scheme in the credentials file", "", "github.example/api/v3", SourceFile},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "config")
+			vars := map[string]string{EnvConfigDir: cfg, EnvGitHubAPIURL: tt.env}
+			if tt.creds != "" {
+				c := Credentials{URL: "http://broker.example", Token: "t", Login: "alice", Provider: "github", GitHubAPIURL: tt.creds}
+				if err := SaveCredentials(cfg, c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Resolve(Flags{}, getenvFrom(vars), t.TempDir())
+			var ce *ConfigError
+			if !errors.As(err, &ce) || !strings.Contains(err.Error(), "GitHub API address") || !strings.Contains(err.Error(), tt.from) {
+				t.Fatalf("Resolve error = %v, want a *ConfigError about the GitHub API address from the %s", err, tt.from)
+			}
+		})
+	}
+	for _, good := range []string{"https://github.example/api/v3", "http://127.0.0.1:41000/", ""} {
+		vars := map[string]string{EnvConfigDir: filepath.Join(t.TempDir(), "config"), EnvGitHubAPIURL: good}
+		if _, err := Resolve(Flags{}, getenvFrom(vars), t.TempDir()); err != nil {
+			t.Fatalf("%q: Resolve error = %v, want none", good, err)
+		}
+	}
+	env := newCLIEnv(t)
+	env.set(EnvGitHubAPIURL, "github.example/api/v3")
+	env.set(EnvURL, "http://127.0.0.1:1")
+	runCLI(t, env, "peers").wantCode(t, ExitUsage)
+}
+
 // TestBindingsLookup: a binding applies to its directory and everything
 // below it, and only to those.
 func TestBindingsLookup(t *testing.T) {

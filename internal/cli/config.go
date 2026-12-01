@@ -270,8 +270,13 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 		recordedAPI.value = "" // recorded for another broker
 	}
 	r.GitHubAPIURL, r.GitHubAPIURLFrom = pick(candidate{getenv(EnvGitHubAPIURL), SourceEnv}, recordedAPI)
-	if r.GitHubAPIURL == "" {
+	switch {
+	case r.GitHubAPIURL == "":
 		r.GitHubAPIURL = keys.DefaultGitHubAPIURL
+	case !validGitHubAPIURL(r.GitHubAPIURL):
+		// every key lookup at it would fail in a way that can change, and
+		// hold every signed message back under PEERBUS_ACCEPT=signed
+		note(configErrorf(nil, "%s (from the %s)", errGitHubAPIURL, r.GitHubAPIURLFrom))
 	}
 	switch strings.ToLower(strings.TrimSpace(getenv(EnvAccept))) {
 	case "", "any":
@@ -441,4 +446,15 @@ func removeFile(dir, name string) error {
 		return fmt.Errorf("remove %s: %w", name, err)
 	}
 	return nil
+}
+
+// errGitHubAPIURL says what a GitHub API address must be.
+const errGitHubAPIURL = "the GitHub API address must be an http or https URL, like https://github.example/api/v3"
+
+// validGitHubAPIURL reports whether s can be a GitHub API address: an http or
+// https URL with a host. `login` refuses another value of --github-api-url
+// and PEERBUS_GITHUB_API_URL, and Resolve one from either source.
+func validGitHubAPIURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }
