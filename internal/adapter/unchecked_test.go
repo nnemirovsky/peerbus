@@ -133,3 +133,72 @@ func TestGeneric_UncheckedRecordIsNeitherPendingNorAcked(t *testing.T) {
 		t.Fatalf("cursor = %d, want 3", c)
 	}
 }
+
+// TestGeneric_OtherLogsFlowWhileOneIsHeld: an unchecked record in the inbox
+// holds back the inbox only. The drain hands over the topic, which the broker
+// pages after the inbox (one record per page here, so the pages behind the
+// held record must leave the inbox out), and leaves the inbox record behind
+// the held one unexamined; once the keys are back both inbox records come, in
+// order, and nothing comes twice.
+func TestGeneric_OtherLogsFlowWhileOneIsHeld(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithPageBytes(1))
+	good, bad := newSSHSender(t), newSSHSender(t)
+	set := good.keys
+	for _, k := range bad.keys.Keys {
+		set.Add(k, keys.SourceGitHubSigning)
+	}
+	badFP := bad.signer.Fingerprint()
+	source := &switchableKeys{set: set, down: map[string]bool{badFP: true}}
+	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: source}}
+	var mode *genericMode
+	bob := startHost(t, func(cfg Config) (Mode, error) {
+		m, err := newGeneric(cfg)
+		if err != nil {
+			return nil, err
+		}
+		mode = m.(*genericMode)
+		mode.bus.rcv.Accept = client.AcceptSigned
+		return m, nil
+	}, cfg)
+	bob.Handshake()
+	bob.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
+	inbox := wire.LogRef{Kind: wire.KindDirect, Name: "bob/work"}
+
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", "held", bad.signer)
+	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", "behind", good.signer)
+	sendAs(t, b, "alice", "src", wire.KindTopic, "t1", "topic-1", good.signer)
+	sendAs(t, b, "alice", "src", wire.KindTopic, "t1", "topic-2", good.signer)
+
+	got, more := bob.drainMore()
+	if len(got) != 2 || !strings.Contains(got[0].Text, "| topic-1") || !strings.Contains(got[1].Text, "| topic-2") || !more {
+		t.Fatalf("first drain = %+v more %v, want both topic records, and more to come", got, more)
+	}
+	if acks, ids, seen := pendingOf(mode); acks != 1 || ids != 2 || seen != 2 {
+		t.Fatalf("pending acks %d ids %d seen %d, want 1 2 2: the topic only", acks, ids, seen)
+	}
+
+	// the next drain acks the topic and nothing of the inbox
+	r := bob.Call("bus_drain", map[string]any{})
+	if !r.IsError {
+		t.Fatalf("a drain with nothing but the held inbox returned %s, want an error", r.Text)
+	}
+	if c := b.Cursor("bob", "work", topicLog("t1")); c != 2 {
+		t.Fatalf("topic cursor = %d, want 2", c)
+	}
+	if c := b.Cursor("bob", "work", inbox); c != 0 {
+		t.Fatalf("inbox cursor = %d, want 0: the record that could not be checked is never acked", c)
+	}
+
+	source.setDown(badFP, false)
+	got = bob.drain()
+	if len(got) != 2 || !strings.Contains(got[0].Text, "| held") || !strings.Contains(got[1].Text, "| behind") {
+		t.Fatalf("drain after the recovery = %+v, want the two inbox records", got)
+	}
+	if again := bob.drain(); len(again) != 0 {
+		t.Fatalf("a record came twice: %+v", again)
+	}
+	if c := b.Cursor("bob", "work", inbox); c != 2 {
+		t.Fatalf("inbox cursor = %d, want 2", c)
+	}
+}

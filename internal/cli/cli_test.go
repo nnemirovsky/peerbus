@@ -102,10 +102,10 @@ func TestConnectNeedsAddressAndToken(t *testing.T) {
 }
 
 // connected returns a conn for alice with the session laptop, over a real
-// broker, with the given HMAC secret ("" for none).
-func connected(t *testing.T, secret string) (*conn, *brokertest.Broker) {
+// broker built with opts, with the given HMAC secret ("" for none).
+func connected(t *testing.T, secret string, opts ...brokertest.Option) (*conn, *brokertest.Broker) {
 	t.Helper()
-	b := brokertest.New(t)
+	b := brokertest.New(t, opts...)
 	env := newCLIEnv(t)
 	env.set(EnvURL, b.URL())
 	env.set(EnvToken, b.Token("alice"))

@@ -213,14 +213,16 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 
 	var out []mcp.InboundMessage
 	// read is how far this drain has read each log; the next page starts
-	// above it
+	// above it. held is the logs held back by a record the receiver could
+	// not check: the next pages leave them out.
 	var read []wire.AckEntry
+	var held client.Holdback
 	records, bytes := 0, 0
 	for {
 		reply, err := b.client.Pull(ctx, wire.PullRequest{
 			Session: session,
 			Limit:   min(b.maxRecords-records, wire.MaxPullLimit),
-			After:   client.Floors(read),
+			After:   held.Floors(client.Floors(read)),
 		})
 		if err != nil {
 			if records > 0 {
@@ -232,25 +234,18 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 			}
 			return mcp.Drained{}, fmt.Errorf("pull: %w", err)
 		}
-		surfaced, acks, filterErr := b.rcv.Filter(ctx, reply.Messages)
-		// A record the receiver could not check stops the page: what came
-		// before it is examined, and it and the records behind it are
-		// neither pending nor acked, so they come again at the next drain.
-		examined := reply.Messages
-		var unchecked *client.UncheckedError
-		if errors.As(filterErr, &unchecked) {
-			examined = examined[:slices.IndexFunc(examined, func(m wire.Message) bool { return m.ID == unchecked.ID })]
-		} else if filterErr != nil {
-			return mcp.Drained{}, fmt.Errorf("examine: %w", filterErr)
-		}
+		// A record the receiver could not check holds back its log: it and
+		// the records behind it in that log are neither pending nor acked,
+		// so they come again at the next drain. The other logs go on.
+		surfaced, acks, consumed := b.rcv.FilterHeld(ctx, reply.Messages, &held)
 		if b.pendingIDs == nil {
 			b.pendingIDs = make(map[string]wire.LogRef)
 		}
-		for _, m := range examined {
+		for _, m := range consumed {
 			b.pendingIDs[m.ID] = m.Log
 			bytes += len(m.Payload)
 		}
-		records += len(examined)
+		records += len(consumed)
 		for _, e := range acks {
 			b.pendingAcks = client.RaiseAck(b.pendingAcks, e.Log, e.Seq)
 			read = client.RaiseAck(read, e.Log, e.Seq)
@@ -259,22 +254,23 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 			batch.fresh = append(batch.fresh, s.Message.ID)
 			out = append(out, inbound(s))
 		}
-		if unchecked != nil {
-			if records > 0 {
-				b.log.Warn("a message could not be checked, it stays unread", "err", unchecked)
-				return handOver(out, true), nil
-			}
-			return mcp.Drained{}, fmt.Errorf("drain: %w", unchecked)
-		}
 		// a page can end early on the byte budget: only More says whether
 		// anything is left
 		if !reply.More || len(reply.Messages) == 0 {
-			return handOver(out, false), nil
+			break
 		}
 		if records >= b.maxRecords || bytes >= b.maxBytes {
 			return handOver(out, true), nil
 		}
 	}
+	if err := held.Err(); err != nil {
+		if records > 0 {
+			b.log.Warn("a message could not be checked, it and its log stay unread", "err", err)
+			return handOver(out, true), nil
+		}
+		return mcp.Drained{}, fmt.Errorf("drain: %w", err)
+	}
+	return handOver(out, false), nil
 }
 
 // Subscribe subscribes the session to a topic. An explicit from moves the

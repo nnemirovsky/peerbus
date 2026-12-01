@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/trust"
@@ -22,8 +24,12 @@ const (
 // A record is acked only after the handler returned nil (or after it was
 // dropped as invalid, as a duplicate, or as not signed under AcceptSigned). A
 // record that a receiver under AcceptSigned could not check (its keys could
-// not be looked up) is treated like a failing handler: not acked, the stream
-// closed, the follower attached again. When the handler fails, the follower
+// not be looked up) holds back its own log: it is not acked, and the records
+// behind it in that log are skipped (neither handed to the handler nor
+// acked), while the records of every other log are consumed as usual. After
+// a pause of the backoff the follower closes the stream and attaches again at
+// once, so the log held back is read again from its cursor; the pause grows
+// while records stay unchecked. When the handler fails, the follower
 // forgets the id, acks nothing, processes nothing behind the record, closes
 // the stream and attaches again, so the broker sends everything from the
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
@@ -67,9 +73,15 @@ type Follower struct {
 func (f *Follower) Run(ctx context.Context) error {
 	backoff := NewBackoff(f.MinBackoff, f.MaxBackoff, DefaultMinBackoff, DefaultMaxBackoff)
 	for {
-		stop, caughtUp, err := f.attach(ctx)
+		stop, caughtUp, heldBack, err := f.attach(ctx, backoff)
 		if stop {
 			return err
+		}
+		if heldBack {
+			// the attach paused for the backoff already, while it went on
+			// with the other logs; the backoff keeps growing while a record
+			// stays unchecked
+			continue
 		}
 		if caughtUp {
 			backoff.Reset()
@@ -86,24 +98,39 @@ func fatal(err error) bool {
 }
 
 // attach runs one stream until it ends. stop says Run must return err;
-// caughtUp says the stream got through its backlog.
-func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) {
+// caughtUp says the stream got through its backlog; heldBack says the stream
+// was ended to read a log held back again, after a pause of backoff.
+func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp, heldBack bool, err error) {
 	stream, err := f.Client.Stream(ctx, f.Session)
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, false, ctx.Err()
+			return true, false, false, ctx.Err()
 		}
-		return fatal(err), false, err
+		return fatal(err), false, false, err
 	}
 	defer func() { _ = stream.Close() }()
+
+	// held is the logs held back by a record that could not be checked; the
+	// first one starts the pause after which the stream is ended
+	var held Holdback
+	var reread atomic.Bool
+	var pause *time.Timer
+	defer func() {
+		if pause != nil {
+			pause.Stop()
+		}
+	}()
 
 	for {
 		ev, err := stream.Next()
 		if err != nil {
 			if ctx.Err() != nil {
-				return true, caughtUp, ctx.Err()
+				return true, caughtUp, false, ctx.Err()
 			}
-			return false, caughtUp, err
+			if reread.Load() {
+				return false, caughtUp, true, nil
+			}
+			return false, caughtUp, false, err
 		}
 		switch ev := ev.(type) {
 		case Hello:
@@ -121,18 +148,34 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 			if f.OnReplaced != nil {
 				f.OnReplaced()
 			}
-			return true, caughtUp, nil
+			return true, caughtUp, false, nil
 		case Error:
 			if fatal(ev.Err) {
-				return true, caughtUp, ev.Err
+				return true, caughtUp, false, ev.Err
 			}
-			return false, caughtUp, ev.Err
+			return false, caughtUp, false, ev.Err
 		case Message:
-			if err := f.consume(ctx, ev.Message); err != nil {
-				if ctx.Err() != nil {
-					return true, caughtUp, ctx.Err()
+			if held.Holds(ev.Log) {
+				// behind a record that could not be checked: neither
+				// handled nor acked, it comes again after the next attach
+				continue
+			}
+			err := f.consume(ctx, ev.Message)
+			var unchecked *UncheckedError
+			switch {
+			case err == nil:
+			case ctx.Err() != nil:
+				return true, caughtUp, false, ctx.Err()
+			case errors.As(err, &unchecked):
+				held.Hold(unchecked)
+				if pause == nil {
+					pause = time.AfterFunc(backoff.Next(), func() {
+						reread.Store(true)
+						_ = stream.Close()
+					})
 				}
-				return fatal(err), caughtUp, err
+			default:
+				return fatal(err), caughtUp, false, err
 			}
 		}
 	}
@@ -140,8 +183,9 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 
 // consume handles one record: it classifies it, runs the handler for a
 // surfaced one, acks it and, once the ack is confirmed, forgets its id. A
-// non-nil error ends the stream; an *UncheckedError is one, so the record is
-// not acked and comes again after the follower attached anew.
+// non-nil error ends the stream, except an *UncheckedError: the record is
+// not acked, its log is held back, and it comes again after the follower
+// attached anew.
 func (f *Follower) consume(ctx context.Context, msg wire.Message) error {
 	s, surface, err := f.Receiver.Examine(ctx, msg)
 	if err != nil {

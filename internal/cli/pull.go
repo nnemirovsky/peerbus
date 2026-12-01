@@ -100,31 +100,43 @@ func (a *app) pull(ctx context.Context, args []string) error {
 // limit messages were printed. Every record of a page is printed or dropped
 // before the page is acked, so nothing unprinted is acked. Without ack the
 // pages advance by `after` floors and no cursor moves.
+//
+// A record the receiver could not check (client.AcceptSigned and its keys
+// could not be looked up) holds back its log: it and the records behind it in
+// that log are neither printed nor acked, and the following pages leave that
+// log out (a floor above every seq) while the other logs are read to the end.
+// The pull then fails, saying which message stays unread.
 func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiver, out *printer, limit int, ack bool) (dropped int, err error) {
 	// seen is how far each log was read without acking; the next page
 	// starts above it
 	var seen []wire.AckEntry
+	var held client.Holdback
 	for {
 		want := 0
 		if limit > 0 {
 			want = min(limit-out.n, wire.MaxPullLimit)
 		}
-		reply, err := c.client.Pull(ctx, wire.PullRequest{Session: session, Limit: want, After: client.Floors(seen)})
+		reply, err := c.client.Pull(ctx, wire.PullRequest{Session: session, Limit: want, After: held.Floors(client.Floors(seen))})
 		if err != nil {
 			return dropped, apiFail(err, "cannot pull")
 		}
 		var acks []wire.AckEntry
 		var ids []string
-		var unchecked *client.UncheckedError
 		for _, msg := range reply.Messages {
+			if held.Holds(msg.Log) {
+				// behind a record that could not be checked
+				continue
+			}
 			s, surface, err := rcv.Examine(ctx, msg)
 			if err != nil {
-				// Not checkable yet: the record and the ones behind it are
-				// not acked. What came before it is, below.
+				// Not checkable yet: the record and the ones behind it in
+				// its log are not acked. Every other log goes on.
+				var unchecked *client.UncheckedError
 				if !errors.As(err, &unchecked) {
 					return dropped, failWrap(err, "cannot check the message")
 				}
-				break
+				held.Hold(unchecked)
+				continue
 			}
 			ids = append(ids, msg.ID)
 			switch {
@@ -150,13 +162,14 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 				seen = client.RaiseAck(seen, e.Log, e.Seq)
 			}
 		}
-		if unchecked != nil {
-			return dropped, failf("%w", unchecked)
-		}
 		if !reply.More || len(reply.Messages) == 0 || (limit > 0 && out.n >= limit) {
-			return dropped, nil
+			break
 		}
 	}
+	if err := held.Err(); err != nil {
+		return dropped, failf("%w", err)
+	}
+	return dropped, nil
 }
 
 // pullFollow stays on the event stream until interrupted. A write error on

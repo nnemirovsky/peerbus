@@ -329,3 +329,117 @@ func TestFollowerDropsAFinalAttestedRecordUnderAcceptSigned(t *testing.T) {
 	waitUnread(t, alice, 0)
 	h.expectNothing()
 }
+
+// fpKeys answers every lookup with one set and fails the lookups of the key
+// fingerprints the test marks.
+type fpKeys struct {
+	mu   sync.Mutex
+	set  keys.Set
+	down map[string]bool
+}
+
+func newFPKeys(ids ...sshIdentity) *fpKeys {
+	k := &fpKeys{down: make(map[string]bool)}
+	for _, id := range ids {
+		for _, pk := range id.keys.Keys {
+			k.set.Add(pk, keys.SourceGitHubSigning)
+		}
+	}
+	return k
+}
+
+func (k *fpKeys) setDown(fp string, down bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.down[fp] = down
+}
+
+func (k *fpKeys) Keys(_ context.Context, _, want string) (keys.Set, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.down[want] {
+		return keys.Set{}, errors.New("the key source is down")
+	}
+	return k.set, nil
+}
+
+// TestReceiverFilterHoldsBackOnlyTheLogOfAnUncheckedRecord: an unchecked
+// record in the inbox holds back the inbox from it on, and the topic behind
+// it in the batch is examined and acked as usual.
+func TestReceiverFilterHoldsBackOnlyTheLogOfAnUncheckedRecord(t *testing.T) {
+	good, bad := newSSHIdentity(t), newSSHIdentity(t)
+	res := newFPKeys(good, bad)
+	res.setDown(bad.signer.Fingerprint(), true)
+	r := &client.Receiver{
+		Self:      selfPeer,
+		Accept:    client.AcceptSigned,
+		Verifiers: []trust.Verifier{trust.SSHVerifier{Keys: res}},
+		Dedupe:    client.NewDedupe(),
+		Logger:    discardLogger(),
+	}
+	inbox := []wire.Message{
+		record(t, idOf("1"), 1, "bob/desk", wire.KindDirect, selfPeer, good.signer),
+		record(t, idOf("2"), 2, "bob/desk", wire.KindDirect, selfPeer, bad.signer),
+		record(t, idOf("3"), 3, "bob/desk", wire.KindDirect, selfPeer, good.signer),
+	}
+	topic := []wire.Message{
+		record(t, idOf("4"), 1, "bob/desk", wire.KindTopic, topicName, good.signer),
+		record(t, idOf("5"), 2, "bob/desk", wire.KindTopic, topicName, good.signer),
+	}
+	surface, acks, err := r.Filter(context.Background(), append(append([]wire.Message{}, inbox...), topic...))
+	var unchecked *client.UncheckedError
+	if !errors.As(err, &unchecked) || unchecked.ID != idOf("2") || unchecked.Log != inbox[1].Log || unchecked.Seq != 2 {
+		t.Fatalf("err = %v, want the UncheckedError of the second inbox record", err)
+	}
+	var shown []string
+	for _, s := range surface {
+		shown = append(shown, s.Message.ID[:1])
+	}
+	if strings.Join(shown, ",") != "1,4,5" {
+		t.Fatalf("surface = %v, want the first inbox record and both topic records", shown)
+	}
+	want := []wire.AckEntry{{Log: inbox[0].Log, Seq: 1}, {Log: topic[0].Log, Seq: 2}}
+	if len(acks) != 2 || acks[0] != want[0] || acks[1] != want[1] {
+		t.Fatalf("acks = %+v, want %+v: the inbox no further than before the record held back, the topic in full", acks, want)
+	}
+}
+
+func sendSignedTo(t *testing.T, c *client.Client, key sshIdentity, kind wire.Kind, to, text string) {
+	t.Helper()
+	s := &client.Sender{Client: c, Session: "desk", Peer: "bob/desk", Signer: key.signer, RetryDelay: time.Millisecond}
+	if _, err := s.Send(testContext(t), kind, to, []byte(`"`+text+`"`)); err != nil {
+		t.Fatalf("send %q: %v", text, err)
+	}
+}
+
+// TestFollowerKeepsOtherLogsFlowingWhileOneIsHeld: a record in the inbox
+// that cannot be checked holds back the inbox only. The topic, which the
+// stream sends after the inbox, is consumed, backlog and live, and the inbox
+// record behind the held one waits for it; once the keys are back both
+// inbox records come, in order.
+func TestFollowerKeepsOtherLogsFlowingWhileOneIsHeld(t *testing.T) {
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	good, bad := newSSHIdentity(t), newSSHIdentity(t)
+	res := newFPKeys(good, bad)
+	res.setDown(bad.signer.Fingerprint(), true)
+	sendSignedTo(t, bob, bad, wire.KindDirect, selfPeer, "held")
+	sendSignedTo(t, bob, good, wire.KindDirect, selfPeer, "behind")
+	sendSignedTo(t, bob, good, wire.KindTopic, topicName, "topic-1")
+
+	h := newHarness(t, alice, nil)
+	h.f.Receiver.Accept = client.AcceptSigned
+	h.f.Receiver.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: res}}
+	h.start()
+
+	h.expect("topic-1")
+	sendSignedTo(t, bob, good, wire.KindTopic, topicName, "topic-2")
+	h.expect("topic-2")
+	h.expectNothing()
+	waitUnread(t, alice, 2)
+
+	res.setDown(bad.signer.Fingerprint(), false)
+	h.expect("held", "behind")
+	waitUnread(t, alice, 0)
+	h.expectNothing()
+}

@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -19,17 +21,22 @@ const (
 	// AcceptSigned surfaces signed messages only. A final attested message
 	// is dropped like an invalid one (logged, acked, never surfaced); a
 	// message whose keys could not be looked up is a failure to consume it
-	// (UncheckedError): it is not acked and not dropped.
+	// (UncheckedError): it is not acked and not dropped, and it holds back
+	// its own log, and no other, until it can be checked (Holdback).
 	AcceptSigned
 )
 
 // UncheckedError says a record could not be checked yet by a receiver that
 // accepts signed messages only: the keys of its sender could not be looked up.
 // The record must stay unread: it is not acked, and the consumer reads it
-// again from its cursor.
+// again from its cursor. It holds back its log (Holdback): nothing behind it
+// in that log is consumed meanwhile, while the other logs go on.
 type UncheckedError struct {
 	// ID is the message id.
 	ID string
+	// Log and Seq are where the record is.
+	Log wire.LogRef
+	Seq int64
 	// Note is why the check could not be made.
 	Note string
 }
@@ -76,7 +83,8 @@ func (r *Receiver) logger() *slog.Logger {
 // A non-nil error is an *UncheckedError: under AcceptSigned the record's keys
 // could not be looked up. The record is neither shown nor dropped, its id is
 // not marked as seen, and the caller must not ack it, nor anything behind it
-// in its log.
+// in its log: the caller holds that log back (Holdback) and goes on with the
+// others.
 //
 // An id is marked as seen by Examine, and the caller owes it a Forget: once
 // the ack that covers the record was confirmed, or when it failed to consume
@@ -92,7 +100,7 @@ func (r *Receiver) Examine(ctx context.Context, msg wire.Message) (s trust.Surfa
 	}
 	if r.Accept == AcceptSigned && s.Tier != trust.TierSigned {
 		if s.Unchecked {
-			return s, false, &UncheckedError{ID: msg.ID, Note: s.Note}
+			return s, false, &UncheckedError{ID: msg.ID, Log: msg.Log, Seq: msg.Seq, Note: s.Note}
 		}
 		r.logger().Warn("dropped a message that is not signed",
 			"id", msg.ID, "from", msg.Attestation.From, "reason", s.Note)
@@ -130,22 +138,103 @@ func (r *Receiver) ForgetAll() {
 // the seen-id cache until the caller, having sent those acks, calls Forget
 // for them.
 //
-// Filter stops at the first record Examine reports as unchecked: it returns
-// the *UncheckedError with what came before it. That record and the ones
-// behind it are not examined and covered by no ack, so the caller keeps none
-// of them.
+// A record Examine reports as unchecked holds back its log: it and the
+// records behind it in that log are not examined and covered by no ack, so
+// the caller keeps none of them; the records of the other logs are examined
+// as usual. err is then the *UncheckedError of each log held back (the
+// first one when there is one, joined otherwise). FilterHeld is Filter with
+// the holdback in the caller's hands.
 func (r *Receiver) Filter(ctx context.Context, msgs []wire.Message) (surface []trust.Surfaced, acks []wire.AckEntry, err error) {
+	var held Holdback
+	surface, acks, _ = r.FilterHeld(ctx, msgs, &held)
+	return surface, acks, held.Err()
+}
+
+// FilterHeld is Filter for a consumer that reads several batches in one
+// pass: a record of a log held already is skipped (not examined, not acked),
+// and an unchecked record adds its log to held. consumed is the records that
+// were examined and are covered by acks, in order: the ones shown and the
+// ones dropped.
+func (r *Receiver) FilterHeld(ctx context.Context, msgs []wire.Message, held *Holdback) (surface []trust.Surfaced, acks []wire.AckEntry, consumed []wire.Message) {
 	for _, msg := range msgs {
+		if held.Holds(msg.Log) {
+			continue
+		}
 		s, ok, err := r.Examine(ctx, msg)
 		if err != nil {
-			return surface, acks, err
+			var unchecked *UncheckedError
+			if !errors.As(err, &unchecked) {
+				// Examine fails with nothing else; a record it could not
+				// examine holds its log back all the same
+				unchecked = &UncheckedError{ID: msg.ID, Log: msg.Log, Seq: msg.Seq, Note: err.Error()}
+			}
+			held.Hold(unchecked)
+			continue
 		}
 		if ok {
 			surface = append(surface, s)
 		}
+		consumed = append(consumed, msg)
 		acks = RaiseAck(acks, msg.Log, msg.Seq)
 	}
-	return surface, acks, nil
+	return surface, acks, consumed
+}
+
+// Holdback is the logs a consumer holds back in one pass over its unread
+// records: the logs of the records a receiver that accepts signed messages
+// only could not check. Nothing of a log held back is consumed or acked from
+// its unchecked record on, while the consumer goes on with the other logs;
+// the next pass reads the log again from its cursor. The zero value holds
+// nothing. A Holdback is not safe for concurrent use.
+type Holdback struct {
+	held []*UncheckedError
+}
+
+// Hold holds back the log of err. A log already held keeps its first record.
+func (h *Holdback) Hold(err *UncheckedError) {
+	if !h.Holds(err.Log) {
+		h.held = append(h.held, err)
+	}
+}
+
+// Holds reports whether log is held back.
+func (h *Holdback) Holds(log wire.LogRef) bool {
+	for _, e := range h.held {
+		if e.Log == log {
+			return true
+		}
+	}
+	return false
+}
+
+// Len is the number of logs held back.
+func (h *Holdback) Len() int { return len(h.held) }
+
+// Err returns nil when no log is held back, the *UncheckedError of the one
+// log that is, or the errors of all of them joined, in the order they were
+// held (errors.As finds the first).
+func (h *Holdback) Err() error {
+	switch len(h.held) {
+	case 0:
+		return nil
+	case 1:
+		return h.held[0]
+	}
+	errs := make([]error, len(h.held))
+	for i, e := range h.held {
+		errs[i] = e
+	}
+	return errors.Join(errs...)
+}
+
+// Floors returns floors with a floor for every log held back that is above
+// any seq: a pull with them returns nothing more of those logs, and the
+// records of the other logs behind them.
+func (h *Holdback) Floors(floors []wire.PullFloor) []wire.PullFloor {
+	for _, e := range h.held {
+		floors = append(floors, wire.PullFloor{Log: e.Log, Seq: math.MaxInt64})
+	}
+	return floors
 }
 
 // RaiseAck returns acks with the entry of log raised to at least seq, added
