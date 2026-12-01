@@ -232,15 +232,25 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 			}
 			return mcp.Drained{}, fmt.Errorf("pull: %w", err)
 		}
-		surfaced, acks := b.rcv.Filter(reply.Messages)
+		surfaced, acks, filterErr := b.rcv.Filter(ctx, reply.Messages)
+		// A record the receiver could not check stops the page: what came
+		// before it is examined, and it and the records behind it are
+		// neither pending nor acked, so they come again at the next drain.
+		examined := reply.Messages
+		var unchecked *client.UncheckedError
+		if errors.As(filterErr, &unchecked) {
+			examined = examined[:slices.IndexFunc(examined, func(m wire.Message) bool { return m.ID == unchecked.ID })]
+		} else if filterErr != nil {
+			return mcp.Drained{}, fmt.Errorf("examine: %w", filterErr)
+		}
 		if b.pendingIDs == nil {
 			b.pendingIDs = make(map[string]wire.LogRef)
 		}
-		for _, m := range reply.Messages {
+		for _, m := range examined {
 			b.pendingIDs[m.ID] = m.Log
 			bytes += len(m.Payload)
 		}
-		records += len(reply.Messages)
+		records += len(examined)
 		for _, e := range acks {
 			b.pendingAcks = client.RaiseAck(b.pendingAcks, e.Log, e.Seq)
 			read = client.RaiseAck(read, e.Log, e.Seq)
@@ -248,6 +258,13 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 		for _, s := range surfaced {
 			batch.fresh = append(batch.fresh, s.Message.ID)
 			out = append(out, inbound(s))
+		}
+		if unchecked != nil {
+			if records > 0 {
+				b.log.Warn("a message could not be checked, it stays unread", "err", unchecked)
+				return handOver(out, true), nil
+			}
+			return mcp.Drained{}, fmt.Errorf("drain: %w", unchecked)
 		}
 		// a page can end early on the byte budget: only More says whether
 		// anything is left

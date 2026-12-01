@@ -1,0 +1,320 @@
+package client_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/keys"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
+)
+
+// sshIdentity is a sender's SSH key: the signer of its messages and the set
+// of keys a resolver answers for it.
+type sshIdentity struct {
+	signer trust.SSHSigner
+	keys   keys.Set
+}
+
+func newSSHIdentity(t *testing.T) sshIdentity {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := trust.NewSSHSigner(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var set keys.Set
+	set.Add(s.PublicKey(), keys.SourceGitHubSigning)
+	return sshIdentity{signer: signer, keys: set}
+}
+
+// fakeResolver is a key source the test switches off and on, per login or for
+// all of them. A lookup of a login it holds no keys for is an empty set.
+type fakeResolver struct {
+	mu       sync.Mutex
+	keys     map[string]keys.Set
+	down     bool
+	downFor  map[string]bool
+	calls    atomic.Int64
+	started  chan struct{} // gets a value when a lookup begins
+	blocking bool          // a lookup waits for its context
+}
+
+func newFakeResolver(ids map[string]sshIdentity) *fakeResolver {
+	r := &fakeResolver{keys: make(map[string]keys.Set), downFor: make(map[string]bool)}
+	for login, id := range ids {
+		r.keys[login] = id.keys
+	}
+	return r
+}
+
+func (r *fakeResolver) setDown(down bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.down = down
+}
+
+func (r *fakeResolver) setDownFor(login string, down bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.downFor[login] = down
+}
+
+func (r *fakeResolver) Keys(ctx context.Context, login, _ string) (keys.Set, error) {
+	r.calls.Add(1)
+	if r.started != nil {
+		select {
+		case r.started <- struct{}{}:
+		default:
+		}
+	}
+	if r.blocking {
+		<-ctx.Done()
+		return keys.Set{}, ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.down || r.downFor[login] {
+		return keys.Set{}, errors.New("the key source is down")
+	}
+	return r.keys[login], nil
+}
+
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)) }
+
+func idOf(n string) string { return strings.Repeat(n, 32) }
+
+// TestReceiverAccept: what each Accept setting does with each kind of record.
+func TestReceiverAccept(t *testing.T) {
+	bobKey := newSSHIdentity(t)
+	hmacSigner, _ := trust.NewHMACSigner(testSecret)
+	hmacVerifier, _ := trust.NewHMACVerifier(testSecret)
+
+	for _, tt := range []struct {
+		name       string
+		accept     client.Accept
+		signer     trust.Signer
+		knownKey   bool
+		down       bool
+		wantTier   trust.Tier
+		wantShown  bool
+		wantErr    bool
+		wantSeen   int
+		wantUncked bool
+	}{
+		{name: "any: ssh signed", accept: client.AcceptAny, signer: bobKey.signer, knownKey: true, wantTier: trust.TierSigned, wantShown: true, wantSeen: 1},
+		{name: "signed: ssh signed", accept: client.AcceptSigned, signer: bobKey.signer, knownKey: true, wantTier: trust.TierSigned, wantShown: true, wantSeen: 1},
+		{name: "signed: hmac signed counts", accept: client.AcceptSigned, signer: hmacSigner, wantTier: trust.TierSigned, wantShown: true, wantSeen: 1},
+		{name: "any: unsigned", accept: client.AcceptAny, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1},
+		{name: "signed: unsigned is dropped", accept: client.AcceptSigned, wantTier: trust.TierAttested},
+		{name: "signed: unknown key is dropped", accept: client.AcceptSigned, signer: bobKey.signer, wantTier: trust.TierAttested},
+		{name: "any: unknown key is surfaced", accept: client.AcceptAny, signer: bobKey.signer, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1},
+		{name: "any: unchecked is surfaced as attested", accept: client.AcceptAny, signer: bobKey.signer, knownKey: true, down: true, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1, wantUncked: true},
+		{name: "signed: unchecked is held back", accept: client.AcceptSigned, signer: bobKey.signer, knownKey: true, down: true, wantTier: trust.TierAttested, wantErr: true, wantUncked: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ids := map[string]sshIdentity{}
+			if tt.knownKey {
+				ids["bob"] = bobKey
+			}
+			res := newFakeResolver(ids)
+			res.setDown(tt.down)
+			r := &client.Receiver{
+				Self:      selfPeer,
+				Accept:    tt.accept,
+				Verifiers: []trust.Verifier{trust.SSHVerifier{Keys: res}, hmacVerifier},
+				Dedupe:    client.NewDedupe(),
+				Logger:    discardLogger(),
+			}
+			msg := record(t, idOf("1"), 1, "bob/desk", wire.KindTopic, topicName, tt.signer)
+			s, shown, err := r.Examine(context.Background(), msg)
+			var unchecked *client.UncheckedError
+			if gotErr := errors.As(err, &unchecked); gotErr != tt.wantErr {
+				t.Fatalf("err = %v, want an UncheckedError: %v", err, tt.wantErr)
+			}
+			if unchecked != nil && unchecked.ID != msg.ID {
+				t.Errorf("UncheckedError.ID = %q, want %q", unchecked.ID, msg.ID)
+			}
+			if shown != tt.wantShown || s.Tier != tt.wantTier || s.Unchecked != tt.wantUncked {
+				t.Errorf("shown %v tier %s unchecked %v, want %v %s %v", shown, s.Tier, s.Unchecked, tt.wantShown, tt.wantTier, tt.wantUncked)
+			}
+			if n := r.Dedupe.Len(); n != tt.wantSeen {
+				t.Errorf("the seen-id cache holds %d ids, want %d: a record that was dropped or held back is not marked as seen", n, tt.wantSeen)
+			}
+		})
+	}
+}
+
+// TestReceiverFilterHandsOverWhatCameBeforeAnUncheckedRecord: the middle
+// record cannot be checked; the first is returned with its ack, the third is
+// not examined and covered by no ack; once the lookup works, the second and
+// third come through and the first is a duplicate of one that is still
+// unacked.
+func TestReceiverFilterHandsOverWhatCameBeforeAnUncheckedRecord(t *testing.T) {
+	aliceKey, bobKey := newSSHIdentity(t), newSSHIdentity(t)
+	res := newFakeResolver(map[string]sshIdentity{"alice": aliceKey, "bob": bobKey})
+	res.setDownFor("bob", true)
+	r := &client.Receiver{
+		Self:      selfPeer,
+		Accept:    client.AcceptSigned,
+		Verifiers: []trust.Verifier{trust.SSHVerifier{Keys: res}},
+		Dedupe:    client.NewDedupe(),
+		Logger:    discardLogger(),
+	}
+	ctx := context.Background()
+	m1 := record(t, idOf("1"), 1, "alice/laptop", wire.KindTopic, topicName, aliceKey.signer)
+	m2 := record(t, idOf("2"), 2, "bob/desk", wire.KindTopic, topicName, bobKey.signer)
+	m3 := record(t, idOf("3"), 3, "alice/laptop", wire.KindTopic, topicName, aliceKey.signer)
+	batch := []wire.Message{m1, m2, m3}
+
+	surface, acks, err := r.Filter(ctx, batch)
+	var unchecked *client.UncheckedError
+	if !errors.As(err, &unchecked) || unchecked.ID != m2.ID {
+		t.Fatalf("err = %v, want an UncheckedError for the second record", err)
+	}
+	if len(surface) != 1 || surface[0].Message.ID != m1.ID {
+		t.Fatalf("surface = %d records, want just the first", len(surface))
+	}
+	if len(acks) != 1 || acks[0].Seq != 1 {
+		t.Fatalf("acks = %+v, want the topic up to 1 and no further: the record that was held back is not covered", acks)
+	}
+	if n := r.Dedupe.Len(); n != 1 {
+		t.Fatalf("the seen-id cache holds %d ids, want 1 (only the first)", n)
+	}
+
+	res.setDownFor("bob", false)
+	surface, acks, err = r.Filter(ctx, batch)
+	if err != nil {
+		t.Fatalf("Filter after the recovery: %v", err)
+	}
+	if len(surface) != 2 || surface[0].Message.ID != m2.ID || surface[1].Message.ID != m3.ID {
+		t.Fatalf("surface = %d records, want the second and third (the first is a duplicate)", len(surface))
+	}
+	if len(acks) != 1 || acks[0].Seq != 3 {
+		t.Fatalf("acks = %+v, want the topic up to 3", acks)
+	}
+}
+
+// TestReceiverCancelledContextEndsABlockedLookup: a lookup that never answers
+// ends with the caller's context, and under AcceptSigned the record is held
+// back, not acked.
+func TestReceiverCancelledContextEndsABlockedLookup(t *testing.T) {
+	key := newSSHIdentity(t)
+	res := newFakeResolver(map[string]sshIdentity{"bob": key})
+	res.blocking = true
+	res.started = make(chan struct{}, 1)
+	r := &client.Receiver{
+		Self:      selfPeer,
+		Accept:    client.AcceptSigned,
+		Verifiers: []trust.Verifier{trust.SSHVerifier{Keys: res, Timeout: time.Hour}},
+		Dedupe:    client.NewDedupe(),
+		Logger:    discardLogger(),
+	}
+	msg := record(t, idOf("1"), 1, "bob/desk", wire.KindTopic, topicName, key.signer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := r.Examine(ctx, msg)
+		done <- err
+	}()
+	select {
+	case <-res.started:
+	case <-time.After(testTimeout):
+		t.Fatal("the lookup did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		var unchecked *client.UncheckedError
+		if !errors.As(err, &unchecked) {
+			t.Fatalf("err = %v, want an UncheckedError", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("a cancelled context did not end the lookup")
+	}
+}
+
+func sendSigned(t *testing.T, c *client.Client, key sshIdentity, text string) {
+	t.Helper()
+	s := &client.Sender{Client: c, Session: "desk", Peer: "bob/desk", Signer: key.signer, RetryDelay: time.Millisecond}
+	if _, err := s.Send(testContext(t), wire.KindTopic, topicName, []byte(`"`+text+`"`)); err != nil {
+		t.Fatalf("send %q: %v", text, err)
+	}
+}
+
+// TestFollowerHoldsBackAnUncheckedRecordUntilItCanBeChecked: the follower of
+// a receiver that accepts signed messages only does not ack a record whose
+// keys cannot be looked up. It attaches again and again, and surfaces the
+// record once, when the key source answers.
+func TestFollowerHoldsBackAnUncheckedRecordUntilItCanBeChecked(t *testing.T) {
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	bobKey := newSSHIdentity(t)
+	res := newFakeResolver(map[string]sshIdentity{"bob": bobKey})
+	res.setDown(true)
+	sendSigned(t, bob, bobKey, "held")
+
+	h := newHarness(t, alice, nil)
+	h.f.Receiver.Accept = client.AcceptSigned
+	h.f.Receiver.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: res}}
+	h.start()
+
+	// the follower keeps attaching: the lookup is made again each time
+	brokertest.Eventually(t, testTimeout, "the follower to try the record again", func() bool {
+		return res.calls.Load() >= 3
+	})
+	h.expectNothing()
+	if n := unread(t, alice); n != 1 {
+		t.Fatalf("unread = %d, want 1: a record that could not be checked is never acked", n)
+	}
+
+	res.setDown(false)
+	h.expect("held")
+	waitUnread(t, alice, 0)
+	h.expectNothing()
+	if n := h.f.Receiver.Dedupe.Len(); n != 0 {
+		t.Errorf("the seen-id cache holds %d ids after the ack", n)
+	}
+}
+
+// TestFollowerDropsAFinalAttestedRecordUnderAcceptSigned: a record that is
+// definitely not signed is acked and never handed to the handler, and the
+// signed one behind it is.
+func TestFollowerDropsAFinalAttestedRecordUnderAcceptSigned(t *testing.T) {
+	b := brokertest.New(t)
+	alice, bob := pairOfSessions(t, b, topicName)
+	bobKey := newSSHIdentity(t)
+	res := newFakeResolver(map[string]sshIdentity{"bob": bobKey})
+
+	sendText(t, bob, "desk", "bob/desk", topicName, "plain")
+	sendSigned(t, bob, bobKey, "signed")
+
+	h := newHarness(t, alice, nil)
+	h.f.Receiver.Accept = client.AcceptSigned
+	h.f.Receiver.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: res}}
+	h.start()
+	h.expect("signed")
+	waitUnread(t, alice, 0)
+	h.expectNothing()
+}

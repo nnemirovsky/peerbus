@@ -179,7 +179,7 @@ func (a *app) message(ctx context.Context, args []string) error {
 	// Classified before anything is printed, in either form. A lookup has no
 	// receiving session, so the direct-recipient check does not apply (self
 	// is empty) and a sender can read their own message.
-	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", c.verifiers...)}
+	s := trust.Surfaced{Message: msg, Result: trust.ClassifyContext(ctx, msg, "", c.verifiers...)}
 	invalid := s.Tier == trust.TierInvalid
 	if !*asJSON {
 		if invalid {

@@ -20,7 +20,10 @@ const (
 // record to a handler, one at a time, in arrival order.
 //
 // A record is acked only after the handler returned nil (or after it was
-// dropped as invalid or as a duplicate). When the handler fails, the follower
+// dropped as invalid, as a duplicate, or as not signed under AcceptSigned). A
+// record that a receiver under AcceptSigned could not check (its keys could
+// not be looked up) is treated like a failing handler: not acked, the stream
+// closed, the follower attached again. When the handler fails, the follower
 // forgets the id, acks nothing, processes nothing behind the record, closes
 // the stream and attaches again, so the broker sends everything from the
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
@@ -137,9 +140,16 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 
 // consume handles one record: it classifies it, runs the handler for a
 // surfaced one, acks it and, once the ack is confirmed, forgets its id. A
-// non-nil error ends the stream.
+// non-nil error ends the stream; an *UncheckedError is one, so the record is
+// not acked and comes again after the follower attached anew.
 func (f *Follower) consume(ctx context.Context, msg wire.Message) error {
-	s, surface := f.Receiver.Examine(msg)
+	s, surface, err := f.Receiver.Examine(ctx, msg)
+	if err != nil {
+		// not checkable yet: never acked, and read again after the next
+		// attach, from the cursor
+		f.Receiver.Forget(msg.ID)
+		return err
+	}
 	if surface {
 		if err := f.Handler(ctx, s); err != nil {
 			f.Receiver.Forget(msg.ID)

@@ -143,7 +143,10 @@ func TestSenderAndReceiverHelpers(t *testing.T) {
 				t.Fatalf("receiver = %+v", r)
 			}
 			// Self is alice/laptop: classify the record as a receiver would.
-			surfaced, _ := r.Filter([]wire.Message{rec})
+			surfaced, _, err := r.Filter(ctx, []wire.Message{rec})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(surfaced) != 1 || surfaced[0].Tier != tt.tier {
 				t.Fatalf("surfaced = %+v, want one %s message", surfaced, tt.tier)
 			}

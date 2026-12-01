@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"strings"
@@ -42,6 +43,17 @@ func record(t *testing.T, id string, seq int64, from string, kind wire.Kind, to 
 	return msg
 }
 
+// filter runs Filter under a background context and fails the test on an
+// error: the records of these tests are never unchecked.
+func filter(t *testing.T, r *client.Receiver, msgs []wire.Message) ([]trust.Surfaced, []wire.AckEntry) {
+	t.Helper()
+	surface, acks, err := r.Filter(context.Background(), msgs)
+	if err != nil {
+		t.Fatalf("Filter: %v", err)
+	}
+	return surface, acks
+}
+
 func TestReceiverFilter(t *testing.T) {
 	signer, _ := trust.NewHMACSigner(testSecret)
 	verifier, _ := trust.NewHMACVerifier(testSecret)
@@ -69,7 +81,7 @@ func TestReceiverFilter(t *testing.T) {
 
 	// The invalid message in the middle of the topic log does not block
 	// the one behind it, and the duplicate is dropped but acked.
-	surface, acks := r.Filter([]wire.Message{signed, attested, badSig, after, dup, forgedFrom, toOther, mine})
+	surface, acks := filter(t, r, []wire.Message{signed, attested, badSig, after, dup, forgedFrom, toOther, mine})
 
 	var got []string
 	for _, s := range surface {
@@ -96,7 +108,7 @@ func TestReceiverFilter(t *testing.T) {
 	}
 
 	// The same batch again: everything is a duplicate or invalid.
-	surface, acks = r.Filter([]wire.Message{signed, attested, after})
+	surface, acks = filter(t, r, []wire.Message{signed, attested, after})
 	if len(surface) != 0 || len(acks) != 1 || acks[0].Seq != 4 {
 		t.Errorf("second pass: surface %d, acks %+v", len(surface), acks)
 	}
@@ -112,16 +124,16 @@ func TestReceiverForget(t *testing.T) {
 	two := record(t, id("2"), 2, "bob/desk", wire.KindTopic, topicName, nil)
 	batch := []wire.Message{one, two}
 
-	if surface, _ := r.Filter(batch); len(surface) != 2 {
+	if surface, _ := filter(t, r, batch); len(surface) != 2 {
 		t.Fatalf("first pass surfaced %d, want 2", len(surface))
 	}
 	// the ack is outstanding: a redelivery is a duplicate
-	if surface, acks := r.Filter(batch); len(surface) != 0 || len(acks) != 1 || acks[0].Seq != 2 {
+	if surface, acks := filter(t, r, batch); len(surface) != 0 || len(acks) != 1 || acks[0].Seq != 2 {
 		t.Fatalf("redelivery: surface %d, acks %+v", len(surface), acks)
 	}
 	// the ack of the first record was confirmed: only that one is new again
 	r.Forget(one.ID, "an-id-the-cache-never-saw")
-	surface, _ := r.Filter(batch)
+	surface, _ := filter(t, r, batch)
 	if len(surface) != 1 || surface[0].Message.ID != one.ID {
 		t.Fatalf("after Forget: surface %+v, want only %s", surface, one.ID)
 	}
@@ -132,7 +144,7 @@ func TestReceiverForget(t *testing.T) {
 	if r.Dedupe.Len() != 0 {
 		t.Fatalf("cache holds %d ids after ForgetAll, want 0", r.Dedupe.Len())
 	}
-	if surface, _ := r.Filter(batch); len(surface) != 2 {
+	if surface, _ := filter(t, r, batch); len(surface) != 2 {
 		t.Fatalf("after ForgetAll surfaced %d, want 2", len(surface))
 	}
 
@@ -154,7 +166,7 @@ func mustJSON(t *testing.T, v any) string {
 func TestReceiverWithoutDedupe(t *testing.T) {
 	r := &client.Receiver{Self: selfPeer, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	m := record(t, strings.Repeat("a", 32), 1, "bob/desk", wire.KindTopic, topicName, nil)
-	surface, _ := r.Filter([]wire.Message{m, m})
+	surface, _ := filter(t, r, []wire.Message{m, m})
 	if len(surface) != 2 {
 		t.Errorf("surface = %d, want 2 without a dedupe cache", len(surface))
 	}
@@ -162,7 +174,7 @@ func TestReceiverWithoutDedupe(t *testing.T) {
 
 func TestReceiverFilterEmpty(t *testing.T) {
 	r := &client.Receiver{Self: selfPeer}
-	surface, acks := r.Filter(nil)
+	surface, acks := filter(t, r, nil)
 	if len(surface) != 0 || len(acks) != 0 {
 		t.Errorf("empty batch gave %d, %d", len(surface), len(acks))
 	}

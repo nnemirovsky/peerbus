@@ -246,7 +246,10 @@ func (d *apiDriver) Receive(timeout time.Duration) []Received {
 		if err != nil {
 			d.t.Fatalf("api pull: %v", err)
 		}
-		surfaced, acks := d.rcv.Filter(reply.Messages)
+		surfaced, acks, err := d.rcv.Filter(ctx, reply.Messages)
+		if err != nil {
+			d.t.Fatalf("api filter: %v", err)
+		}
 		for _, s := range surfaced {
 			out = append(out, fromSurfaced(s))
 		}

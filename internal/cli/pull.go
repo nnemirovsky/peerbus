@@ -111,9 +111,18 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 		}
 		var acks []wire.AckEntry
 		var ids []string
+		var unchecked *client.UncheckedError
 		for _, msg := range reply.Messages {
+			s, surface, err := rcv.Examine(ctx, msg)
+			if err != nil {
+				// Not checkable yet: the record and the ones behind it are
+				// not acked. What came before it is, below.
+				if !errors.As(err, &unchecked) {
+					return dropped, failWrap(err, "cannot check the message")
+				}
+				break
+			}
 			ids = append(ids, msg.ID)
-			s, surface := rcv.Examine(msg)
 			switch {
 			case surface:
 				if err := out.print(s); err != nil {
@@ -136,6 +145,9 @@ func (c *conn) pullPages(ctx context.Context, session string, rcv *client.Receiv
 			for _, e := range acks {
 				seen = client.RaiseAck(seen, e.Log, e.Seq)
 			}
+		}
+		if unchecked != nil {
+			return dropped, failf("%w", unchecked)
 		}
 		if !reply.More || len(reply.Messages) == 0 || (limit > 0 && out.n >= limit) {
 			return dropped, nil

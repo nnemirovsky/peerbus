@@ -309,10 +309,10 @@ Commit: `feat(client): hold back unchecked records on a receiver that accepts si
 **Files:**
 - Modify: `internal/client/receive.go`, `internal/client/receive_test.go`, `internal/client/follower.go`, `internal/client/follower_test.go`, `internal/cli/pull.go`, `internal/cli/send.go`, `internal/adapter/generic.go`, `internal/adapter/generic_test.go`
 
-- [ ] `Receiver.Accept`, `Examine(ctx, msg)`, `Filter(ctx, msgs)` and `*UncheckedError` as in "Client and CLI"; every caller passes its context (`Follower.consume`, `pull`, the generic drain; `message get` calls `ClassifyContext`)
-- [ ] `Follower.consume`: an `UncheckedError` forgets the id and is retryable (not `fatal`); `pull` acks what came before and exits 1; the generic drain hands over the records before it and leaves it and the rest unexamined and not pending
-- [ ] tests: `AcceptSigned` surfaces SSH and HMAC `signed`, drops and acks a final `attested`, holds back an `Unchecked` record on the follower (re-attaches, surfaces it once the fake resolver recovers, never acked before) and on the generic bus built in the test with an accepting receiver (comes again on the next drain); `pull` and `message get` keep passing unchanged (their stop under `PEERBUS_ACCEPT=signed` is tested in task 14, once `Accept` reaches the commands); `AcceptAny` surfaces an `Unchecked` record as `attested`; a cancelled context ends a blocked lookup
-- [ ] run `go test -race -count=1 ./internal/client/... ./internal/cli/... ./internal/adapter/...` - must pass before task 12
+- [x] `Receiver.Accept`, `Examine(ctx, msg)`, `Filter(ctx, msgs)` and `*UncheckedError` as in "Client and CLI"; every caller passes its context (`Follower.consume`, `pull`, the generic drain; `message get` calls `ClassifyContext`)
+- [x] `Follower.consume`: an `UncheckedError` forgets the id and is retryable (not `fatal`); `pull` acks what came before and exits 1; the generic drain hands over the records before it and leaves it and the rest unexamined and not pending
+- [x] tests: `AcceptSigned` surfaces SSH and HMAC `signed`, drops and acks a final `attested`, holds back an `Unchecked` record on the follower (re-attaches, surfaces it once the fake resolver recovers, never acked before) and on the generic bus built in the test with an accepting receiver (comes again on the next drain); `pull` and `message get` keep passing unchanged (their stop under `PEERBUS_ACCEPT=signed` is tested in task 14, once `Accept` reaches the commands); `AcceptAny` surfaces an `Unchecked` record as `attested`; a cancelled context ends a blocked lookup
+- [x] run `go test -race -count=1 ./internal/client/... ./internal/cli/... ./internal/adapter/...` - must pass before task 12
 
 ### Task 12: Framing
 
