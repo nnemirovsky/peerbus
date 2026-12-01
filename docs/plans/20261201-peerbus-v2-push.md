@@ -224,11 +224,11 @@ Commit: `feat(webhook): allow webhook destinations by name and network, checked 
 **Files:**
 - Create: `internal/webhook/policy.go`, `internal/webhook/policy_test.go`, `internal/webhook/dial.go`, `internal/webhook/dial_test.go`, `internal/webhook/errors.go`, `internal/webhook/errors_test.go`
 
-- [ ] `ParsePolicy(string)` (names, `*.domain`, CIDRs; errors name the entry by position), `(*Policy).AllowURL(*url.URL) error` (scheme, no userinfo, no fragment, name or literal-in-CIDR), `(*Policy).AllowAddr(netip.Addr, byName bool) error` per "Destination check"
-- [ ] an `http.Client` with `Proxy: nil`, a `DialContext` that resolves through an injectable resolver and dials with a `net.Dialer` whose `Control` runs `AllowAddr` on the connected address after `Unmap()`; never follows redirects; reads at most 4 KiB of a response; 10 s timeout
-- [ ] `ErrorClass(err, status) string` per "Errors are classified"
-- [ ] tests: every match kind, IPv6, uppercase hosts, trailing dots, userinfo refused, a literal address only through a CIDR; a name resolving to loopback, metadata, 10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, 0.0.0.0/8, 198.18/15, 64:ff9b::/96 or an IPv4-mapped private address refused unless a CIDR covers it; `HTTPS_PROXY` set in the environment is not used; a redirect is a failure; a DNS change between set and dial; `Control` given a refused address fails the dial; `ErrorClass` output never contains the URL, its path token or a response body
-- [ ] run `go test -race -count=1 ./internal/webhook/...` - must pass before task 3
+- [x] `ParsePolicy(string)` (names, `*.domain`, CIDRs; errors name the entry by position), `(*Policy).AllowURL(*url.URL) error` (scheme, no userinfo, no fragment, name or literal-in-CIDR), `(*Policy).AllowAddr(netip.Addr, byName bool) error` per "Destination check"
+- [x] an `http.Client` with `Proxy: nil`, a `DialContext` that resolves through an injectable resolver and dials with a `net.Dialer` whose `Control` runs `AllowAddr` on the connected address after `Unmap()`; never follows redirects; reads at most 4 KiB of a response; 10 s timeout
+- [x] `ErrorClass(err, status) string` per "Errors are classified"
+- [x] tests: every match kind, IPv6, uppercase hosts, trailing dots, userinfo refused, a literal address only through a CIDR; a name resolving to loopback, metadata, 10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, 0.0.0.0/8, 198.18/15, 64:ff9b::/96 or an IPv4-mapped private address refused unless a CIDR covers it; `HTTPS_PROXY` set in the environment is not used; a redirect is a failure; a DNS change between set and dial; `Control` given a refused address fails the dial; `ErrorClass` output never contains the URL, its path token or a response body
+- [x] run `go test -race -count=1 ./internal/webhook/...` - must pass before task 3
 
 ### Task 3: Delivery body and signatures
 
