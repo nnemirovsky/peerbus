@@ -24,7 +24,9 @@ broker that cannot open the stored webhooks keeps them inactive.
 
 ## Register one
 
-The secret comes from stdin, never from an argument:
+A session has to exist first: on a fresh CLI, run `peerbus session use NAME`
+once, or `webhook set`, `send` and `pull` answer `unknown_session`. The secret
+comes from stdin, never from an argument:
 
 ```sh
 printf '%s' "$SECRET" | peerbus webhook set https://hooks.example/peerbus
@@ -65,7 +67,7 @@ signature only proves the request came from the broker.
 
 A T3 Code scheduled task with a `webhook` trigger verifies the signature
 itself and rejects a request with a wrong one. Create it with a `signature`
-block that matches the peerbus webhook, and dedupe on `body.delivery_id`:
+block that matches the peerbus webhook, and dedupe on `{{body.delivery_id}}` (T3 templates use double braces):
 
 ```json
 {
@@ -79,7 +81,7 @@ block that matches the peerbus webhook, and dedupe on `body.delivery_id`:
       "secret": "<the secret you give peerbus webhook set>"
     },
     "filters": [{"path": "body.type", "op": "equals", "value": "message"}],
-    "dedupe": {"replayKey": "body.delivery_id"}
+    "dedupe": {"replayKey": "{{body.delivery_id}}"}
   }
 }
 ```
@@ -93,7 +95,7 @@ printf '%s' "$SECRET" | peerbus webhook set "$T3_WEBHOOK_URL"
 Pass the secret to T3 through its secret request, not through chat. T3 puts a
 token in the URL path; `peerbus webhook show` prints only the first two path
 segments and never the query. The `body.type` filter leaves the `test`
-delivery out. `dedupe.replayKey` on `body.delivery_id` makes T3 drop a retry
+delivery out. `dedupe.replayKey` on `{{body.delivery_id}}` makes T3 drop a retry
 but run again for a rewind, which arrives under new ids. A T3 server on
 another machine needs its address in `PEERBUS_WEBHOOK_ALLOW` (for a tailnet,
 `100.64.0.0/10`).

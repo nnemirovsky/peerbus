@@ -243,10 +243,7 @@ func hookFactory(name, format string) factory {
 	}}
 }
 
-var (
-	webhookFactory         = hookFactory("webhook", webhook.FormatGitHub)
-	webhookStandardFactory = hookFactory("webhook-standard", webhook.FormatStandard)
-)
+var webhookFactory = hookFactory("webhook", webhook.FormatGitHub)
 
 func startWebhook(t testing.TB, b *brokertest.Broker, cfg driverConfig, format string) *webhookDriver {
 	t.Helper()

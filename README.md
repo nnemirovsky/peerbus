@@ -89,7 +89,8 @@ flowchart TB
   - `generic` is a plain stdio MCP server with no push. The host calls
     `bus_drain` on its own schedule.
 - **Webhooks.** A session can register one webhook; the broker POSTs each
-  message to it, signed, and a `2xx` answer moves the cursor. Guide:
+  message to it, signed, and a `2xx` answer moves the cursor. Run `peerbus
+  session use NAME` first, or `webhook set` answers `unknown_session`. Guide:
   [`docs/integrations/webhooks.md`](docs/integrations/webhooks.md).
 - **Remote MCP.** The broker serves the `bus_*` tools itself at `/mcp`, for an
   agent with nothing installed: a bearer token and a session name, no push
