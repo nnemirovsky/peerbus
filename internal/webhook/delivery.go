@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -57,14 +58,26 @@ const peerbusHeaderPrefix = "x-peerbus-"
 var headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 
 // reservedHeaders are the names a signature header may not take, in lower
-// case.
+// case: the ones the delivery sets itself, the hop-by-hop names (RFC 9110
+// section 7.6.1, plus Proxy-Connection) and the ones net/http drops or acts on
+// when it writes a request (Trailer, Expect, Content-Encoding), any of which
+// would leave the delivery unsigned or change how it is sent.
 var reservedHeaders = map[string]bool{
 	"content-type":         true,
 	"content-length":       true,
+	"content-encoding":     true,
 	"host":                 true,
 	"user-agent":           true,
 	"transfer-encoding":    true,
 	"connection":           true,
+	"keep-alive":           true,
+	"proxy-connection":     true,
+	"proxy-authenticate":   true,
+	"proxy-authorization":  true,
+	"te":                   true,
+	"trailer":              true,
+	"upgrade":              true,
+	"expect":               true,
 	HeaderWebhookID:        true,
 	HeaderWebhookTimestamp: true,
 	HeaderWebhookSignature: true,
@@ -140,18 +153,24 @@ func BuildTest(session string, now time.Time) (raw []byte, deliveryID string, er
 	return raw, deliveryID, err
 }
 
-// SigningKey returns the HMAC key of a stored secret. For the standard format
-// a secret that starts with "whsec_" and holds valid base64 after it is that
-// base64 decoded; any other secret is its own bytes.
-func SigningKey(format string, secret []byte) []byte {
-	if format == FormatStandard {
-		if rest, ok := strings.CutPrefix(string(secret), secretPrefix); ok {
-			if key, err := base64.StdEncoding.DecodeString(rest); err == nil {
-				return key
-			}
-		}
+// ParseSecret returns the HMAC key of a webhook secret. For the standard
+// format a secret that starts with "whsec_" is the base64 after it, decoded,
+// and one whose base64 part does not decode is an error (a Standard Webhooks
+// receiver decodes it, so signing with the raw text would fail every check);
+// any other secret is its own bytes. The error never repeats the secret.
+func ParseSecret(format string, secret []byte) ([]byte, error) {
+	if format != FormatStandard {
+		return secret, nil
 	}
-	return secret
+	rest, ok := strings.CutPrefix(string(secret), secretPrefix)
+	if !ok {
+		return secret, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(rest)
+	if err != nil {
+		return nil, errors.New("the part after whsec_ is not valid base64")
+	}
+	return key, nil
 }
 
 // Sign returns the signature headers of a delivery body. For FormatStandard
@@ -161,7 +180,12 @@ func SigningKey(format string, secret []byte) []byte {
 // header, holding prefix and the HMAC-SHA256 of the body in the given
 // encoding (base64 or, by default, hex).
 func Sign(format string, secret []byte, header, prefix, encoding string, body []byte, id string, ts int64) http.Header {
-	key := SigningKey(format, secret)
+	key, err := ParseSecret(format, secret)
+	if err != nil {
+		// A stored secret passed ParseSecret when it was set; this is not
+		// reached.
+		key = secret
+	}
 	h := http.Header{}
 	mac := hmac.New(sha256.New, key)
 	if format == FormatStandard {

@@ -27,7 +27,10 @@ func (p *Policy) Empty() bool {
 
 // notPublic holds the ranges a host allowed only by name may not reach, on top
 // of what netip.Addr.IsGlobalUnicast already refuses (loopback, link-local,
-// multicast, unspecified).
+// multicast, unspecified). The IPv6 part also holds the forms that embed an
+// IPv4 address or route to one (IPv4-compatible ::/96, NAT64, Teredo
+// 2001::/32, 6to4 2002::/16), the deprecated site-local fec0::/10 and the
+// discard prefix 100::/64.
 var notPublic = mustPrefixes(
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -41,11 +44,16 @@ var notPublic = mustPrefixes(
 	"198.51.100.0/24",
 	"203.0.113.0/24",
 	"240.0.0.0/4",
+	"::/96",
 	"64:ff9b::/96",
 	"64:ff9b:1::/48",
+	"100::/64",
+	"2001::/32",
 	"2001:db8::/32",
+	"2002::/16",
 	"fc00::/7",
 	"fe80::/10",
+	"fec0::/10",
 )
 
 func mustPrefixes(list ...string) []netip.Prefix {

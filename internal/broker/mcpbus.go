@@ -248,22 +248,36 @@ func (b *mcpBus) WebhookTest(ctx context.Context) (wire.WebhookTestReply, error)
 	return reply, b.shown(err)
 }
 
-// maxAckTokenBytes is the most a drain takes of an ack token. A page reaches
-// wire.MaxPullLimit logs at the most, so a real token is far below it.
-const maxAckTokenBytes = 128 << 10
+// ackEntryMaxBytes is the most one entry of an ack token takes in its JSON:
+// the longest log kind, the longest log name (a topic: a direct log is named
+// by a peer name, which is shorter), the longest seq and the comma. No
+// character a name may hold is escaped by encoding/json.
+const ackEntryMaxBytes = len(`{"log":{"kind":"broadcast","name":""},"seq":-9223372036854775808},`) + wire.MaxTopicLen
+
+// ackTokenMaxJSON is the most the JSON of an ack token takes: the frame, the
+// longest peer name, and one entry per log of the largest page.
+const ackTokenMaxJSON = len(`{"s":"","a":[]}`) + wire.MaxLoginLen + 1 + wire.MaxSessionLen +
+	wire.MaxPullLimit*ackEntryMaxBytes
+
+// maxAckTokenBytes is the most a drain takes of an ack token: the base64url
+// (without padding) of the largest token a page can produce, so a token this
+// server returned is never refused for its size.
+const maxAckTokenBytes = (ackTokenMaxJSON*4 + 2) / 3
 
 // ackToken is what the ack token of a stateless drain says: the session it is
-// for and, per log, the highest seq of the page it stands for. It is base64url
-// of compact JSON. It needs no MAC: it can do nothing the caller could not do
-// with POST /v2/ack, which applies every fence (the head of the log, the
-// replay of a rewound cursor, the logs the session reads).
+// for, by its peer name (login/session), and, per log, the highest seq of the
+// page it stands for. It is base64url of compact JSON. It needs no MAC: it can
+// do nothing the caller could not do with POST /v2/ack, which applies every
+// fence (the head of the log, the replay of a rewound cursor, the logs the
+// session reads).
 type ackToken struct {
 	Session string          `json:"s"`
 	Acks    []wire.AckEntry `json:"a"`
 }
 
-// encodeAckToken returns the token for the records of a page, "" for none:
-// one entry per log, in the order the logs first appear, with the highest seq.
+// encodeAckToken returns the token of the session (its peer name) for the
+// records of a page, "" for none: one entry per log, in the order the logs
+// first appear, with the highest seq.
 func encodeAckToken(session string, page []wire.Message) string {
 	if len(page) == 0 {
 		return ""
@@ -283,7 +297,9 @@ func encodeAckToken(session string, page []wire.Message) string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// decodeAckToken returns the acks of a token of the given session. A token
+// decodeAckToken returns the acks of a token of the given session (its peer
+// name, so a token of a session of the same name of another login is
+// refused). A token
 // that is malformed or was made for another session is an error of the call,
 // which a model reads: it is a client bug, never a reason to ack something.
 func decodeAckToken(token, session string) ([]wire.AckEntry, error) {
@@ -324,7 +340,7 @@ type drainItem struct {
 // page, as the client library acks an invalid record and moves on.
 func (b *mcpBus) DrainAck(_ context.Context, ack string, limit int) (mcp.AckDrained, error) {
 	return with(b, func(key store.SessionKey) (mcp.AckDrained, error) {
-		acks, err := decodeAckToken(ack, key.Name)
+		acks, err := decodeAckToken(ack, key.Peer())
 		if err != nil {
 			return mcp.AckDrained{}, err
 		}
@@ -348,6 +364,6 @@ func (b *mcpBus) DrainAck(_ context.Context, ack string, limit int) (mcp.AckDrai
 			item := brokerItemOf(surfaced)
 			items = append(items, drainItem{Message: msg, BrokerCheck: item.BrokerCheck, Text: item.Text})
 		}
-		return mcp.AckDrained{Messages: items, More: page.More, Ack: encodeAckToken(key.Name, page.Messages)}, nil
+		return mcp.AckDrained{Messages: items, More: page.More, Ack: encodeAckToken(key.Peer(), page.Messages)}, nil
 	})
 }

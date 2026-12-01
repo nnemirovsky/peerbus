@@ -236,7 +236,15 @@ func TestWebhook_Validation(t *testing.T) {
 		{"no host", func(r *wire.WebhookSetRequest) { r.URL = "http:///SECRETPATH" }, wire.CodeBadRequest},
 		{"short secret", func(r *wire.WebhookSetRequest) { r.URL, r.Secret = good, "short-secret" }, wire.CodeBadRequest},
 		{"long secret", func(r *wire.WebhookSetRequest) { r.URL, r.Secret = good, strings.Repeat("x", 513) }, wire.CodeBadRequest},
+		{"standard whsec bad base64", func(r *wire.WebhookSetRequest) {
+			r.URL, r.Format, r.Secret = good, "standard", "whsec_%%%%not-base64%%%%%%"
+		}, wire.CodeBadRequest},
+		{"standard whsec short key", func(r *wire.WebhookSetRequest) {
+			// 18 bytes of text, a 9-byte key once decoded
+			r.URL, r.Format, r.Secret = good, "standard", "whsec_"+base64.StdEncoding.EncodeToString([]byte("123456789"))
+		}, wire.CodeBadRequest},
 		{"format", func(r *wire.WebhookSetRequest) { r.URL, r.Format = good, "svix" }, wire.CodeBadRequest},
+		{"header trailer", func(r *wire.WebhookSetRequest) { r.URL, r.Header = good, "Trailer" }, wire.CodeBadRequest},
 		{"standard with header", func(r *wire.WebhookSetRequest) { r.URL, r.Format, r.Header = good, "standard", "X-Sig" }, wire.CodeBadRequest},
 		{"standard with prefix", func(r *wire.WebhookSetRequest) { r.URL, r.Format, r.Prefix = good, "standard", "p=" }, wire.CodeBadRequest},
 		{"standard with encoding", func(r *wire.WebhookSetRequest) { r.URL, r.Format, r.Encoding = good, "standard", "hex" }, wire.CodeBadRequest},

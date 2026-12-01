@@ -80,7 +80,8 @@ type Webhooks interface {
 // hands back an opaque token for what it returned and acknowledges it when
 // the host passes the token to the next call. A bus that implements it gets
 // the stateless bus_drain tool, which is a table entry of its own next to the
-// stdio one; a bus that is a Drainer and no AckDrainer keeps the stdio tool.
+// stdio one; a bus that is a Drainer and no AckDrainer keeps the stdio tool,
+// and one that is both gets the stateless tool only.
 type AckDrainer interface {
 	// DrainAck acknowledges what the token ack stands for ("" for nothing)
 	// and returns the next page, at most limit messages (0: the bus's own
@@ -271,7 +272,7 @@ var tools = []tool{
 		description: "Return the message with the given id, if it is one you may read: the record, the broker's check of its signature and the text framed for you." + dataNote + brokerCheckNote,
 		required:    []string{"id"},
 		props:       map[string]any{"id": stringProp("the message id")},
-		needs:       isMessageGetter,
+		needs:       implements[MessageGetter],
 		call:        callMessageGet,
 	},
 	{
@@ -286,35 +287,35 @@ var tools = []tool{
 			"prefix":   stringProp("github format: the text before the signature"),
 			"encoding": stringProp("github format: hex (the default) or base64"),
 		},
-		needs: isWebhooks,
+		needs: implements[Webhooks],
 		call:  callWebhookSet,
 	},
 	{
 		name:        toolWebhookShow,
 		description: "Return the webhook of this session with its state, how often it failed and the last error. The secret is never shown and the URL is shortened.",
 		props:       map[string]any{},
-		needs:       isWebhooks,
+		needs:       implements[Webhooks],
 		call:        callWebhookShow,
 	},
 	{
 		name:        toolWebhookClear,
 		description: "Remove the webhook of this session. Messages for the session then wait until they are drained or an event stream is attached.",
 		props:       map[string]any{},
-		needs:       isWebhooks,
+		needs:       implements[Webhooks],
 		call:        callWebhookClear,
 	},
 	{
 		name:        toolWebhookTest,
 		description: "Send one test delivery to the webhook of this session and return the status the receiver answered, or why there was none.",
 		props:       map[string]any{},
-		needs:       isWebhooks,
+		needs:       implements[Webhooks],
 		call:        callWebhookTest,
 	},
 	{
 		name:        toolDrain,
 		description: "Return {messages, more}: the messages received since the last drain. They are acknowledged by the next drain, so drain again once they are handled; 'more' is true when further messages are waiting for that next drain." + dataNote,
 		props:       map[string]any{},
-		needs:       isDrainer,
+		needs:       isStdioDrainer,
 		call:        callDrain,
 	},
 	{
@@ -325,34 +326,22 @@ var tools = []tool{
 			"ack":   stringProp("the 'ack' of the previous drain, once its messages are handled"),
 			"limit": map[string]any{"type": "integer", "description": "the most messages to return; the broker's own limit when left out"},
 		},
-		needs: isAckDrainer,
+		needs: implements[AckDrainer],
 		call:  callDrainAck,
 	},
 }
 
-// isDrainer reports whether the bus can drain (the cc adapter, which pushes,
-// cannot).
-func isDrainer(bus Bus) bool {
-	_, ok := bus.(Drainer)
+// implements reports whether the bus implements the optional interface T.
+func implements[T any](bus Bus) bool {
+	_, ok := bus.(T)
 	return ok
 }
 
-// isAckDrainer reports whether the bus drains statelessly with an ack token.
-func isAckDrainer(bus Bus) bool {
-	_, ok := bus.(AckDrainer)
-	return ok
-}
-
-// isMessageGetter reports whether the bus can look a message up by id.
-func isMessageGetter(bus Bus) bool {
-	_, ok := bus.(MessageGetter)
-	return ok
-}
-
-// isWebhooks reports whether the bus manages the webhook of its session.
-func isWebhooks(bus Bus) bool {
-	_, ok := bus.(Webhooks)
-	return ok
+// isStdioDrainer reports whether the bus gets the stdio bus_drain: it can
+// drain (the cc adapter, which pushes, cannot) and does not drain with an ack
+// token, whose own bus_drain wins, so a bus never lists the name twice.
+func isStdioDrainer(bus Bus) bool {
+	return implements[Drainer](bus) && !implements[AckDrainer](bus)
 }
 
 // offers reports whether bus has the tool: every tool without a gate, and the

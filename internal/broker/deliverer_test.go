@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -164,18 +165,31 @@ func (tb *testBroker) mailTo(t *testing.T, text string) string {
 	return tb.sendDirect(t, "bob", "desk", "alice/laptop", text).ID
 }
 
+// sessionBorn returns the creation time of a session on the broker's clock, in
+// Unix nanoseconds, as the delivery id takes it.
+func (tb *testBroker) sessionBorn(t *testing.T, login, session string) int64 {
+	t.Helper()
+	sess, err := tb.store.GetSession(store.SessionKey{Login: login, Name: session})
+	if err != nil {
+		t.Fatalf("GetSession(%s/%s): %v", login, session, err)
+	}
+	return sess.Created.UnixNano()
+}
+
 func TestDeliveryID_Vector(t *testing.T) {
 	// Pinned: a change to the derivation changes every id a receiver has seen.
-	if got, want := deliveryID("alice/laptop", 7, 3, 0), "d_3a84e8e23aa14d3612dbce5320390531"; got != want {
+	const born = 1764583200000000000
+	if got, want := deliveryID("alice/laptop", born, 7, 3, 0), "d_dc438e7570c6f1efd998baf61dd94be3"; got != want {
 		t.Errorf("deliveryID(n=0) = %s, want %s", got, want)
 	}
-	if got, want := deliveryID("alice/laptop", 7, 3, 2), "d_da7f26f1b2c0b139f304421aa2fbeedc"; got != want {
+	if got, want := deliveryID("alice/laptop", born, 7, 3, 2), "d_2ef39d770eb9ab4ae9b3fdc8135a48d8"; got != want {
 		t.Errorf("deliveryID(n=2) = %s, want %s", got, want)
 	}
 	seen := map[string]bool{}
 	for _, id := range []string{
-		deliveryID("alice/laptop", 7, 3, 0), deliveryID("alice/desk", 7, 3, 0),
-		deliveryID("alice/laptop", 8, 3, 0), deliveryID("alice/laptop", 7, 4, 0),
+		deliveryID("alice/laptop", born, 7, 3, 0), deliveryID("alice/desk", born, 7, 3, 0),
+		deliveryID("alice/laptop", born+1, 7, 3, 0),
+		deliveryID("alice/laptop", born, 8, 3, 0), deliveryID("alice/laptop", born, 7, 4, 0),
 	} {
 		if seen[id] || strings.Contains(id, ".") {
 			t.Errorf("delivery id %q repeats or holds a dot", id)
@@ -394,16 +408,46 @@ func TestDeliverer_RewindDeliversUnderANewDeliveryID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLog: %v", err)
 	}
+	born := tb.sessionBorn(t, "alice", "laptop")
 	for i := range ids {
 		was, now := first[i].decode(t).DeliveryID, second[i].decode(t).DeliveryID
-		if was != deliveryID("alice/laptop", log.ID, int64(i+1), 0) {
+		if was != deliveryID("alice/laptop", born, log.ID, int64(i+1), 0) {
 			t.Errorf("first delivery id of record %d = %s", i+1, was)
 		}
-		if now == was || now != deliveryID("alice/laptop", log.ID, int64(i+1), 1) {
+		if now == was || now != deliveryID("alice/laptop", born, log.ID, int64(i+1), 1) {
 			t.Errorf("delivery id after the rewind of record %d = %s (was %s), want the one for n = 1", i+1, now, was)
 		}
 	}
 	waitUntil(t, "the replay acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+}
+
+// TestDeliverer_RecreatedSessionDeliversUnderNewDeliveryIDs: a session that is
+// deleted and created again under the same name starts its rewind counts over
+// (its placements go with it), so a replay of records its earlier incarnation
+// was given still comes under new delivery ids: the creation time of the
+// session is part of the id.
+func TestDeliverer_RecreatedSessionDeliversUnderNewDeliveryIDs(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	id := tb.sendText(t, "bob", "desk", topicName, "one").ID
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	first := rcv.waitRequests(t, 1)[0].decode(t)
+	waitUntil(t, "the record acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+
+	decodeReply[wire.Empty](t, tb.post(t, wire.PathSessionDelete, tb.token(t, "alice"), wire.SessionRequest{Session: "laptop"}))
+	tb.clock.Advance(time.Second)
+	tb.ensureSession(t, "alice", "laptop")
+	tb.mustSubscribe(t, "alice", "laptop", topicName, wire.FromStart)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	again := rcv.waitRequests(t, 2)[1].decode(t)
+	if again.Message.ID != id {
+		t.Fatalf("the recreated session got %s, want the replay of %s", again.Message.ID, id)
+	}
+	if again.DeliveryID == first.DeliveryID {
+		t.Errorf("the replay to the recreated session reused delivery id %s", first.DeliveryID)
+	}
 }
 
 func TestDeliverer_PostFailures(t *testing.T) {
@@ -846,8 +890,9 @@ func TestDeliverer_RewindDuringAPostDropsTheKeptPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLog: %v", err)
 	}
+	born := tb.sessionBorn(t, "alice", "laptop")
 	for i, req := range tail {
-		if got, want := req.decode(t).DeliveryID, deliveryID("alice/laptop", log.ID, int64(i+1), 1); got != want {
+		if got, want := req.decode(t).DeliveryID, deliveryID("alice/laptop", born, log.ID, int64(i+1), 1); got != want {
 			t.Errorf("delivery id of record %d = %s, want the one for n = 1", i+1, got)
 		}
 	}
@@ -911,5 +956,61 @@ func TestDeliverer_SetWhileTheWorkerLeaves(t *testing.T) {
 	}
 	if n := len(old.requests()); n != 0 {
 		t.Errorf("the replaced webhook got %d requests", n)
+	}
+}
+
+// TestDeliverer_NoWriteAfterTheContextEnded: a worker whose context ended while
+// it waited for the owner's hold writes nothing once it gets the hold: no
+// touch of the session, no hand-over of a record, no ack, no recorded result.
+func TestDeliverer_NoWriteAfterTheContextEnded(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	tb.mustSetHook(t, key.Login, key.Name, rcv.hookURL())
+	tb.mailTo(t, "never delivered")
+	tb.svc.hub.mu.Lock()
+	sink := tb.svc.hub.webhooks[key]
+	tb.svc.hub.mu.Unlock()
+	id, owner := sink.generation()
+	w := &worker{s: tb.svc, sink: sink, key: key}
+
+	// A live context: prepare reads the record, which settle takes back for
+	// the cancelled one below.
+	p, out := w.prepare(context.Background(), id, owner)
+	if p == nil {
+		t.Fatalf("prepare with a live context = %v, want a posting", out)
+	}
+	seen := func() time.Time {
+		sess, err := tb.store.GetSession(key)
+		if err != nil {
+			t.Fatalf("GetSession: %v", err)
+		}
+		return sess.LastSeen
+	}
+	before := seen()
+	tb.clock.Advance(time.Minute)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if p, out := w.prepare(ctx, id, owner); p != nil || out != outStop {
+		t.Errorf("prepare after the context ended = %v, %v, want nothing and stop", p, out)
+	}
+	if out := w.settle(ctx, p, http.StatusOK, nil); out != outStop {
+		t.Errorf("settle after the context ended = %v, want stop", out)
+	}
+	if out := w.keepAlive(ctx); out != outStop {
+		t.Errorf("keepAlive after the context ended = %v, want stop", out)
+	}
+	if got := seen(); !got.Equal(before) {
+		t.Errorf("the session was touched after the context ended: %v, was %v", got, before)
+	}
+	if row := tb.hookRow(t, key.Login, key.Name); row.Failures != 0 || !row.LastOK.IsZero() {
+		t.Errorf("a result was recorded after the context ended: %+v", row)
+	}
+	if got := eventsOf(tb.auditEvents(t), auditDeliver); len(got) != 0 {
+		t.Errorf("deliver events after the context ended = %v", got)
+	}
+	if got := tb.unread(t, key.Login, key.Name); len(got) != 1 {
+		t.Errorf("unread after the context ended = %v, want the record", got)
 	}
 }

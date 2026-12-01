@@ -52,7 +52,10 @@ func newMCPCore() *mcp.Core {
 // originAllowed reports whether the Origin of r is acceptable: none is fine
 // (a client that is no browser sends none), and one is accepted only when it is
 // in the configured list. It is what keeps a web page, through DNS rebinding,
-// from talking to a broker on a private address.
+// from talking to a broker on a private address. The endpoint answers no CORS
+// preflight and sends no Access-Control-* header, so a browser page cannot
+// call it even from a listed Origin: the list is for clients outside a browser
+// that send an Origin header.
 func (a *api) originAllowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -95,8 +98,8 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.originAllowed(r) {
-		a.writeError(w, r, wire.Forbidden("this Origin is not allowed: the operator lists the Origins of "+
-			"browser clients in "+EnvMCPAllowedOrigins))
+		a.writeError(w, r, wire.Forbidden("this Origin is not allowed: the operator lists the Origins "+
+			"this endpoint accepts in "+EnvMCPAllowedOrigins+" (browser pages cannot call it: it answers no CORS preflight)"))
 		return
 	}
 	caller, err := a.s.Authenticate(r.Context(), bearerToken(r))

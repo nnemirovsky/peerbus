@@ -122,6 +122,10 @@ func TestAllowAddr(t *testing.T) {
 		"::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
 		"224.0.0.1", "ff02::1", "255.255.255.255", "240.0.0.1",
 		"192.0.0.5", "192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::1",
+		// IPv6 forms that embed or route to non-public IPv4, and the
+		// deprecated or discard ranges.
+		"::7f00:1", "::a00:1", "2002:7f00:1::1", "2002:a00:1::1", "2001:0:4136:e378::1",
+		"fec0::1", "100::1",
 	}
 	byNameOnly := mustPolicy(t, "hooks.example")
 	for _, s := range refused {

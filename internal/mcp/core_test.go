@@ -169,6 +169,32 @@ func TestCoreGatesToolsOnTheBus(t *testing.T) {
 	}
 }
 
+// bothDrainers is a bus that drains both ways.
+type bothDrainers struct {
+	drainBus
+	gotAck string
+}
+
+func (b *bothDrainers) DrainAck(_ context.Context, ack string, _ int) (mcp.AckDrained, error) {
+	b.gotAck = ack
+	return mcp.AckDrained{Messages: []any{}, Ack: "next"}, nil
+}
+
+// TestCoreBusThatDrainsBothWays: a bus that is a Drainer and an AckDrainer
+// lists bus_drain once, and a call reaches DrainAck.
+func TestCoreBusThatDrainsBothWays(t *testing.T) {
+	c := mcp.NewCore()
+	bus := &bothDrainers{drainBus: drainBus{fakeBus: &fakeBus{}}}
+	list, _ := handle(t, c, bus, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if n := strings.Count(list, `"name":"bus_drain"`); n != 1 {
+		t.Fatalf("bus_drain listed %d times: %s", n, list)
+	}
+	reply, _ := handle(t, c, bus, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_drain","arguments":{"ack":"prev"}}}`)
+	if bus.gotAck != "prev" || !strings.Contains(reply, `"ack":"next"`) {
+		t.Fatalf("bus_drain went to the stdio drain: ack %q, reply %s", bus.gotAck, reply)
+	}
+}
+
 // remoteBus is a bus that has the optional message lookup and the webhook
 // tools, and records what the tools passed it.
 type remoteBus struct {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -291,6 +293,39 @@ func TestStatusVersionMismatch(t *testing.T) {
 				t.Fatalf("human output does not flag the mismatch:\n%s", out)
 			}
 		})
+	}
+}
+
+// TestStatusOlderBroker: a broker older than webhooks answers not_found for
+// the webhook path; status shows the session as it is, with no error.
+func TestStatusOlderBroker(t *testing.T) {
+	b := brokertest.New(t)
+	target, err := url.Parse(b.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.PathWebhookShow {
+			// a path the broker does not have: its own not_found answer
+			r.URL.Path = "/v2/no-such-path"
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	env := newCLIEnv(t)
+	env.stdin = b.Token("alice")
+	runCLI(t, env, "login", "--url", srv.URL).wantCode(t, 0)
+	ensureSession(t, b, "laptop")
+	env.set(EnvSession, "laptop")
+
+	rep := statusJSON(t, env)
+	if !rep.Session.Exists || rep.Session.Error != "" || rep.Session.Webhook != nil {
+		t.Fatalf("session against an older broker = %+v", rep.Session)
+	}
+	out := runCLI(t, env, "status").wantCode(t, 0).stdout
+	if !strings.Contains(out, "session:  alice/laptop (environment), no stream attached") || strings.Contains(out, "cannot read the webhook") {
+		t.Fatalf("human output against an older broker:\n%s", out)
 	}
 }
 

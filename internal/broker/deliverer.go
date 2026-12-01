@@ -51,10 +51,14 @@ func defaultDeliverTiming() deliverTiming {
 
 // deliveryID returns the id of the delivery of the record (log, seq) to a
 // session, for the rewind count n of that log: "d_" and the first 16 bytes, in
-// lower-case hex, of SHA-256 over session, log id, seq and n, each followed
-// by a NUL but the last. A retry and a restart repeat it; a rewind changes it.
-func deliveryID(session string, logID, seq, rewinds int64) string {
-	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%d\x00%d", session, logID, seq, rewinds))
+// lower-case hex, of SHA-256 over the peer name of the session, its creation
+// time (Unix nanoseconds on the broker's clock), the internal log id, seq and
+// n, in decimal, each followed by a NUL but the last. A retry and a restart
+// repeat it; a rewind changes it, and so does a session deleted and created
+// again under the same name, whose rewind counts start over: the creation time
+// tells the two apart.
+func deliveryID(session string, created, logID, seq, rewinds int64) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%d\x00%d\x00%d", session, created, logID, seq, rewinds))
 	return "d_" + hex.EncodeToString(sum[:16])
 }
 
@@ -142,25 +146,43 @@ func (w *worker) wait(ctx context.Context, tick <-chan time.Time, timer <-chan t
 		case <-timer:
 			return true
 		case <-tick:
-			if w.keepAlive() == outStop {
+			if w.keepAlive(ctx) == outStop {
 				return false
 			}
 		}
 	}
 }
 
+// holdOwner takes the owner's hold for a step of the worker. It returns nil,
+// with what to do instead, when the hold failed (lost) or ctx ended while the
+// worker waited for it: a worker writes nothing after its context ended, and a
+// hold can be slow to come while a hand-over runs.
+func (w *worker) holdOwner(ctx context.Context, id string, owner Caller) (func(), outcome) {
+	release, err := w.s.hold(owner)
+	switch {
+	case ctx.Err() != nil:
+		if err == nil {
+			release()
+		}
+		return nil, outStop
+	case err != nil:
+		return nil, w.lost(id, err)
+	}
+	return release, outProgress
+}
+
 // keepAlive does what is due once per keep-alive interval: it takes the owner's
 // hold, which checks the token and the policy, and records that the session is
 // in use, so a session that only has a webhook does not expire and a token that
 // stopped working is noticed within one interval.
-func (w *worker) keepAlive() outcome {
+func (w *worker) keepAlive(ctx context.Context) outcome {
 	id, owner := w.sink.generation()
-	release, err := w.s.hold(owner)
-	if err != nil {
-		return w.lost(id, err)
+	release, out := w.holdOwner(ctx, id, owner)
+	if release == nil {
+		return out
 	}
 	defer release()
-	err = w.s.store.TouchSession(w.key)
+	err := w.s.store.TouchSession(w.key)
 	switch {
 	case errors.Is(err, store.ErrUnknownSession):
 		return w.leave(id)
@@ -218,7 +240,7 @@ func (w *worker) step(ctx context.Context) outcome {
 	if w.sink.superseded(id) {
 		return w.leave(id)
 	}
-	p, out := w.prepare(id, owner)
+	p, out := w.prepare(ctx, id, owner)
 	if p == nil {
 		return out
 	}
@@ -245,17 +267,17 @@ func (w *worker) step(ctx context.Context) outcome {
 	if w.sink.superseded(id) {
 		return w.leave(id)
 	}
-	return w.settle(p, status, postErr)
+	return w.settle(ctx, p, status, postErr)
 }
 
 // prepare runs the part of a delivery that needs the owner's hold: it checks the
 // webhook row, reads the next record, classifies it and hands it. It returns
 // the posting, or nil with what to do instead.
-func (w *worker) prepare(id string, owner Caller) (*posting, outcome) {
+func (w *worker) prepare(ctx context.Context, id string, owner Caller) (*posting, outcome) {
 	s := w.s
-	release, err := s.hold(owner)
-	if err != nil {
-		return nil, w.lost(id, err)
+	release, out := w.holdOwner(ctx, id, owner)
+	if release == nil {
+		return nil, out
 	}
 	defer release()
 
@@ -326,6 +348,10 @@ func (w *worker) nextRecord() (*posting, outcome, error) {
 	if err != nil {
 		return nil, outBackoff, err
 	}
+	sess, err := s.store.GetSession(w.key)
+	if err != nil {
+		return nil, outBackoff, err
+	}
 	surfaced := surfaceOf(row, w.key.Peer())
 	if err := s.handing(w.key, replaying, row); err != nil {
 		return nil, outBackoff, err
@@ -342,7 +368,7 @@ func (w *worker) nextRecord() (*posting, outcome, error) {
 	return &posting{
 		row:        row,
 		surfaced:   surfaced,
-		deliveryID: deliveryID(w.key.Peer(), row.LogID, row.Seq, rewinds[row.LogID]),
+		deliveryID: deliveryID(w.key.Peer(), sess.Created.UnixNano(), row.LogID, row.Seq, rewinds[row.LogID]),
 	}, outProgress, nil
 }
 
@@ -366,11 +392,11 @@ func (s *Service) ackRow(key store.SessionKey, row store.MessageRow) error {
 // again to whatever sink the session has next. On a 2xx the delivery and the
 // success are recorded and then the record is acked. Otherwise the failure is
 // counted, and the webhook is disabled on a 410 or by the disable rule.
-func (w *worker) settle(p *posting, status int, postErr error) outcome {
+func (w *worker) settle(ctx context.Context, p *posting, status int, postErr error) outcome {
 	s := w.s
-	release, err := s.hold(p.owner)
-	if err != nil {
-		return w.lost(p.id, err)
+	release, out := w.holdOwner(ctx, p.id, p.owner)
+	if release == nil {
+		return out
 	}
 	defer release()
 

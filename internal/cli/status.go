@@ -217,14 +217,15 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 }
 
 // statusWebhook adds the webhook of the session to the session part. A
-// session without one is no problem; a webhook the broker cannot show is
-// reported as an error of the part.
+// session without one is no problem, and neither is a broker older than
+// webhooks, which answers not_found for the path; a webhook the broker cannot
+// show is reported as an error of the part.
 func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) {
 	reply, err := c.WebhookShow(ctx, wire.SessionRequest{Session: session})
 	switch {
 	case err == nil:
 		s.Webhook = &reply.Webhook
-	case wire.IsCode(err, wire.CodeUnknownWebhook):
+	case wire.IsCode(err, wire.CodeUnknownWebhook), wire.IsCode(err, wire.CodeNotFound):
 	default:
 		s.Error = "cannot read the webhook: " + err.Error()
 	}

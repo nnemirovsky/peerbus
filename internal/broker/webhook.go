@@ -212,6 +212,15 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 	default:
 		return spec, wire.BadRequest("format: must be github or standard")
 	}
+	// The size rule holds for the HMAC key too: a whsec_ secret is its base64
+	// part, decoded, which is shorter than the text.
+	key, err := webhook.ParseSecret(spec.format, spec.secret)
+	if err != nil {
+		return spec, wire.BadRequest("secret: " + err.Error())
+	}
+	if len(key) < minWebhookSecretBytes {
+		return spec, wire.BadRequest(fmt.Sprintf("secret: the key of a whsec_ secret (its base64 part, decoded) must be at least %d bytes", minWebhookSecretBytes))
+	}
 	if spec.format == webhook.FormatStandard {
 		if req.Header != "" || req.Prefix != "" || req.Encoding != "" {
 			return spec, wire.BadRequest("header, prefix and encoding apply to the github format only")

@@ -190,24 +190,36 @@ func TestSignStandardVector(t *testing.T) {
 	}
 }
 
-func TestSigningKey(t *testing.T) {
+func TestParseSecret(t *testing.T) {
 	raw := secretFrom("0123456789abcdef", "0123456789abcdef")
 	whsec := append([]byte("whsec_"), base64.StdEncoding.EncodeToString(raw)...)
 	tests := []struct {
-		name   string
-		format string
-		secret []byte
-		want   string
+		name    string
+		format  string
+		secret  []byte
+		want    string
+		wantErr bool
 	}{
-		{"standard whsec decodes", FormatStandard, whsec, string(raw)},
-		{"standard raw bytes", FormatStandard, raw, string(raw)},
-		{"standard whsec with bad base64 stays raw", FormatStandard, []byte("whsec_%%%not-base64%%%"), "whsec_%%%not-base64%%%"},
-		{"github never decodes", FormatGitHub, whsec, string(whsec)},
+		{"standard whsec decodes", FormatStandard, whsec, string(raw), false},
+		{"standard raw bytes", FormatStandard, raw, string(raw), false},
+		{"standard whsec with bad base64 is refused", FormatStandard, []byte("whsec_%%%not-base64%%%"), "", true},
+		{"github never decodes", FormatGitHub, whsec, string(whsec), false},
+		{"github takes whsec text with bad base64 as it is", FormatGitHub, []byte("whsec_%%%"), "whsec_%%%", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := string(SigningKey(tt.format, tt.secret)); got != tt.want {
-				t.Fatalf("SigningKey = %q, want %q", got, tt.want)
+			got, err := ParseSecret(tt.format, tt.secret)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseSecret = %q, want an error", got)
+				}
+				if strings.Contains(err.Error(), string(tt.secret)) {
+					t.Fatalf("error %q repeats the secret", err)
+				}
+				return
+			}
+			if err != nil || string(got) != tt.want {
+				t.Fatalf("ParseSecret = %q, %v, want %q", got, err, tt.want)
 			}
 		})
 	}
@@ -229,6 +241,8 @@ func TestValidateHeaderName(t *testing.T) {
 	bad := []string{
 		"", strings.Repeat("a", 65), "X Sig", "X_Sig", "X-Sig:", "X-Sig\n", "é", "X-Sïg",
 		"Content-Type", "content-length", "HOST", "User-Agent", "Transfer-Encoding", "Connection",
+		"Trailer", "TE", "Upgrade", "Expect", "Keep-Alive", "Content-Encoding", "Proxy-Connection",
+		"Proxy-Authorization", "Proxy-Authenticate",
 		"Webhook-Id", "WEBHOOK-TIMESTAMP", "webhook-Signature",
 		"X-Peerbus-Delivery", "x-peerbus-session", "X-PEERBUS-Other",
 	}

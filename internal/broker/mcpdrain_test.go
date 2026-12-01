@@ -3,6 +3,8 @@ package broker
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -123,10 +125,16 @@ func TestMCPDrain_RefusedTokens(t *testing.T) {
 	tb.ensureSession(t, "alice", "other")
 	first := tb.drain(t, "", 0)
 
-	// A token of another session of the same login.
+	// A token of another session of the same login, and one of a session of
+	// the same name of another login.
 	other := tb.callTool(t, "alice", "other", "bus_drain", map[string]any{"ack": first.ack})
 	if !other.isError || !strings.Contains(other.text, "another session") {
 		t.Errorf("a token of another session = %+v, want a refusal", other)
+	}
+	tb.ensureSession(t, "bob", "laptop")
+	bobs := tb.callTool(t, "bob", "laptop", "bus_drain", map[string]any{"ack": first.ack})
+	if !bobs.isError || !strings.Contains(bobs.text, "another session") {
+		t.Errorf("a token of another login's session of the same name = %+v, want a refusal", bobs)
 	}
 	forge := func(tok ackToken) string {
 		raw, err := json.Marshal(tok)
@@ -140,7 +148,7 @@ func TestMCPDrain_RefusedTokens(t *testing.T) {
 		"not json":      base64.RawURLEncoding.EncodeToString([]byte("nope")),
 		"unknown field": base64.RawURLEncoding.EncodeToString([]byte(`{"s":"laptop","a":[],"x":1}`)),
 		"too long":      strings.Repeat("A", maxAckTokenBytes+1),
-		"too many logs": forge(ackToken{Session: "laptop", Acks: make([]wire.AckEntry, wire.MaxPullLimit+1)}),
+		"too many logs": forge(ackToken{Session: "alice/laptop", Acks: make([]wire.AckEntry, wire.MaxPullLimit+1)}),
 	} {
 		if out := tb.drain(t, token, 0).out; !out.isError || !strings.Contains(out.text, "not one this server returned") {
 			t.Errorf("%s: %+v, want a refusal", name, out)
@@ -160,7 +168,7 @@ func TestMCPDrain_ForgedTokenCannotAckPastTheFence(t *testing.T) {
 	}
 
 	// Beyond the head of the log.
-	out := tb.drain(t, forge("laptop", wire.AckEntry{Log: topic, Seq: 99}), 0).out
+	out := tb.drain(t, forge("alice/laptop", wire.AckEntry{Log: topic, Seq: 99}), 0).out
 	if !out.isError || !strings.Contains(out.text, "beyond the head") {
 		t.Errorf("an ack beyond the head = %+v, want a refusal", out)
 	}
@@ -173,7 +181,7 @@ func TestMCPDrain_ForgedTokenCannotAckPastTheFence(t *testing.T) {
 	tb.appendMessages(t, wire.LogRef{Kind: wire.KindDirect, Name: "bob/desk"}, "alice/laptop", 1)
 	other := wire.LogRef{Kind: wire.KindTopic, Name: "other/topic"}
 	tb.appendMessages(t, other, "bob/desk", 1)
-	got := tb.drain(t, forge("laptop",
+	got := tb.drain(t, forge("alice/laptop",
 		wire.AckEntry{Log: wire.LogRef{Kind: wire.KindDirect, Name: "bob/desk"}, Seq: 1},
 		wire.AckEntry{Log: other, Seq: 1}), 0)
 	if got.out.isError || !slices.Equal(got.ids, ids) {
@@ -269,13 +277,36 @@ func TestMCPDrain_NegativeLimit(t *testing.T) {
 func TestEncodeAckToken(t *testing.T) {
 	a := wire.LogRef{Kind: wire.KindTopic, Name: "a"}
 	b := wire.LogRef{Kind: wire.KindBroadcast, Name: wire.BroadcastTo}
-	if got := encodeAckToken("s", nil); got != "" {
+	if got := encodeAckToken("alice/laptop", nil); got != "" {
 		t.Errorf("token of an empty page = %q", got)
 	}
-	tok := encodeAckToken("s", []wire.Message{{Log: a, Seq: 1}, {Log: b, Seq: 4}, {Log: a, Seq: 2}})
-	acks, err := decodeAckToken(tok, "s")
+	tok := encodeAckToken("alice/laptop", []wire.Message{{Log: a, Seq: 1}, {Log: b, Seq: 4}, {Log: a, Seq: 2}})
+	acks, err := decodeAckToken(tok, "alice/laptop")
 	want := []wire.AckEntry{{Log: a, Seq: 2}, {Log: b, Seq: 4}}
 	if err != nil || !slices.Equal(acks, want) {
 		t.Errorf("decode = %v, %v, want %v", acks, err, want)
+	}
+	if _, err := decodeAckToken(tok, "bob/laptop"); err == nil {
+		t.Error("a token of alice/laptop was taken for bob/laptop")
+	}
+}
+
+// TestAckToken_LargestPage: the token of the largest page a drain can return
+// (one record from each of wire.MaxPullLimit topics of the longest name, at
+// the largest seq, for the longest peer name) is taken by the next drain.
+func TestAckToken_LargestPage(t *testing.T) {
+	peer := strings.Repeat("a", wire.MaxLoginLen) + "/" + strings.Repeat("s", wire.MaxSessionLen)
+	page := make([]wire.Message, wire.MaxPullLimit)
+	for i := range page {
+		name := fmt.Sprintf("%03d", i) + strings.Repeat("t", wire.MaxTopicLen-3)
+		page[i] = wire.Message{Log: wire.LogRef{Kind: wire.KindTopic, Name: name}, Seq: math.MaxInt64}
+	}
+	tok := encodeAckToken(peer, page)
+	if len(tok) > maxAckTokenBytes {
+		t.Fatalf("the token of the largest page is %d bytes, the cap %d", len(tok), maxAckTokenBytes)
+	}
+	acks, err := decodeAckToken(tok, peer)
+	if err != nil || len(acks) != wire.MaxPullLimit {
+		t.Fatalf("decode of the largest token = %d acks, %v", len(acks), err)
 	}
 }
