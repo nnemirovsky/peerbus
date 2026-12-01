@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -327,6 +328,23 @@ func TestDialSigningKey(t *testing.T) {
 		}
 		k.env.set(EnvHMACSecret, "")
 	})
+	t.Run("a key that can never sign stops the start", func(t *testing.T) {
+		weakPath := writeWeakRSAKey(t)
+		k.env.set(EnvSSHKey, weakPath)
+		_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd, k.env.clock.Now)
+		a := &app{env: Env{Stderr: &strings.Builder{}}}
+		if err == nil || a.report(err) != ExitUsage {
+			t.Fatalf("Dial = %v, want a usage error", err)
+		}
+		if msg := err.Error(); !strings.Contains(msg, EnvSSHKey) || !strings.Contains(msg, "2048") || strings.Contains(msg, weakPath) {
+			t.Fatalf("Dial = %q, want it to name %s and the reason, not the setting", msg, EnvSSHKey)
+		}
+		// status says so too, and does not call the key the signing one
+		r := runCLI(t, k.env, "status").wantCode(t, ExitOK)
+		if !strings.Contains(r.stdout, "is unusable: the key cannot sign") || strings.Contains(r.stdout, "signing:  sshsig") {
+			t.Fatalf("status output:\n%s", r.stdout)
+		}
+	})
 	t.Run("an unusable key is a usage error", func(t *testing.T) {
 		k.env.set(EnvSSHKey, filepath.Join(t.TempDir(), "missing"))
 		_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd, k.env.clock.Now)
@@ -408,4 +426,23 @@ func TestPullAcceptSignedStopsAtAnUncheckedRecord(t *testing.T) {
 	if left := unreadIDs(t, k.b, "alice", "laptop"); len(left) != 0 {
 		t.Fatalf("unread = %v, want none", left)
 	}
+}
+
+// writeWeakRSAKey writes an unencrypted RSA private key of 1024 bits, which
+// sshsig never signs with, and returns its path.
+func writeWeakRSAKey(t *testing.T) string {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "id_rsa_weak")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

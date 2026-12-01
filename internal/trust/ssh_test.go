@@ -111,17 +111,40 @@ func TestSSHSignerSign(t *testing.T) {
 	}
 }
 
-func TestSSHSignerRefusesWeakRSA(t *testing.T) {
+// TestSSHSignerRefusesAKeyThatCannotSign: a key sshsig never signs with is
+// refused when the signer is made, so a client stops at start instead of
+// failing every send.
+func TestSSHSignerRefusesAKeyThatCannotSign(t *testing.T) {
 	priv, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := ssh.NewSignerFromKey(priv)
+	weak, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sshSigner(t, s).Sign([]byte("x")); !errors.Is(err, sshsig.ErrUnsupported) {
-		t.Fatalf("err = %v, want ErrUnsupported", err)
+	ed := edSigner(t)
+	cert := &ssh.Certificate{Key: ed.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{"alice"}, ValidBefore: ssh.CertTimeInfinity}
+	if err := cert.SignCert(rand.Reader, edSigner(t)); err != nil {
+		t.Fatal(err)
+	}
+	certSigner, err := ssh.NewCertSigner(cert, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name   string
+		signer ssh.Signer
+		want   error
+	}{
+		{"rsa 1024", weak, sshsig.ErrRSASize},
+		{"certificate", certSigner, sshsig.ErrCertificate},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := NewSSHSigner(tt.signer); !errors.Is(err, tt.want) || !errors.Is(err, sshsig.ErrUnsupported) {
+				t.Fatalf("NewSSHSigner: err = %v, want %v", err, tt.want)
+			}
+		})
 	}
 }
 

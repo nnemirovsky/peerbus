@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -540,6 +541,40 @@ func writeKeyFile(t *testing.T) (path, fingerprint string) {
 		t.Fatal(err)
 	}
 	return path, ssh.FingerprintSHA256(signer.PublicKey())
+}
+
+// TestAdapterRefusesAKeyThatCannotSign: an SSH key that sshsig never signs
+// with (an RSA key under 2048 bits) stops either mode at start with exit 2
+// and a message that names the setting, instead of a start that reports
+// signing and a send that fails every time.
+func TestAdapterRefusesAKeyThatCannotSign(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "id_rsa_weak")
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			vars := map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", cli.EnvSSHKey: keyFile, "SSH_AUTH_SOCK": ""}
+			env, out, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=" + mode}, env); code != 2 {
+				t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
+			}
+			if msg := errb.String(); !strings.Contains(msg, cli.EnvSSHKey) || !strings.Contains(msg, "2048") || strings.Contains(msg, keyFile) {
+				t.Fatalf("stderr = %q, want it to name %s and the reason, not the setting", msg, cli.EnvSSHKey)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
+			}
+		})
+	}
 }
 
 // TestAdapterAcceptReachesTheReceivers: PEERBUS_ACCEPT of the shipped

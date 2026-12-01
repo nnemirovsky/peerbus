@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -440,8 +441,32 @@ func TestSignRefusals(t *testing.T) {
 			if !errors.Is(err, tt.want) || !errors.Is(err, ErrUnsupported) {
 				t.Errorf("error %v, want %v", err, tt.want)
 			}
+			if err := CheckSigner(tt.signer); !errors.Is(err, tt.want) {
+				t.Errorf("CheckSigner: error %v, want %v", err, tt.want)
+			}
 		})
 	}
+	t.Run("an rsa signer that cannot choose its algorithm", func(t *testing.T) {
+		s := plainSigner{rsaSigner(t, MinRSABits)}
+		if err := CheckSigner(s); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("CheckSigner: error %v, want ErrUnsupported", err)
+		}
+		if _, err := Sign(s, payload); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("Sign: error %v, want ErrUnsupported", err)
+		}
+	})
+	t.Run("no signer", func(t *testing.T) {
+		if err := CheckSigner(nil); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("CheckSigner(nil): error %v, want ErrUnsupported", err)
+		}
+	})
+	t.Run("supported keys pass", func(t *testing.T) {
+		for _, s := range []ssh.Signer{ed25519Signer(t), rsaSigner(t, MinRSABits)} {
+			if err := CheckSigner(s); err != nil {
+				t.Errorf("CheckSigner(%s): %v", s.PublicKey().Type(), err)
+			}
+		}
+	})
 	t.Run("certificate", func(t *testing.T) {
 		ed := ed25519Signer(t)
 		cert := &ssh.Certificate{Key: ed.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{"alice"}, ValidBefore: ssh.CertTimeInfinity}
@@ -546,3 +571,11 @@ func TestSpecificationPrintsTheVector(t *testing.T) {
 		}
 	}
 }
+
+// plainSigner hides every method of a signer but those of ssh.Signer, so it
+// is no ssh.AlgorithmSigner.
+type plainSigner struct{ s ssh.Signer }
+
+func (p plainSigner) PublicKey() ssh.PublicKey { return p.s.PublicKey() }
+
+func (p plainSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) { return p.s.Sign(r, data) }

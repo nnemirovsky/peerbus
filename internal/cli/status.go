@@ -223,6 +223,11 @@ func (a *app) statusSSH(ctx context.Context, rep *statusReport, r Resolved) {
 		g.SSHError = err.Error()
 		return
 	}
+	if err := sshsig.CheckSigner(signer); err != nil {
+		// what Dial refuses at start: a key that can never sign
+		g.SSHError = "the key cannot sign: " + err.Error()
+		return
+	}
 	g.SSHSource = src.String()
 	g.SSHFingerprint = sshsig.Fingerprint(signer.PublicKey())
 	g.SSHPublished = a.keyPublished(ctx, r, g.SSHFingerprint)

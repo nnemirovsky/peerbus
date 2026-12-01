@@ -38,10 +38,17 @@ type SSHSigner struct {
 }
 
 // NewSSHSigner returns a signer that signs with s, which must hold a key
-// sshsig accepts (an RSA signer must be an ssh.AlgorithmSigner).
+// sshsig accepts (an RSA signer must be an ssh.AlgorithmSigner). A key that
+// can never sign (a certificate, a type outside the list, an RSA key under
+// 2048 bits) is refused here, with an error that wraps
+// sshsig.ErrUnsupported, so a client stops at start instead of failing every
+// send.
 func NewSSHSigner(s ssh.Signer) (SSHSigner, error) {
 	if s == nil {
 		return SSHSigner{}, errors.New("trust: no ssh signer")
+	}
+	if err := sshsig.CheckSigner(s); err != nil {
+		return SSHSigner{}, fmt.Errorf("trust: the ssh key cannot sign: %w", err)
 	}
 	return SSHSigner{signer: s}, nil
 }

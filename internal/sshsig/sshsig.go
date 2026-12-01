@@ -144,6 +144,28 @@ func checkKey(key ssh.PublicKey) error {
 	return nil
 }
 
+// CheckSigner reports, with an error that wraps ErrUnsupported, whether Sign
+// would refuse signer for its key: a certificate, a key type outside the
+// list, an RSA key under MinRSABits, or an RSA signer that cannot choose
+// rsa-sha2-512 (not an ssh.AlgorithmSigner). A client checks its key with it
+// at start, so a key that can never sign stops the start instead of every
+// send. A nil signer is refused too.
+func CheckSigner(signer ssh.Signer) error {
+	if signer == nil {
+		return fmt.Errorf("%w: no signer", ErrUnsupported)
+	}
+	pub := signer.PublicKey()
+	if err := checkKey(pub); err != nil {
+		return err
+	}
+	if pub.Type() == ssh.KeyAlgoRSA {
+		if _, ok := signer.(ssh.AlgorithmSigner); !ok {
+			return fmt.Errorf("%w: rsa signer cannot choose rsa-sha2-512", ErrUnsupported)
+		}
+	}
+	return nil
+}
+
 // signedData builds the structure the SSH signature covers.
 func signedData(hashAlg string, payload []byte) ([]byte, error) {
 	var digest []byte
@@ -180,20 +202,18 @@ func writeString(b *bytes.Buffer, s []byte) {
 // verification (a certificate, a key type outside the list, a short RSA key)
 // is refused with ErrUnsupported, so a blob this package makes always parses.
 func Sign(signer ssh.Signer, payload []byte) ([]byte, error) {
-	pub := signer.PublicKey()
-	if err := checkKey(pub); err != nil {
+	if err := CheckSigner(signer); err != nil {
 		return nil, err
 	}
+	pub := signer.PublicKey()
 	data, err := signedData(hashSHA512, payload)
 	if err != nil {
 		return nil, err
 	}
 	var sig *ssh.Signature
 	if pub.Type() == ssh.KeyAlgoRSA {
-		as, ok := signer.(ssh.AlgorithmSigner)
-		if !ok {
-			return nil, fmt.Errorf("%w: rsa signer cannot choose rsa-sha2-512", ErrUnsupported)
-		}
+		// CheckSigner made sure it is an AlgorithmSigner
+		as, _ := signer.(ssh.AlgorithmSigner)
 		sig, err = as.SignWithAlgorithm(rand.Reader, data, ssh.KeyAlgoRSASHA512)
 	} else {
 		sig, err = signer.Sign(rand.Reader, data)

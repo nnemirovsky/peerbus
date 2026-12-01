@@ -197,8 +197,11 @@ public key, or an OpenSSH `SHA256:` fingerprint. When `SSH_AUTH_SOCK` is set
 and the agent holds the key, the agent signs; otherwise an unencrypted private
 key file signs. A passphrase-protected file that the agent does not hold is
 refused with a hint (`ssh-add FILE`). A value that is neither a fingerprint
-nor an existing file is refused without being repeated. With both an SSH key
-and an HMAC secret, SSH signs. See the README for what the tiers prove.
+nor an existing file is refused without being repeated. A key that can never
+sign (an RSA key under 2048 bits, a certificate, a type outside the list of
+the wire protocol) stops the commands that reach the broker and both adapters
+at start (exit 2), and `status` calls it unusable. With both an SSH key and an
+HMAC secret, SSH signs. See the README for what the tiers prove.
 
 ## Sessions and peers
 
