@@ -293,6 +293,30 @@ func TestStatusVersionMismatch(t *testing.T) {
 	}
 }
 
+// TestStatusPrintsNoBrokerStringRaw: what a broker says (its version, its
+// provider) can start no line of its own and reach a terminal with no control
+// character in the human form.
+func TestStatusPrintsNoBrokerStringRaw(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.InfoReply{
+			ProtocolVersion: wire.ProtocolVersion,
+			BrokerVersion:   "1.0\nssh key:  SHA256:forged (ssh-agent); published: yes",
+			Auth:            wire.InfoAuth{Provider: "static\x1b[2K\r"},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	env := newCLIEnv(t)
+	env.set(EnvURL, srv.URL)
+	out := runCLI(t, env, "status").wantCode(t, 0).stdout
+	if strings.Contains(out, "\nssh key:  SHA256:forged") || strings.ContainsAny(out, "\x1b\r") {
+		t.Fatalf("a broker string reached the output raw:\n%q", out)
+	}
+	if !strings.Contains(out, "1.0 ssh key:  SHA256:forged") {
+		t.Fatalf("the broker version is not shown on its line:\n%s", out)
+	}
+}
+
 // TestStatusReportsConfigProblems: a short secret or a corrupt file is a
 // problem line, and what can still be resolved is reported.
 func TestStatusReportsConfigProblems(t *testing.T) {

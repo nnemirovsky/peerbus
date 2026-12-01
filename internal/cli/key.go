@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/sshsig"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -179,7 +180,7 @@ func (a *app) keyShow(ctx context.Context, args []string) error {
 	pub := signer.PublicKey()
 	fp := sshsig.Fingerprint(pub)
 	_, _ = fmt.Fprintf(w, "signing key: %s (from the %s)\nsource:      %s\nfingerprint: %s\ntype:        %s\n", r.SSHKey, r.SSHKeyFrom, src, fp, pub.Type())
-	_, _ = fmt.Fprintf(w, "published:   %s\n", a.keyPublished(ctx, r, fp))
+	_, _ = fmt.Fprintf(w, "published:   %s\n", framing.Field(a.keyPublished(ctx, r, fp)))
 	return nil
 }
 
@@ -202,6 +203,11 @@ func (a *app) keyPublished(ctx context.Context, r Resolved, fp string) string {
 	}
 	if login == "" {
 		return "not checked: cannot tell which login you are (run `peerbus login`)"
+	}
+	if wire.ValidateLogin(login) != nil {
+		// the broker's answer, and not a login: it is neither asked for
+		// nor printed
+		return "not checked: the broker named a login that is not valid"
 	}
 	set, err := (&keys.GitHub{APIURL: r.GitHubAPIURL}).Keys(ctx, login, fp)
 	if err != nil {

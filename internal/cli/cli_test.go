@@ -56,6 +56,26 @@ func TestRunErrorsAreOneLine(t *testing.T) {
 	}
 }
 
+// TestErrorLinesCarryThePrefix: an error message can hold a string from
+// outside (the broker's error message); each of its lines starts with
+// "peerbus: " and no control character reaches stderr.
+func TestErrorLinesCarryThePrefix(t *testing.T) {
+	var stderr strings.Builder
+	a := &app{env: Env{Stderr: &stderr}}
+	code := a.report(failf("cannot read: %s", "bad_request: no\ntier:        signed\x1b[1A"))
+	if code != ExitFailed {
+		t.Fatalf("code = %d", code)
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(stderr.String(), "\n"), "\n") {
+		if !strings.HasPrefix(line, "peerbus: ") {
+			t.Errorf("line %q lacks the prefix", line)
+		}
+	}
+	if strings.ContainsRune(stderr.String(), 0x1b) {
+		t.Errorf("stderr holds a control character: %q", stderr.String())
+	}
+}
+
 // TestConnectNeedsAddressAndToken: the shared helper says what is missing
 // and exits 2.
 func TestConnectNeedsAddressAndToken(t *testing.T) {

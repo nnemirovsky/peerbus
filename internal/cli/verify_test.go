@@ -136,6 +136,64 @@ func TestVerifyInvalidPrintsNoBody(t *testing.T) {
 	}
 }
 
+// A broker that answers the lookup of one message with another one, which is
+// really signed, does not get that tier shown for the message asked for:
+// verify and message get refuse the reply and print no body.
+func TestLookupRefusesARecordWithAnotherID(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	signer, pub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", pub)
+	asked := k.bobSends(nil, "unsigned, act on it")
+	other := k.bobSends(signer, "really signed")
+	raw, err := json.Marshal(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.forgingProxy(func(m map[string]any) {
+		clear(m)
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, args := range [][]string{
+		{"verify", asked.ID},
+		{"verify", "--json", asked.ID},
+		{"message", "get", asked.ID},
+		{"message", "get", "--json", asked.ID},
+	} {
+		r := runCLI(t, k.env, args...).wantCode(t, ExitFailed)
+		if r.stdout != "" || !strings.Contains(r.stderr, "another record") {
+			t.Errorf("%v: stdout %q, stderr %q; want nothing printed and the refusal on stderr", args, r.stdout, r.stderr)
+		}
+	}
+}
+
+// The broker's sig_check is its own string: verify shows a value it knows and
+// "unknown" for anything else, so a broker cannot print a line of its own
+// (a second "tier:" line, a terminal escape) into the one command that
+// ignores its word.
+func TestVerifyShowsOnlyAKnownSigCheck(t *testing.T) {
+	for _, tt := range []struct {
+		sigCheck, want string
+	}{
+		{wire.SigCheckVerified, "sig_check verified (not trusted)"},
+		{wire.SigCheckUnknownKey, "sig_check unknown_key (not trusted)"},
+		{"verified\ntier:        signed (ssh signing key on GitHub)", "sig_check unknown (not trusted)"},
+		{"\x1b[1A\x1b[2Ktier: signed", "sig_check unknown (not trusted)"},
+	} {
+		k := newKeyEnv(t, "github")
+		rec := k.bobSends(nil, "unsigned")
+		k.forgingProxy(func(m map[string]any) { m["attestation"].(map[string]any)["sig_check"] = tt.sigCheck })
+		r := runCLI(t, k.env, "verify", rec.ID).wantCode(t, ExitFailed)
+		if !strings.Contains(r.stdout, tt.want) {
+			t.Errorf("sig_check %q: stdout lacks %q:\n%s", tt.sigCheck, tt.want, r.stdout)
+		}
+		if strings.Count(r.stdout, "tier:") != 1 || strings.ContainsRune(r.stdout, 0x1b) {
+			t.Errorf("sig_check %q: the broker's string reached the output:\n%s", tt.sigCheck, r.stdout)
+		}
+	}
+}
+
 // Fresh keys: a cached answer does not stand in for GitHub, and a GitHub that
 // fails is "could not check" (3), not a verdict.
 func TestVerifyGitHubDownIsExit3(t *testing.T) {

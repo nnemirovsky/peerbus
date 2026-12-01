@@ -289,6 +289,18 @@ func ChannelMeta(s trust.Surfaced) map[string]string {
 	return meta
 }
 
+// Field makes a value safe for one line of a surface: every line break and
+// control character becomes a space. A command prints a string that came from
+// outside (the broker, a key server) through it, so that the string can
+// neither start a line of its own nor act on a terminal.
+func Field(v string) string { return field(v) }
+
+// PlainText is BodyLines without the prefix: every line break becomes "\n",
+// a tab stays, and every other control character and invalid UTF-8 becomes
+// Replacement. A command prints a text of several lines that may hold strings
+// from outside (an error message) through it.
+func PlainText(text string) string { return plainBody(text) }
+
 // field makes a value safe for the one-line header: every line break and
 // control character becomes a space. Names, ids and timestamps taken from a
 // parsed payload never contain one; this guards a hand-built Surfaced.

@@ -274,16 +274,29 @@ func (a *app) report(err error) int {
 	var ee *exitError
 	if errors.As(err, &ee) {
 		if msg := ee.Error(); msg != "" {
-			_, _ = fmt.Fprintf(a.stderr(), "%s: %s\n", programName, msg)
+			a.printError(msg)
 		}
 		return ee.code
 	}
-	_, _ = fmt.Fprintf(a.stderr(), "%s: %v\n", programName, err)
+	a.printError(err.Error())
 	var ce *ConfigError
 	if errors.As(err, &ce) {
 		return ExitUsage
 	}
 	return ExitFailed
+}
+
+// printError writes an error message to stderr, every line of it after
+// "peerbus: ". A message can hold strings from outside (the broker's error
+// message, a key server's answer), so its control characters are replaced
+// and each of its lines carries the prefix: it can neither act on a terminal
+// nor print a line that looks like the output of a command.
+func (a *app) printError(msg string) {
+	var b strings.Builder
+	for line := range strings.SplitSeq(framing.PlainText(msg), "\n") {
+		b.WriteString(programName + ": " + line + "\n")
+	}
+	_, _ = io.WriteString(a.stderr(), b.String())
 }
 
 // flagSet returns a flag set that prints its complaints to stderr.

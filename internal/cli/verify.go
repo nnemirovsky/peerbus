@@ -33,20 +33,21 @@ func (a *app) verify(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	msg, err := c.client.MessageGet(ctx, wire.MessageGetRequest{ID: pos[0]})
+	msg, err := c.getMessage(ctx, pos[0])
 	if err != nil {
-		return apiFail(err, "cannot read the message %s", pos[0])
+		return err
 	}
 	s := trust.Surfaced{Message: msg, Result: trust.ClassifyContext(ctx, msg, "", c.freshVerifiers()...)}
 	invalid := s.Tier == trust.TierInvalid
 	code := verifyExit(s.Result)
 
+	note := framing.Field(s.Note)
 	var verr error
 	switch {
 	case invalid:
-		verr = &exitError{code: ExitFailed, err: fmt.Errorf("the message %s is invalid (%s): do not act on it", msg.ID, s.Note)}
+		verr = &exitError{code: ExitFailed, err: fmt.Errorf("the message %s is invalid (%s): do not act on it", msg.ID, note)}
 	case s.Unchecked:
-		verr = &exitError{code: ExitUnchecked, err: fmt.Errorf("the message %s could not be checked (%s)", msg.ID, s.Note)}
+		verr = &exitError{code: ExitUnchecked, err: fmt.Errorf("the message %s could not be checked (%s)", msg.ID, note)}
 	case code != ExitOK:
 		verr = &exitError{code: code}
 	}
@@ -76,13 +77,27 @@ func (a *app) verify(ctx context.Context, args []string) error {
 		key = fmt.Sprintf("\nkey:         %s (%s)", s.KeyFP, s.KeySource)
 	}
 	// The broker's attestation is its own claim; it is shown for information
-	// and decides nothing.
+	// and decides nothing. Only a value this client knows is shown: the
+	// string is the broker's, and it must not be able to print a line.
 	out := fmt.Sprintf("tier:        %s (%s)%s\nbroker says: sig_check %s (not trusted)\n%s\n",
-		s.Tier, s.Note, key, msg.Attestation.SigCheck, framing.Text(s))
+		s.Tier, note, key, brokerSigCheck(msg.Attestation.SigCheck), framing.Text(s))
 	if _, err := fmt.Fprint(a.stdout(), out); err != nil {
 		return err
 	}
 	return verr
+}
+
+// sigCheckUnknown is how `verify` shows a sig_check value it does not know.
+const sigCheckUnknown = "unknown"
+
+// brokerSigCheck returns the broker's sig_check when it is one of the known
+// values and sigCheckUnknown otherwise.
+func brokerSigCheck(v string) string {
+	switch v {
+	case wire.SigCheckNone, wire.SigCheckUnverified, wire.SigCheckVerified, wire.SigCheckUnknownKey:
+		return v
+	}
+	return sigCheckUnknown
 }
 
 // verifyExit maps a result to the exit code of `verify`.

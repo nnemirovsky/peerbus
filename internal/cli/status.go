@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/sshsig"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -218,7 +219,17 @@ func (a *app) statusSSH(ctx context.Context, rep *statusReport, r Resolved) {
 // printStatus writes the human form of the report: one line per part.
 func (a *app) printStatus(rep statusReport) {
 	w := a.stdout()
-	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+	// Most values of the report came from outside (the broker's answers and
+	// error messages, a key server's answer): none may start a line of its
+	// own or act on a terminal.
+	p := func(format string, args ...any) {
+		for i, arg := range args {
+			if s, ok := arg.(string); ok {
+				args[i] = framing.Field(s)
+			}
+		}
+		_, _ = fmt.Fprintf(w, format, args...)
+	}
 
 	p("peerbus %s\n", rep.Version)
 	for _, problem := range rep.Problems {
