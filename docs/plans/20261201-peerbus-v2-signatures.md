@@ -238,11 +238,11 @@ Commit: `feat(trust): add the sshsig signer and verifier with key binding`
 - Modify: `internal/trust/trust.go`, `internal/trust/trust_test.go`
 - Create: `internal/trust/ssh.go`, `internal/trust/ssh_test.go`
 
-- [ ] `Verifier.Verify(ctx, payload, sig, from) (Binding, error)` and `Binding` as in "Tiers"; `HMACVerifier` updated; `ClassifyContext`, `Classify` as the background-context wrapper (existing callers compile unchanged); `Result` gains `KeyFP`, `KeySource`, `Unchecked`
-- [ ] `SSHSigner` (wraps an `ssh.Signer`, `Sign` returns `wire.Sig{alg: wire.AlgSSHSig, value: base64(blob)}`); `SSHVerifier{Keys, Timeout}` implementing the tier table
-- [ ] keep plan 1's behaviour for HMAC and for an algorithm without a verifier
-- [ ] tests for every row of the tier table (a fake `keys.Resolver`), the timeout giving `Unchecked`, a malformed base64 value, an HMAC message next to an SSH verifier
-- [ ] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 7
+- [x] `Verifier.Verify(ctx, payload, sig, from) (Binding, error)` and `Binding` as in "Tiers"; `HMACVerifier` updated; `ClassifyContext`, `Classify` as the background-context wrapper (existing callers compile unchanged); `Result` gains `KeyFP`, `KeySource`, `Unchecked`
+- [x] `SSHSigner` (wraps an `ssh.Signer`, `Sign` returns `wire.Sig{alg: wire.AlgSSHSig, value: base64(blob)}`); `SSHVerifier{Keys, Timeout}` implementing the tier table
+- [x] keep plan 1's behaviour for HMAC and for an algorithm without a verifier
+- [x] tests for every row of the tier table (a fake `keys.Resolver`), the timeout giving `Unchecked`, a malformed base64 value, an HMAC message next to an SSH verifier
+- [x] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 7
 
 ### Task 7: Broker key resolution and configuration
 
