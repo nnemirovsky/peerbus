@@ -70,6 +70,10 @@ func TestAdapterFailFast(t *testing.T) {
 		{"cc: invalid session name", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
 		{"cc: bad PEERBUS_PUSH", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "maybe"}, `PEERBUS_PUSH must be`},
 		{"cc: bad PEERBUS_SERVER_NAME", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "", "PEERBUS_SERVER_NAME": "a b"}, `PEERBUS_SERVER_NAME`},
+		{"unknown PEERBUS_ACCEPT", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
+		{"unusable ssh key", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_SSH_KEY": "-----BEGIN PRIVATE KEY-----"}, "PEERBUS_SSH_KEY"},
+		{"cc: unknown PEERBUS_ACCEPT", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
+		{"cc: ssh key that is no file", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SSH_KEY": "/no/such/key"}, "PEERBUS_SSH_KEY"},
 		{"secret of the right length is not an error by itself", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": long}, "needs a session"},
 	}
 	for _, tc := range tests {
@@ -402,5 +406,55 @@ func TestAdapterCCPushOff(t *testing.T) {
 	}
 	if want := "push is off for this session"; !strings.Contains(errb.String(), want) || !strings.Contains(errb.String(), "PEERBUS_PUSH=0") {
 		t.Errorf("stderr = %q, want one line that says %q and why", errb.String(), want)
+	}
+}
+
+// TestAdapterStartLogNamesTheKeySource: the start log says where the adapter
+// takes the keys of its senders from, and what it accepts, so a receiver with
+// pins only is not taken for one that asks GitHub.
+func TestAdapterStartLogNamesTheKeySource(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider string
+		vars     map[string]string
+		want     []string
+	}{
+		{"pins only", "", nil, []string{"pins only", "run `peerbus login` to enable GitHub keys", "accept=any"}},
+		{
+			"github recorded", "github",
+			map[string]string{cli.EnvGitHubAPIURL: "https://github.example/api", cli.EnvAccept: "signed"},
+			[]string{"pins, then GitHub (https://github.example/api)", "accept=signed"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			dir := t.TempDir()
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work",
+				cli.EnvConfigDir: dir,
+			}
+			for k, v := range tc.vars {
+				vars[k] = v
+			}
+			if tc.provider != "" {
+				err := cli.UpdateCredentials(context.Background(), dir, func(c *cli.Credentials) error {
+					c.URL, c.Provider = b.URL(), tc.provider
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			env, _, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=generic"}, env); code != 0 {
+				t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(errb.String(), w) {
+					t.Errorf("stderr = %q, want it to contain %q", errb.String(), w)
+				}
+			}
+		})
 	}
 }

@@ -142,6 +142,7 @@ type drained struct {
 	Topic    string          `json:"topic"`
 	Tier     string          `json:"tier"`
 	TierNote string          `json:"tier_note"`
+	KeyFP    string          `json:"key_fp"`
 	Body     json.RawMessage `json:"body"`
 	Text     string          `json:"text"`
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/adapter"
 	"github.com/nnemirovsky/peerbus/internal/cli"
+	"github.com/nnemirovsky/peerbus/internal/client"
 )
 
 // envName is the variable of peerbus v1 that named the adapter. v2 names a
@@ -75,6 +76,7 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		return usage("%v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	logKeys(logger, d)
 	var push adapter.PushDecision
 	if *mode == adapter.ModeCC {
 		// decided once, here: the mode never looks at the process tree
@@ -93,6 +95,7 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		Login:     d.Login,
 		Signer:    d.Signer,
 		Verifiers: d.Verifiers,
+		Accept:    d.Accept,
 		Stdin:     env.Stdin,
 		Stdout:    env.Stdout,
 		Push:      push.On,
@@ -112,4 +115,26 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		return cli.ExitFailed
 	}
 	return cli.ExitOK
+}
+
+// logKeys says at start where the adapter signs from and where it takes the
+// keys of its senders from, so a receiver that checks nothing against GitHub
+// is not a surprise.
+func logKeys(logger *slog.Logger, d cli.Dialed) {
+	signing := "none"
+	switch {
+	case d.SSHFingerprint != "":
+		signing = "ssh " + d.SSHFingerprint + " (" + d.SSHSource.String() + ")"
+	case d.Signer != nil:
+		signing = "hmac-sha256"
+	}
+	source := "pins only (run `peerbus login` to enable GitHub keys)"
+	if d.Provider == "github" {
+		source = "pins, then GitHub (" + d.GitHubAPIURL + ")"
+	}
+	accept := "any"
+	if d.Accept == client.AcceptSigned {
+		accept = "signed"
+	}
+	logger.Info("signing and verification", "signing", signing, "sender_keys", source, "accept", accept)
 }

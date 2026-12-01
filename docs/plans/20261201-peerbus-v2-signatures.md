@@ -393,10 +393,10 @@ Commit: `feat(adapter): sign and verify with ssh keys in both modes`
 **Files:**
 - Modify: `cmd/peerbus/adapter.go`, `cmd/peerbus/adapter_test.go`, `internal/adapter/mode.go`, `internal/adapter/connect.go`, `internal/adapter/cc.go`, `internal/adapter/generic.go` and their tests
 
-- [ ] `adapter.Config` carries `Accept` from `cli.Dialed`; the receivers of `cc.go` and `generic.go` use it; signer and verifiers already flow through `cli.Dial`
-- [ ] fail fast (exit 2) on an unusable key or an unknown `PEERBUS_ACCEPT`; the start log names the key source (pins only, or GitHub with its API URL)
-- [ ] tests: a cc and a generic adapter with an SSH key send `signed` messages, a receiving adapter shows the fingerprint, `PEERBUS_ACCEPT=signed` drops final `attested` and holds back unchecked records on both, holding back only the log of the unchecked record (the cc adapter through `client.Follower`, the generic one through `Receiver.FilterHeld`; a record of another log is surfaced meanwhile), and a lookup that failed for good (`keys.ErrLookupFinal`) is dropped, not held
-- [ ] run `go test -race -count=1 ./internal/adapter/... ./cmd/...` - must pass before task 18
+- [x] `adapter.Config` carries `Accept` from `cli.Dialed`; the receivers of `cc.go` and `generic.go` use it; signer and verifiers already flow through `cli.Dial`
+- [x] fail fast (exit 2) on an unusable key or an unknown `PEERBUS_ACCEPT`; the start log names the key source (pins only, or GitHub with its API URL)
+- [x] tests: a cc and a generic adapter with an SSH key send `signed` messages, a receiving adapter shows the fingerprint, `PEERBUS_ACCEPT=signed` drops final `attested` and holds back unchecked records on both, holding back only the log of the unchecked record (the cc adapter through `client.Follower`, the generic one through `Receiver.FilterHeld`; a record of another log is surfaced meanwhile), and a lookup that failed for good (`keys.ErrLookupFinal`) is dropped, not held
+- [x] run `go test -race -count=1 ./internal/adapter/... ./cmd/...` - must pass before task 18
 
 ### Task 18: Integration scenarios
 

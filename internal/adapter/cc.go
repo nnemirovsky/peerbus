@@ -235,6 +235,7 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 		Receiver: &client.Receiver{
 			Self:      self,
 			Verifiers: m.cfg.Verifiers,
+			Accept:    m.cfg.Accept,
 			Dedupe:    client.NewDedupe(),
 			Logger:    log,
 		},

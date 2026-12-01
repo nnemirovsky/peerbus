@@ -376,6 +376,7 @@ func newGenericBus(cfg Config, l *link) *genericBus {
 		apiBus: newAPIBus(cfg, l),
 		rcv: &client.Receiver{
 			Verifiers: cfg.Verifiers,
+			Accept:    cfg.Accept,
 			Dedupe:    client.NewDedupe(),
 			Logger:    cfg.logger(),
 		},

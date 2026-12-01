@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,9 @@ type switchableKeys struct {
 	mu   sync.Mutex
 	set  keys.Set
 	down map[string]bool
+	// final marks the fingerprints whose lookup fails for good
+	// (keys.ErrLookupFinal).
+	final map[string]bool
 }
 
 func (s *switchableKeys) setDown(fp string, down bool) {
@@ -60,6 +64,9 @@ func (s *switchableKeys) setDown(fp string, down bool) {
 func (s *switchableKeys) Keys(_ context.Context, _, want string) (keys.Set, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.final[want] {
+		return keys.Set{}, fmt.Errorf("%w: the source refuses the keys", keys.ErrLookupFinal)
+	}
 	if s.down[want] {
 		return keys.Set{}, errors.New("the key source is down")
 	}
@@ -83,6 +90,7 @@ func TestGeneric_UncheckedRecordIsNeitherPendingNorAcked(t *testing.T) {
 	source := &switchableKeys{set: set, down: map[string]bool{secondFP: true}}
 	cfg := cfgFor(t, b, "bob", "work")
 	cfg.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: source}}
+	cfg.Accept = client.AcceptSigned
 	var mode *genericMode
 	bob := startHost(t, func(cfg Config) (Mode, error) {
 		m, err := newGeneric(cfg)
@@ -90,7 +98,6 @@ func TestGeneric_UncheckedRecordIsNeitherPendingNorAcked(t *testing.T) {
 			return nil, err
 		}
 		mode = m.(*genericMode)
-		mode.bus.rcv.Accept = client.AcceptSigned
 		return m, nil
 	}, cfg)
 	bob.Handshake()
@@ -151,6 +158,7 @@ func TestGeneric_OtherLogsFlowWhileOneIsHeld(t *testing.T) {
 	source := &switchableKeys{set: set, down: map[string]bool{badFP: true}}
 	cfg := cfgFor(t, b, "bob", "work")
 	cfg.Verifiers = []trust.Verifier{trust.SSHVerifier{Keys: source}}
+	cfg.Accept = client.AcceptSigned
 	var mode *genericMode
 	bob := startHost(t, func(cfg Config) (Mode, error) {
 		m, err := newGeneric(cfg)
@@ -158,7 +166,6 @@ func TestGeneric_OtherLogsFlowWhileOneIsHeld(t *testing.T) {
 			return nil, err
 		}
 		mode = m.(*genericMode)
-		mode.bus.rcv.Accept = client.AcceptSigned
 		return m, nil
 	}, cfg)
 	bob.Handshake()

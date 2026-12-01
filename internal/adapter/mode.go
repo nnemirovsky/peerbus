@@ -55,6 +55,10 @@ type Config struct {
 	Signer trust.Signer
 	// Verifiers check the signatures of incoming messages.
 	Verifiers []trust.Verifier
+	// Accept is what the receivers of the adapter let through: AcceptAny (the
+	// zero value) surfaces attested messages, AcceptSigned drops them and
+	// holds back what it cannot check.
+	Accept client.Accept
 	// Stdin and Stdout carry the MCP traffic. Nil means os.Stdin and
 	// os.Stdout.
 	Stdin  io.Reader
