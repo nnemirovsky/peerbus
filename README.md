@@ -544,7 +544,13 @@ message is not lost across versions.
    github.com account `alice`, which may belong to somebody else, so a broker
    that controls that account could forge `signed` messages from `alice`.
    `peerbus status` and the adapter's start log warn when the provider is
-   `github` and the address is github.com.
+   `github` and the address is github.com. **A receiver asks without a
+   token**, so an Enterprise instance in private mode, which answers API
+   requests only for signed-in users, cannot serve receiver key lookups: each
+   one fails for good or finds no keys, `sshsig` messages from its users are
+   `attested` (dropped under `PEERBUS_ACCEPT=signed`), and receivers of such a
+   broker have pins only: pin your senders' keys with `peerbus key pin`. The
+   broker still checks keys there with `PEERBUS_GITHUB_ORG_TOKEN`.
 3. On a **static broker**, `PEERBUS_STATIC_KEYS` is the broker's own list. It
    serves the broker's verification only; receivers use pins.
 

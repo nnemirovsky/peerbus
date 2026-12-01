@@ -459,7 +459,11 @@ messages only must not drop it and must not acknowledge it: see
    account `alice`, which may be somebody else's, and a broker that controls
    that account can forge `signed` messages. The reference client says so in
    `peerbus status` and in the adapter's start log when the address is
-   github.com.
+   github.com. The reference receiver sends no token, so an instance that
+   refuses API requests without one (GitHub Enterprise in private mode)
+   cannot serve its lookups: they fail for good (a `401` or `403`) or find no
+   keys (a `404`), `sshsig` messages from that instance's users are final
+   `attested`, and only pins bind on such a receiver.
 
    The GitHub rules, all of which a receiver must follow to bind what the
    reference one binds:

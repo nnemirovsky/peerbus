@@ -98,7 +98,10 @@ same broker without either keeps the recorded one. It is never read from the
 broker. **On a GitHub Enterprise broker give the instance's API address**
 (`--github-api-url https://github.example/api/v3`): without it the client
 checks a sender's keys on github.com, against the account of the same name
-there, and `status` and the adapters warn about it.
+there, and `status` and the adapters warn about it. The client asks that
+address without a token, so an instance in private mode (API answers for
+signed-in users only) cannot serve its key lookups: messages signed by its
+users are `attested`, and only the keys you pin (`peerbus key pin`) bind.
 
 `logout` revokes the stored token on the broker stored next to it and removes
 the token and the login name from `credentials.json`. The URL and the HMAC
