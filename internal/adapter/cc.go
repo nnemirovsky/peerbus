@@ -2,239 +2,346 @@ package adapter
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"log/slog"
-	"os"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/channel"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/mcp"
+	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// CC channel adapter (--adapter=cc).
-//
-// This mode IS the Claude Code claude/channel MCP server. Claude Code spawns
-// one `peerbus adapter --adapter=cc` per session over stdio
-// (--dangerously-load-development-channels server:peerbus). N sessions => N
-// short-lived adapters,
-// each a distinct peer — exactly the cc2cc orphan bug designed out (the
-// adapter lifecycle is bound to its stdio session; the broker outlives all).
-//
-// It REUSES the Task 9 machinery and does not reimplement any of it:
-//   - the broker WS client + reconnect/resume loop (ResumingClient),
-//   - the SHARED consumer-side dedupe cache (inside ResumingClient),
-//   - HMAC sign (outbound) / verify (inbound) — both inside Client.
-//
-// internal/channel owns ONLY the claude/channel mapping (initialize
-// capability + the notifications/claude/channel push) and reuses
-// internal/mcp's JSON-RPC core + bus.* tool plumbing (extended additively,
-// not forked). This file is the single seam wiring the two together:
-//   - inbound: ResumingClient HandlerFunc -> ccBus.handle -> channel push
-//   - outbound: channel.OutboundBus -> ResumingClient broker client (signed)
-//
-// ── HMAC end-to-end, broadcast included (identical to the generic adapter) ──
-//
-// The broker no longer mutates the signed envelope on broadcast fan-out;
-// the per-recipient routing/ack identity rides on wire.Deliver.DeliveryKey
-// outside the HMAC subset (internal/broker/router.go routeBroadcast). Both
-// direct and broadcast deliveries verify end-to-end at Client.Recv and
-// push-wake the session normally — a compromised broker cannot forge or
-// tamper with a peer's message.
+// Claude channel adapter (--adapter=cc): a stdio MCP server that is a
+// claude/channel. With push on (Config.Push) it follows the session's event
+// stream and pushes every surfaced message into the Claude Code session as a
+// notification. With push off it is the generic adapter under the session
+// rules of this one: it attaches nothing, acks nothing by itself, sends no
+// notification and serves bus_drain. Claude Code drops a push without a word
+// when the session did not load the server as a channel, so the caller turns
+// push on only when it knows the session did (see DecidePush).
 
-// ccBus implements channel.OutboundBus over a ResumingClient. Outbound
-// bus.send/bus.broadcast/bus.peers sign via the shared client; inbound
-// (handle) maps a verified+deduped delivery to a claude/channel push.
-type ccBus struct {
-	rc  *ResumingClient
-	srv *channel.Server // set before the resume loop starts; only read in handle
+// ModeCC is the --adapter token of the Claude channel adapter.
+const ModeCC = "cc"
+
+// maxNameRotations is how many times a minted session name is replaced when
+// the broker says it exists already.
+const maxNameRotations = 6
+
+// followStopTimeout bounds the wait for the follower to end once the MCP
+// loop has, and the removal of a minted session after that.
+const followStopTimeout = 5 * time.Second
+
+// mintName makes a fresh session name. It is a variable so a test can force a
+// collision.
+var mintName = channel.UniqueName
+
+func init() { Register(ModeCC, newCC) }
+
+// ccMode is the running Claude channel adapter.
+type ccMode struct {
+	cfg  Config
+	link *link
+	// bus is the bus with bus_drain of a mode with push off; nil with push on.
+	bus *genericBus
+	// mint is the session name the mode is making up for itself. It belongs
+	// to connect, and to Run once connect has ended.
+	mint minting
 }
 
-func (b *ccBus) Send(ctx context.Context, to string, body json.RawMessage) error {
-	c := b.rc.Client()
-	if c == nil {
-		return ErrNotConnected
-	}
-	return c.Send(ctx, newMsgID(), to, nowTS(), defaultSource, body)
+// minting is a minted session name on its way to being a session. It is kept
+// across the tries to reach the broker: a create whose answer was lost may
+// have been carried out, and a try under another name would leave that
+// session behind with nobody to remove it.
+type minting struct {
+	// name is the name being created. It is empty before the first try and
+	// after a rotation.
+	name string
+	// lost is when the first create of name began whose answer did not
+	// arrive (the broker was not reached, a server error, an answer that
+	// could not be read). It is zero while every create of name was answered.
+	lost time.Time
 }
 
-func (b *ccBus) Broadcast(ctx context.Context, body json.RawMessage) error {
-	c := b.rc.Client()
-	if c == nil {
-		return ErrNotConnected
+func newCC(cfg Config) (Mode, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
-	return c.Broadcast(ctx, newMsgID(), nowTS(), defaultSource, body)
+	m := &ccMode{cfg: cfg, link: newLink()}
+	if !cfg.Push {
+		m.bus = newGenericBus(cfg, m.link)
+	}
+	return m, nil
 }
 
-// Peers mirrors the generic adapter's no-second-reader pattern: the resume
-// loop is the SOLE WS reader, so install a one-shot sink the Recv loop
-// forwards the peers reply to rather than reading frames here. Returns
-// (self, peers, err); see channel.OutboundBus / mcp.Bus for the shape
-// rationale.
-func (b *ccBus) Peers(ctx context.Context) (string, []string, error) {
-	self := b.rc.Name()
-	c := b.rc.Client()
-	if c == nil {
-		return self, nil, ErrNotConnected
+// Name returns "cc".
+func (m *ccMode) Name() string { return ModeCC }
+
+// minted reports whether the session name is the adapter's own invention and
+// not one the user configured.
+func (m *ccMode) minted() bool { return m.cfg.Session == "" }
+
+// ensureSession makes sure the session exists and returns its name. A
+// configured name is ensured as it is and never rotated. Without one the mode
+// mints a friendly name and creates it with create_only, minting another one
+// when the broker reports a collision.
+//
+// A minted name is minted once and tried again as it is while the broker
+// cannot be reached (connect calls this again after every such failure). The
+// try that failed may have created the session, so the next one can find the
+// name taken by this very run: see createdHere.
+func (m *ccMode) ensureSession(ctx context.Context) (string, error) {
+	if !m.minted() {
+		if _, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: m.cfg.Session}); err != nil {
+			return "", err
+		}
+		return m.cfg.Session, nil
 	}
-	sink := make(chan []string, 1)
-	c.SetPeersSink(sink)
-	defer c.SetPeersSink(nil)
-	if err := c.RequestPeers(ctx); err != nil {
-		return self, nil, err
+	for range maxNameRotations + 1 {
+		if m.mint.name == "" {
+			m.mint = minting{name: mintName()}
+		}
+		name := m.mint.name
+		began := time.Now()
+		_, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: name, CreateOnly: true})
+		switch {
+		case err == nil:
+			return name, nil
+		case wire.IsCode(err, wire.CodeSessionExists):
+			ours, err := m.createdHere(ctx)
+			if err != nil {
+				return "", err
+			}
+			if ours {
+				return name, nil
+			}
+			m.mint = minting{} // somebody else's session: another name
+		default:
+			if !refused(err) && m.mint.lost.IsZero() {
+				m.mint.lost = began
+			}
+			return "", err
+		}
 	}
-	select {
-	case names := <-sink:
-		return self, filterSelf(names, self), nil
-	case <-ctx.Done():
-		return self, nil, ctx.Err()
-	case <-time.After(peersReplyTimeout):
-		// MAJOR-6: bound the wait. Without this a peers reply lost across
-		// a reconnect would block until ctx cancel (forever for a
-		// long-lived cc session).
-		return self, nil, fmt.Errorf("adapter: peers reply timed out")
-	}
+	return "", fmt.Errorf("no free session name after %d tries", maxNameRotations+1)
 }
 
-// handle is the ResumingClient HandlerFunc. By the time it is called the
-// envelope is already HMAC-verified (Client.Recv) and already deduped
-// (ResumingClient.surface). It is mapped to a claude/channel push-wake and
-// returning nil means "consumed" so the resume loop acks it immediately.
-// Broadcast copies reach here too: the broker delivers the sender's
-// verbatim signed envelope so they HMAC-verify at Recv and push-wake the
-// session like any direct message (see the package-doc HMAC note).
-func (b *ccBus) handle(_ context.Context, env wire.Envelope) error {
-	b.srv.Deliver(channel.Inbound{
-		ID:     env.ID,
-		From:   env.From,
-		Source: env.Source,
-		Kind:   string(env.Kind),
-		Body:   env.Body,
-	})
+// createdHere reports whether the session that exists under the name being
+// minted was created by this run, with a create whose answer was lost.
+//
+// It was not when every create of the name was answered. Otherwise the
+// broker is asked about the session, with an ensure that is not create_only:
+// it touches the session and returns when it was created and when it was
+// last seen, both by the broker's clock, so their difference is the age of
+// the session at this moment whatever the two clocks say. A session that is
+// no older than the first unanswered create of this run, and that no stream
+// follows, is the one that create made. An older one, or one that is in use,
+// is somebody else's and the name is rotated as for any collision.
+//
+// What this cannot tell apart is another process of the same login that
+// minted the very same name inside that same span of time: one name in about
+// 1.86 billion (channel.UniqueName), within the seconds of one retry.
+func (m *ccMode) createdHere(ctx context.Context) (bool, error) {
+	if m.mint.lost.IsZero() {
+		return false, nil
+	}
+	reply, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: m.mint.name})
+	if err != nil {
+		return false, err
+	}
+	if reply.Created {
+		return true, nil // it was removed in between, and is this run's now
+	}
+	age := reply.Session.LastSeenAt.Sub(reply.Session.CreatedAt)
+	return !reply.Session.Attached && age >= 0 && age <= time.Since(m.mint.lost), nil
+}
+
+// connect reaches the broker and ensures the session; from then on the tools
+// work and the stream may be followed.
+func (m *ccMode) connect(ctx context.Context) error {
+	session, self, err := m.cfg.connect(ctx, m.link, m.ensureSession)
+	if err != nil {
+		return err
+	}
+	if m.bus != nil {
+		// a direct record addressed to anybody else is invalid
+		m.bus.rcv.Self = self
+	}
+	m.link.up(session, self)
 	return nil
 }
 
-// ccMode is the Mode for --adapter=cc. It owns the resuming client's
-// lifecycle and the claude/channel MCP server; Run blocks until ctx is
-// cancelled or stdin closes (host gone) — the adapter lifecycle is bound to
-// its stdio session, the design's core anti-orphan property.
-type ccMode struct {
-	cfg        ClientConfig
-	dedupeSize int
-}
-
-func (m *ccMode) Name() string { return "cc" }
-
-// nameCollisionRetries bounds the on-startup name-rotation attempts when a
-// freshly-minted friendly name happens to be claimed under a different
-// bearer token (an "essentially impossible" event given the keyspace; see
-// channel.UniqueName). 6 attempts is a conservative safety backstop:
-// independent collisions on each retry are vanishingly unlikely, but
-// bounding the loop prevents a misconfigured environment (e.g. a hostile
-// token-sharing setup) from spinning forever.
-const nameCollisionRetries = 6
-
-// Run wires the channel server to a fresh ResumingClient, auto-mints a
-// friendly peer name when none was configured (channel.UniqueName), retries
-// up to nameCollisionRetries times on the broker's name-claimed rejection
-// (collision-safety backstop), then starts the resume/dedupe/HMAC loop in
-// the background (each inbound delivery becomes a claude/channel push) and
-// serves the stdio MCP protocol in the foreground. On every successful
-// register the adapter emits ONE system-kind notification carrying the
-// bound name (channel.Server.AnnounceSelf) so the consuming Claude session
-// always knows its own bus identity from turn 1 — no separate bus.whoami
-// round-trip required. When stdin closes the MCP server returns and the
-// resume loop is cancelled.
+// Run serves MCP over stdio in the foreground, connects to the broker next to
+// it and, with push on, follows the stream from the moment both the connection
+// is there and the host has sent notifications/initialized. With push off it
+// follows nothing and serves bus_drain, and acks nothing on the way out (see
+// generic.go). It returns when the host closes the pipe or ctx ends, and then
+// detaches the stream. A session whose
+// name the adapter minted is removed on the way out: nobody can come back to
+// a name that was never shown outside this run, and left behind it would sit
+// in every peer list until its TTL ran out, taking direct messages nobody
+// reads.
 func (m *ccMode) Run(ctx context.Context) error {
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-
-	cfg := m.cfg
-	if cfg.Name == "" {
-		cfg.Name = channel.UniqueName()
+	in, out := m.cfg.stdio()
+	if m.bus != nil {
+		srv := mcp.NewServer(m.bus, in, out,
+			mcp.WithServerName(channel.ServerName), mcp.WithInstructions(framing.InstructionsNoPush))
+		err := serveConnected(ctx, m.connect, srv.Serve)
+		m.removeMinted()
+		return err
 	}
+	srv := channel.NewServer(newAPIBus(m.cfg, m.link), in, out, mcp.WithInstructions(framing.Instructions))
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	// Probe-register up front with name rotation on ErrNameClaimed. Doing
-	// this BEFORE wiring the resume loop avoids a forever-redial spin if
-	// the chosen name is permanently rejected (different-token claim). We
-	// close the probe connection on success: the resume loop redials and
-	// performs its OWN register under the now-validated name. Same-token
-	// takeover (this peer reconnecting) is the entire resume mechanism so
-	// the probe close is harmless.
-	for attempt := 0; ; attempt++ {
-		probe := NewClient(cfg)
-		err := probe.Connect(ctx)
-		if err == nil {
-			probe.Close()
-			break
-		}
-		if !errors.Is(err, ErrNameClaimed) {
-			return err
-		}
-		if attempt >= nameCollisionRetries {
-			return fmt.Errorf("cc: %d friendly-name rotations all rejected (last name %q): %w",
-				nameCollisionRetries+1, cfg.Name, err)
-		}
-		log.Warn("cc: name claimed under different token, rotating",
-			"name", cfg.Name, "attempt", attempt+1)
-		// Operator override (PEERBUS_NAME) is honoured verbatim and
-		// MUST NOT be rotated — a permanent rejection there is a config
-		// problem, not a collision the adapter can paper over.
-		if os.Getenv("PEERBUS_NAME") != "" {
-			return fmt.Errorf("cc: PEERBUS_NAME=%q rejected: %w", cfg.Name, err)
-		}
-		cfg.Name = channel.UniqueName()
-	}
-
-	rc := NewResumingClient(cfg, m.dedupeSize)
-	bus := &ccBus{rc: rc}
-	srv := channel.NewServer(bus, os.Stdin, os.Stdout)
-	bus.srv = srv
-
-	// Self-announcement: emit ONE system-kind claude/channel push per
-	// successful (re)register, BUT only after the MCP client has signalled
-	// notifications/initialized. Claude Code silently drops
-	// claude/channel notifications received before the handshake completes
-	// (CHANNELS_SCHEMA.md §3) — that was the original bug where the
-	// connected-as banner never appeared in turn 1 and the consuming agent
-	// fell back to memsearch for a stale name. SetOnConnect runs its
-	// callback in a fresh goroutine, so the <-initialized wait does not
-	// stall the resume loop's Recv pump. Re-announcing on each reconnect
-	// (rather than only the first) keeps the banner reliable across
-	// mid-session broker drops — by the time a reconnect happens the
-	// session is already past initialized, so the wait is a no-op.
-	initialized := srv.Initialized()
-	rc.SetOnConnect(func() {
-		select {
-		case <-initialized:
-		case <-ctx.Done():
-			return
-		}
-		srv.AnnounceSelf(rc.Name())
-	})
-
-	done := make(chan struct{})
+	followCtx, stopFollow := context.WithCancel(ctx)
+	defer stopFollow()
+	followed := make(chan struct{})
 	go func() {
-		defer close(done)
-		if err := rc.Run(ctx, bus.handle); err != nil && ctx.Err() == nil {
-			log.Error("cc: resume loop exited", "err", err)
+		defer close(followed)
+		// Claude Code drops a notification that arrives before it has
+		// sent initialized, and a dropped push must not be acked, so the
+		// stream is not attached before that.
+		for _, wait := range []<-chan struct{}{m.link.ready, srv.Initialized()} {
+			select {
+			case <-wait:
+			case <-followCtx.Done():
+				return
+			}
 		}
+		m.follow(followCtx, srv)
 	}()
 
-	err := srv.Serve(ctx)
-	cancel()
-	<-done
+	err := serveConnected(ctx, m.connect, srv.Serve)
+	stopFollow()
+	select {
+	case <-followed:
+	case <-time.After(followStopTimeout):
+		m.cfg.logger().Warn("the follower did not stop in time")
+	}
+	m.removeMinted()
 	return err
 }
 
-func init() {
-	// Overwrite the Task 9 placeholder with the real cc constructor.
-	// Additive: no central switch edited (Register is last-wins) — exactly
-	// the mode.go contract, mirroring generic.go.
-	Register("cc", func(cfg ClientConfig, dedupeSize int) (Mode, error) {
-		return &ccMode{cfg: cfg, dedupeSize: dedupeSize}, nil
+// follow keeps the stream of the session attached and pushes what arrives,
+// until ctx ends or delivery ends for good, which it tells the Claude session
+// with a notice: without one the session would go quiet and nobody would know
+// why.
+func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
+	log := m.cfg.logger()
+	session, self := m.link.session, m.link.self
+	f := &client.Follower{
+		Client:  m.cfg.Client,
+		Session: session,
+		Receiver: &client.Receiver{
+			Self:      self,
+			Verifiers: m.cfg.Verifiers,
+			Dedupe:    client.NewDedupe(),
+			Logger:    log,
+		},
+		// a push is consumed only when the write succeeded
+		Handler: func(_ context.Context, s trust.Surfaced) error { return srv.Deliver(s) },
+		OnConnect: func() {
+			if err := srv.AnnounceSelf(self); err != nil {
+				log.Warn("could not announce the connection", "err", err)
+			}
+		},
+		OnReplaced: func() {
+			if err := srv.AnnounceReplaced(self); err != nil {
+				log.Warn("could not announce the takeover", "err", err)
+			}
+		},
+	}
+	for {
+		err := f.Run(ctx)
+		if err == nil || ctx.Err() != nil {
+			return // replaced (announced by OnReplaced), or the adapter ends
+		}
+		if wire.IsCode(err, wire.CodeUnknownSession) {
+			// The session was removed on the broker (session rm, or it ran
+			// out). The adapter is configured to be that session, so it
+			// makes it again and follows on; what it was subscribed to is
+			// gone, and the Claude session is told.
+			if err = m.recreate(ctx, session); err == nil {
+				f.Receiver.ForgetAll()
+				if err := srv.AnnounceRecreated(self); err != nil {
+					log.Warn("could not announce the new session", "err", err)
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			// it cannot be made again: that is why delivery ends
+		}
+		log.Error("the stream ended, no more messages are pushed", "err", err)
+		if err := srv.AnnounceStopped(self, err.Error()); err != nil {
+			log.Warn("could not announce the end of delivery", "err", err)
+		}
+		return
+	}
+}
+
+// recreate makes the session again after the broker said it is gone, trying
+// again while the broker cannot be reached.
+func (m *ccMode) recreate(ctx context.Context, session string) error {
+	return m.cfg.retry(ctx, m.link, func(ctx context.Context) error {
+		_, err := m.cfg.Client.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: session})
+		return err
 	})
+}
+
+// removeMinted deletes the session when its name was minted by this run and
+// the adapter got as far as creating it. It runs after connect has ended and
+// after the context of Run may have, so it has a context of its own.
+//
+// An adapter that ends before it was connected may have created the session
+// all the same, with a create whose answer was lost. That one is looked for
+// and removed as well.
+func (m *ccMode) removeMinted() {
+	if !m.minted() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), followStopTimeout)
+	defer cancel()
+	var name string
+	select {
+	case <-m.link.ready:
+		name = m.link.session
+	default:
+		if name = m.unanswered(ctx); name == "" {
+			return
+		}
+	}
+	err := m.cfg.Client.SessionDelete(ctx, wire.SessionRequest{Session: name})
+	if err != nil && !wire.IsCode(err, wire.CodeUnknownSession) {
+		m.cfg.logger().Warn("could not remove the session this run had minted; it stays until its TTL runs out",
+			"session", name, "err", err)
+	}
+}
+
+// unanswered returns the minted name when a create of it, whose answer was
+// lost, did make the session, and "" otherwise. The session is looked for
+// before createdHere asks about it, because that question would create one
+// that is not there.
+func (m *ccMode) unanswered(ctx context.Context) string {
+	if m.mint.lost.IsZero() {
+		return ""
+	}
+	name := m.mint.name
+	_, err := m.cfg.Client.Subscriptions(ctx, wire.SessionRequest{Session: name})
+	if wire.IsCode(err, wire.CodeUnknownSession) {
+		return "" // the create never reached the broker
+	}
+	var ours bool
+	if err == nil {
+		ours, err = m.createdHere(ctx)
+	}
+	if err != nil {
+		m.cfg.logger().Warn("could not tell whether this run created the session it had minted; if it did, the session stays until its TTL runs out",
+			"session", name, "err", err)
+	}
+	if !ours {
+		return ""
+	}
+	return name
 }

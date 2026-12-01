@@ -1,30 +1,37 @@
+// Package adapter holds the --adapter mode registry. The modes themselves are
+// layered on top of it, on the shared client library (internal/client).
 package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
 	"sort"
 	"sync"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// --adapter mode dispatch — an ADDITIVE registry, not a switch.
+// --adapter mode dispatch: an additive registry, not a switch.
 //
-// The broker never knows the adapter mode (Solution Overview: "broker
-// never knows the mode"). Each mode is one Go binary behaviour selected by
-// --adapter=<mode>. A new mode registers itself with Register (typically
-// from an init() in its own file: internal/adapter/generic.go in Task 10,
-// internal/adapter/cc.go in Task 11) WITHOUT editing any central switch —
-// that is the "additive future modes" requirement.
-//
-// The real modes register themselves from their own init() — generic.go
-// registers "generic", cc.go registers "cc" — so this file owns ONLY the
-// registry mechanism, never a per-mode entry. Adding a mode is a new file
-// with an init(), no edit here.
+// The broker never knows the adapter mode. Each mode is one behaviour of the
+// binary, selected by --adapter=<mode>. A mode registers itself with Register
+// from an init() in its own file, so adding one never edits a central switch.
+// This file owns only the registry mechanism, never a per-mode entry.
 
-// Mode is a running adapter instance. The skeleton's contract is just
-// Run(ctx) -> error so the binary can start it and exit on its return;
-// concrete modes (Task 10/11) embed a ResumingClient and an MCP/channel
-// server behind this same interface.
+// ErrNoSession is the error of a constructor whose mode cannot work without a
+// configured session (Config.Session). The binary tells the user how to name
+// one, for whichever mode returns it.
+var ErrNoSession = errors.New("needs a session")
+
+// Mode is a running adapter instance. The binary starts it with Run and exits
+// when Run returns.
 type Mode interface {
 	// Run drives the adapter until ctx is cancelled or a fatal error.
 	Run(ctx context.Context) error
@@ -32,9 +39,92 @@ type Mode interface {
 	Name() string
 }
 
-// Constructor builds a Mode from the static client config. dedupeSize
-// bounds the shared seen-id cache (non-positive => DefaultDedupeSize).
-type Constructor func(cfg ClientConfig, dedupeSize int) (Mode, error)
+// Config is what the binary hands to a mode's constructor.
+type Config struct {
+	// Client is the broker client, carrying the caller's token.
+	Client *client.Client
+	// Session is the caller's own session name (without the login). The cc
+	// mode mints one when it is empty.
+	Session string
+	// Login is the login the credentials file names for the token, or
+	// empty. A mode asks the broker who the caller is when it starts and
+	// works under that login; this one is only compared with it, and a
+	// difference is logged.
+	Login string
+	// Signer signs outgoing messages. Nil sends them unsigned.
+	Signer trust.Signer
+	// Verifiers check the signatures of incoming messages.
+	Verifiers []trust.Verifier
+	// Stdin and Stdout carry the MCP traffic. Nil means os.Stdin and
+	// os.Stdout.
+	Stdin  io.Reader
+	Stdout io.Writer
+	// Push is the push mode of the cc adapter, decided once by the caller
+	// (see DecidePush). On, the adapter attaches the stream of the session,
+	// pushes what arrives and acks it. Off, it attaches nothing, acks nothing
+	// and serves bus_drain like the generic adapter. The generic adapter
+	// ignores it.
+	Push bool
+	// Logger receives the adapter's diagnostics. It must not write to
+	// stdout, which is the MCP channel. Nil means none are written.
+	Logger *slog.Logger
+
+	// What follows are knobs for tests; zero means the default.
+
+	// retryMin and retryMax bound the pause between two tries to reach the
+	// broker while the adapter starts.
+	retryMin, retryMax time.Duration
+	// connectWait is how long a tool call waits for the adapter to reach
+	// the broker before it reports that it has not.
+	connectWait time.Duration
+	// drainRecords and drainBytes end a drain: it reads no further page
+	// once it has examined that many records or that many payload bytes.
+	drainRecords int
+	drainBytes   int
+}
+
+// validate checks what a mode can check before it has talked to the broker:
+// that there is a client, and that a session name and a login, where given,
+// are well formed.
+func (c Config) validate() error {
+	if c.Client == nil {
+		return errors.New("adapter: no broker client")
+	}
+	if c.Session != "" {
+		if err := wire.ValidateSessionName(c.Session); err != nil {
+			return fmt.Errorf("adapter: %w", err)
+		}
+	}
+	if c.Login != "" {
+		if err := wire.ValidateLogin(c.Login); err != nil {
+			return fmt.Errorf("adapter: %w", err)
+		}
+	}
+	return nil
+}
+
+// stdio returns the MCP streams, defaulting to the process's.
+func (c Config) stdio() (io.Reader, io.Writer) {
+	in, out := c.Stdin, c.Stdout
+	if in == nil {
+		in = os.Stdin
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	return in, out
+}
+
+// logger returns the configured logger, or one that writes nothing.
+func (c Config) logger() *slog.Logger {
+	if c.Logger != nil {
+		return c.Logger
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
+// Constructor builds a Mode from the adapter configuration.
+type Constructor func(Config) (Mode, error)
 
 var (
 	registryMu sync.RWMutex

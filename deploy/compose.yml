@@ -1,79 +1,113 @@
-# peerbus broker — managed, long-lived service (default `serve` role)
+# peerbus broker: managed, long-lived service (default `serve` role)
 #
-# WHY THIS COMPOSE FILE RUNS THE BROKER, NEVER AN ADAPTER:
+# WHY THIS COMPOSE FILE RUNS THE BROKER, NEVER A CLIENT:
 #
-# peerbus's topology is one long-lived broker + many thin, ephemeral adapter
-# processes. The broker holds the durable SQLite queue and the blake3
-# hash-chain audit log; it MUST outlive every agent session so offline
-# messages survive and unacked messages can be redelivered on reconnect.
+# peerbus has one long-lived broker and many thin clients. The broker holds the
+# durable SQLite logs (topics, session inboxes, cursors, tokens) and the blake3
+# hash-chain audit log. It MUST outlive every agent session so that messages
+# survive and a session can continue where it stopped.
 #
-# Adapters are deliberately ABSENT from this manifest. An adapter's lifecycle
-# is owned by the agent runtime that spawns it:
-#   - peerbus adapter --adapter=cc      : spawned per Claude Code session over
-#                         stdio by Claude Code itself (one short-lived adapter
-#                         per session).
-#   - peerbus adapter --adapter=generic : spawned per drain-agent (e.g.
+# Clients are deliberately ABSENT from this manifest. The CLI runs where the
+# user is, and an adapter's lifecycle is owned by the agent runtime that starts
+# it over stdio:
+#   - peerbus adapter --adapter=cc      : started per Claude Code session.
+#   - peerbus adapter --adapter=generic : started per drain-agent (for example
 #                         Hermes) as its own stdio MCP child process.
-# Putting an adapter here, or — worse — spawning the broker per session, is
-# exactly the cc2cc failure mode this design fixes: cc2cc conflated broker and
-# adapter into a per-session `server.mjs` that orphaned when the session ended
-# and burned CPU in the background indefinitely. The broker/adapter split
-# designs that bug out: the broker is a single managed service (this file),
-# and adapters die with the stdio session that owns them.
+# Spawning the broker per session is the cc2cc failure mode this design fixes:
+# cc2cc conflated broker and adapter into a per-session `server.mjs` that
+# orphaned when the session ended and burned CPU in the background.
 #
 # Operate this as a normal managed service: `restart: always`, a named volume
-# for the SQLite DB so the durable queue and audit chain persist across
-# restarts, and all secrets injected out-of-band via the environment.
+# for the SQLite database so messages and the audit chain survive restarts, and
+# all secrets injected out-of-band through the environment.
 #
-# Provision PEERBUS_TOKENS out-of-band (a real secret store / .env not
-# committed to git). PEERBUS_TOKENS is a comma-separated list. Do NOT give the
-# broker PEERBUS_HMAC_SECRET: only the adapters sign and verify messages, and a
-# broker host without the secret cannot forge one.
+# THE BROKER NEEDS EXACTLY ONE IDENTITY PROVIDER. Set one of:
+#   PEERBUS_STATIC_TOKENS   login:token,login:token (each token >= 32 chars)
+#   PEERBUS_GITHUB_CLIENT_ID plus PEERBUS_GITHUB_ALLOWED_ORGS and/or
+#                            PEERBUS_GITHUB_ALLOWED_USERS
+# Both or neither is a fatal configuration error, and so is the v1 variable
+# PEERBUS_TOKENS. The manifest below passes through every broker variable that
+# is set in the environment of `docker compose`: the provider and the tuning
+# ones (retention, lifetimes, rate limit, message size). Do NOT give the
+# broker PEERBUS_HMAC_SECRET: only clients sign and verify, and a broker host
+# without the secret cannot forge a `signed` message.
+#
+# The broker speaks plain HTTP. Put a TLS reverse proxy in front of it, or keep
+# it on a private network, before it is reachable beyond one machine. A proxy
+# must not buffer the event stream (GET /v2/stream); the broker sends
+# `X-Accel-Buffering: no`.
 #
 # Validate locally with: make deploy-validate
-#   (runs `docker compose -f deploy/compose.yml config -q`).
+#   (runs `docker compose -f deploy/compose.yml config -q`; set
+#    PEERBUS_STATIC_TOKENS or PEERBUS_GITHUB_CLIENT_ID first, as `up` would).
 
 services:
   peerbus-broker:
     image: peerbus:latest
-    # Build from the repo root if you are not pulling a prebuilt image.
-    # The canonical broker image is the repo-root Dockerfile (the same one
-    # the Docker release workflow publishes to ghcr.io). The image ships the
-    # single `peerbus` multi-command binary with `serve` as the default
-    # command — the binary itself is multi-role (subcommands `serve`,
-    # `audit verify`, `adapter --adapter=<mode>`), but this manifest pins it
-    # to `serve` because adapters belong to agent runtimes, not containers.
+    # Build from the repo root if you are not pulling a prebuilt image. The
+    # canonical image is the repo-root Dockerfile, the one the Docker release
+    # workflow publishes to ghcr.io. It ships the single `peerbus` binary with
+    # `serve` as the default command.
     build:
       context: ..
       dockerfile: Dockerfile
+      # The version the binary reports (--version, broker_version). Set
+      # PEERBUS_VERSION when you build a release yourself.
+      args:
+        VERSION: "${PEERBUS_VERSION:-0.0.0-dev}"
     # The image's default CMD is already ["serve"]; this line is explicit so
     # operators reading the manifest see the role at a glance.
     command: ["serve"]
     restart: always
-    # The broker binds PEERBUS_LISTEN (host:port). Publish that port so
-    # adapters on other machines can dial in. Keep the container-side port in
-    # sync with PEERBUS_LISTEN below.
+    # The broker binds PEERBUS_LISTEN (host:port). Publish that port so clients
+    # on other machines can reach it, and keep the container-side port in sync
+    # with PEERBUS_LISTEN below. Bind the host side to a private address or put
+    # a TLS proxy in front of it.
     ports:
       - "47821:47821"
     environment:
-      # WS bind address inside the container. Bind 0.0.0.0 so the published
-      # port reaches it (the in-code default 127.0.0.1:47821 is loopback-only).
+      # HTTP bind address inside the container. 0.0.0.0 lets the published port
+      # reach it (the in-code default 127.0.0.1:47821 is loopback only).
       PEERBUS_LISTEN: "0.0.0.0:47821"
-      # Comma-separated static bearer tokens. Provide via .env / secret store,
-      # NOT inline. At least one token is required or the broker won't start.
-      PEERBUS_TOKENS: "${PEERBUS_TOKENS:?set PEERBUS_TOKENS out-of-band}"
-      # Durable SQLite store path INSIDE the container — must live on the
-      # named volume below so the queue + audit chain survive restarts.
+      # Durable SQLite path INSIDE the container. It must live on the named
+      # volume below so messages and the audit chain survive restarts.
       PEERBUS_DB: "/data/peerbus.db"
+      # Identity provider: set exactly one of the two groups in the environment
+      # of `docker compose` (an .env file that is not committed, or a secret
+      # store). An unset variable passes through as empty, which the broker
+      # treats as not set.
+      #
+      # static provider:
+      PEERBUS_STATIC_TOKENS: "${PEERBUS_STATIC_TOKENS:-}"
+      # github provider (the OAuth app needs "Enable Device Flow"):
+      PEERBUS_GITHUB_CLIENT_ID: "${PEERBUS_GITHUB_CLIENT_ID:-}"
+      PEERBUS_GITHUB_ALLOWED_ORGS: "${PEERBUS_GITHUB_ALLOWED_ORGS:-}"
+      PEERBUS_GITHUB_ALLOWED_USERS: "${PEERBUS_GITHUB_ALLOWED_USERS:-}"
+      PEERBUS_GITHUB_DENIED_USERS: "${PEERBUS_GITHUB_DENIED_USERS:-}"
+      # Optional: lets the broker re-check org membership every hour and revoke
+      # the tokens of someone who left.
+      PEERBUS_GITHUB_ORG_TOKEN: "${PEERBUS_GITHUB_ORG_TOKEN:-}"
+      PEERBUS_GITHUB_RECHECK: "${PEERBUS_GITHUB_RECHECK:-}"
+      # GitHub Enterprise: the addresses of the instance and of its API.
+      PEERBUS_GITHUB_URL: "${PEERBUS_GITHUB_URL:-}"
+      PEERBUS_GITHUB_API_URL: "${PEERBUS_GITHUB_API_URL:-}"
+      #
+      # Tuning. Every broker variable of the README is passed through, so what
+      # you put into the .env file reaches the broker; one that is not set
+      # keeps its default (in parentheses).
+      PEERBUS_TOKEN_TTL: "${PEERBUS_TOKEN_TTL:-}"                  # (0: no expiry)
+      PEERBUS_RETENTION: "${PEERBUS_RETENTION:-}"                  # (720h)
+      PEERBUS_SESSION_TTL: "${PEERBUS_SESSION_TTL:-}"              # (720h)
+      PEERBUS_RATE_LIMIT: "${PEERBUS_RATE_LIMIT:-}"                # (30; 0 turns it off)
+      PEERBUS_RATE_WINDOW: "${PEERBUS_RATE_WINDOW:-}"              # (10m)
+      PEERBUS_MAX_MESSAGE_BYTES: "${PEERBUS_MAX_MESSAGE_BYTES:-}"  # (262144)
     volumes:
-      # Named volume for the durable SQLite DB (WAL files included). This is
-      # the at-least-once delivery + audit guarantee surviving restarts.
+      # Named volume for the durable SQLite database (WAL files included).
       - peerbus-data:/data
-    # No healthcheck command: the distroless image ships no shell/nc, and the
-    # broker exposes no health subcommand. `restart: always` plus the broker's
-    # own crash-on-misconfig (a missing token exits non-zero)
-    # is the supervision contract. Add an external WS probe if your platform
-    # needs liveness signals.
+    # No healthcheck command: the distroless image ships no shell or probe
+    # tool. `restart: always` plus the broker's exit on a bad configuration (no
+    # provider, both providers, a short token: exit 2) is the supervision
+    # contract. GET /v2/info is a cheap liveness probe for an external checker.
 
 volumes:
   peerbus-data:

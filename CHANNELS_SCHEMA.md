@@ -394,6 +394,21 @@ async function onInbound(message: PlatformMessage) {
 
 ---
 
+## 7. Re-check notes (2026-11-27)
+
+Re-checked against the channels documentation and the Claude Code changelog when peerbus v2 was written. What changed for the cc adapter, and what did not:
+
+- **Transport**: channels are still stdio MCP servers only. There is no remote or HTTP channel. The cc adapter is a stdio process that the Claude Code session starts, and it talks to the broker over HTTP and SSE on its own.
+- **Flag**: `--dangerously-load-development-channels` is still required for a custom channel. The flag is ignored under `-p` (non-interactive print mode), so a channel cannot be exercised from a headless run. The live check is manual (`docs/manual-e2e-claude-channel.md`) and CI covers the adapter with a fake MCP host.
+- **MCP revision**: revision `2026-07-28` is not registered by Claude Code. The adapter negotiates from `2025-06-18`, `2025-03-26` and `2024-11-05` and answers `2025-06-18` to anything else.
+- **Meta keys**: the rule of section 3 holds. A key must be an identifier (letters, digits, underscore); any other key is dropped silently. peerbus uses `from`, `tier`, `kind`, `topic`, `msg_id`, `msg_source`, `sig` and `ts` for a message, and `kind`, `self` and `event` for the adapter's own notices. The label a sender chose is `msg_source` and not `source`, because Claude Code sets the `source` attribute of the tag itself, from the name of the server (section 3): a peer must not be able to supply a value for the attribute that identifies the channel. Meta values are attribute values, so peerbus sends only names and ids that match its name rules, which contain no quote, whitespace or angle bracket.
+- **Content is not escaped**: Claude Code puts `content` into the `<channel>` tag as it is. A body containing `</channel>` would close the tag. The adapter therefore escapes `&`, `<` and `>` in the body and prefixes every body line with `| ` before it builds `content`.
+- **Notifications before `initialized` are dropped**: a push sent before the client has sent `notifications/initialized` never reaches the session. With push on, the adapter pushes nothing, and attaches no stream, until it has seen that notification, and it counts a push as consumed (and acknowledges the message) only when the write to stdout succeeded.
+- **A session that did not load the server as a channel drops every push silently** (section 3: no error is returned to the server). That is the case without the development flag, under `-p`, in the Agent SDK and with channels disabled by policy. Such a session still starts the adapter from `.mcp.json`, and the handshake does not say which kind of session it is in. So the cc adapter does not push by default: push is on when `PEERBUS_PUSH` is `1`, `true` or `on`, or, with `PEERBUS_PUSH` unset, when the nearest Claude Code process above the adapter (five levels at most; a Claude Code run without the flag ends the search too) carries `--dangerously-load-development-channels` or `--channels` naming this server (`server:<name>`, `plugin:<name>@<marketplace>`, `<name>` being `peerbus` or `PEERBUS_SERVER_NAME`) and is not a print-mode run (`-p`, `--print`). With push off the adapter declares no `claude/channel` capability, attaches nothing, acks nothing by itself and serves `bus_drain`. What remains is described in the README under "Known limits": a forced `PEERBUS_PUSH=1` in a session that did not load the channel, no detection on Windows and the unixes other than Linux and macOS, Claude Code started under another name, and a channel disabled by organisation policy, whose flag is present while Claude Code drops the events.
+- **Permission relay** (`notifications/claude/channel/permission`) is still not declared by peerbus.
+
+---
+
 ## Summary Table
 
 | Component | Method/Key | Exact Syntax | Source |
@@ -428,4 +443,3 @@ None. The schema is fully documented in official sources and confirmed by refere
 4. **Telegram plugin reference implementation**: https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/telegram/server.ts
 5. **Discord plugin reference implementation**: https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/discord
 6. **Webhook receiver example** (official docs walkthrough): https://code.claude.com/docs/en/channels-reference.md#example-build-a-webhook-receiver
-

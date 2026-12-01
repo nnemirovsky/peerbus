@@ -1,0 +1,253 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// statusReport is what `peerbus status` shows. Every part reports its own
+// problem in Error, so one missing piece never hides the others.
+type statusReport struct {
+	Version       string              `json:"version"`
+	Problems      []string            `json:"problems,omitempty"`
+	Broker        statusBroker        `json:"broker"`
+	Identity      statusIdentity      `json:"identity"`
+	Session       statusSession       `json:"session"`
+	Subscriptions []wire.Subscription `json:"subscriptions"`
+	Signing       statusSigning       `json:"signing"`
+}
+
+type statusBroker struct {
+	URL             string `json:"url"`
+	URLFrom         string `json:"url_from,omitempty"`
+	Reachable       bool   `json:"reachable"`
+	ProtocolVersion string `json:"protocol_version,omitempty"`
+	BrokerVersion   string `json:"broker_version,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	Mismatch        string `json:"mismatch,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+type statusIdentity struct {
+	LoggedIn  bool       `json:"logged_in"`
+	Login     string     `json:"login,omitempty"`
+	Provider  string     `json:"provider,omitempty"`
+	Via       string     `json:"via,omitempty"`
+	TokenFrom string     `json:"token_from,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Error     string     `json:"error,omitempty"`
+}
+
+type statusSession struct {
+	Name     string `json:"name,omitempty"`
+	Peer     string `json:"peer,omitempty"`
+	From     string `json:"from,omitempty"`
+	BoundDir string `json:"bound_dir,omitempty"`
+	Exists   bool   `json:"exists"`
+	Attached bool   `json:"attached"`
+	Error    string `json:"error,omitempty"`
+}
+
+type statusSigning struct {
+	HMAC bool   `json:"hmac"`
+	From string `json:"from,omitempty"`
+}
+
+// status implements `peerbus status`. It reports what it can and exits 0
+// even when a part is missing: the report is the answer.
+func (a *app) status(ctx context.Context, args []string) error {
+	fs := a.commandFlags("status")
+	asJSON := fs.Bool("json", false, "print the report as one JSON object")
+	urlFlag := fs.String("url", "", "broker address")
+	sessionFlag := fs.String("session", "", "session name")
+	if err := parse(fs, args); err != nil {
+		return err
+	}
+
+	rep := statusReport{Version: version.Version, Subscriptions: []wire.Subscription{}}
+	r, err := a.resolve(Flags{URL: *urlFlag, Session: *sessionFlag})
+	if err != nil {
+		rep.Problems = append(rep.Problems, err.Error())
+	}
+	rep.Signing = statusSigning{HMAC: r.HMACSecret != "", From: r.HMACFrom}
+
+	c := client.New(r.URL, r.Token)
+	reachable := a.statusBroker(ctx, &rep, r, c)
+	a.statusIdentity(ctx, &rep, r, c, reachable)
+	a.statusSession(ctx, &rep, r, c)
+
+	if *asJSON {
+		out, err := jsonLine(rep)
+		if err != nil {
+			return failWrap(err, "cannot encode the report")
+		}
+		_, err = a.stdout().Write(out)
+		return err
+	}
+	a.printStatus(rep)
+	return nil
+}
+
+// statusBroker fills the broker part and reports whether the broker
+// answered.
+func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c *client.Client) bool {
+	b := &rep.Broker
+	b.URL, b.URLFrom = r.URL, r.URLFrom
+	if r.URL == "" {
+		b.Error = hintNoBroker
+		return false
+	}
+	info, err := c.Info(ctx)
+	if err != nil {
+		b.Error = err.Error()
+		return false
+	}
+	b.Reachable = true
+	b.ProtocolVersion, b.BrokerVersion, b.Provider = info.ProtocolVersion, info.BrokerVersion, info.Auth.Provider
+	switch {
+	case info.ProtocolVersion != wire.ProtocolVersion:
+		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
+	case info.BrokerVersion != version.Version:
+		b.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, info.BrokerVersion)
+	}
+	return true
+}
+
+func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, reachable bool) {
+	id := &rep.Identity
+	if r.Token == "" {
+		id.Error = r.NoTokenHint()
+		return
+	}
+	id.TokenFrom = r.TokenFrom
+	if !reachable {
+		id.Error = "cannot check the token: the broker is not reachable"
+		return
+	}
+	who, err := c.WhoAmI(ctx)
+	if err != nil {
+		id.Error = err.Error()
+		return
+	}
+	id.LoggedIn = true
+	id.Login, id.Provider, id.Via, id.ExpiresAt = who.Login, who.Provider, who.Via, who.Token.ExpiresAt
+}
+
+func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, c *client.Client) {
+	s := &rep.Session
+	if r.Session == "" {
+		s.Error = hintNoSession
+		return
+	}
+	s.Name, s.From, s.BoundDir = r.Session, r.SessionFrom, r.BoundDir
+	if !rep.Identity.LoggedIn {
+		s.Error = "cannot look the session up without a working login"
+		return
+	}
+	s.Peer = wire.PeerName(rep.Identity.Login, r.Session)
+	list, err := c.SessionList(ctx, wire.SessionListRequest{})
+	if err != nil {
+		s.Error = err.Error()
+		return
+	}
+	for _, p := range list.Sessions {
+		if p.Name == s.Peer {
+			s.Exists, s.Attached = true, p.Attached
+		}
+	}
+	if !s.Exists {
+		s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, r.Session)
+		return
+	}
+	subs, err := c.Subscriptions(ctx, wire.SessionRequest{Session: r.Session})
+	var we *wire.Error
+	switch {
+	case errors.As(err, &we) && we.Code == wire.CodeUnknownSession:
+		s.Exists, s.Error = false, we.Message
+	case err != nil:
+		s.Error = err.Error()
+	default:
+		rep.Subscriptions = append(rep.Subscriptions, subs.Subscriptions...)
+	}
+}
+
+// printStatus writes the human form of the report: one line per part.
+func (a *app) printStatus(rep statusReport) {
+	w := a.stdout()
+	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+
+	p("peerbus %s\n", rep.Version)
+	for _, problem := range rep.Problems {
+		p("problem:  %s\n", problem)
+	}
+
+	b := rep.Broker
+	switch {
+	case b.Error != "" && !b.Reachable && b.URL == "":
+		p("broker:   %s\n", b.Error)
+	case !b.Reachable:
+		p("broker:   %s (%s) is not reachable: %s\n", b.URL, b.URLFrom, b.Error)
+	default:
+		p("broker:   %s (%s), protocol %s, version %s, %s provider\n",
+			b.URL, b.URLFrom, b.ProtocolVersion, b.BrokerVersion, b.Provider)
+		if b.Mismatch != "" {
+			p("          version mismatch: %s\n", b.Mismatch)
+		}
+	}
+
+	id := rep.Identity
+	if id.LoggedIn {
+		expires := "never expires"
+		if id.ExpiresAt != nil {
+			expires = "expires " + id.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		p("identity: %s (%s, admitted via %s; token from the %s, %s)\n", id.Login, id.Provider, id.Via, id.TokenFrom, expires)
+	} else {
+		p("identity: %s\n", id.Error)
+	}
+
+	s := rep.Session
+	switch {
+	case s.Name == "":
+		p("session:  %s\n", s.Error)
+	case s.Error != "":
+		p("session:  %s (%s): %s\n", s.Name, s.From, s.Error)
+	default:
+		sink := "no stream attached"
+		if s.Attached {
+			sink = "a stream is attached"
+		}
+		p("session:  %s (%s), %s\n", s.Peer, s.From, sink)
+	}
+	if len(rep.Subscriptions) > 0 {
+		p("subscriptions:\n")
+		for _, sub := range rep.Subscriptions {
+			p("  %-40s cursor %d, head %d, unread %d\n", logLabel(sub.Log), sub.Cursor, sub.Head, sub.Unread)
+		}
+	}
+
+	if rep.Signing.HMAC {
+		p("signing:  %s (secret from the %s)\n", wire.AlgHMAC, rep.Signing.From)
+	} else {
+		p("signing:  none: messages are sent unsigned\n")
+	}
+}
+
+// logLabel names a log for a human.
+func logLabel(l wire.LogRef) string {
+	switch l.Kind {
+	case wire.KindTopic:
+		return "topic " + l.Name
+	case wire.KindDirect:
+		return "inbox"
+	case wire.KindBroadcast:
+		return "broadcast"
+	}
+	return string(l.Kind) + " " + l.Name
+}

@@ -1,5 +1,11 @@
 version: "2"
 
+run:
+  # The end-to-end suite sits behind the e2e build tag. With the tag set the
+  # linters see it too; nothing else in the module depends on the tag.
+  build-tags:
+    - e2e
+
 linters:
   enable:
     - errcheck
@@ -18,7 +24,8 @@ linters:
       # internal/hmac and internal/version intentionally shadow stdlib
       # package names. They are internal/ packages (never importable
       # outside this module) and the names are the clearest description of
-      # what they hold (an HMAC envelope wrapper, the build version). The
+      # what they hold (HMAC-SHA256 sign and verify over bytes, the build
+      # version). The
       # var-naming rule's stdlib-conflict check is noise here.
       - path: internal/hmac/
         linters:
@@ -51,11 +58,11 @@ linters:
         linters:
           - revive
         text: "context-as-argument"
-      # Test callbacks/helpers bound to a fixed handler signature (e.g.
-      # func(context.Context, wire.Envelope) error) or driven by a single
-      # in-test value trip unparam ("result always nil" / "param always
-      # X"). The signature is dictated by the interface under test, not
-      # free to change; flagging it is a false positive in tests only.
+      # Test callbacks/helpers bound to a fixed handler signature (e.g. a
+      # method of mcp.Bus, or the handler of a client.Follower) or driven by
+      # a single in-test value trip unparam ("result always nil" / "param
+      # always X"). The signature is dictated by the interface under test,
+      # not free to change; flagging it is a false positive in tests only.
       - path: _test\.go
         linters:
           - unparam

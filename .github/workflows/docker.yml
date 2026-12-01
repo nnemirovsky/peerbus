@@ -41,12 +41,17 @@ jobs:
             type=raw,value=latest
 
       # Builds the repo-root Dockerfile: the broker-only image. Adapters are
-      # spawned per agent runtime and are never containerized here.
+      # spawned per agent runtime and are never containerized here. VERSION is
+      # the version of the tag (without the "v"), the same string goreleaser
+      # stamps into the release binaries, so the image and the binaries of one
+      # release report one version.
       - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false

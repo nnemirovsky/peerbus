@@ -1,17 +1,13 @@
-// Package mcp is the stdio MCP server for the generic adapter, exposing the
-// bus.* tools (bus.send / bus.broadcast / bus.peers / bus.drain).
+// Package mcp is the stdio MCP server both adapters build on, exposing the
+// bus_* tools (bus_send, bus_broadcast, bus_publish, bus_subscribe,
+// bus_unsubscribe, bus_topics, bus_peers and, for the generic adapter,
+// bus_drain).
 //
-// Transport / dependency choice (documented per Task 10):
-//
-// peerbus has NO MCP Go SDK as a dependency and we deliberately do not add
-// one. The MCP wire protocol we need is a thin slice of JSON-RPC 2.0 over
-// stdio — exactly three request methods (initialize, tools/list,
-// tools/call) plus the initialized notification — so the minimal server is
-// implemented directly here. Adding a heavy SDK to cover four tools would
-// be unjustified weight for an open-source adapter binary; the protocol is
-// small and stable enough to own. This keeps the binary dependency-light
-// (rationale mirrors the coder/websocket choice documented in
-// internal/broker/server.go).
+// peerbus has no MCP Go SDK as a dependency and deliberately adds none. The
+// MCP wire protocol it needs is a thin slice of JSON-RPC 2.0 over stdio:
+// exactly three request methods (initialize, tools/list, tools/call) plus the
+// initialized notification, so the minimal server is implemented directly
+// here. That keeps the binary dependency-light.
 //
 // Framing: MCP stdio transport frames each JSON-RPC message. We accept both
 // supported framings on input and emit newline-delimited JSON on output:
@@ -21,23 +17,28 @@
 //   - LSP-style "Content-Length: N\r\n\r\n<body>" headers — accepted on
 //     input for hosts that prefer it.
 //
-// Concurrency: requests are handled one at a time off a single stdin
-// reader (a stdio MCP server has exactly one peer, the host). Tool calls
-// may block (bus.drain waits for the broker round-trip the host asked
-// for); that is intentional and matches the host's synchronous tools/call
-// expectation.
+// Concurrency: one reader takes the messages off stdin and answers the quick
+// ones (initialize, ping, tools/list) at once. A tools/call runs on a
+// goroutine of its own, after every call that came before it, so the calls
+// keep their order while the reader stays free to answer a ping and to take a
+// notifications/cancelled for a call that is still running.
 package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // JSON-RPC 2.0 error codes used by this server (subset of the spec plus the
@@ -51,10 +52,38 @@ const (
 	errInternal       = -32603
 )
 
-// protocolVersion is the MCP protocol version this server advertises. It is
-// echoed from the client when the client sends one (forward-compatible);
-// this is the fallback when the client omits it.
+// jsonrpcVersion is the "jsonrpc" member of every message.
+const jsonrpcVersion = "2.0"
+
+// The methods of a host this server knows.
+const (
+	methodInitialize  = "initialize"
+	methodInitialized = "notifications/initialized"
+	// methodInitializedBare is how some hosts spell the notification.
+	methodInitializedBare = "initialized"
+	methodCancelled       = "notifications/cancelled"
+	methodPing            = "ping"
+	methodToolsList       = "tools/list"
+	methodToolsCall       = "tools/call"
+)
+
+// protocolVersion is the MCP protocol version this server answers when the
+// client asks for a revision it does not support, or for none.
 const protocolVersion = "2025-06-18"
+
+// supportedVersions are the MCP revisions this server speaks. A client asking
+// for one of them gets it echoed; anything else is answered with
+// protocolVersion, so an unknown revision is never echoed back as if it were
+// understood.
+var supportedVersions = []string{protocolVersion, "2025-03-26", "2024-11-05"}
+
+// negotiateVersion picks the protocolVersion of the initialize result.
+func negotiateVersion(requested string) string {
+	if slices.Contains(supportedVersions, requested) {
+		return requested
+	}
+	return protocolVersion
+}
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -69,18 +98,27 @@ type rpcError struct {
 	Data    any    `json:"data,omitempty"`
 }
 
+// rpcResponse is one JSON-RPC reply. The id member is always written: a
+// reply to something whose id could not be read (a parse error, an invalid
+// request) carries "id": null, as JSON-RPC 2.0 asks.
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+func resultOf(id json.RawMessage, result any) *rpcResponse {
+	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Result: result}
+}
+
+func errorOf(id json.RawMessage, code int, msg string, data any) *rpcResponse {
+	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}}
+}
+
 // rpcNotification is a server -> client JSON-RPC notification (no id, no
-// result). It shares the same single serialised writer as responses so a
-// push notification never interleaves with a tools/call reply on stdout.
-// Added (additively, no fork) for the cc adapter's claude/channel push path
-// — the generic adapter never emits notifications and is unaffected.
+// result). It shares the single serialised writer with the responses, so a
+// push never interleaves with a tools/call reply on stdout.
 type rpcNotification struct {
 	JSONRPC string `json:"jsonrpc"`
 	Method  string `json:"method"`
@@ -88,53 +126,141 @@ type rpcNotification struct {
 }
 
 // Server is the minimal stdio MCP server. It owns the JSON-RPC framing and
-// dispatch; all bus behaviour is delegated to the injected Bus (the generic
-// adapter wires a broker-backed Bus in internal/adapter/generic.go).
+// dispatch; all bus behaviour is delegated to the injected Bus.
 type Server struct {
 	bus Bus
+	// drainer is the bus when it can drain, nil otherwise. Without it
+	// bus_drain is not a tool: neither listed nor callable.
+	drainer Drainer
 
 	wmu sync.Mutex // serialises writes to out
 	out *bufio.Writer
 	in  *bufio.Reader
-	// inCloser is the underlying input if it is an io.Closer (os.Stdin is).
-	// Serve closes it on ctx cancellation so the blocked, non-ctx-aware
-	// readMessage on stdin unblocks and Serve returns promptly instead of
-	// hanging until SIGKILL (the adapter shutdown-hang fix). nil when the
-	// input is not a Closer (e.g. an io.Pipe reader in tests, which is
-	// closed by the test harness on cancel anyway).
-	inCloser io.Closer
 
-	initialized bool
-	// initializedCh is closed exactly once on the first
-	// notifications/initialized client message. Exposed via Initialized()
-	// so the cc adapter's self-announce can wait for the MCP handshake to
-	// complete before pushing a server-initiated notification — Claude Code
-	// silently drops claude/channel notifications received before the
-	// client has signalled initialized (CHANNELS_SCHEMA.md §3). Lazily
-	// allocated by Initialized() so the generic adapter (which never asks)
-	// pays nothing.
-	initializedCh   chan struct{}
+	// initialized is closed once, when the client sends
+	// notifications/initialized.
+	initialized     chan struct{}
 	initializedOnce sync.Once
-	initializedMu   sync.Mutex
 
-	// serverName is the serverInfo.name advertised at initialize. Defaults
-	// to the generic adapter name; the cc adapter overrides it.
+	// serverName is the serverInfo.name advertised at initialize.
 	serverName string
 	// extraCaps holds additional capabilities merged into the initialize
-	// result's `capabilities` object (e.g. the cc adapter's
-	// experimental["claude/channel"]). nil for the generic adapter — its
-	// behaviour is byte-identical to before this field existed.
+	// result (the cc adapter's experimental["claude/channel"]).
 	extraCaps map[string]any
-	// hideDrain omits bus.drain from tools/list. The cc adapter is
-	// push-driven (inbound arrives as claude/channel notifications, not via
-	// host-driven drain) so it must not advertise a no-op bus.drain. false
-	// for the generic adapter — unchanged behaviour.
-	hideDrain bool
+	// instructions is the optional `instructions` member of the initialize
+	// result: the rules text a client puts in front of its model.
+	instructions string
+
+	// The tool calls that were started and have not ended. lastCall is the
+	// end of the newest one and belongs to the read loop alone; running maps
+	// a request id (its JSON text) to the call, for notifications/cancelled.
+	lastCall chan struct{}
+	calls    sync.WaitGroup
+	callMu   sync.Mutex
+	running  map[string]*runningCall
+	// answered is the newest call that was answered and has something to
+	// take back when the host says it withdrew the call after all.
+	answered answeredCall
 }
 
-// ServerOption configures a Server at construction. Options are purely
-// additive — with no options the Server behaves exactly as the generic
-// adapter always has (tools-only capability, generic serverInfo name).
+// runningCall is a tool call that was started and has not ended.
+type runningCall struct {
+	cancel context.CancelFunc
+	// cancelled says the client withdrew the request: no reply is sent.
+	cancelled bool
+}
+
+// toolCall is one tools/call from the moment it was read: the context it
+// runs under, its entry in Server.running (when it has an id) and what it
+// wants taken back when its reply does not reach the host.
+type toolCall struct {
+	// key is the id of the request, its JSON text; empty for a call that
+	// cannot be withdrawn.
+	key   string
+	ctx   context.Context
+	run   *runningCall
+	hooks *callHooks
+}
+
+// batchState is what the members of one JSON-RPC batch share. Only the
+// goroutine that runs the batch touches it.
+type batchState struct {
+	// drained says that a bus_drain of this batch has handed its messages
+	// over. Their reply goes out with the reply of the whole batch, so until
+	// then the host has not seen them.
+	drained bool
+}
+
+// batchKey is the context key of the batchState of a call that is a member
+// of a batch.
+type batchKey struct{}
+
+// answeredCall is a call whose reply was handed to the writer, with what has
+// to be taken back when the reply turns out not to count.
+type answeredCall struct {
+	key   string
+	hooks *callHooks
+}
+
+// callHooks collects what a tool call wants done when its reply does not
+// reach the host.
+type callHooks struct {
+	mu   sync.Mutex
+	undo []func()
+	// done says the reply was declared lost: the functions ran, and one that
+	// is added now runs at once.
+	done bool
+}
+
+// add registers fn.
+func (h *callHooks) add(fn func()) {
+	h.mu.Lock()
+	done := h.done
+	if !done {
+		h.undo = append(h.undo, fn)
+	}
+	h.mu.Unlock()
+	if done {
+		fn()
+	}
+}
+
+// any reports whether something is registered.
+func (h *callHooks) any() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.undo) > 0
+}
+
+// undelivered runs what was registered, once.
+func (h *callHooks) undelivered() {
+	h.mu.Lock()
+	undo := h.undo
+	h.undo, h.done = nil, true
+	h.mu.Unlock()
+	for _, fn := range undo {
+		fn()
+	}
+}
+
+// hooksKey is the context key of the callHooks of a call.
+type hooksKey struct{}
+
+// onUndelivered registers fn to run when the reply of the tool call that
+// runs under ctx does not reach the host: it could not be written, or the
+// host withdrew the call, before the reply or after it. A tool whose result
+// hands something over that must not count as received in that case (the
+// messages of a drain) uses it. A nil fn and a ctx of no call are ignored.
+func onUndelivered(ctx context.Context, fn func()) {
+	if fn == nil {
+		return
+	}
+	if h, ok := ctx.Value(hooksKey{}).(*callHooks); ok {
+		h.add(fn)
+	}
+}
+
+// ServerOption configures a Server at construction.
 type ServerOption func(*Server)
 
 // WithServerName overrides the serverInfo.name advertised at initialize.
@@ -164,26 +290,24 @@ func WithChannelCapability() ServerOption {
 	}
 }
 
-// WithoutDrain omits bus.drain from tools/list. The cc adapter (push-driven
-// via claude/channel notifications) uses this so it does not advertise a
-// no-op drain tool.
-func WithoutDrain() ServerOption {
-	return func(s *Server) { s.hideDrain = true }
+// WithInstructions adds an `instructions` member to the initialize result.
+func WithInstructions(text string) ServerOption {
+	return func(s *Server) { s.instructions = text }
 }
 
 // NewServer builds a Server reading framed JSON-RPC from in and writing
-// newline-delimited JSON-RPC to out, delegating tool calls to bus. Options
-// are additive; with none it is the original generic-adapter server.
+// newline-delimited JSON-RPC to out, delegating tool calls to bus. A bus that
+// is also a Drainer gets the bus_drain tool.
 func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Server {
 	s := &Server{
-		bus:        bus,
-		in:         bufio.NewReader(in),
-		out:        bufio.NewWriter(out),
-		serverName: "peerbus-generic-adapter",
+		bus:         bus,
+		in:          bufio.NewReader(in),
+		out:         bufio.NewWriter(out),
+		serverName:  "peerbus-generic-adapter",
+		initialized: make(chan struct{}),
+		running:     make(map[string]*runningCall),
 	}
-	if c, ok := in.(io.Closer); ok {
-		s.inCloser = c
-	}
+	s.drainer, _ = bus.(Drainer)
 	for _, o := range opts {
 		o(s)
 	}
@@ -192,103 +316,76 @@ func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Serv
 
 // Notify emits a server -> client JSON-RPC notification (no id). It shares
 // the Server's single serialised writer, so a push never interleaves with a
-// tools/call reply. This is the additive server->client path the cc
-// adapter's claude/channel push uses; the generic adapter never calls it.
-func (s *Server) Notify(method string, params any) {
-	b, err := json.Marshal(rpcNotification{JSONRPC: "2.0", Method: method, Params: params})
+// tools/call reply. It returns the error of the write or the flush, so a
+// caller can tell a push that reached the host's pipe from one that did not:
+// the cc adapter acknowledges a message only after its push succeeded.
+func (s *Server) Notify(method string, params any) error {
+	b, err := framing.JSON(rpcNotification{JSONRPC: jsonrpcVersion, Method: method, Params: params})
 	if err != nil {
-		return // a marshal failure on our own notification is unrecoverable; drop
+		return fmt.Errorf("mcp: encode %s notification: %w", method, err)
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	_, _ = s.out.Write(b)
-	_ = s.out.WriteByte('\n')
-	_ = s.out.Flush()
+	if err := s.writeLine(b); err != nil {
+		return fmt.Errorf("mcp: write %s notification: %w", method, err)
+	}
+	return nil
 }
 
 // Initialized returns a channel that is closed once the client has sent the
 // MCP notifications/initialized message (the standard MCP handshake
-// completion signal). The channel is lazily allocated and idempotent: every
-// caller observes the same channel and a second initialized notification is
-// a no-op. The cc adapter waits on this before emitting its
-// claude/channel self-announce notification — Claude Code silently drops
-// server-initiated notifications that arrive before the client has signalled
-// initialized (CHANNELS_SCHEMA.md §3). The generic adapter never asks and
-// is unaffected.
-func (s *Server) Initialized() <-chan struct{} {
-	s.initializedMu.Lock()
-	if s.initializedCh == nil {
-		s.initializedCh = make(chan struct{})
-		// A late Initialized() call after the client already signalled
-		// initialized must observe an already-closed channel, otherwise the
-		// caller would block forever on a signal that has already fired.
-		if s.initialized {
-			close(s.initializedCh)
-		}
-	}
-	ch := s.initializedCh
-	s.initializedMu.Unlock()
-	return ch
-}
+// completion signal). Every caller gets the same channel, and a second
+// initialized notification changes nothing. The cc adapter waits on it before
+// it pushes anything: Claude Code silently drops server-initiated
+// notifications that arrive before the client has signalled initialized
+// (CHANNELS_SCHEMA.md §3).
+func (s *Server) Initialized() <-chan struct{} { return s.initialized }
 
-// signalInitialized closes the initialized channel exactly once. Safe to
-// call before or after Initialized(): if the channel hasn't been allocated
-// yet, the next Initialized() call will see s.initialized=true and allocate
-// an already-closed channel.
+// signalInitialized closes the initialized channel, once.
 func (s *Server) signalInitialized() {
-	s.initializedOnce.Do(func() {
-		s.initializedMu.Lock()
-		defer s.initializedMu.Unlock()
-		if s.initializedCh != nil {
-			close(s.initializedCh)
-		}
-	})
+	s.initializedOnce.Do(func() { close(s.initialized) })
 }
 
-// Serve runs the read/dispatch loop until ctx is cancelled, stdin reaches
-// EOF, or an unrecoverable framing error occurs. A clean EOF (host closed
-// the pipe) returns nil; ctx cancellation returns ctx.Err().
+// Serve runs the read/dispatch loop until ctx ends, stdin reaches EOF, or an
+// unrecoverable framing error occurs. A clean EOF (the host closed the pipe)
+// returns nil after the tool calls that were under way have answered; a
+// cancelled ctx returns ctx.Err() at once.
 //
-// readMessage blocks on stdin and is NOT itself ctx-aware, so the loop must
-// not call it inline and only check ctx at the top — on SIGTERM with stdin
-// held open that would hang until SIGKILL (the adapter shutdown-hang bug).
-// Instead each read runs in a goroutine feeding a channel and Serve selects
-// on ctx.Done(); on cancellation it closes the underlying input (os.Stdin)
-// so the in-flight read unblocks, then returns ctx.Err() promptly. The
-// per-read goroutine is safe because reads are strictly sequential (one peer,
-// one outstanding read at a time) — the next read is only started after the
-// previous result is consumed.
+// A read of stdin cannot be given a context and, for a pipe, closing the
+// file does not interrupt it. So the reads run on a goroutine of their own
+// and Serve stops waiting for them when ctx ends: on SIGTERM with stdin held
+// open the adapter still ends. The goroutine is left behind in its read then;
+// the process is about to exit.
 func (s *Server) Serve(ctx context.Context) error {
 	type readResult struct {
 		raw []byte
 		err error
 	}
-	for {
-		if ctx.Err() != nil {
-			s.closeInput()
-			return ctx.Err()
-		}
-		ch := make(chan readResult, 1)
-		go func() {
+	msgs := make(chan readResult)
+	quit := make(chan struct{})
+	defer close(quit)
+	go func() {
+		for {
 			raw, err := s.readMessage()
-			ch <- readResult{raw, err}
-		}()
+			select {
+			case msgs <- readResult{raw, err}:
+			case <-quit:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// The context is looked at in one place only, next to the read, so that
+	// a read which never returns cannot outlast it.
+	for {
 		select {
 		case <-ctx.Done():
-			// Unblock the in-flight readMessage so its goroutine exits and
-			// Serve returns immediately instead of hanging on idle stdin.
-			s.closeInput()
-			<-ch // reap the goroutine (read now fails on the closed input)
 			return ctx.Err()
-		case r := <-ch:
+		case r := <-msgs:
 			if r.err != nil {
 				if errors.Is(r.err, io.EOF) {
-					return nil
-				}
-				// A read error after ctx cancellation is the expected
-				// consequence of closeInput, not a real failure.
-				if ctx.Err() != nil {
-					return ctx.Err()
+					return s.waitCalls(ctx)
 				}
 				return r.err
 			}
@@ -300,14 +397,20 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-// closeInput closes the underlying input if it is an io.Closer (os.Stdin in
-// the real binary), unblocking a readMessage stuck on an idle stdin. A nil
-// closer (non-Closer input, e.g. test pipes) is a no-op — those are closed by
-// the harness on cancel. Safe to call more than once: an already-closed
-// stdin just returns an error we ignore.
-func (s *Server) closeInput() {
-	if s.inCloser != nil {
-		_ = s.inCloser.Close()
+// waitCalls waits for the tool calls that are under way, so that a host which
+// closes the pipe right after a request still gets its answer. It gives up
+// when ctx ends.
+func (s *Server) waitCalls(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.calls.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -377,136 +480,329 @@ func (s *Server) readContentLengthFramed() ([]byte, error) {
 	return body, nil
 }
 
-// dispatch parses one raw message and routes it. Notifications (no id) get
-// no response; requests get exactly one response (result or error).
+// dispatch routes one raw message. A notification (no id) gets no reply, a
+// request gets exactly one, and a batch (a JSON array, part of MCP revision
+// 2025-03-26) gets one array of replies.
 func (s *Server) dispatch(ctx context.Context, raw []byte) {
-	var req rpcRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		s.writeError(nil, errParse, "parse error", err.Error())
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '[' {
+		s.dispatchBatch(ctx, trimmed)
 		return
 	}
-	isNotification := len(req.ID) == 0
-
-	switch req.Method {
-	case "initialize":
-		s.handleInitialize(req)
-	case "notifications/initialized", "initialized":
-		s.initialized = true // notification — no response
-		s.signalInitialized()
-	case "ping":
-		if !isNotification {
-			s.writeResult(req.ID, struct{}{})
-		}
-	case "tools/list":
-		s.writeResult(req.ID, toolsListResult(s.hideDrain))
-	case "tools/call":
-		s.handleToolsCall(ctx, req)
+	var req rpcRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		s.reply(errorOf(nil, errParse, "parse error", err.Error()))
+		return
+	}
+	switch {
+	case req.Method == methodCancelled:
+		s.cancelCall(req.Params)
+	case req.Method == methodToolsCall && len(req.ID) > 0:
+		s.startCall(ctx, req.ID, func(ctx context.Context) any {
+			return s.handle(ctx, req)
+		})
 	default:
-		if !isNotification {
-			s.writeError(req.ID, errMethodNotFound, "method not found", req.Method)
+		if resp := s.handle(ctx, req); resp != nil {
+			s.reply(resp)
 		}
 	}
 }
 
-func (s *Server) handleInitialize(req rpcRequest) {
+// dispatchBatch answers a JSON-RPC batch: every member is handled in order
+// and the replies go out as one array (nothing when the batch held only
+// notifications). It runs like a tool call, behind the calls before it.
+//
+// A tools/call in a batch is a call like any other: it can be withdrawn with
+// notifications/cancelled, while it waits, while it runs and after the reply
+// went out, and what it handed over is taken back when the reply of the batch
+// is not written (onUndelivered). Its reply is not on the pipe before every
+// member has run, which a tool that hands something over has to know: see
+// callDrain.
+func (s *Server) dispatchBatch(ctx context.Context, raw []byte) {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(raw, &raws); err != nil {
+		s.reply(errorOf(nil, errParse, "parse error", err.Error()))
+		return
+	}
+	if len(raws) == 0 {
+		s.reply(errorOf(nil, errInvalidRequest, "invalid request", "an empty batch"))
+		return
+	}
+	// The members are read here, on the read loop, so that a call of the
+	// batch can be withdrawn from the moment the batch arrived.
+	type member struct {
+		req rpcRequest
+		// reply is the answer: set here for a member that is no request, and
+		// by the batch for the others once they ran. Nil sends nothing.
+		reply *rpcResponse
+		// call is set for a tools/call that has an id.
+		call *toolCall
+	}
+	ctx = context.WithValue(ctx, batchKey{}, &batchState{})
+	members := make([]*member, len(raws))
+	var calls []*toolCall
+	for i, r := range raws {
+		m := &member{}
+		members[i] = m
+		switch err := json.Unmarshal(r, &m.req); {
+		case err != nil:
+			m.reply = errorOf(nil, errInvalidRequest, "invalid request", err.Error())
+		case m.req.Method == methodCancelled:
+			s.cancelCall(m.req.Params)
+		case m.req.Method == methodToolsCall && len(m.req.ID) > 0:
+			m.call = s.admit(ctx, m.req.ID)
+			calls = append(calls, m.call)
+		}
+	}
+	s.queue(func() {
+		for _, m := range members {
+			switch {
+			case m.reply != nil:
+			case m.call == nil:
+				m.reply = s.handle(ctx, m.req)
+			case m.call.ctx.Err() == nil:
+				m.reply = s.handle(m.call.ctx, m.req)
+			}
+		}
+		withdrawn := s.release(calls...)
+		var replies []*rpcResponse
+		for _, m := range members {
+			switch {
+			case m.call != nil && withdrawn[m.call]:
+				m.call.hooks.undelivered()
+			case m.reply != nil:
+				replies = append(replies, m.reply)
+			}
+		}
+		if len(replies) > 0 && s.send(replies) != nil {
+			for _, c := range calls {
+				c.hooks.undelivered()
+			}
+		}
+	})
+}
+
+// queue runs fn on a goroutine of its own, after everything queued before it
+// has ended. The read loop is its only caller.
+func (s *Server) queue(fn func()) {
+	prev := s.lastCall
+	done := make(chan struct{})
+	s.lastCall = done
+	s.calls.Add(1)
+	go func() {
+		defer s.calls.Done()
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		fn()
+	}()
+}
+
+// admit makes the call with the given request id known: from here on
+// notifications/cancelled finds it. An empty id gives a call that cannot be
+// withdrawn.
+func (s *Server) admit(ctx context.Context, id json.RawMessage) *toolCall {
+	ctx, cancel := context.WithCancel(ctx)
+	c := &toolCall{
+		key:   string(bytes.TrimSpace(id)),
+		run:   &runningCall{cancel: cancel},
+		hooks: &callHooks{},
+	}
+	c.ctx = context.WithValue(ctx, hooksKey{}, c.hooks)
+	if c.key != "" {
+		s.callMu.Lock()
+		s.running[c.key] = c.run
+		s.callMu.Unlock()
+	}
+	return c
+}
+
+// release ends calls that have run and whose replies are about to be
+// written, as one line. It returns the ones the host withdrew: they get no
+// reply.
+//
+// From here on a cancellation does not find the calls running. It finds what
+// they handed over here (Server.answered), in the same critical section, so
+// none falls between the two.
+func (s *Server) release(calls ...*toolCall) (withdrawn map[*toolCall]bool) {
+	withdrawn = make(map[*toolCall]bool, len(calls))
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+	for _, c := range calls {
+		c.run.cancel()
+		if c.key != "" && s.running[c.key] == c.run {
+			delete(s.running, c.key)
+		}
+		withdrawn[c] = c.run.cancelled
+		if !c.run.cancelled && c.key != "" && c.hooks.any() {
+			s.answered = answeredCall{key: c.key, hooks: c.hooks}
+		}
+	}
+	return withdrawn
+}
+
+// startCall runs fn on a goroutine of its own, after every call started
+// before it has ended, and writes what it returns (nil writes nothing). A
+// call with an id can be withdrawn with notifications/cancelled: its context
+// ends and its reply is dropped.
+//
+// A call can hand the host something that must not count as received when
+// the reply does not arrive (onUndelivered). That is settled here: the reply
+// was not written (the call was cancelled, or the write failed), or the
+// cancellation comes after the reply went out (see cancelCall).
+func (s *Server) startCall(ctx context.Context, id json.RawMessage, fn func(ctx context.Context) any) {
+	c := s.admit(ctx, id)
+	s.queue(func() {
+		var out any
+		if c.ctx.Err() == nil {
+			out = fn(c.ctx)
+		}
+		withdrawn := s.release(c)[c]
+		if out == nil || withdrawn || s.send(out) != nil {
+			c.hooks.undelivered()
+		}
+	})
+}
+
+// cancelCall handles notifications/cancelled. The named call, when it has not
+// ended yet, loses its context and its reply. When its reply went out
+// already, the host ignores that reply (it has given the request up), so what
+// the reply handed over is taken back (onUndelivered).
+func (s *Server) cancelCall(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	key := string(bytes.TrimSpace(p.RequestID))
+	s.callMu.Lock()
+	if call, ok := s.running[key]; ok {
+		call.cancelled = true
+		call.cancel()
+		s.callMu.Unlock()
+		return
+	}
+	var late *callHooks
+	if key != "" && s.answered.key == key {
+		late, s.answered = s.answered.hooks, answeredCall{}
+	}
+	s.callMu.Unlock()
+	if late != nil {
+		late.undelivered()
+	}
+}
+
+// handle answers one request. It returns nil for a notification, which gets
+// no reply whatever its method.
+func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
+	if req.Method == methodInitialized || req.Method == methodInitializedBare {
+		s.signalInitialized()
+		return nil
+	}
+	if len(req.ID) == 0 {
+		return nil
+	}
+	switch req.Method {
+	case methodInitialize:
+		return s.handleInitialize(req)
+	case methodPing:
+		return resultOf(req.ID, struct{}{})
+	case methodToolsList:
+		return resultOf(req.ID, s.toolsList())
+	case methodToolsCall:
+		return s.handleToolsCall(ctx, req)
+	default:
+		return errorOf(req.ID, errMethodNotFound, "method not found", req.Method)
+	}
+}
+
+func (s *Server) handleInitialize(req rpcRequest) *rpcResponse {
 	var p struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
 	_ = json.Unmarshal(req.Params, &p) // params optional/forgiving
-	pv := p.ProtocolVersion
-	if pv == "" {
-		pv = protocolVersion
-	}
+	pv := negotiateVersion(p.ProtocolVersion)
 	caps := map[string]any{
 		"tools": map[string]any{},
 	}
 	for k, v := range s.extraCaps {
 		caps[k] = v
 	}
-	s.writeResult(req.ID, map[string]any{
+	result := map[string]any{
 		"protocolVersion": pv,
 		"capabilities":    caps,
 		"serverInfo": map[string]any{
 			"name":    s.serverName,
-			"version": "1",
+			"version": version.Version,
 		},
-	})
+	}
+	if s.instructions != "" {
+		result["instructions"] = s.instructions
+	}
+	return resultOf(req.ID, result)
 }
 
-func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) {
-	if len(req.ID) == 0 {
-		return // a tools/call without id is malformed; ignore (no response possible)
-	}
+func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcResponse {
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &call); err != nil {
-		s.writeError(req.ID, errInvalidParams, "invalid params", err.Error())
-		return
+		return errorOf(req.ID, errInvalidParams, "invalid params", err.Error())
 	}
 	if call.Name == "" {
-		s.writeError(req.ID, errInvalidParams, "invalid params", "tools/call: missing tool name")
-		return
+		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: missing tool name")
 	}
 	// MCP tools/call arguments MUST be a JSON object (or absent). Reject a
 	// non-object (string/array/number) as invalid params before dispatch so
 	// a malformed call is a protocol error, not a tool isError result.
-	if a := bytesTrimSpace(call.Arguments); len(a) > 0 && string(a) != "null" && a[0] != '{' {
-		s.writeError(req.ID, errInvalidParams, "invalid params", "tools/call: arguments must be an object")
-		return
+	if a := bytes.TrimSpace(call.Arguments); len(a) > 0 && string(a) != "null" && a[0] != '{' {
+		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: arguments must be an object")
 	}
 	res, err := s.callTool(ctx, call.Name, call.Arguments)
 	if err != nil {
-		// Argument/availability problems are JSON-RPC errors; runtime tool
-		// failures are surfaced as an isError tool result (see callTool).
-		var argErr *toolArgError
-		if errors.As(err, &argErr) {
-			s.writeError(req.ID, errInvalidParams, "invalid params", err.Error())
-			return
-		}
+		// An unknown tool is a JSON-RPC error; every other failure, bad
+		// arguments included, is an isError tool result (see callTool).
 		if errors.Is(err, errUnknownTool) {
-			s.writeError(req.ID, errMethodNotFound, "unknown tool", call.Name)
-			return
+			return errorOf(req.ID, errMethodNotFound, "unknown tool", call.Name)
 		}
-		s.writeResult(req.ID, toolErrorResult(err.Error()))
-		return
+		return resultOf(req.ID, toolErrorResult(err.Error()))
 	}
-	s.writeResult(req.ID, res)
+	return resultOf(req.ID, res)
 }
 
-// bytesTrimSpace trims leading ASCII JSON whitespace so the first
-// significant byte can be inspected for the arguments-shape check.
-func bytesTrimSpace(b []byte) []byte {
-	i := 0
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
-		i++
-	}
-	return b[i:]
-}
+// reply writes one reply (or one array of replies) and flushes, so the host
+// sees it immediately. A host that has gone away cannot be told so: a failed
+// write is dropped.
+func (s *Server) reply(v any) { _ = s.send(v) }
 
-func (s *Server) writeResult(id json.RawMessage, result any) {
-	s.write(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
-}
-
-func (s *Server) writeError(id json.RawMessage, code int, msg string, data any) {
-	s.write(rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}})
-}
-
-// write emits one newline-delimited JSON-RPC message and flushes so the
-// host sees it immediately (stdio is unbuffered from the host's view).
-func (s *Server) write(resp rpcResponse) {
-	b, err := json.Marshal(resp)
+// send is reply for a caller whose reply hands something over: the error
+// says that v did not reach the pipe of the host.
+func (s *Server) send(v any) error {
+	b, err := framing.JSON(v)
 	if err != nil {
-		// Last-ditch: a marshal failure on our own response is an internal
-		// bug; emit a minimal hand-built error so the host is not left
-		// hanging on the request id.
-		b = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":` +
+		// A marshal failure on our own reply is an internal bug; emit a
+		// minimal hand-built error so the host is not left waiting.
+		b = []byte(`{"jsonrpc":"` + jsonrpcVersion + `","id":null,"error":{"code":` +
 			strconv.Itoa(errInternal) + `,"message":"internal marshal error"}}`)
+		_ = s.writeLine(b)
+		return fmt.Errorf("mcp: encode the reply: %w", err)
 	}
+	return s.writeLine(b)
+}
+
+// writeLine writes one newline-delimited message under the write lock. The
+// line holds no raw control character (framing.JSON), so nothing a peer put
+// into a body reaches the host's pipe as one.
+func (s *Server) writeLine(b []byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, _ = s.out.Write(b)
-	_ = s.out.WriteByte('\n')
-	_ = s.out.Flush()
+	if _, err := s.out.Write(b); err != nil {
+		return err
+	}
+	if err := s.out.WriteByte('\n'); err != nil {
+		return err
+	}
+	return s.out.Flush()
 }

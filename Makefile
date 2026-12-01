@@ -1,5 +1,5 @@
-.PHONY: build run install test test-coverage lint fmt vet tidy \
-        release release-snapshot deploy-validate clean help
+.PHONY: build run install test test-coverage e2e lint fmt vet tidy \
+        release release-snapshot deploy-validate cross clean help
 
 GO       ?= go
 BINDIR   ?= bin
@@ -7,8 +7,9 @@ DISTDIR  ?= dist
 ARGS     ?=
 
 # Build the single peerbus multi-command binary into $(BINDIR). The
-# subcommand (serve / audit verify / adapter --adapter=<mode>) is selected
-# at runtime.
+# subcommand is selected at runtime: the broker (serve, token, audit verify),
+# the adapters (adapter --adapter=<mode>) and the client commands (login,
+# status, session, send, pull, ...).
 build:
 	$(GO) build -o $(BINDIR)/peerbus ./cmd/peerbus
 
@@ -25,6 +26,26 @@ install:
 test:
 	$(GO) test ./... -race -count=1
 
+# e2e builds the real peerbus binary and drives it as subprocesses (a broker,
+# the CLI and the adapters) over loopback. The build tag keeps it out of
+# `go test ./...`.
+e2e:
+	$(GO) test -tags e2e -race -count=1 -timeout 300s ./e2e/...
+
+# cross builds and vets every shipped target (linux, darwin, windows x amd64,
+# arm64) without cgo, so a platform-specific break shows up before a release.
+# vet runs with the e2e tag, so the files of the end-to-end suite are checked
+# for every target as well.
+CROSS_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+
+cross:
+	@set -e; for t in $(CROSS_TARGETS); do \
+		os=$${t%/*}; arch=$${t#*/}; \
+		echo "$$os/$$arch: go build ./... && go vet -tags e2e ./..."; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build ./...; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) vet -tags e2e ./...; \
+	done
+
 test-coverage:
 	$(GO) test ./... -coverprofile=coverage.out
 	$(GO) tool cover -html=coverage.out -o coverage.html
@@ -40,16 +61,17 @@ lint:
 		echo "golangci-lint not found; falling back to gofmt + go vet"; \
 		out=$$(gofmt -l .); \
 		if [ -n "$$out" ]; then echo "gofmt needs to be run on:"; echo "$$out"; exit 1; fi; \
-		$(GO) vet ./...; \
+		$(GO) vet -tags e2e ./...; \
 	fi
 
 # fmt uses gofumpt (a strict gofmt superset). Install once with:
-#   go install mvdan.cc/gofumpt@latest
+#   go install mvdan.cc/gofumpt@v0.12.0
+# (the version .github/workflows/lint.yml pins).
 fmt:
 	gofumpt -w .
 
 vet:
-	$(GO) vet ./...
+	$(GO) vet -tags e2e ./...
 
 tidy:
 	$(GO) mod tidy
@@ -62,16 +84,19 @@ release-snapshot:
 release:
 	goreleaser release --clean
 
-# deploy-validate statically validates the broker-only deployment manifest
-# with `docker compose config -q`. This is intentionally NOT a Go test: the
-# Go suite must not be coupled to deployment YAML. If docker is not installed
-# the target prints a skip notice and SUCCEEDS, so a clean checkout without
-# docker still passes the full local run; where docker is present the compose
-# file must validate.
+# deploy-validate checks the two deployment examples. The s6 run script is
+# run against a stand-in for the binary (deploy/check-run-script.sh), which
+# needs a POSIX shell and nothing else. The compose manifest is validated with
+# `docker compose config -q`. This is intentionally NOT a Go test: the Go
+# suite must not be coupled to deployment files. If docker is not installed
+# the target prints a skip notice for the manifest and SUCCEEDS, so a clean
+# checkout without docker still passes the full local run; where docker is
+# present the compose file must validate.
 deploy-validate:
+	@sh deploy/check-run-script.sh
 	@if command -v docker >/dev/null 2>&1; then \
 		echo "docker compose -f deploy/compose.yml config -q"; \
-		PEERBUS_TOKENS=validate \
+		PEERBUS_STATIC_TOKENS=alice:validate \
 			docker compose -f deploy/compose.yml config -q; \
 	else \
 		echo "docker not found; skipping compose validation (deploy-validate requires docker)"; \
@@ -88,7 +113,9 @@ help:
 	@echo ""
 	@echo "Test & Lint"
 	@echo "  make test                     Run all tests (-race -count=1)"
-	@echo "  make test-coverage            Generate coverage.out + coverage.html"
+	@echo "  make e2e                      Run the real-binary end-to-end suite (-race -count=1)"
+	@echo "  make cross                    Build and vet all six release targets (no cgo)"
+	@echo "  make test-coverage           Generate coverage.out + coverage.html"
 	@echo "  make lint                     Run golangci-lint (gofmt+vet fallback)"
 	@echo "  make fmt                      Format with gofumpt"
 	@echo "  make vet                      go vet ./..."
@@ -99,6 +126,6 @@ help:
 	@echo "  make release                  Build and publish release"
 	@echo ""
 	@echo "Deploy"
-	@echo "  make deploy-validate          Validate deploy/compose.yml"
+	@echo "  make deploy-validate          Validate deploy/compose.yml and the s6 run script"
 	@echo ""
 	@echo "  make clean                    Remove build/coverage artifacts"

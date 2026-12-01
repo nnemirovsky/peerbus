@@ -1,10 +1,12 @@
 version: 2
 
 builds:
-  # peerbus ships as ONE multi-command binary (git/kubectl style): subcommands
-  # `serve`, `audit verify`, and `adapter --adapter=<mode>` select the role at
-  # runtime. Pure-Go (modernc.org/sqlite) so CGO_ENABLED=0 cross-compiles
-  # every target from a single linux runner.
+  # peerbus ships as ONE multi-command binary (git/kubectl style): the broker
+  # (`serve`, `token`, `audit verify`), the adapters (`adapter
+  # --adapter=<mode>`) and the client commands (`login`, `status`, `session`,
+  # `send`, `pull`, ...). Pure-Go (modernc.org/sqlite) so CGO_ENABLED=0 cross-compiles
+  # all six targets (linux, darwin, windows x amd64, arm64) from a single
+  # linux runner. Windows binaries get the .exe suffix.
   - id: peerbus
     main: ./cmd/peerbus
     binary: peerbus
@@ -13,6 +15,7 @@ builds:
     goos:
       - linux
       - darwin
+      - windows
     goarch:
       - amd64
       - arm64
@@ -31,6 +34,11 @@ archives:
     formats:
       - binary
     name_template: "peerbus_{{ .Os }}_{{ .Arch }}"
+
+# sha256 sums of every artifact, published next to the binaries.
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
 
 changelog:
   disable: true

@@ -1,0 +1,579 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// Exit codes of the commands.
+const (
+	ExitOK      = 0
+	ExitFailed  = 1
+	ExitUsage   = 2
+	programName = "peerbus"
+)
+
+// Env is everything a command takes from the process around it, so a test
+// can run a command without touching the real one.
+type Env struct {
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+	Getenv func(string) string
+	// Cwd is the working directory; it selects the directory binding.
+	Cwd string
+	// Clock is the source of time. Nil means time.Now.
+	Clock func() time.Time
+	// Sleep waits for d or until ctx ends. Nil means a real timer. A test
+	// replaces it so that a polling loop needs no real waiting.
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+// exitError carries an exit code. An empty message prints nothing: the
+// command has already said what is wrong.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *exitError) Unwrap() error { return e.err }
+
+// usagef is a usage or configuration error: exit code 2.
+func usagef(format string, args ...any) error {
+	return &exitError{code: ExitUsage, err: fmt.Errorf(format, args...)}
+}
+
+// failf is a failed operation: exit code 1.
+func failf(format string, args ...any) error {
+	return &exitError{code: ExitFailed, err: fmt.Errorf(format, args...)}
+}
+
+// failWrap is a failed operation whose cause stays reachable.
+func failWrap(err error, format string, args ...any) error {
+	return &exitError{code: ExitFailed, err: fmt.Errorf(format+": %w", append(args, err)...)}
+}
+
+// apiFail is a failed operation whose cause is a broker call. A rate-limit
+// error also says how long to wait.
+func apiFail(err error, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	var we *wire.Error
+	if errors.As(err, &we) && we.Code == wire.CodeRateLimited && we.RetryAfterSeconds > 0 {
+		return &exitError{code: ExitFailed, err: fmt.Errorf("%s: %w (retry in %d seconds)", msg, err, we.RetryAfterSeconds)}
+	}
+	return &exitError{code: ExitFailed, err: fmt.Errorf("%s: %w", msg, err)}
+}
+
+// errSilentUsage is returned after the flag package printed its own
+// complaint.
+var errSilentUsage = &exitError{code: ExitUsage}
+
+// app is a command run: the environment plus the helpers every command
+// shares.
+type app struct {
+	env Env
+}
+
+func (a *app) now() time.Time {
+	if a.env.Clock != nil {
+		return a.env.Clock()
+	}
+	return time.Now()
+}
+
+func (a *app) sleep(ctx context.Context, d time.Duration) error {
+	if a.env.Sleep != nil {
+		return a.env.Sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (a *app) getenv(key string) string {
+	if a.env.Getenv != nil {
+		return a.env.Getenv(key)
+	}
+	return ""
+}
+
+func (a *app) stdout() io.Writer { return a.env.Stdout }
+func (a *app) stderr() io.Writer { return a.env.Stderr }
+
+func (a *app) stdin() io.Reader {
+	if a.env.Stdin != nil {
+		return a.env.Stdin
+	}
+	return strings.NewReader("")
+}
+
+// command is one entry of the subcommand table.
+type command struct {
+	name string
+	// usage is the line of the command in the list `peerbus help` prints.
+	usage string
+	// detail is the usage the command itself prints, for a command that says
+	// more there than its line of the list has room for. Empty means usage.
+	detail  string
+	summary string
+	run     func(a *app, ctx context.Context, args []string) error
+}
+
+// commands returns the subcommand table. It is the one place that holds the
+// usage of a command: the list of every command (Usage) and the command
+// itself (usageOf) both read it here.
+func commands() []command {
+	return []command{
+		{
+			name:    "login",
+			usage:   "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			summary: "log in to a broker", run: (*app).login,
+		},
+		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
+		{
+			name:    "status",
+			usage:   "status [--json] [--url URL] [--session NAME]",
+			summary: "show the broker, identity, session and signing", run: (*app).status,
+		},
+		{
+			name: "hmac", usage: "hmac set|clear",
+			summary: "store or remove the shared HMAC secret (read from stdin)", run: (*app).hmac,
+		},
+		{
+			name: "session", usage: "session use|show|list|rm",
+			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
+			summary: "manage the session of this directory", run: (*app).session,
+		},
+		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
+		{
+			name: "topic", usage: "topic create|info|list",
+			detail:  "topic create NAME | info NAME | list [PREFIX]",
+			summary: "create, inspect or list topics", run: (*app).topic,
+		},
+		{
+			name: "subscribe", usage: "subscribe TOPIC [--from FROM]",
+			detail:  "subscribe TOPIC [--from start|end|seq:N|session:NAME]",
+			summary: "subscribe the session to a topic", run: (*app).subscribe,
+		},
+		{
+			name: "unsubscribe", usage: "unsubscribe TOPIC",
+			summary: "unsubscribe the session from a topic", run: (*app).unsubscribe,
+		},
+		{
+			name:    "send",
+			usage:   "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
+			summary: "send a message", run: (*app).send,
+		},
+		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
+		{
+			name:    "pull",
+			usage:   "pull [--follow] [--json] [--no-ack] [--limit N]",
+			summary: "print unread messages and ack them", run: (*app).pull,
+		},
+	}
+}
+
+// usageOf returns the usage the command called name prints about itself.
+func usageOf(name string) string {
+	for _, c := range commands() {
+		if c.name == name {
+			if c.detail != "" {
+				return c.detail
+			}
+			return c.usage
+		}
+	}
+	return name
+}
+
+// Handles reports whether name is a command of this package.
+func Handles(name string) bool {
+	for _, c := range commands() {
+		if c.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Usage writes one line per command of this package to w.
+func Usage(w io.Writer) {
+	for _, c := range commands() {
+		_, _ = fmt.Fprintf(w, "  %-26s %s\n", c.usage, c.summary)
+	}
+}
+
+// RunContext runs one command and returns the exit code: 0 success, 1 a
+// failed operation, 2 a usage or configuration error. ctx ends a command that
+// waits (a login, a follow, a read of stdin).
+func RunContext(ctx context.Context, args []string, env Env) int {
+	if env.Stdout == nil {
+		env.Stdout = io.Discard
+	}
+	if env.Stderr == nil {
+		env.Stderr = io.Discard
+	}
+	a := &app{env: env}
+	if len(args) == 0 {
+		_, _ = fmt.Fprintf(env.Stderr, "%s: a command is required\n", programName)
+		return ExitUsage
+	}
+	for _, c := range commands() {
+		if c.name != args[0] {
+			continue
+		}
+		err := c.run(a, ctx, args[1:])
+		return a.report(err)
+	}
+	_, _ = fmt.Fprintf(env.Stderr, "%s: unknown command %q\n", programName, args[0])
+	return ExitUsage
+}
+
+// report prints an error as "peerbus: <message>" and maps it to an exit
+// code.
+func (a *app) report(err error) int {
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return ExitOK
+	}
+	var ee *exitError
+	if errors.As(err, &ee) {
+		if msg := ee.Error(); msg != "" {
+			_, _ = fmt.Fprintf(a.stderr(), "%s: %s\n", programName, msg)
+		}
+		return ee.code
+	}
+	_, _ = fmt.Fprintf(a.stderr(), "%s: %v\n", programName, err)
+	var ce *ConfigError
+	if errors.As(err, &ce) {
+		return ExitUsage
+	}
+	return ExitFailed
+}
+
+// flagSet returns a flag set that prints its complaints to stderr.
+func (a *app) flagSet(name, usage string) *flag.FlagSet {
+	fs := flag.NewFlagSet(programName+" "+name, flag.ContinueOnError)
+	fs.SetOutput(a.stderr())
+	fs.Usage = func() { _, _ = fmt.Fprintf(a.stderr(), "usage: %s %s\n", programName, usage) }
+	return fs
+}
+
+// commandFlags returns the flag set of the command called name, with the
+// usage the subcommand table holds for it.
+func (a *app) commandFlags(name string) *flag.FlagSet {
+	return a.flagSet(name, usageOf(name))
+}
+
+// parseFlags parses args and turns a failure into what a command returns:
+// flag.ErrHelp after -h, and errSilentUsage for anything else, because the
+// flag package has printed its complaint by then.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	err := fs.Parse(args)
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return err
+	}
+	return errSilentUsage
+}
+
+// parse parses args and rejects leftover arguments: the command takes none.
+func parse(fs *flag.FlagSet, args []string) error {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return errSilentUsage
+	}
+	return nil
+}
+
+// parseMixed parses args with flags allowed before, between and after the
+// positional arguments, and returns the positional ones. It rejects a count
+// outside [minArgs, 1].
+func parseMixed(fs *flag.FlagSet, args []string, minArgs int) ([]string, error) {
+	var pos []string
+	for {
+		if err := parseFlags(fs, args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) < minArgs || len(pos) > 1 {
+		fs.Usage()
+		return nil, errSilentUsage
+	}
+	return pos, nil
+}
+
+// resolve resolves the configuration for a command.
+func (a *app) resolve(flags Flags) (Resolved, error) {
+	return Resolve(flags, a.getenv, a.env.Cwd)
+}
+
+// What a command says when the configuration lacks the broker or the session.
+const (
+	hintNoBroker  = "no broker address: run `peerbus login --url URL` or set " + EnvURL
+	hintNoSession = "no session is set: run `peerbus session use NAME`"
+)
+
+// Dialed is what a client process has before it talks to the broker: the
+// resolved configuration, a client that carries the token, and the signer and
+// the verifiers of the HMAC secret when one is configured.
+type Dialed struct {
+	Resolved
+	// Client is the broker client, with the token.
+	Client *client.Client
+	// Signer signs outgoing messages; nil without a secret.
+	Signer trust.Signer
+	// Verifiers check incoming signatures; none without a secret.
+	Verifiers []trust.Verifier
+}
+
+// Dial resolves the configuration of a client process (the commands of this
+// package and the adapters share it) and builds what the process works with.
+// It needs a broker address and a token and says how to get them when one is
+// missing. Every error it returns is a usage or configuration error: the
+// process exits 2 with it.
+func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
+	r, err := Resolve(flags, getenv, cwd)
+	if err != nil {
+		return Dialed{Resolved: r}, err
+	}
+	if r.URL == "" {
+		return Dialed{Resolved: r}, usagef("%s", hintNoBroker)
+	}
+	if r.Token == "" {
+		return Dialed{Resolved: r}, usagef("%s", r.NoTokenHint())
+	}
+	d := Dialed{Resolved: r, Client: client.New(r.URL, r.Token)}
+	if d.Signer, d.Verifiers, err = hmacKeys(r.HMACSecret); err != nil {
+		return d, err
+	}
+	return d, nil
+}
+
+// hmacKeys returns the HMAC signer and verifier for a secret, and neither for
+// an empty one. A secret that is too short is a configuration error, never a
+// silently unsigned message.
+func hmacKeys(secret string) (trust.Signer, []trust.Verifier, error) {
+	if secret == "" {
+		return nil, nil, nil
+	}
+	s, err := trust.NewHMACSigner([]byte(secret))
+	if err != nil {
+		return nil, nil, configErrorf(err, "the HMAC secret")
+	}
+	v, err := trust.NewHMACVerifier([]byte(secret))
+	if err != nil {
+		return nil, nil, configErrorf(err, "the HMAC secret")
+	}
+	return s, []trust.Verifier{v}, nil
+}
+
+// conn is a command's connection to the broker: what Dial built, the resolved
+// configuration, a client carrying the token, and the signer and the
+// verifiers of the HMAC secret when one is configured.
+type conn struct {
+	a         *app
+	r         Resolved
+	client    *client.Client
+	signer    trust.Signer
+	verifiers []trust.Verifier
+}
+
+// connect resolves the configuration and builds a client. It needs a
+// broker address and a token and says how to get them when one is missing.
+func (a *app) connect() (*conn, error) {
+	d, err := Dial(Flags{}, a.getenv, a.env.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	return &conn{a: a, r: d.Resolved, client: d.Client, signer: d.Signer, verifiers: d.Verifiers}, nil
+}
+
+// session returns the resolved session name, or a usage error with the hint
+// that tells how to set one.
+func (c *conn) session() (string, error) {
+	if c.r.Session == "" {
+		return "", usagef("%s", hintNoSession)
+	}
+	return c.r.Session, nil
+}
+
+// peer returns the caller's full peer name "<login>/<session>" for display,
+// asking the broker for the login when the credentials file does not hold it.
+// A command that sends or receives messages uses messagingPeer.
+func (c *conn) peer(ctx context.Context) (string, error) {
+	session, err := c.session()
+	if err != nil {
+		return "", err
+	}
+	login, err := c.login(ctx)
+	if err != nil {
+		return "", err
+	}
+	return wire.PeerName(login, session), nil
+}
+
+// messagingPeer returns the peer name a command sends and receives as. The
+// login in it is always the broker's answer, not the stored one: with a
+// stored login that no longer matches the token (a static token that was
+// given to another login, an edited file) every send would be refused as a
+// sender mismatch, and every direct message would be dropped as addressed to
+// somebody else and acked, which loses it. A difference is noted on stderr.
+func (c *conn) messagingPeer(ctx context.Context) (string, error) {
+	session, err := c.session()
+	if err != nil {
+		return "", err
+	}
+	login, differs, err := c.client.BrokerLogin(ctx, c.r.Login)
+	if err != nil {
+		return "", apiFail(err, "cannot tell who you are")
+	}
+	if differs {
+		_, _ = fmt.Fprintf(c.a.stderr(),
+			"%s: note: the stored login is %s, but the broker knows this token as %s; working as %s. Run `peerbus login` to store it.\n",
+			programName, wire.NormalizeLogin(c.r.Login), login, login)
+	}
+	return wire.PeerName(login, session), nil
+}
+
+// sender builds a Sender for the resolved session.
+func (c *conn) sender(ctx context.Context) (*client.Sender, error) {
+	peer, err := c.messagingPeer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &client.Sender{
+		Client:  c.client,
+		Session: c.r.Session,
+		Peer:    peer,
+		Signer:  c.signer,
+		Clock:   c.a.now,
+	}, nil
+}
+
+// receiver builds a Receiver for the resolved session; its Self is the
+// caller's peer name and it verifies HMAC signatures when a secret is
+// configured.
+func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
+	peer, err := c.messagingPeer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &client.Receiver{
+		Self:      peer,
+		Verifiers: c.verifiers,
+		Dedupe:    client.NewDedupe(),
+		Logger:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
+	}, nil
+}
+
+// login returns the caller's login for display: the one in the credentials
+// file, else what the broker says.
+func (c *conn) login(ctx context.Context) (string, error) {
+	if c.r.Login != "" {
+		return c.r.Login, nil
+	}
+	who, err := c.client.WhoAmI(ctx)
+	if err != nil {
+		return "", apiFail(err, "cannot tell who you are")
+	}
+	return who.Login, nil
+}
+
+// jsonLine encodes v as one line of JSON that is safe to print: DEL and the
+// C1 controls of any string are written as escapes (framing.JSON), so the
+// line stays one line and holds no control character.
+func jsonLine(v any) ([]byte, error) {
+	raw, err := framing.JSON(v)
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
+
+// errInterrupted is what readInput returns when the command was told to stop
+// while it was waiting for input.
+var errInterrupted = errors.New("interrupted while waiting for input")
+
+// readInput reads r to its end, at most limit+1 bytes, or until ctx ends
+// (errInterrupted).
+//
+// A read from a terminal, or from a pipe whose writer stays open and silent,
+// has no end and cannot be given a context. Left to itself it would keep a
+// command alive through SIGINT and SIGTERM, which only cancel the context, so
+// the read runs in a goroutine of its own and the command stops waiting for
+// it when the context ends. The goroutine is left behind then; the process
+// is about to exit.
+func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		data, err := io.ReadAll(io.LimitReader(r, limit+1))
+		done <- result{data, err}
+	}()
+	select {
+	case res := <-done:
+		return res.data, res.err
+	case <-ctx.Done():
+		return nil, errInterrupted
+	}
+}
+
+// readSecret reads a single-line secret from stdin: at most limit bytes,
+// surrounding whitespace removed. It stops waiting when ctx ends.
+func (a *app) readSecret(ctx context.Context, limit int64) (string, error) {
+	data, err := readInput(ctx, a.stdin(), limit)
+	if err != nil {
+		return "", failWrap(err, "cannot read stdin")
+	}
+	if int64(len(data)) > limit {
+		return "", usagef("the value on stdin is longer than %d bytes", limit)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// DefaultEnv returns the Env of the running process.
+func DefaultEnv() Env {
+	cwd, _ := os.Getwd()
+	return Env{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+		Getenv: os.Getenv,
+		Cwd:    cwd,
+		Clock:  time.Now,
+	}
+}

@@ -6,134 +6,399 @@ disagree, the code wins — keep this file accurate.
 
 ## What this is
 
-peerbus is an **agent-agnostic, durable message bus**: one long-lived
-WebSocket broker holding an at-least-once SQLite queue, plus thin per-runtime
-adapter processes that connect to it on behalf of an agent (Claude Code,
-Hermes, Codex CLI, a bot). The broker is 100% agent-agnostic and **managed,
-long-lived** (compose/s6) — never spawned per session. Adapters are thin and
-mostly ephemeral, lifecycle owned by the host runtime: `--adapter=cc` *is* the
-MCP `claude/channel` server (inbound = push-wake that creates a turn in an
-idle Claude session; outbound = `bus.send`/`bus.broadcast`/`bus.peers`);
-`--adapter=generic` is a plain stdio MCP server with no push — the host calls
-`bus.drain` on its own schedule. Do not duplicate the protocol or rationale
-here; read [`README.md`](README.md),
-[`docs/wire-protocol.md`](docs/wire-protocol.md), and
-[`docs/cc2cc-parity.md`](docs/cc2cc-parity.md).
+peerbus is an **agent-agnostic, durable message bus**. One long-lived broker
+holds durable logs (topics, session inboxes, a broadcast log) in SQLite and
+serves one HTTP/JSON API plus an SSE event stream. Thin clients sit on that
+API: the `peerbus` CLI and two stdio MCP adapters (`--adapter=cc`, the Claude
+Code `claude/channel` server with push; `--adapter=generic`, no push, the host
+calls `bus_drain`). Identity is GitHub (device flow) or a static
+`login:token` list. Every delivered message has a trust tier computed by the
+receiver: `signed`, `attested` or `invalid`.
+
+The broker is **managed and long-lived** (compose/s6), never spawned per
+session. The broker/adapter split exists to design out the cc2cc orphaned
+per-session-server bug; do not collapse it.
+
+Read [`README.md`](README.md), [`docs/wire-protocol.md`](docs/wire-protocol.md)
+(the v2 specification) and [`docs/cc2cc-parity.md`](docs/cc2cc-parity.md)
+before changing behaviour. Do not duplicate the protocol here.
 
 ## Architecture map
 
-- `cmd/peerbus` — single multi-command CLI (`peerbus serve`,
-  `peerbus audit verify`, `peerbus adapter --adapter=<mode>`). Top-level
-  `--version` works before subcommand parsing.
-- `internal/wire` — envelope + control frame types, codec, canonical HMAC
-  form (load-bearing; see below).
-- `internal/hmac` — HMAC-SHA256 sign/verify over the canonical form;
-  `MinSecretLen = 32`.
-- `internal/store` — durable pure-Go SQLite (`modernc.org/sqlite`, WAL)
-  queue: at-least-once, dedupe-by-id, per-sender FIFO.
-- `internal/audit` — append-only blake3 hash-chain audit log
+- `cmd/peerbus` — the one multi-command binary: `serve`, `token list|revoke`,
+  `audit verify`, `adapter --adapter=cc|generic`, and every client command
+  (`login`, `logout`, `status`, `hmac`, `session`, `peers`, `topic`,
+  `subscribe`, `unsubscribe`, `send`, `message get`, `pull`), which dispatch to
+  `internal/cli`. `--version` works before subcommand parsing.
+- `internal/wire` — protocol types: names and their validators, the payload
+  (`BuildPayload`, `ParsePayload`), the message record, request and reply
+  types of every operation, the error codes and their HTTP statuses
+  (`IsCode` matches one), and every constant both sides of the API need (the
+  paths, the header values, the limits, `DefaultSource`, the `from` words).
+  A value the broker and a client must agree on is defined here, once.
+- `internal/version` — the build version (`Version`, stamped with `-ldflags
+  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile).
+- `internal/hmac` — HMAC-SHA256 sign/verify over bytes; `MinSecretLen = 32`.
+- `internal/trust` — `Classify` (the tier rules), signers and verifiers.
+- `internal/framing` — the delivery header, notice and prefixed body, channel
+  content and meta (the `Meta*` keys), the MCP `Instructions` text, and
+  `framing.JSON`, the one encoder for JSON that leaves the process with a
+  sender's string in it.
+- `internal/store` — SQLite (`modernc.org/sqlite`, WAL, no cgo): schema v2,
+  identities, tokens, sessions, logs, messages, subscriptions and cursors,
+  retention, the explicit v1 migration (`Migrate`, `OpenAudit`).
+- `internal/identity` — the `Provider` interface, the allow/deny policy, the
+  `static` provider, the `github` provider and `githubfake` (a fake GitHub for
+  tests).
+- `internal/audit` — append-only blake3 hash-chain
   (`hash = blake3(prev_hash || canonical_event)`).
-- `internal/broker` — WebSocket server, token auth, peer registry, routing
-  (direct/broadcast/ack/redelivery), config from `PEERBUS_*` env.
-- `internal/adapter` — broker-facing client, reconnect/resume, mandatory
-  consumer dedupe cache, cc + generic mode implementations, mode registry.
-- `internal/mcp` — stdio MCP server exposing `bus.*` tools for the generic
-  adapter.
-- `internal/channel` — Claude Code `claude/channel` MCP capability for the cc
-  adapter; wire shapes mirror `CHANNELS_SCHEMA.md`.
-- `internal/version` — build version string.
-- `internal/integration` — in-process cross-package + cc2cc-parity tests.
+- `internal/broker` — `Service` (one method per operation, transport
+  independent), the HTTP layer, auth, sessions, topics, send, pull/ack, the
+  stream hub, the rate limiter, the sweeper, config from `PEERBUS_*`.
+- `internal/brokertest` — a real broker inside a test, with a controllable
+  clock, probes of a session's state and the one polling wait
+  (`Eventually`).
+- `internal/client` — typed API client, SSE reader, `Sender`, `Follower`,
+  `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
+  of every retry loop) and `BrokerLogin` (the login a client works as).
+- `internal/cli` — the client commands, config files and the config lock;
+  `cli.Dial`, the start-up every client process shares.
+- `internal/mcp` — stdio MCP server and the `bus_*` tools; one table
+  (`tools`) holds the listing and the handler of each.
+- `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
+- `internal/channel` — the `claude/channel` capability for the cc adapter and
+  the adapter's own notices.
+- `internal/adapter` — the cc and generic modes, the mode registry, the
+  start-up both modes share (`connect.go`) and the push decision (`push.go`,
+  `procread_*.go`).
+- `internal/integration` — in-process cross-surface parity tests.
+- `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
+
+Import graph (no cycles): `wire` ← `trust` ← `framing`; `wire`, `trust` ←
+`client`; `store`, `identity`, `audit`, `wire` ← `broker`; `framing` ← `mcp`;
+`mcp`, `framing` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
+`adapter`; `client`, `framing` ← `cli`; `cli`, `adapter`, `broker` ←
+`cmd/peerbus`. `broker` never imports `client`. `mcptest` is imported by tests
+only.
 
 ## Build / test / run
 
 ```sh
-make build            # builds bin/peerbus (single multi-command binary)
-make test             # go test ./...
+make build            # bin/peerbus
+make test             # go test ./... -race -count=1
+make e2e              # go test -tags e2e -race -count=1 -timeout 300s ./e2e/...
+make cross            # build and vet linux/darwin/windows x amd64/arm64, no cgo
 make lint             # golangci-lint if present, else gofmt -l + go vet
-make deploy-validate  # docker compose config -q (skips+succeeds if no docker)
-go test ./...
-go test -race ./...   # CI runs this; must be clean
+make deploy-validate  # the s6 run script against a stand-in, and docker compose
+                      # config -q (the latter skips and succeeds without docker)
+gofumpt -l .          # prints nothing when formatted
 ```
 
-CI (`.github/workflows/ci.yml`) pins **Go 1.25** (= the `go` directive in
-`go.mod`, `go 1.25.0`) and runs gofmt check, `go vet`, build, `go test ./...`,
-then `go test -race ./...`. `modernc.org/sqlite` is pure-Go — **no cgo**, no C
-toolchain required.
+CI (`.github/workflows/test.yml`) runs the unit suite as a matrix on ubuntu,
+macos and windows (coverage floor 85% and upload on ubuntu only; the total is
+about 93%), a `cross-build` job, an `e2e` job on ubuntu, and a
+`release-config` job (`goreleaser check`, `make deploy-validate`, a build of
+the image). `lint.yml` runs golangci-lint (`.golangci.yml`) and a gofumpt
+check. The `e2e` build tag is set for vet (`go vet -tags e2e ./...`, in
+`make cross` too) and for golangci-lint (`run.build-tags`), so the e2e files
+are checked like the rest. The `go` directive in `go.mod` is the Go version CI
+uses. `modernc.org/sqlite` is pure Go: **no cgo**.
+The binary ships for linux, darwin and windows (amd64, arm64): write portable
+code (`filepath`, `os.UserConfigDir`, `os.Interrupt` with `syscall.SIGTERM`,
+no unix-only syscalls). A test that needs POSIX modes or signals skips on
+windows with `t.Skip` and a reason.
 
-Broker:
+Broker (exactly one provider):
 
 ```sh
-PEERBUS_LISTEN=0.0.0.0:47821 PEERBUS_TOKENS=t1,t2 ./peerbus serve
-./peerbus audit verify [--db PATH]   # walks the blake3 chain
+PEERBUS_STATIC_TOKENS=alice:<32+ chars>,bob:<32+ chars> peerbus serve
+PEERBUS_GITHUB_CLIENT_ID=<id> PEERBUS_GITHUB_ALLOWED_ORGS=example-org peerbus serve
+peerbus audit verify [--db PATH]
+peerbus token list|revoke --login LOGIN [--db PATH]
 ```
 
-`serve` config loads from env: `PEERBUS_LISTEN` (default `127.0.0.1:47821`),
-`PEERBUS_TOKENS` (comma-separated, ≥1 required), `PEERBUS_DB` (default
-`peerbus.db`; the `--db` flag sets the base, env overrides). Missing tokens is
-a fatal config error. The broker never reads `PEERBUS_HMAC_SECRET` (only the
-adapters sign and verify, so a broker host cannot forge a message); `serve`
-warns when it is set.
+Broker env (`internal/broker/config.go`): `PEERBUS_LISTEN` (default
+`127.0.0.1:47821`), `PEERBUS_DB` (`peerbus.db`), `PEERBUS_STATIC_TOKENS`,
+`PEERBUS_GITHUB_CLIENT_ID`, `PEERBUS_GITHUB_ALLOWED_ORGS`,
+`PEERBUS_GITHUB_ALLOWED_USERS`, `PEERBUS_GITHUB_DENIED_USERS`,
+`PEERBUS_GITHUB_ORG_TOKEN`, `PEERBUS_GITHUB_RECHECK` (1h),
+`PEERBUS_GITHUB_URL`, `PEERBUS_GITHUB_API_URL`, `PEERBUS_TOKEN_TTL` (0),
+`PEERBUS_RETENTION` (720h), `PEERBUS_SESSION_TTL` (720h), `PEERBUS_RATE_LIMIT`
+(30; 0 off), `PEERBUS_RATE_WINDOW` (10m), `PEERBUS_MAX_MESSAGE_BYTES`
+(262144). Both providers or neither, and `PEERBUS_TOKENS` (v1), are fatal
+config errors. The broker never reads `PEERBUS_HMAC_SECRET`; `serve` warns
+when it is set. `token` and `audit verify` read `--db`, not `PEERBUS_DB`.
 
-Adapter:
-
-```sh
-peerbus adapter --adapter=generic   # or --adapter=cc
-```
-
-Env: `PEERBUS_URL`, `PEERBUS_NAME`, `PEERBUS_TOKEN`, `PEERBUS_HMAC_SECRET`.
-Fail-fast (exit 2): missing `PEERBUS_URL`, missing `PEERBUS_TOKEN`,
-`PEERBUS_HMAC_SECRET` shorter than `hmac.MinSecretLen` (32), or empty
-`PEERBUS_NAME` when `--adapter=generic` (cc auto-mints a friendly
-`<adjective>-<noun>-<3-char-base36>` name — see `internal/channel`).
-Missing/unknown `--adapter` is also exit 2.
+Client env: `PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
+`PEERBUS_HMAC_SECRET` (at least 32 bytes), `PEERBUS_SESSION`. The cc adapter
+also reads `PEERBUS_PUSH` (see the invariant on push; set it on the launch,
+never in the `env` block of `.mcp.json`) and `PEERBUS_SERVER_NAME` (the key of
+the server in `.mcp.json`, default `peerbus`, which the channel flag names).
+`PEERBUS_NAME` (v1) is an exit-2 error in an adapter; the CLI commands do not
+read it. Adapters fail fast (exit 2) on a missing broker address, token or
+(generic) session, a short HMAC secret, a missing or unknown `--adapter`, and
+(cc) a `PEERBUS_PUSH` that is none of `1`/`true`/`on`/`0`/`false`/`off`. They do not
+need the broker at start: a mode serves MCP at once and connects next to it,
+with retries, and exits 1 only on an answer that will not change (a refused
+token). There is no token flag: a token comes from `PEERBUS_TOKEN` or the
+credentials file.
 
 ## Load-bearing invariants — do NOT break
 
-- **HMAC canonical form** (`internal/wire` codec): the signed bytes are a
-  fixed-field-order subset (`protocol_version, id, from, to, ts, source,
-  kind, body`) with `hmac` omitted and `body` spliced in **verbatim** as a
-  `json.RawMessage` — never decoded and re-marshalled (re-marshalling
-  reorders keys and breaks cross-language verification). Every field always
-  present, no omitempty. Absent body ⇒ literal `null`.
-- **Dedupe by signed `envelope.id`**; **ack by `wire.Deliver.DeliveryKey`**,
-  never by `envelope.id`.
-- The broker **MUST** set `DeliveryKey` on every deliver frame: direct =
-  `envelope.id`; broadcast = `"<original-id>|<recipient-name>"`. Empty/absent
-  `DeliveryKey` is a protocol error — the client drops without acking.
-- The broker **never mutates the signed envelope**. Broadcast copies carry
-  the sender's verbatim signed bytes; broadcast integrity is end-to-end HMAC.
-  The per-recipient key rides on `DeliveryKey`, outside the HMAC subset.
-- **Audit hash-chain needs a single serialized writer** — one broker-owned
-  `audit.Appender`. Do not introduce a second concurrent audit writer.
-- **Exact-match protocol version** (`"v1"`), no negotiation.
-- **Broadcast: no backfill** — recipients snapshotted at send time.
-- The broker is a **managed long-lived service, never per-session**. The
-  broker/adapter split exists to design out the cc2cc orphaned
-  per-session-server bug; do not collapse it.
+- **Signatures cover the exact payload string.** The sender produces the
+  payload JSON text; a signature is over its UTF-8 bytes. Never decode and
+  re-encode a payload to verify or to store it (key order and escaping would
+  change). The payload must be valid UTF-8 and have no repeated top-level
+  member.
+- **The broker stores and returns payload bytes verbatim.** It never mutates
+  a signed payload. Its own attestation (`attestation.from`, `sig_check`) sits
+  beside the payload, outside any signature.
+- **The sender is bound to the authenticated identity.** A payload `from` that
+  is not `<login>/<session>` of the caller is `sender_mismatch`.
+- **Peer names are canonical lowercase** in the login part, everywhere on the
+  wire. The broker never rewrites a name inside a payload; the CLI lowercases
+  the login part of `--to` before it builds the payload.
+- **Ack by `(log, seq)`, dedupe by message id, never ack past an unconsumed
+  record.** Acks are cumulative per log (`max(cursor, seq)`). A consumer that
+  fails on a record stops and re-reads from its cursor.
+- **A cursor never passes a record that was not handed to its session since
+  the cursor was placed.** Two rules in the store keep an ack from an earlier
+  state from doing that. A log name never numbers again: a removed log leaves
+  its head in `retired_logs`, and `insertLog` starts a log of that name from
+  it, so `(log, seq)` names one message for good. And a cursor placed below
+  the head starts a replay (`replays`): `store.Ack` does not apply an ack
+  beyond what was handed out since (`Service.handing`, `store.Handed`). Code
+  that hands records to a session (a new delivery path) calls `handing`
+  before they leave; code that removes a log calls `retireLog`.
+- **The seen-id cache holds an id only while its ack is outstanding.** When the
+  ack is confirmed the id is forgotten (`Receiver.Forget`), so a rewind
+  (`subscribe` with `from`) is surfaced again. At `caught-up` the follower
+  empties the cache (`Receiver.ForgetAll`). The cache is a plain set and never
+  evicts: an evicted id is a redelivery shown twice.
+- **The generic adapter acks a batch on the next drain and at no other time.**
+  It acks nothing when it ends (stdin closed, a signal): a host that crashed
+  in the middle of a batch closes the pipe like one that exits in good order.
+  The batch comes again at the next start. A duplicate is acceptable, a loss
+  is not. Do not add an ack on shutdown, or before a cursor move:
+  `bus_subscribe` with `from` and `bus_unsubscribe` ack nothing. They note the
+  topic (`genericBus.cursorMoved`), and the next drain drops the pending ack
+  and the cached ids of that topic before anything else, so the replay is not
+  taken for a redelivery when the ack of the old batch fails.
+- **A drain whose result did not reach the host is taken back.** What a drain
+  returns is pending at once, so the MCP server tells the bus when the reply
+  of a `bus_drain` was not written or the host withdrew the call, before the
+  reply or after it (`mcp.Drained.Undelivered`, `onUndelivered`). The batch
+  then leaves the pending acks and the seen-id cache and comes again. A tool
+  whose reply hands something over that must not count as received on a lost
+  reply registers with `onUndelivered`; never ack on the strength of a reply
+  that may not have been written. The replies of a JSON-RPC batch are written
+  together after its last member ran, so a batch drains once: a second
+  `bus_drain` in it is refused before it reaches the bus
+  (`mcp.batchState`), and each `tools/call` of a batch is a call of its own
+  for `notifications/cancelled` and for `onUndelivered`.
+- **One stream per session, attached to the hub before its backlog is read.**
+  Streams re-check the token and the policy on every keep-alive.
+- **Single audit writer.** One broker-owned `audit.Appender`. No second process
+  appends audit rows: `peerbus token revoke` writes none, so an operator
+  revocation is not audited. Do not add a second concurrent writer.
+- **Migration only through `serve`.** `store.Open` refuses a v1 database
+  (`ErrNeedsMigration`) and a newer one (`ErrNewerSchema`); `OpenAudit` opens
+  any version and changes nothing.
+- **Exact-match protocol version `v2`**, no negotiation.
+- **Broadcast has no backfill.** A session reads the broadcast log from the
+  head at the moment the session was created.
+- **No echo.** `Unread` leaves out the session's own messages on every log.
+- **A subscribed topic is never pruned.** A topic goes only when it has no
+  messages, no subscriptions and no activity inside the retention window.
+- **The broker is a managed long-lived service, never per session.**
+- **Invalid messages are dropped before any surface.** The client library logs
+  them, acks them and moves on. The tier is computed by the receiver
+  (`trust.Classify`), including the check that a direct message names the
+  receiving session. A lookup by id (`message get`) has no receiving session
+  and skips only that check; its `--json` form is the one place an invalid
+  record is printed, always with `"tier":"invalid"`, the reason and no framed
+  text. Nothing prints a record that was not classified.
+- **An identity is the account, not the name.** A GitHub identity is bound to
+  the numeric id (`Subject`); a login name can pass to another account. A
+  decision about an identity that is taken by name (the org member check of
+  the re-check) is confirmed against the id (`GitHub.holderOf`) before it
+  keeps anybody's access. An answer that decides nothing never revokes. The
+  results of a re-check are applied to the account they were decided about:
+  `store.SetIdentityChecked` and `store.RevokeTokensOf` take the identity and
+  change the login only while its row still has that provider and subject, in
+  one statement or transaction, because the provider is asked under no hold
+  and the login can change hands meanwhile. `RevokeTokensFor` (by name) is
+  for the operator command alone.
+- **A minted cc session name is minted once per run** (`ccMode.mint`) and
+  tried again as it is while the broker cannot be reached: a create whose
+  answer was lost may have been carried out, and another name would leave
+  that session behind. `session_exists` for a name with an unanswered create
+  is settled by the age of the session on the broker's clock
+  (`ccMode.createdHere`); any other `session_exists` rotates the name.
+- **Body lines are prefixed and escaped.** Every body line starts with `| `;
+  line breaks of every Unicode kind become `\n`; a tab stays; other control
+  characters and invalid UTF-8 become U+FFFD, so no control character of a
+  body but the tab reaches a surface. Inside the channel tag the body is also
+  escaped (`&`, `<`, `>`). JSON that carries a sender's string out of the
+  process (`pull --json`, every line of the MCP server) goes through
+  `framing.JSON`, which escapes DEL and the C1 controls.
+- **`source` is a label the sender chose.** Only `from` (bound to the
+  authenticated login) and the tier say who sent a message. Nothing keys a
+  rule on `source`, and in the channel meta it is `msg_source`, because Claude
+  Code sets the `source` attribute of the tag itself.
+- **A client works as the login the broker names** (`whoami`, through
+  `client.BrokerLogin`), not the one in the credentials file: the adapters and
+  the commands that send or receive.
+  A stale stored login would drop every direct message as addressed to
+  somebody else, and ack it.
+- **The cc adapter attaches and acks only when push is on.** Push is on only
+  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected channel
+  flag naming this server on the nearest ancestor that is Claude Code, when
+  that one is not a `-p`/`--print` run (`adapter.DecidePush`, decided once in
+  `cmd/peerbus/adapter.go` and passed as `Config.Push`). The walk ends at the
+  first Claude Code process (`isClaudeCode`: argv[0] named `claude`, or a
+  `node`/`bun`/`deno` running a `claude` script or a file of the npm package)
+  whether or not it is flagged, so a `claude -p` started inside a channel
+  session does not inherit push from it; a channel flag on a process that is
+  not recognised as Claude Code ends it with push off. Whenever detection is
+  in doubt, push is off. Claude Code drops a push silently when the session
+  did not load the server as a channel, and the adapter is started from
+  `.mcp.json` in every such session, so the default is off. Push on: nothing is
+  pushed before `notifications/initialized`, and a push counts as consumed
+  only when the write to stdout succeeded. Push off: no stream is attached, no
+  notification is sent (not even a notice), no `claude/channel` capability is
+  declared, nothing is acked by itself, and the adapter serves `bus_drain`
+  through the same `genericBus` as the generic mode, with `Receiver.Self` set
+  once connected. An explicit `PEERBUS_PUSH` always beats detection; a value
+  that is none of the above is exit 2. Do not change when the adapter attaches
+  or acks without keeping this rule.
+- **A stored token is sent only to the broker that issued it** (`cli.sameBroker`).
+  `logout` revokes the stored token only and never touches `PEERBUS_TOKEN`.
+- **`credentials.json` and `sessions.json` change only through
+  `cli.UpdateCredentials` / `cli.UpdateBindings`**, under the lock of the
+  config directory. `pending-login.json` (a device-flow login between
+  `--start` and `--finish`) is written and removed without it.
+- **Login reuse is handled inside the store call** that records the new holder
+  (`Login`, `UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors
+  and inbox of the former holder are deleted in the same transaction.
+- **A login and its token are one transaction** (`store.Login`, called by
+  `Service.admit` alone). Never record an identity and create its token in two
+  calls: a hand-over between them gives the former holder a token of the new
+  one.
+- **Every authenticated operation runs under `Service.hold`**, and a hand-over
+  (`Service.admit`) waits for all of them. The check of the token that counts
+  is the one after the body was read; the one before only refuses early. A
+  new entry point of the API (another transport, a new handler) authenticates
+  and works under one hold, and holds nothing while it reads a request or
+  writes a reply.
+
+## Patterns and pitfalls
+
+- **A page is bounded by records and by bytes.** `store.Unread` takes a limit
+  and a byte budget (`Config.pageBytes`, 1 MiB, unexported) and always returns
+  the first unread message. Only `more` says whether a client has everything;
+  never treat a short page as the end. Tests make a page end early with
+  `broker.WithPageBytes` / `brokertest.WithPageBytes`.
+- **Deadlines live in the HTTP layer.** The read deadline of a request body is
+  set in `api.ServeHTTP` before the path is looked at, and the write deadline
+  in `api.writeJSON` and, for an event of a stream, in `eventWriter.send`; all
+  three scale with size (`transferTimeout`). A handler adds none of its own.
+  The client's stream watchdog counts every part of a line that arrives
+  (`EventStream.readLine`), or a large record over a slow line looks idle.
+  `Service` holds no HTTP code but its three entry points (`Handler`, `Serve`,
+  `ListenAndServe`).
+- **Moving a cursor and reading the stream are ordered by one lock.** Code that
+  places a cursor (`subscribe`, `unsubscribe`) holds `hub.holdPlacement` from
+  before the store write until `subscriptionChanged` has told the stream, or
+  the stream resends records that were already acked.
+- **A table that joins schema version 2 goes into `schema_added.sql`**, as
+  `CREATE TABLE IF NOT EXISTS`, and starts empty: `store.Open` runs that file
+  on every database at version 2. A change to an existing table is a
+  migration and needs a schema version.
+- **Test knobs are unexported or injected, never environment variables.**
+  `broker.Config` timing fields, `client.Client.CallTimeout` and
+  `StreamIdle`, `cli.Env.Clock` and `cli.Env.Sleep`. A test never waits on real
+  time to get a deterministic result.
+- **Test secrets are built, not written.** The secret scanner blocks a literal
+  32-character secret in a test; build it with `strings.Repeat`.
+- **Windows.** A config file is replaced through `renameOver`, which retries
+  the rename on windows (a reader can hold the file for an instant). The `e2e`
+  suite needs POSIX signals and exits 0 on windows.
+- **Argument errors of an MCP tool are in-band** `isError` results, not
+  JSON-RPC errors. `bus_drain` exists only for a bus that implements
+  `mcp.Drainer`; for any other (the cc adapter) it is an unknown tool, not an
+  inert one.
+- **The MCP server reads while a tool runs.** A `tools/call` runs on its own
+  goroutine, after the calls before it, so the read loop answers `ping` and
+  takes `notifications/cancelled`. `Serve` looks at its context in one place,
+  next to the read, and returns without waiting for the read: closing
+  `os.Stdin` does not interrupt a blocked read of a pipe.
+- **Push detection reads the process tree and must stay pure.** The matcher
+  (`detectPush`, `scanChannelFlags`) takes a `procReader` and is tested with a
+  fake; the readers are per OS and must return the exact argument vector
+  (`procread_linux.go` reads `/proc`, parsing `stat` after the last `)`;
+  `procread_darwin.go` reads sysctl `kern.proc.pid` and `kern.procargs2`,
+  parsed by `parseProcArgs2`, which has no build tag so its fixture tests run
+  everywhere; windows and the other unixes have none, so push is off there
+  unless forced). Never rebuild argv from `ps` output: it joins the
+  arguments, and a prompt that holds the flag would read as the flag. Any
+  read error means "not detected", never a failed start; the log line says
+  why and never prints a command line. A test never leaves the push mode to
+  the process tree: the in-process tests set `Config.Push`, `cmd/peerbus`
+  tests and the `e2e` suite set `PEERBUS_PUSH`, and the e2e detection cases
+  run the adapter under `e2e/testdata/chainhelper`, built as `claude` so that
+  it is recognised as Claude Code and ends the walk (a hard link named
+  `launcher` plays a wrapper that is looked through); its own argv carries
+  the options a case wants found.
+- **An adapter is not connected when `initialize` is answered.** The mode
+  reaches the broker next to serving MCP. A test that needs the session to
+  exist calls a tool first (`bus_peers` waits for the connection); the test
+  hosts have a `connect` helper for that.
+- **A test of "ends on its context" must reach the blocked read first.**
+  Cancel only after a round trip has shown the server is up, with a stdin
+  that is not a Closer, or the test passes on an early return.
 
 ## Testing conventions
 
 - Table-driven tests; every package has tests; all must pass including
   `go test -race ./...` before a change lands.
-- Broker/adapter tests use an in-process `httptest` broker plus a
-  `coder/websocket` client harness.
+- Broker-facing tests use `internal/brokertest` (a real broker, a SQLite file
+  in a temp dir, a clock the test moves) and `githubfake` for the GitHub
+  provider. Its probes read the state of a session the way the API reports it
+  (`Cursor`, `Unread`, `Attached`, and `WaitCursor`, `WaitDrained`,
+  `WaitAttached`), and `brokertest.Clock` is the hand-moved clock for anything
+  else. The tests of `internal/broker` and `internal/store` keep helpers of
+  their own, because `brokertest` imports both packages.
 - The `--adapter` mode registry (`internal/adapter/mode.go`) is a **package
-  global**. Tests that `Register` a mode MUST restore state with
-  `unregisterMode(name)` via `t.Cleanup` (see `client_test.go`,
-  `parity_test.go`).
+  global**. A test that `Register`s a mode restores state with
+  `unregisterMode(name)` in `t.Cleanup`.
+- No `time.Sleep` as synchronisation; every test that waits has a timeout. A
+  test that has no channel to wait on polls with `brokertest.Eventually`,
+  never with a loop of its own.
+- MCP hosts in tests are `internal/mcptest` (handshake in two steps, every
+  wait bounded, a write to a server that has ended fails instead of hanging).
+- The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`). With
+  `-race` its `TestMain` builds the binary with the race detector too.
+- A test must be able to fail: when you fix or add one for a behaviour, break
+  the behaviour once and see the test fail.
 
 ## Commit convention
 
-Scoped Conventional Commits, **lowercase** description, matching existing
-history: `feat(...)`, `fix:`, `refactor:`, `docs:`.
+Scoped Conventional Commits, **lowercase** description: `feat(scope): ...`,
+`fix(scope): ...`, `docs: ...`. No `Co-Authored-By` trailer.
+
+## Public repo rule
+
+No company, host, private-network or person names in code, tests, fixtures, docs or
+commit messages. Use `alice`, `bob`, `example-org`, `broker.example` and the
+topic `conflict/widgets/12+15`.
 
 ## Claude channel schema (authoritative source)
 
-The authoritative `claude/channel` wire schema is
-[`CHANNELS_SCHEMA.md`](CHANNELS_SCHEMA.md), summarized for the cc adapter in
+[`CHANNELS_SCHEMA.md`](CHANNELS_SCHEMA.md) is the authoritative `claude/channel`
+wire schema, summarized for the cc adapter in
 [`docs/spikes/claude-channel-handshake.md`](docs/spikes/claude-channel-handshake.md).
-Real interactive-Claude end-to-end verification is Post-Completion / manual
-only — see
-[`docs/manual-e2e-claude-channel.md`](docs/manual-e2e-claude-channel.md); the
-schema itself is fully covered by automated tests
+Real interactive-Claude verification is manual only: see
+[`docs/manual-e2e-claude-channel.md`](docs/manual-e2e-claude-channel.md). The
+schema itself is covered by automated tests
 (`internal/channel/channel_test.go`).

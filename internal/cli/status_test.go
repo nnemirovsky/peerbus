@@ -1,0 +1,425 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// loggedIn logs alice in to b in env.
+func loggedIn(t *testing.T, env *cliEnv, b *brokertest.Broker) {
+	t.Helper()
+	env.stdin = b.Token("alice")
+	runCLI(t, env, "login", "--url", b.URL()).wantCode(t, 0)
+}
+
+// ensureSession creates alice's session on the broker.
+func ensureSession(t *testing.T, b *brokertest.Broker, name string) {
+	t.Helper()
+	c := client.New(b.URL(), b.Token("alice"))
+	if _, err := c.SessionEnsure(context.Background(), wire.SessionEnsureRequest{Session: name}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func statusJSON(t *testing.T, env *cliEnv, args ...string) statusReport {
+	t.Helper()
+	r := runCLI(t, env, append([]string{"status", "--json"}, args...)...).wantCode(t, 0)
+	var rep statusReport
+	if err := json.Unmarshal([]byte(r.stdout), &rep); err != nil {
+		t.Fatalf("status --json printed %q: %v", r.stdout, err)
+	}
+	return rep
+}
+
+// TestStatusFullyConfigured: broker, identity, session, subscriptions and
+// signing are all reported.
+func TestStatusFullyConfigured(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	ensureSession(t, b, "laptop")
+	env.set(EnvSession, "laptop")
+	env.stdin = secret32
+	runCLI(t, env, "hmac", "set").wantCode(t, 0)
+
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	for _, want := range []string{
+		"peerbus " + version.Version,
+		"broker:   " + b.URL() + " (credentials file), protocol v2, version " + version.Version + ", static provider",
+		"identity: alice (static, admitted via static; token from the credentials file, never expires)",
+		"session:  alice/laptop (environment), no stream attached",
+		"subscriptions:",
+		"inbox",
+		"broadcast",
+		"signing:  hmac-sha256 (secret from the credentials file)",
+	} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	if strings.Contains(r.stdout, "mismatch") || strings.Contains(r.stdout, "problem") {
+		t.Errorf("status reports a problem that is not there:\n%s", r.stdout)
+	}
+}
+
+// TestStatusJSONShape: the JSON object has the documented members and the
+// subscriptions are an array even when empty.
+func TestStatusJSONShape(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	ensureSession(t, b, "laptop")
+	env.set(EnvSession, "laptop")
+
+	r := runCLI(t, env, "status", "--json").wantCode(t, 0)
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(r.stdout), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"version", "broker", "identity", "session", "subscriptions", "signing"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("status --json has no %q member: %s", key, r.stdout)
+		}
+	}
+	if _, ok := raw["problems"]; ok {
+		t.Errorf("status --json reports problems: %s", r.stdout)
+	}
+	if strings.Count(strings.TrimSpace(r.stdout), "\n") != 0 {
+		t.Errorf("status --json printed more than one line: %q", r.stdout)
+	}
+
+	rep := statusJSON(t, env)
+	if !rep.Broker.Reachable || rep.Broker.ProtocolVersion != "v2" || rep.Broker.Provider != "static" || rep.Broker.Mismatch != "" {
+		t.Errorf("broker = %+v", rep.Broker)
+	}
+	if !rep.Identity.LoggedIn || rep.Identity.Login != "alice" || rep.Identity.TokenFrom != SourceFile || rep.Identity.ExpiresAt != nil {
+		t.Errorf("identity = %+v", rep.Identity)
+	}
+	if !rep.Session.Exists || rep.Session.Peer != "alice/laptop" || rep.Session.Attached || rep.Session.From != SourceEnv {
+		t.Errorf("session = %+v", rep.Session)
+	}
+	if len(rep.Subscriptions) != 2 {
+		t.Errorf("subscriptions = %+v, want the inbox and the broadcast log", rep.Subscriptions)
+	}
+	if rep.Signing.HMAC {
+		t.Errorf("signing = %+v", rep.Signing)
+	}
+}
+
+// TestStatusShowsUnreadCounts: a message waiting in the inbox shows up as
+// unread.
+func TestStatusShowsUnreadCounts(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	ensureSession(t, b, "laptop")
+	env.set(EnvSession, "laptop")
+
+	bob := client.New(b.URL(), b.Token("bob"))
+	ctx := context.Background()
+	if _, err := bob.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "phone"}); err != nil {
+		t.Fatal(err)
+	}
+	s := &client.Sender{Client: bob, Session: "phone", Peer: "bob/phone"}
+	if _, err := s.Send(ctx, wire.KindDirect, "alice/laptop", []byte(`{"text":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	var unread int64
+	for _, sub := range statusJSON(t, env).Subscriptions {
+		if sub.Log.Kind == wire.KindDirect {
+			unread = sub.Unread
+		}
+	}
+	if unread != 1 {
+		t.Fatalf("the inbox shows %d unread, want 1", unread)
+	}
+}
+
+// TestStatusNotLoggedIn: with an address and no token, the identity line
+// says how to log in and the rest still reports.
+func TestStatusNotLoggedIn(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	env.set(EnvURL, b.URL())
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	for _, want := range []string{"broker:   " + b.URL() + " (environment)", "identity: not logged in: run `peerbus login`", "session:  no session is set"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	rep := statusJSON(t, env)
+	if rep.Identity.LoggedIn || rep.Identity.Error == "" || !rep.Broker.Reachable {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// TestStatusNothingConfigured: no address, no token: still a report.
+func TestStatusNothingConfigured(t *testing.T) {
+	env := newCLIEnv(t)
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "broker:   no broker address") || !strings.Contains(r.stdout, "signing:  none") {
+		t.Fatalf("status output:\n%s", r.stdout)
+	}
+}
+
+// TestStatusBrokerDown: an unreachable broker is a line, not a failure.
+func TestStatusBrokerDown(t *testing.T) {
+	env := newCLIEnv(t)
+	url := deadURL(t)
+	if err := SaveCredentials(env.configDir(), Credentials{URL: url, Token: "t0k3n", Login: "alice"}); err != nil {
+		t.Fatal(err)
+	}
+	env.set(EnvSession, "laptop")
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	for _, want := range []string{url + " (credentials file) is not reachable", "identity: cannot check the token", "session:  laptop"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status output lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	if strings.Contains(r.stdout, "t0k3n") {
+		t.Errorf("status printed the token:\n%s", r.stdout)
+	}
+	rep := statusJSON(t, env)
+	if rep.Broker.Reachable || rep.Broker.Error == "" || rep.Identity.LoggedIn {
+		t.Fatalf("report = %+v", rep)
+	}
+}
+
+// TestStatusRejectedToken: a token the broker refuses is reported on the
+// identity line.
+func TestStatusRejectedToken(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	env.set(EnvURL, b.URL())
+	env.set(EnvToken, "a-token-this-broker-never-issued-0123456789")
+	rep := statusJSON(t, env)
+	if rep.Identity.LoggedIn || !strings.Contains(rep.Identity.Error, "unauthorized") || rep.Identity.TokenFrom != SourceEnv {
+		t.Fatalf("identity = %+v", rep.Identity)
+	}
+}
+
+// TestStatusNoSession: logged in, no session set.
+func TestStatusNoSession(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "session:  no session is set: run `peerbus session use NAME`") {
+		t.Fatalf("status output:\n%s", r.stdout)
+	}
+	rep := statusJSON(t, env)
+	if rep.Session.Name != "" || rep.Session.Error == "" || len(rep.Subscriptions) != 0 {
+		t.Fatalf("session = %+v, subscriptions = %+v", rep.Session, rep.Subscriptions)
+	}
+}
+
+// TestStatusSessionNotOnTheBroker: a session name that was never ensured is
+// reported with the command that creates it.
+func TestStatusSessionNotOnTheBroker(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	r := runCLI(t, env, "status", "--session", "ghost").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "alice/ghost does not exist on the broker: run `peerbus session use ghost`") {
+		t.Fatalf("status output:\n%s", r.stdout)
+	}
+	if !strings.Contains(r.stdout, "(flag)") {
+		t.Fatalf("the source of the session is not named:\n%s", r.stdout)
+	}
+}
+
+// TestStatusSessionFromBinding: the session of a bound directory is found
+// and its source named.
+func TestStatusSessionFromBinding(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	loggedIn(t, env, b)
+	ensureSession(t, b, "laptop")
+	if err := SaveBindings(env.configDir(), Bindings{env.cwd: "laptop"}); err != nil {
+		t.Fatal(err)
+	}
+	rep := statusJSON(t, env)
+	if rep.Session.From != SourceBinding || rep.Session.BoundDir != env.cwd || !rep.Session.Exists {
+		t.Fatalf("session = %+v", rep.Session)
+	}
+}
+
+// TestStatusVersionMismatch: a broker of another version, or of another
+// protocol, is flagged.
+func TestStatusVersionMismatch(t *testing.T) {
+	tests := []struct {
+		name            string
+		brokerVersion   string
+		protocolVersion string
+		want            string
+	}{
+		{"other build", "9.9.9", wire.ProtocolVersion, "this binary is " + version.Version + ", the broker 9.9.9"},
+		{"other protocol", version.Version, "v3", "this binary speaks protocol v2, the broker v3"},
+		{"same", version.Version, wire.ProtocolVersion, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(wire.InfoReply{
+					ProtocolVersion: tt.protocolVersion,
+					BrokerVersion:   tt.brokerVersion,
+					Auth:            wire.InfoAuth{Provider: "static"},
+				})
+			}))
+			t.Cleanup(srv.Close)
+			env := newCLIEnv(t)
+			env.set(EnvURL, srv.URL)
+			rep := statusJSON(t, env)
+			if rep.Broker.Mismatch != tt.want {
+				t.Fatalf("mismatch = %q, want %q", rep.Broker.Mismatch, tt.want)
+			}
+			out := runCLI(t, env, "status").wantCode(t, 0).stdout
+			if got := strings.Contains(out, "version mismatch: "+tt.want); tt.want != "" && !got {
+				t.Fatalf("human output does not flag the mismatch:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestStatusReportsConfigProblems: a short secret or a corrupt file is a
+// problem line, and what can still be resolved is reported.
+func TestStatusReportsConfigProblems(t *testing.T) {
+	b := brokertest.New(t)
+	env := newCLIEnv(t)
+	env.set(EnvURL, b.URL())
+	env.set(EnvHMACSecret, "short")
+	r := runCLI(t, env, "status").wantCode(t, 0)
+	if !strings.Contains(r.stdout, "problem:  the HMAC secret from the environment is shorter than 32 bytes") ||
+		!strings.Contains(r.stdout, "signing:  none") || !strings.Contains(r.stdout, "broker:   "+b.URL()) {
+		t.Fatalf("status output:\n%s", r.stdout)
+	}
+}
+
+// TestStatusUsage: arguments are refused with exit 2.
+func TestStatusUsage(t *testing.T) {
+	env := newCLIEnv(t)
+	runCLI(t, env, "status", "extra").wantCode(t, 2)
+	runCLI(t, env, "status", "--nope").wantCode(t, 2)
+}
+
+// otherHost is a server that is not the broker of a stored login. It answers
+// like a broker would and records the Authorization header of every request.
+type otherHost struct {
+	*httptest.Server
+	mu   sync.Mutex
+	auth map[string][]string
+}
+
+func newOtherHost(t *testing.T) *otherHost {
+	t.Helper()
+	h := &otherHost{auth: map[string][]string{}}
+	h.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.auth[r.URL.Path] = append(h.auth[r.URL.Path], r.Header.Get("Authorization"))
+		h.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case wire.PathInfo:
+			_ = json.NewEncoder(w).Encode(wire.InfoReply{ProtocolVersion: wire.ProtocolVersion, BrokerVersion: version.Version})
+		case wire.PathWhoAmI:
+			_, _ = w.Write([]byte(`{"login":"mallory","provider":"static","via":"static","token":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(h.Close)
+	return h
+}
+
+// requests returns the paths that were asked for and every Authorization
+// header that arrived.
+func (h *otherHost) requests() (paths, headers []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for path, hs := range h.auth {
+		paths = append(paths, path)
+		for _, v := range hs {
+			if v != "" {
+				headers = append(headers, v)
+			}
+		}
+	}
+	return paths, headers
+}
+
+// TestStoredTokenIsNotSentToAnotherBroker: after a login to one broker, an
+// address from PEERBUS_URL or from `status --url` that names another host
+// gets no Authorization header from any command: the stored token belongs to
+// the broker that issued it. The commands say so, and a token given in the
+// environment is used there as before.
+func TestStoredTokenIsNotSentToAnotherBroker(t *testing.T) {
+	b := brokertest.New(t)
+	env := userWithSession(t, b, "alice", "laptop")
+	token := mustCreds(t, env).Token
+	other := newOtherHost(t)
+
+	// status --url: reports the other broker, sends it no token
+	r := runCLI(t, env, "status", "--url", other.URL).wantCode(t, 0)
+	for _, want := range []string{"broker:   " + other.URL + " (flag)", "identity: not logged in to " + other.URL, "the stored login is for " + b.URL()} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("status --url lacks %q:\n%s", want, r.stdout)
+		}
+	}
+
+	// every command with the address from the environment
+	env.set(EnvURL, other.URL)
+	runCLI(t, env, "status").wantCode(t, 0)
+	for _, args := range [][]string{
+		{"topic", "list"},
+		{"peers"},
+		{"session", "list"},
+		{"session", "use", "laptop"},
+		{"subscribe", "notes"},
+		{"send", "--topic", "notes", "hello"},
+		{"pull"},
+		{"message", "get", "7f3c9a1e52b84d06a1c2e3f405162738"},
+	} {
+		r := runCLI(t, env, args...).wantCode(t, 2)
+		if !strings.Contains(r.stderr, "not logged in to "+other.URL) || !strings.Contains(r.stderr, "the stored login is for "+b.URL()) {
+			t.Errorf("%v: stderr = %q", args, r.stderr)
+		}
+		if strings.Contains(r.stderr+r.stdout, token) {
+			t.Errorf("%v printed the token", args)
+		}
+	}
+	paths, headers := other.requests()
+	if len(headers) != 0 {
+		t.Fatalf("the other host received Authorization headers %q on %v", headers, paths)
+	}
+	if len(paths) == 0 {
+		t.Fatal("the other host was never asked: the test proves nothing")
+	}
+
+	// a token from the environment is meant for the environment's address
+	env.set(EnvToken, "a-token-for-the-other-broker-0123456789")
+	runCLI(t, env, "topic", "list").wantCode(t, 0)
+	if _, headers := other.requests(); len(headers) == 0 || headers[0] != "Bearer a-token-for-the-other-broker-0123456789" {
+		t.Fatalf("the environment's token was not used: %q", headers)
+	}
+	for _, h := range func() []string { _, hs := other.requests(); return hs }() {
+		if strings.Contains(h, token) {
+			t.Fatal("the stored token reached the other host")
+		}
+	}
+
+	// back at its own broker the stored login works as before
+	delete(env.vars, EnvURL)
+	delete(env.vars, EnvToken)
+	runCLI(t, env, "topic", "list").wantCode(t, 0)
+}

@@ -1,122 +1,115 @@
 package main
 
-// `adapter` subcommand: --adapter dispatch over PEERBUS_* env, with
-// fail-fast guards (missing URL/Token, short HMAC, empty generic name).
+// `adapter` subcommand: a stdio MCP server for an agent runtime. The mode
+// (--adapter=<mode>) is looked up in the registry of internal/adapter; this
+// file resolves the configuration every mode needs and fails fast, with exit
+// code 2, on anything that would make the adapter useless.
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"os/signal"
-	"strings"
-	"syscall"
+	"log/slog"
 
 	"github.com/nnemirovsky/peerbus/internal/adapter"
-	"github.com/nnemirovsky/peerbus/internal/hmac"
-	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/cli"
 )
 
-// envClientConfig is split out so the env→ClientConfig mapping is testable
-// and the variable names live in exactly one place.
-func envClientConfig() adapter.ClientConfig {
-	return adapter.ClientConfig{
-		URL:        os.Getenv("PEERBUS_URL"),
-		Name:       os.Getenv("PEERBUS_NAME"),
-		Token:      os.Getenv("PEERBUS_TOKEN"),
-		HMACSecret: []byte(os.Getenv("PEERBUS_HMAC_SECRET")),
-	}
-}
+// envName is the variable of peerbus v1 that named the adapter. v2 names a
+// session instead.
+const envName = "PEERBUS_NAME"
 
-// adapterRun parses adapter flags, builds the broker client config from the
-// environment, resolves + constructs the mode, and runs it until a
-// termination signal or the host closes stdio. Returns a process exit code:
+// adapterRun implements `peerbus adapter`. ctx is the signal context of main:
+// when it ends, the mode closes its stream and returns, without waiting for a
+// read of stdin. Exit codes: 0 after a clean end, 1 when the adapter fails
+// while running (the broker refuses the token, for one), 2 for a usage or
+// configuration error.
 //
-//   - missing or unknown --adapter           → exit 2
-//   - missing PEERBUS_URL or PEERBUS_TOKEN   → exit 2
-//   - short/missing PEERBUS_HMAC_SECRET      → exit 2
-//   - --adapter=generic with empty NAME      → exit 2
-//   - mode construct error                   → exit 1
-//   - mode Run error (ctx not canceled)      → exit 1
-//   - clean shutdown                         → exit 0
-func adapterRun(args []string, stdout, stderr io.Writer) int {
-	known := strings.Join(adapter.Modes(), ", ")
+// Nothing here talks to the broker. The mode does, next to serving MCP, and
+// keeps trying while the broker cannot be reached: an MCP host starts its
+// servers once, so an adapter that gave up at start would leave the session
+// without the bus.
+func adapterRun(ctx context.Context, args []string, env cli.Env) int {
+	stderr := env.Stderr
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	getenv := env.Getenv
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	usage := func(format string, a ...any) int {
+		_, _ = fmt.Fprintf(stderr, "peerbus: adapter: "+format+"\n", a...)
+		return cli.ExitUsage
+	}
 
-	fs := flag.NewFlagSet("peerbus adapter", flag.ContinueOnError)
+	fs := flag.NewFlagSet("adapter", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	mode := fs.String("adapter", "", "adapter mode ("+strings.ReplaceAll(known, ", ", "|")+")")
-	showVersion := fs.Bool("version", false, "print version and exit")
-	fs.Usage = func() {
-		_, _ = fmt.Fprintf(stderr, "usage: peerbus adapter --adapter=<mode>\n\n")
-		_, _ = fmt.Fprintf(stderr, "modes are resolved via the additive --adapter dispatch registry\n\n")
-		_, _ = fmt.Fprintf(stderr, "broker connection is read from the environment:\n")
-		_, _ = fmt.Fprintf(stderr, "  PEERBUS_URL PEERBUS_NAME PEERBUS_TOKEN PEERBUS_HMAC_SECRET\n\n")
-		_, _ = fmt.Fprintf(stderr, "flags:\n")
-		fs.PrintDefaults()
-	}
-
+	mode := fs.String("adapter", "", "adapter mode: "+fmt.Sprint(adapter.Modes()))
 	if err := fs.Parse(args); err != nil {
-		return 2
+		if errors.Is(err, flag.ErrHelp) {
+			return cli.ExitOK
+		}
+		return cli.ExitUsage
 	}
-	if *showVersion {
-		_, _ = fmt.Fprintln(stdout, version.String())
-		return 0
+	if fs.NArg() > 0 {
+		return usage("unexpected argument %q", fs.Arg(0))
 	}
-
 	if *mode == "" {
-		_, _ = fmt.Fprintf(stderr, "peerbus: missing required --adapter=<mode> (one of: %s)\n", known)
-		return 2
+		return usage("--adapter is required (known: %v)", adapter.Modes())
 	}
 	ctor, err := adapter.Resolve(*mode)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: unknown adapter mode %q (one of: %s)\n", *mode, known)
-		return 2
+		return usage("%v", err)
+	}
+	if getenv(envName) != "" {
+		return usage("%s is not used any more: name the session with %s", envName, cli.EnvSession)
 	}
 
-	cfg := envClientConfig()
-	if cfg.URL == "" {
-		_, _ = fmt.Fprintln(stderr, "peerbus: PEERBUS_URL is required")
-		return 2
-	}
-	if cfg.Token == "" {
-		_, _ = fmt.Fprintln(stderr, "peerbus: PEERBUS_TOKEN is required")
-		return 2
-	}
-	// Fail fast on a missing/short HMAC secret. Without this the client
-	// treats hmac.ErrShortSecret as a transient error and reconnect-spins
-	// forever (no progress, no signal to the operator). Bound matches the
-	// broker's enforcement (hmac.MinSecretLen).
-	if len(cfg.HMACSecret) < hmac.MinSecretLen {
-		_, _ = fmt.Fprintf(stderr, "peerbus: PEERBUS_HMAC_SECRET must be at least %d bytes\n",
-			hmac.MinSecretLen)
-		return 2
-	}
-	// Generic mode binds a fixed peer name and has no auto-name fallback
-	// (only cc auto-generates one). An empty PEERBUS_NAME there is rejected
-	// at broker register on every attempt → reconnect spin; fail fast
-	// instead. cc tolerates an empty name (mints a friendly
-	// <adjective>-<noun>-<3 base36> name; see internal/channel.UniqueName).
-	if *mode == "generic" && cfg.Name == "" {
-		_, _ = fmt.Fprintln(stderr, "peerbus: PEERBUS_NAME is required for --adapter=generic")
-		return 2
-	}
-
-	m, err := ctor(cfg, 0) // 0 => DefaultDedupeSize
+	// the configuration every client process needs, resolved as the CLI
+	// commands resolve it
+	d, err := cli.Dial(cli.Flags{}, getenv, env.Cwd)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: construct mode %q: %v\n", *mode, err)
-		return 1
+		return usage("%v", err)
 	}
-
-	// Bind the run lifecycle to SIGINT/SIGTERM. The mode's own Run also
-	// returns when the host closes stdio (the cc/generic anti-orphan
-	// property); either path cancels the context and Run returns.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	if err := m.Run(ctx); err != nil && ctx.Err() == nil {
-		_, _ = fmt.Fprintf(stderr, "peerbus: mode %q exited: %v\n", *mode, err)
-		return 1
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	var push adapter.PushDecision
+	if *mode == adapter.ModeCC {
+		// decided once, here: the mode never looks at the process tree
+		if push, err = adapter.DecidePush(getenv); err != nil {
+			return usage("%v", err)
+		}
+		state := "off"
+		if push.On {
+			state = "on"
+		}
+		logger.Info("push is "+state+" for this session", "because", push.Reason)
 	}
-	return 0
+	m, err := ctor(adapter.Config{
+		Client:    d.Client,
+		Session:   d.Session,
+		Login:     d.Login,
+		Signer:    d.Signer,
+		Verifiers: d.Verifiers,
+		Stdin:     env.Stdin,
+		Stdout:    env.Stdout,
+		Push:      push.On,
+		Logger:    logger,
+	})
+	if errors.Is(err, adapter.ErrNoSession) {
+		// whichever mode says so: how a session is named is this binary's
+		// knowledge, not the mode's
+		return usage("the %s adapter needs a session: set %s or run `peerbus session use NAME` in this directory",
+			*mode, cli.EnvSession)
+	}
+	if err != nil {
+		return usage("%v", err)
+	}
+	if err := m.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		_, _ = fmt.Fprintf(stderr, "peerbus: adapter: %v\n", err)
+		return cli.ExitFailed
+	}
+	return cli.ExitOK
 }
