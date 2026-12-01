@@ -638,3 +638,66 @@ func TestStoredLoginIsValid(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestLoginRecordsTheProvider: every way of logging in records the provider
+// the broker named, next to the URL it logged in to.
+func TestLoginRecordsTheProvider(t *testing.T) {
+	t.Run("token on stdin, static broker", func(t *testing.T) {
+		b := brokertest.New(t)
+		env := newCLIEnv(t)
+		env.stdin = b.Token("alice") + "\n"
+		runCLI(t, env, "login", "--url", b.URL()).wantCode(t, 0)
+		if got := mustCreds(t, env); got.Provider != "static" {
+			t.Fatalf("provider = %q, want static", got.Provider)
+		}
+	})
+	t.Run("device flow", func(t *testing.T) {
+		b := githubBroker(t)
+		env := newCLIEnv(t)
+		var acted bool
+		env.onSleep = func(stderr string) {
+			if !acted {
+				acted = true
+				b.GitHub().Approve(userCode(t, stderr), "alice")
+			}
+		}
+		runCLI(t, env, "login", "--url", b.URL()).wantCode(t, 0)
+		if got := mustCreds(t, env); got.Provider != "github" || got.URL != b.URL() {
+			t.Fatalf("credentials = %+v, want provider github", got)
+		}
+	})
+	t.Run("start and finish", func(t *testing.T) {
+		b := githubBroker(t)
+		env := newCLIEnv(t)
+		b.GitHub().Approve(startLogin(t, env, b.URL()), "alice")
+		runCLI(t, env, "login", "--finish").wantCode(t, 0)
+		if got := mustCreds(t, env); got.Provider != "github" {
+			t.Fatalf("provider = %q, want github", got.Provider)
+		}
+	})
+	t.Run("a login to another broker replaces the provider", func(t *testing.T) {
+		gh := githubBroker(t)
+		st := brokertest.New(t)
+		env := newCLIEnv(t)
+		gh.GitHub().Approve(startLogin(t, env, gh.URL()), "alice")
+		runCLI(t, env, "login", "--finish").wantCode(t, 0)
+		env.stdin = st.Token("alice") + "\n"
+		runCLI(t, env, "login", "--url", st.URL()).wantCode(t, 0)
+		if got := mustCreds(t, env); got.Provider != "static" || got.URL != st.URL() {
+			t.Fatalf("credentials = %+v, want provider static for %s", got, st.URL())
+		}
+	})
+}
+
+// TestLogoutKeepsTheProvider: the provider belongs to the broker address, not
+// to the token.
+func TestLogoutKeepsTheProvider(t *testing.T) {
+	b := githubBroker(t)
+	env := newCLIEnv(t)
+	b.GitHub().Approve(startLogin(t, env, b.URL()), "alice")
+	runCLI(t, env, "login", "--finish").wantCode(t, 0)
+	runCLI(t, env, "logout").wantCode(t, 0)
+	if got := mustCreds(t, env); got.Token != "" || got.Provider != "github" || got.URL != b.URL() {
+		t.Fatalf("credentials after logout = %+v", got)
+	}
+}

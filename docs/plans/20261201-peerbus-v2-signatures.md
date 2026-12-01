@@ -332,9 +332,9 @@ Commit: `feat(cli): record the broker's provider at login and read the signing s
 **Files:**
 - Modify: `internal/cli/config.go`, `internal/cli/config_test.go`, `internal/cli/auth.go`, `internal/cli/auth_test.go`
 
-- [ ] credentials gain `provider` and `ssh_key`; `saveLogin` reads `info.auth.provider` from the broker it logs in to and records it with `url`; `Resolve` returns the provider only when the resolved URL is `sameBroker` with `creds.URL`, and `SSHKey`, `Accept` (validated) and the client's GitHub API URL
-- [ ] tests: login records the provider (device flow, `--finish`, `--token-stdin`); old credentials without a provider resolve to none; `PEERBUS_URL` naming another broker does not inherit the recorded provider; an env-only configuration has none; `PEERBUS_GITHUB_API_URL` alone does not make a provider; an unknown `PEERBUS_ACCEPT` is a usage error; `logout` keeps the provider
-- [ ] run `go test -race -count=1 ./internal/cli/...` - must pass before task 14
+- [x] credentials gain `provider` and `ssh_key`; `saveLogin` reads `info.auth.provider` from the broker it logs in to and records it with `url`; `Resolve` returns the provider only when the resolved URL is `sameBroker` with `creds.URL`, and `SSHKey`, `Accept` (validated) and the client's GitHub API URL
+- [x] tests: login records the provider (device flow, `--finish`, `--token-stdin`); old credentials without a provider resolve to none; `PEERBUS_URL` naming another broker does not inherit the recorded provider; an env-only configuration has none; `PEERBUS_GITHUB_API_URL` alone does not make a provider; an unknown `PEERBUS_ACCEPT` is a usage error; `logout` keeps the provider
+- [x] run `go test -race -count=1 ./internal/cli/...` - must pass before task 14
 
 ### Task 14: Pins and key cache files, and the verifier in `Dial`
 

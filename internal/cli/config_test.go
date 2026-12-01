@@ -7,6 +7,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 )
 
 func getenvFrom(vars map[string]string) func(string) string {
@@ -168,11 +171,82 @@ func TestResolvePrecedence(t *testing.T) {
 				t.Fatalf("Resolve: %v", err)
 			}
 			tt.want.ConfigDir = cfg
+			if tt.want.GitHubAPIURL == "" {
+				tt.want.GitHubAPIURL = keys.DefaultGitHubAPIURL
+			}
 			if got != tt.want {
 				t.Fatalf("Resolve =\n%+v\nwant\n%+v", got, tt.want)
 			}
 		})
 	}
+}
+
+// TestResolveSigningSettings: the provider recorded at login belongs to the
+// broker it was recorded for, the ssh key and the GitHub API URL come from the
+// client's own settings, and a GitHub API URL alone records no provider.
+func TestResolveSigningSettings(t *testing.T) {
+	stored := Credentials{URL: "http://file/bus", Token: "tfile", Login: "alice", Provider: "github", SSHKey: "SHA256:file"}
+	tests := []struct {
+		name         string
+		env          map[string]string
+		flags        Flags
+		creds        Credentials
+		wantProvider string
+		wantKey      string
+		wantFrom     string
+		wantAPI      string
+		wantAccept   client.Accept
+	}{
+		{"old credentials have no provider", nil, Flags{}, Credentials{URL: "http://file", Token: "t"}, "", "", "", keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"the recorded provider of the stored broker", nil, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"the same broker spelled differently keeps it", map[string]string{EnvURL: "HTTP://File/bus/"}, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"PEERBUS_URL naming another broker does not inherit it", map[string]string{EnvURL: "http://other"}, Flags{}, stored, "", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"a flag naming another broker does not inherit it", nil, Flags{URL: "http://other"}, stored, "", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"an environment-only configuration has none", map[string]string{EnvURL: "http://env", EnvToken: "t"}, Flags{}, Credentials{}, "", "", "", keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"the API URL alone is no provider", map[string]string{EnvGitHubAPIURL: "http://gh.example"}, Flags{}, Credentials{URL: "http://file", Token: "t"}, "", "", "", "http://gh.example", client.AcceptAny},
+		{"the environment key beats the file", map[string]string{EnvSSHKey: "/keys/id"}, Flags{}, stored, "github", "/keys/id", SourceEnv, keys.DefaultGitHubAPIURL, client.AcceptAny},
+		{"accept signed", map[string]string{EnvAccept: "Signed"}, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptSigned},
+		{"accept any", map[string]string{EnvAccept: "any"}, Flags{}, stored, "github", "SHA256:file", SourceFile, keys.DefaultGitHubAPIURL, client.AcceptAny},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "config")
+			vars := map[string]string{EnvConfigDir: cfg}
+			for k, v := range tt.env {
+				vars[k] = v
+			}
+			if tt.creds != (Credentials{}) {
+				if err := SaveCredentials(cfg, tt.creds); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := Resolve(tt.flags, getenvFrom(vars), t.TempDir())
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			if got.Provider != tt.wantProvider || got.SSHKey != tt.wantKey || got.SSHKeyFrom != tt.wantFrom ||
+				got.GitHubAPIURL != tt.wantAPI || got.Accept != tt.wantAccept {
+				t.Fatalf("Resolve = provider %q key %q from %q api %q accept %v, want %q %q %q %q %v",
+					got.Provider, got.SSHKey, got.SSHKeyFrom, got.GitHubAPIURL, got.Accept,
+					tt.wantProvider, tt.wantKey, tt.wantFrom, tt.wantAPI, tt.wantAccept)
+			}
+		})
+	}
+}
+
+// TestResolveUnknownAccept: PEERBUS_ACCEPT other than any or signed is a
+// configuration error, which every command reports with exit code 2.
+func TestResolveUnknownAccept(t *testing.T) {
+	vars := map[string]string{EnvConfigDir: filepath.Join(t.TempDir(), "config"), EnvAccept: "everything"}
+	_, err := Resolve(Flags{}, getenvFrom(vars), t.TempDir())
+	var ce *ConfigError
+	if !errors.As(err, &ce) || !strings.Contains(err.Error(), EnvAccept) {
+		t.Fatalf("Resolve error = %v, want a *ConfigError naming %s", err, EnvAccept)
+	}
+	env := newCLIEnv(t)
+	env.set(EnvAccept, "everything")
+	env.set(EnvURL, "http://127.0.0.1:1")
+	runCLI(t, env, "peers").wantCode(t, ExitUsage)
 }
 
 // TestBindingsLookup: a binding applies to its directory and everything

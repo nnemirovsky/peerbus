@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/hmac"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 )
 
 // File names inside the config directory.
@@ -34,6 +36,14 @@ const (
 	EnvToken      = "PEERBUS_TOKEN"
 	EnvHMACSecret = "PEERBUS_HMAC_SECRET"
 	EnvSession    = "PEERBUS_SESSION"
+	// EnvSSHKey names the signing key: a path to a private key, a path to a
+	// public key, or a fingerprint.
+	EnvSSHKey = "PEERBUS_SSH_KEY"
+	// EnvAccept is "any" (the default) or "signed".
+	EnvAccept = "PEERBUS_ACCEPT"
+	// EnvGitHubAPIURL is the GitHub API address the client asks for keys when
+	// a github provider is recorded for the broker.
+	EnvGitHubAPIURL = "PEERBUS_GITHUB_API_URL"
 )
 
 // Where a resolved value came from, for `peerbus status`.
@@ -88,6 +98,11 @@ type Credentials struct {
 	Token      string `json:"token,omitempty"`
 	Login      string `json:"login,omitempty"`
 	HMACSecret string `json:"hmac_secret,omitempty"`
+	// Provider is the identity provider the broker named at `peerbus login`.
+	// It belongs to URL, not to the token: logout leaves it.
+	Provider string `json:"provider,omitempty"`
+	// SSHKey is the signing key (see EnvSSHKey).
+	SSHKey string `json:"ssh_key,omitempty"`
 }
 
 // LoadCredentials reads credentials.json from dir. A missing file is the
@@ -161,6 +176,16 @@ type Resolved struct {
 	Token      string
 	HMACSecret string
 	Session    string
+	// Provider is the provider recorded at login for URL: empty when none
+	// was recorded or when URL is not the broker the credentials file names.
+	Provider string
+	// SSHKey is the configured signing key, empty for none.
+	SSHKey string
+	// Accept is what PEERBUS_ACCEPT asks for.
+	Accept client.Accept
+	// GitHubAPIURL is the GitHub API address for key lookups: the client's
+	// own, never the broker's. It does not turn lookups on; Provider does.
+	GitHubAPIURL string
 	// Login is the login recorded in the credentials file next to the
 	// token; it is empty when the token came from elsewhere.
 	Login string
@@ -177,6 +202,7 @@ type Resolved struct {
 	TokenFrom   string
 	HMACFrom    string
 	SessionFrom string
+	SSHKeyFrom  string
 }
 
 // Resolve works out the configuration. URL: flag, then PEERBUS_URL, then
@@ -223,6 +249,22 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 	}
 	r.Token, r.TokenFrom = pick(candidate{getenv(EnvToken), SourceEnv}, stored)
 	r.HMACSecret, r.HMACFrom = pick(candidate{getenv(EnvHMACSecret), SourceEnv}, candidate{creds.HMACSecret, SourceFile})
+	if sameBroker(r.URL, creds.URL) {
+		r.Provider = creds.Provider
+	}
+	r.SSHKey, r.SSHKeyFrom = pick(candidate{getenv(EnvSSHKey), SourceEnv}, candidate{creds.SSHKey, SourceFile})
+	r.GitHubAPIURL = keys.DefaultGitHubAPIURL
+	if v := getenv(EnvGitHubAPIURL); v != "" {
+		r.GitHubAPIURL = v
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv(EnvAccept))) {
+	case "", "any":
+		r.Accept = client.AcceptAny
+	case "signed":
+		r.Accept = client.AcceptSigned
+	default:
+		note(configErrorf(nil, "%s must be any or signed", EnvAccept))
+	}
 	switch {
 	case r.TokenFrom == SourceFile:
 		r.Login = creds.Login

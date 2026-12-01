@@ -111,14 +111,14 @@ func (a *app) login(ctx context.Context, args []string) error {
 			return failf("this broker uses the %s provider, which has no device-flow login: "+
 				"use `peerbus login --token-stdin`", info.Auth.Provider)
 		}
-		return a.loginWithToken(ctx, r)
+		return a.loginWithToken(ctx, r, info.Auth.Provider)
 	}
-	return a.loginDevice(ctx, c, r, o)
+	return a.loginDevice(ctx, c, r, o, info)
 }
 
 // loginDevice begins a device-flow login. With --start it records the login
 // and returns; otherwise it shows the code and waits for the approval.
-func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o loginOptions) error {
+func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o loginOptions, info wire.InfoReply) error {
 	begun, err := c.DeviceStart(ctx)
 	if err != nil {
 		return failWrap(err, "cannot start the login")
@@ -133,12 +133,12 @@ func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o l
 	if err != nil {
 		return loginError(err)
 	}
-	return a.saveLogin(ctx, r, reply)
+	return a.saveLogin(ctx, r, reply, info.Auth.Provider)
 }
 
 // loginWithToken logs in with a token read from stdin, after the broker
 // accepted it.
-func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
+func (a *app) loginWithToken(ctx context.Context, r Resolved, provider string) error {
 	token, err := a.readSecret(ctx, maxSecretStdin)
 	if err != nil {
 		return err
@@ -150,14 +150,16 @@ func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
 	if err != nil {
 		return failWrap(err, "the broker did not accept the token")
 	}
-	return a.saveLogin(ctx, r, wire.DevicePollReply{Token: token, Login: who.Login})
+	return a.saveLogin(ctx, r, wire.DevicePollReply{Token: token, Login: who.Login}, provider)
 }
 
 // saveLogin stores the token of a completed login, keeping the HMAC secret
-// and replacing everything else that identifies the login.
-func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollReply) error {
+// and replacing everything else that identifies the login. provider is the
+// one the broker named in its info; it is recorded with the URL and is the
+// only place a client learns whether to ask GitHub for keys.
+func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollReply, provider string) error {
 	err := UpdateCredentials(ctx, r.ConfigDir, func(c *Credentials) error {
-		c.URL, c.Token, c.Login = r.URL, reply.Token, reply.Login
+		c.URL, c.Token, c.Login, c.Provider = r.URL, reply.Token, reply.Login, provider
 		return nil
 	})
 	if err != nil {
@@ -214,7 +216,14 @@ func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration) e
 		pending.ExpiresAt, a.now().Add(wait), false)
 	switch {
 	case err == nil:
-		if err := a.saveLogin(ctx, r, reply); err != nil {
+		provider := ""
+		if info, ierr := c.Info(ctx); ierr != nil {
+			_, _ = fmt.Fprintf(a.stderr(), "warning: cannot read the broker's provider (%v): "+
+				"signatures will be checked against pins only; run `peerbus login` again to record it\n", ierr)
+		} else {
+			provider = info.Auth.Provider
+		}
+		if err := a.saveLogin(ctx, r, reply, provider); err != nil {
 			return err
 		}
 		return removeFile(r.ConfigDir, pendingLoginFile)
