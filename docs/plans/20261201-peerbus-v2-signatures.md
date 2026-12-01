@@ -417,8 +417,8 @@ Commit: `test(e2e): sign through ssh-agent and verify by id with real binaries`
 - Create: `e2e/ssh_test.go`
 - Modify: `e2e/harness_test.go`
 
-- [ ] an in-test agent (`agent.ServeAgent` on a unix socket under `os.MkdirTemp("", "pb")`) passed to the binaries through `SSH_AUTH_SOCK`, `peerbus key init`, a key registered in the fake GitHub, CLI send → cc adapter push shows `signed (sshsig …)`, `peerbus verify` exit codes, broker `PEERBUS_REQUIRE_SIGNED` refusing an unsigned send, a tampered database record dropped
-- [ ] run `make e2e` three times - must pass before task 20
+- [x] an in-test agent (`agent.ServeAgent` on a unix socket under `os.MkdirTemp("", "pb")`) passed to the binaries through `SSH_AUTH_SOCK`, `peerbus key init`, a key registered in the fake GitHub, CLI send → cc adapter push shows `signed (sshsig …)`, `peerbus verify` exit codes, broker `PEERBUS_REQUIRE_SIGNED` refusing an unsigned send, a tampered database record dropped
+- [x] run `make e2e` three times - must pass before task 20
 
 ### Task 20: Documentation (chunk D gate)
 

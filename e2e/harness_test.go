@@ -14,8 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +25,8 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 // The bounds of every wait of this suite. Nothing waits without one.
@@ -769,4 +773,163 @@ func describe(got []shown) string {
 			i, g.from, g.kind, g.topic, g.tier, g.note, strings.ReplaceAll(g.text, "\n", "\n      "))
 	}
 	return b.String()
+}
+
+// ---- ssh-agent ----------------------------------------------------------------
+
+// countingAgent is an ssh-agent keyring that counts the signatures it makes,
+// so a test can tell a message signed through the agent from one signed by a
+// key file.
+type countingAgent struct {
+	agent.ExtendedAgent
+	signs *atomic.Int64
+}
+
+// Sign counts and signs.
+func (c countingAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	c.signs.Add(1)
+	return c.ExtendedAgent.Sign(key, data)
+}
+
+// SignWithFlags counts and signs.
+func (c countingAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	c.signs.Add(1)
+	return c.ExtendedAgent.SignWithFlags(key, data, flags)
+}
+
+// testAgent is an in-process ssh-agent on a unix socket. The binaries reach
+// it through SSH_AUTH_SOCK.
+type testAgent struct {
+	sock  string
+	ring  agent.ExtendedAgent
+	signs atomic.Int64
+
+	mu    sync.Mutex
+	ln    net.Listener
+	conns []net.Conn
+	wg    sync.WaitGroup
+}
+
+// startAgent serves an empty agent until the test ends. A unix socket path is
+// short-limited, so the socket lives in a directory of its own under the
+// system's temporary directory, not under t.TempDir.
+func startAgent(t testing.TB) *testAgent {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("ssh-agent is a unix socket here, and this suite has no Windows named-pipe agent")
+	}
+	dir, err := os.MkdirTemp("", "pb")
+	if err != nil {
+		t.Fatalf("create the agent directory: %v", err)
+	}
+	a := &testAgent{sock: filepath.Join(dir, "agent.sock")}
+	ring, ok := agent.NewKeyring().(agent.ExtendedAgent)
+	if !ok {
+		t.Fatal("the keyring is no extended agent")
+	}
+	a.ring = countingAgent{ExtendedAgent: ring, signs: &a.signs}
+	a.ln, err = net.Listen("unix", a.sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("listen on the agent socket: %v", err)
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		for {
+			c, err := a.ln.Accept()
+			if err != nil {
+				return
+			}
+			a.mu.Lock()
+			a.conns = append(a.conns, c)
+			a.mu.Unlock()
+			a.wg.Add(1)
+			go func() {
+				defer a.wg.Done()
+				defer func() { _ = c.Close() }()
+				_ = agent.ServeAgent(a.ring, c)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = a.ln.Close()
+		a.mu.Lock()
+		for _, c := range a.conns {
+			_ = c.Close()
+		}
+		a.mu.Unlock()
+		a.wg.Wait()
+		_ = os.RemoveAll(dir)
+	})
+	return a
+}
+
+// add puts the private key file into the agent.
+func (a *testAgent) add(t testing.TB, keyFile string) {
+	t.Helper()
+	data, err := os.ReadFile(keyFile)
+	if err != nil {
+		t.Fatalf("read the key: %v", err)
+	}
+	priv, err := ssh.ParseRawPrivateKey(data)
+	if err != nil {
+		t.Fatalf("parse the key: %v", err)
+	}
+	if err := a.ring.Add(agent.AddedKey{PrivateKey: priv}); err != nil {
+		t.Fatalf("add the key to the agent: %v", err)
+	}
+}
+
+// githubUser logs a user in to a GitHub broker as ghLogin, binds the session
+// and points the commands at the fake GitHub for key lookups.
+func githubUser(t testing.TB, b *broker, gh *githubfake.Server, ghLogin, session string) *user {
+	t.Helper()
+	u := newUser(t, b, ghLogin)
+	if res := u.loginGitHub(gh, ghLogin); res.code != 0 {
+		t.Fatalf("login of %s: exit %d: %s", ghLogin, res.code, res.stderr)
+	}
+	u.withEnv("PEERBUS_GITHUB_API_URL=" + gh.URL())
+	u.use(session)
+	return u
+}
+
+// signingUser is a githubUser with a signing key made by `peerbus key init`,
+// registered on the fake GitHub and held by ag; the commands select the key by
+// its public key file, so only the agent can sign with it. It returns the
+// fingerprint printed by key init.
+func signingUser(t testing.TB, b *broker, gh *githubfake.Server, ag *testAgent, ghLogin, session string) (*user, string) {
+	t.Helper()
+	u := githubUser(t, b, gh, ghLogin, session)
+	out := u.must("key", "init").stdout
+	m := regexp.MustCompile(`fingerprint: (SHA256:\S+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("key init printed no fingerprint:\n%s", out)
+	}
+	keyFile := filepath.Join(u.dir, "id_ed25519_peerbus")
+	pubData, err := os.ReadFile(keyFile + ".pub")
+	if err != nil {
+		t.Fatalf("read the public key: %v", err)
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey(pubData)
+	if err != nil {
+		t.Fatalf("parse the public key: %v", err)
+	}
+	if got := ssh.FingerprintSHA256(pub); got != m[1] {
+		t.Fatalf("key init printed %s, the public key file has %s", m[1], got)
+	}
+	gh.AddSigningKey(ghLogin, pub)
+	ag.add(t, keyFile)
+	u.withEnv("SSH_AUTH_SOCK="+ag.sock, "PEERBUS_SSH_KEY="+keyFile+".pub")
+	return u, m[1]
+}
+
+// sentID returns the id `peerbus send` printed.
+func sentID(t testing.TB, out string) string {
+	t.Helper()
+	m := regexp.MustCompile(`^sent (\S+) to `).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("send printed no id: %q", out)
+	}
+	return m[1]
 }
