@@ -264,10 +264,10 @@ Commit: `feat(client): stop following a session that pushes to a webhook`
 **Files:**
 - Modify: `internal/client/follower.go`, `internal/adapter/cc.go`, `internal/cli/pull.go` and their tests (`internal/client/follower_test.go`, `internal/adapter/cc_test.go`, `internal/cli/pull_test.go`)
 
-- [ ] `wire.CodeWebhookActive` in `fatal`
-- [ ] cc adapter: on `webhook_active` (refused attach or error event) announce through `AnnounceStopped` that the session pushes to a webhook and `peerbus webhook clear` brings delivery back, then stop; `pull --follow` fails with the same message
-- [ ] tests: the follower stops without retrying on both forms; the cc notice text; the `pull --follow` exit and message
-- [ ] run `go test -race -count=1 ./internal/client/... ./internal/adapter/... ./internal/cli/...` - must pass before task 6
+- [x] `wire.CodeWebhookActive` in `fatal`
+- [x] cc adapter: on `webhook_active` (refused attach or error event) announce through `AnnounceStopped` that the session pushes to a webhook and `peerbus webhook clear` brings delivery back, then stop; `pull --follow` fails with the same message
+- [x] tests: the follower stops without retrying on both forms; the cc notice text; the `pull --follow` exit and message
+- [x] run `go test -race -count=1 ./internal/client/... ./internal/adapter/... ./internal/cli/...` - must pass before task 6
 
 ### Task 6: The deliverer
 

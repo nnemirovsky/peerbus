@@ -111,9 +111,11 @@ func (f *Follower) Run(ctx context.Context) error {
 	}
 }
 
-// fatal reports whether an error from the broker ends the follower.
+// fatal reports whether an error from the broker ends the follower. A session
+// that pushes to a webhook is one: its records go to the webhook, and a
+// follower that tried again would be refused again.
 func fatal(err error) bool {
-	return wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden, wire.CodeUnknownSession)
+	return wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden, wire.CodeUnknownSession, wire.CodeWebhookActive)
 }
 
 // attach runs one stream until it ends. stop says Run must return err;

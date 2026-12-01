@@ -445,6 +445,42 @@ func TestFollowerUnknownSession(t *testing.T) {
 	}
 }
 
+// TestFollowerWebhookActive stops without trying again when the session
+// pushes to a webhook, in both forms: the attach is refused, or the stream
+// that is attached is ended with an error event when the webhook is set.
+func TestFollowerWebhookActive(t *testing.T) {
+	check := func(t *testing.T, h *harness) {
+		t.Helper()
+		var we *wire.Error
+		if err := h.wait(); !errors.As(err, &we) || we.Code != wire.CodeWebhookActive {
+			t.Fatalf("Run = %v, want webhook_active", err)
+		}
+	}
+	t.Run("refused attach", func(t *testing.T) {
+		b := brokertest.New(t, brokertest.WithWebhooks())
+		alice, _ := pairOfSessions(t, b, topicName)
+		b.SetWebhook("alice", "laptop", "http://127.0.0.1:9/hook")
+		h := newHarness(t, alice, nil)
+		h.start()
+		check(t, h)
+		if len(h.connected) != 0 {
+			t.Error("the follower connected to a session with a webhook")
+		}
+	})
+	t.Run("error event", func(t *testing.T) {
+		b := brokertest.New(t, brokertest.WithWebhooks())
+		alice, _ := pairOfSessions(t, b, topicName)
+		h := newHarness(t, alice, nil)
+		h.start()
+		h.waitConnected()
+		b.SetWebhook("alice", "laptop", "http://127.0.0.1:9/hook")
+		check(t, h)
+		if n := len(h.connected); n != 0 {
+			t.Errorf("the follower attached %d more times after the webhook was set", n)
+		}
+	})
+}
+
 // TestFollowerInvalidIsAcked drops a message that fails verification: the
 // handler never sees it, it is acked, and the ones around it get through.
 func TestFollowerInvalidIsAcked(t *testing.T) {

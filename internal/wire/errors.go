@@ -221,6 +221,14 @@ func DestinationNotAllowed(message string) *Error {
 // UnknownWebhook reports that the session has no webhook.
 func UnknownWebhook(message string) *Error { return newError(CodeUnknownWebhook, message) }
 
+// WebhookActiveMessage is the sentence a follower gives when its session
+// pushes to a webhook: the broker hands the records of the session to the
+// webhook, and clearing it brings delivery back to a follower.
+func WebhookActiveMessage(session string) string {
+	return "session " + session + " pushes to a webhook, so the broker does not deliver its messages here; " +
+		"`peerbus webhook clear` brings delivery back"
+}
+
 // WebhookActive reports that the session pushes to a webhook, so no event
 // stream may attach to it, and that a stream was ended because a webhook was
 // set. Pull works as always.

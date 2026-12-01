@@ -480,3 +480,32 @@ func getInfo(t *testing.T, b *brokertest.Broker) wire.InfoReply {
 	}
 	return info
 }
+
+// TestWebhooks: WithWebhooks lets a test register and clear a webhook, and
+// a session with one refuses an event stream.
+func TestWebhooks(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithWebhooks())
+	alice := b.Token("alice")
+	call[wire.SessionEnsureReply](t, b, wire.PathSessionEnsure, alice, wire.SessionEnsureRequest{Session: "laptop"})
+
+	info := b.SetWebhook("alice", "laptop", "http://127.0.0.1:9/hook")
+	if info.State != wire.WebhookStateActive {
+		t.Fatalf("webhook state = %q, want active", info.State)
+	}
+	req, err := http.NewRequest(http.MethodGet, b.URL()+wire.PathStream+"?"+wire.StreamSessionParam+"=laptop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+alice)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("attach status = %d, want 409 (webhook_active)", resp.StatusCode)
+	}
+
+	b.ClearWebhook("alice", "laptop")
+	attach(t, b, alice, "laptop")
+}
