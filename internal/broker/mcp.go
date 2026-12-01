@@ -25,12 +25,27 @@ const (
 // before it reaches the protocol.
 const jsonRPCInvalidRequest = -32600
 
+// What one batch on the remote endpoint may cost. Revision 2025-03-26, the one
+// a request without the version header is taken as, has JSON-RPC batches, so
+// refusing them on the later revisions alone would bound nothing: a caller
+// leaves the header out. A batch therefore has at most remoteBatchMembers
+// members, and once its encoded replies reach remoteBatchReplyBytes the
+// members left are answered with an error instead of being run. One request
+// costs at most that budget plus the reply of one member (a drain page, whose
+// payloads the page byte budget bounds), where /v2/pull costs one page.
+const (
+	remoteBatchMembers    = 32
+	remoteBatchReplyBytes = 4 << 20
+)
+
 // newMCPCore builds the protocol core of the remote endpoint.
 func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
 		mcp.WithCoreInstructions(framing.RemoteInstructions),
 		mcp.WithStateless(),
+		mcp.WithResponsesIgnored(),
+		mcp.WithBatchLimits(remoteBatchMembers, remoteBatchReplyBytes),
 	)
 }
 
@@ -73,8 +88,8 @@ func sessionOf(r *http.Request) string {
 //
 // Nothing here holds the login of the caller across the request: each tool
 // call takes the hold for its own store work (mcpBus) and releases it, and the
-// reply is written with none held. A body that holds only notifications is
-// answered with 202 and no body.
+// reply is written with none held. A body that holds only notifications and
+// responses is answered with 202 and no body.
 func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if !a.allowMethod(w, r, http.MethodPost) {
 		return

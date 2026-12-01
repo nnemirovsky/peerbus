@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -53,6 +54,16 @@ type rpcRequest struct {
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
+	// Result and Error are read only to tell a response a client posted
+	// (see isResponse) from a request.
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  json.RawMessage `json:"error,omitempty"`
+}
+
+// isResponse reports whether req is a JSON-RPC response rather than a
+// request: it names no method and carries a result or an error.
+func isResponse(req rpcRequest) bool {
+	return req.Method == "" && (len(req.Result) > 0 || len(req.Error) > 0)
 }
 
 type rpcError struct {
@@ -111,6 +122,13 @@ type Core struct {
 	// stateless makes the core answer a request of the 2026-07-28 revision
 	// (per-request _meta, server/discover) in that shape; see stateless.go.
 	stateless bool
+	// ignoreResponses makes the core answer nothing to a JSON-RPC response
+	// a client sent (WithResponsesIgnored).
+	ignoreResponses bool
+	// batchMembers and batchBytes bound what one batch may cost
+	// (WithBatchLimits); zero is no bound.
+	batchMembers int
+	batchBytes   int
 }
 
 // CoreOption configures a Core at construction.
@@ -143,6 +161,30 @@ func WithCoreServerName(name string) CoreOption {
 // server never enables it.
 func WithStateless() CoreOption {
 	return func(c *Core) { c.stateless = true }
+}
+
+// WithResponsesIgnored makes the core take a JSON-RPC response (a message
+// with no method that carries a result or an error) like a notification: it
+// gets no reply, so a body of notifications and responses only is answered
+// with nothing. The stdio server never enables it and keeps answering such a
+// message as an unknown method.
+func WithResponsesIgnored() CoreOption {
+	return func(c *Core) { c.ignoreResponses = true }
+}
+
+// WithBatchLimits bounds what one batch passed to Handle may cost. A batch of
+// more than members members is refused whole, before any of them runs. The
+// members run in order while the encoded replies so far stay below
+// replyBytes; once they reach it, the members left are not run, and each of
+// them that is a request is answered with an error that says to send it
+// again on its own. A reply is thus at most replyBytes plus the reply of one
+// member. Zero leaves that bound off. The stdio server runs its batches
+// itself and never enables it.
+func WithBatchLimits(members, replyBytes int) CoreOption {
+	return func(c *Core) {
+		c.batchMembers = members
+		c.batchBytes = replyBytes
+	}
 }
 
 // NewCore builds a Core. Without options it speaks the stdio revisions.
@@ -199,22 +241,45 @@ func (c *Core) handleBatch(ctx context.Context, bus Bus, raw []byte) ([]byte, bo
 	if len(raws) == 0 {
 		return encode(errorOf(nil, errInvalidRequest, "invalid request", "an empty batch")), true
 	}
+	if c.batchMembers > 0 && len(raws) > c.batchMembers {
+		return encode(errorOf(nil, errInvalidRequest, "invalid request", fmt.Sprintf(
+			"a batch of %d members: this server takes at most %d in one request", len(raws), c.batchMembers))), true
+	}
 	ctx = context.WithValue(ctx, batchKey{}, &batchState{})
-	var replies []*rpcResponse
+	// Each reply is encoded as soon as it is made, so its size counts
+	// toward the budget of the batch; the array is the replies joined, which
+	// is what encoding the slice of them would give.
+	var replies [][]byte
+	size := 0
 	for _, r := range raws {
 		var req rpcRequest
-		if err := json.Unmarshal(r, &req); err != nil {
-			replies = append(replies, errorOf(nil, errInvalidRequest, "invalid request", err.Error()))
-			continue
+		var resp *rpcResponse
+		err := json.Unmarshal(r, &req)
+		switch {
+		case err != nil:
+			resp = errorOf(nil, errInvalidRequest, "invalid request", err.Error())
+		case c.batchBytes > 0 && size >= c.batchBytes:
+			if c.answers(req) {
+				resp = errorOf(req.ID, errInvalidRequest, "invalid request", fmt.Sprintf(
+					"the reply of this batch reached its limit of %d bytes before this member ran: send it again in another request",
+					c.batchBytes))
+			}
+		default:
+			resp = c.handle(ctx, bus, req)
 		}
-		if resp := c.handle(ctx, bus, req); resp != nil {
-			replies = append(replies, resp)
+		if resp != nil {
+			b := encode(resp)
+			replies = append(replies, b)
+			size += len(b)
 		}
 	}
 	if len(replies) == 0 {
 		return nil, false
 	}
-	return encode(replies), true
+	out := make([]byte, 0, size+len(replies)+1)
+	out = append(out, '[')
+	out = append(out, bytes.Join(replies, []byte{','})...)
+	return append(out, ']'), true
 }
 
 // encode is framing.JSON for a reply of this package. A marshal failure on
@@ -229,13 +294,26 @@ func encode(v any) []byte {
 	return b
 }
 
-// handle answers one request. It returns nil for a notification, which gets
-// no reply whatever its method.
-func (c *Core) handle(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse {
-	if req.Method == methodInitialized || req.Method == methodInitializedBare || req.Method == methodCancelled {
-		return nil
+// answers reports whether req gets a reply: it is a request, not a
+// notification (no id, or one of the notification methods) and, with
+// WithResponsesIgnored, not a response.
+func (c *Core) answers(req rpcRequest) bool {
+	switch {
+	case req.Method == methodInitialized || req.Method == methodInitializedBare || req.Method == methodCancelled:
+		return false
+	case len(req.ID) == 0:
+		return false
+	case c.ignoreResponses && isResponse(req):
+		return false
 	}
-	if len(req.ID) == 0 {
+	return true
+}
+
+// handle answers one request. It returns nil for a notification, which gets
+// no reply whatever its method, and, with WithResponsesIgnored, for a
+// response.
+func (c *Core) handle(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse {
+	if !c.answers(req) {
 		return nil
 	}
 	if c.stateless && statelessShaped(req) {

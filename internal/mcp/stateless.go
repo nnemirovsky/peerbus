@@ -88,7 +88,8 @@ func (c *Core) allVersions() []string {
 // MCP-Protocol-Version header names the stateless revision) is answered in
 // that shape, after its mirrored headers were checked against the body;
 // anything else, and every batch, goes through Handle and gets status 200.
-// ok is false when nothing needs an answer.
+// ok is false when nothing needs an answer: a notification, and with
+// WithResponsesIgnored a response, whichever revision the header names.
 func (c *Core) HandleHTTP(ctx context.Context, bus Bus, raw []byte, h RequestHeaders) (reply []byte, status int, ok bool) {
 	var req rpcRequest
 	trimmed := bytes.TrimSpace(raw)
@@ -97,7 +98,7 @@ func (c *Core) HandleHTTP(ctx context.Context, bus Bus, raw []byte, h RequestHea
 		reply, ok = c.Handle(ctx, bus, raw)
 		return reply, http.StatusOK, ok
 	}
-	if len(req.ID) == 0 {
+	if !c.answers(req) {
 		return nil, 0, false
 	}
 	resp := c.handleStateless(ctx, bus, req, &h)

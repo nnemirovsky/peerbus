@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -239,5 +240,119 @@ func TestCoreOffersTheRemoteTools(t *testing.T) {
 	}
 	if reply, _ := handle(t, c, remote, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bus_webhook_test"}}`); !strings.Contains(reply, `"error":"timeout"`) {
 		t.Errorf("webhook_test = %s", reply)
+	}
+}
+
+// sendCall is the tools/call of bus_send with the given id.
+func sendCall(id int) string {
+	return `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) +
+		`,"method":"tools/call","params":{"name":"bus_send","arguments":{"to":"bob/s1","body":"hi"}}}`
+}
+
+// batchOf joins messages into a batch.
+func batchOf(msgs ...string) string { return "[" + strings.Join(msgs, ",") + "]" }
+
+// TestCoreBatchLimits: a batch of more members than allowed is refused whole
+// and runs none of them; once the replies reach the byte budget, the members
+// left are not run and each request among them is told to come again.
+func TestCoreBatchLimits(t *testing.T) {
+	t.Run("members", func(t *testing.T) {
+		bus := &fakeBus{self: "alice/s1"}
+		c := mcp.NewCore(mcp.WithBatchLimits(2, 0))
+		reply, ok := handle(t, c, bus, batchOf(sendCall(1), sendCall(2), sendCall(3)))
+		if !ok || strings.HasPrefix(reply, "[") || !strings.Contains(reply, "-32600") ||
+			!strings.Contains(reply, "at most 2") {
+			t.Fatalf("an oversized batch got %s, want one -32600 error", reply)
+		}
+		if calls := bus.seen(); len(calls) != 0 {
+			t.Fatalf("an oversized batch ran %d calls", len(calls))
+		}
+		if reply, _ := handle(t, c, bus, batchOf(sendCall(1), sendCall(2))); strings.Contains(reply, "-32600") {
+			t.Fatalf("a batch at the limit was refused: %s", reply)
+		}
+	})
+	t.Run("reply bytes", func(t *testing.T) {
+		bus := &fakeBus{self: "alice/s1"}
+		// One reply of bus_send is far above 10 bytes: the first member runs,
+		// and every member after it is refused unrun.
+		c := mcp.NewCore(mcp.WithBatchLimits(0, 10))
+		reply, ok := handle(t, c, bus, batchOf(sendCall(1),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`, sendCall(2), `[1]`, sendCall(3)))
+		if !ok {
+			t.Fatal("no reply")
+		}
+		var replies []struct {
+			ID     *int            `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code int    `json:"code"`
+				Data string `json:"data"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(reply), &replies); err != nil {
+			t.Fatalf("batch reply %s: %v", reply, err)
+		}
+		if len(replies) != 4 || replies[0].Error != nil || *replies[0].ID != 1 {
+			t.Fatalf("replies = %s", reply)
+		}
+		for i, wantID := range map[int]int{1: 2, 3: 3} {
+			r := replies[i]
+			if r.ID == nil || *r.ID != wantID || r.Error == nil || r.Error.Code != -32600 ||
+				!strings.Contains(r.Error.Data, "send it again") {
+				t.Fatalf("member %d: %s", wantID, reply)
+			}
+		}
+		if replies[2].ID != nil || replies[2].Error == nil {
+			t.Fatalf("an invalid member past the budget: %s", reply)
+		}
+		if calls := bus.seen(); len(calls) != 1 {
+			t.Fatalf("the bus saw %d calls, want only the first", len(calls))
+		}
+	})
+	t.Run("off", func(t *testing.T) {
+		bus := &fakeBus{self: "alice/s1"}
+		reply, _ := handle(t, mcp.NewCore(), bus, batchOf(sendCall(1), sendCall(2), sendCall(3)))
+		if strings.Contains(reply, "-32600") || len(bus.seen()) != 3 {
+			t.Fatalf("a core without limits refused: %s", reply)
+		}
+	})
+}
+
+// TestCoreResponses: with WithResponsesIgnored a JSON-RPC response gets no
+// reply, alone, in a batch or under the header of the stateless revision; a
+// core without it (the stdio server) answers it as an unknown method.
+func TestCoreResponses(t *testing.T) {
+	const resp = `{"jsonrpc":"2.0","id":1,"result":{}}`
+	const errResp = `{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}`
+	const notice = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+	bus := &fakeBus{self: "alice/s1"}
+	c := mcp.NewCore(mcp.WithStateless(), mcp.WithResponsesIgnored())
+	for name, raw := range map[string]string{
+		"result":                 resp,
+		"error":                  errResp,
+		"responses and a notice": batchOf(resp, notice, errResp),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if reply, ok := handle(t, c, bus, raw); ok {
+				t.Fatalf("got %s, want no reply", reply)
+			}
+			if reply, _, ok := c.HandleHTTP(context.Background(), bus, []byte(raw),
+				mcp.RequestHeaders{ProtocolVersion: mcp.StatelessVersion}); ok {
+				t.Fatalf("over HTTP with the stateless header got %s, want no reply", reply)
+			}
+		})
+	}
+	reply, _ := handle(t, c, bus, batchOf(resp, `{"jsonrpc":"2.0","id":7,"method":"ping"}`))
+	if strings.Count(reply, `"id"`) != 1 || !strings.Contains(reply, `"id":7`) {
+		t.Fatalf("a batch of a response and a ping: %s", reply)
+	}
+	// A message with an id and no method that carries neither member is no
+	// response; it stays an unknown method.
+	if reply, _ := handle(t, c, bus, `{"jsonrpc":"2.0","id":3}`); !strings.Contains(reply, "-32601") {
+		t.Fatalf("an id alone: %s", reply)
+	}
+
+	if reply, ok := handle(t, mcp.NewCore(), bus, resp); !ok || !strings.Contains(reply, "-32601") {
+		t.Fatalf("the stdio core answered a response with %q, want -32601 as before", reply)
 	}
 }

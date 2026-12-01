@@ -865,3 +865,91 @@ func TestMCP_RemoteTextInBothShapes(t *testing.T) {
 		}
 	}
 }
+
+// TestMCP_ResponsesGetNoReply: a JSON-RPC response a client posts is not a
+// request, so a body of responses and notifications gets 202 and no body,
+// whatever revision the header names, and a response in a batch adds no reply.
+func TestMCP_ResponsesGetNoReply(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+	result := map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{}}
+	failure := map[string]any{"jsonrpc": "2.0", "id": 2, "error": map[string]any{"code": -32601, "message": "no"}}
+	for name, tc := range map[string]struct {
+		header map[string]string
+		rpc    any
+	}{
+		"result":                {nil, result},
+		"error":                 {nil, failure},
+		"batch with a notice":   {nil, []any{result, rpcRequest(nil, "notifications/initialized", nil), failure}},
+		"stateless header":      {map[string]string{wire.HeaderMCPProtocolVersion: remoteStateless}, result},
+		"classic header, batch": {map[string]string{wire.HeaderMCPProtocolVersion: "2025-03-26"}, []any{failure}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := tb.mcpSend(t, mcpHeaders(token, "", tc.header), tc.rpc)
+			if r.status != http.StatusAccepted || len(r.body) != 0 {
+				t.Fatalf("status = %d with body %q, want 202 and none", r.status, r.body)
+			}
+		})
+	}
+	r := tb.mcpSend(t, mcpHeaders(token, "", nil), []any{result, rpcRequest(7, "ping", nil)})
+	var replies []rpcReply
+	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != 1 || string(replies[0].ID) != "7" {
+		t.Fatalf("a response and a ping: status %d, body %s", r.status, r.body)
+	}
+}
+
+// TestMCP_BatchLimits: one request cannot make the broker run an unbounded
+// number of calls or build an unbounded reply. A batch of too many members is
+// refused whole, and once the replies reach the budget the members left are
+// refused unrun.
+func TestMCP_BatchLimits(t *testing.T) {
+	tb := twoPeers(t)
+	header := mcpHeaders(tb.token(t, "alice"), "laptop", nil)
+
+	pings := make([]any, remoteBatchMembers+1)
+	for i := range pings {
+		pings[i] = rpcRequest(i+1, "ping", nil)
+	}
+	rpc := decodeRPC(t, tb.mcpSend(t, header, pings))
+	if rpc.Error == nil || rpc.Error.Code != jsonRPCInvalidRequest {
+		t.Fatalf("a batch of %d members = %+v, want one invalid-request error", len(pings), rpc)
+	}
+	r := tb.mcpSend(t, header, pings[:remoteBatchMembers])
+	var replies []rpcReply
+	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != remoteBatchMembers {
+		t.Fatalf("a batch at the limit: status %d, %d replies: %v", r.status, len(replies), err)
+	}
+
+	// Each bus_message_get of a large message has a large reply, so the
+	// budget runs out long before the last member.
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	id := tb.sendText(t, "bob", "desk", topicName, strings.Repeat("x", 200_000)).ID
+	one := len(tb.mcpSend(t, header, rpcRequest(1, "tools/call",
+		map[string]any{"name": "bus_message_get", "arguments": map[string]any{"id": id}})).body)
+	gets := make([]any, remoteBatchMembers)
+	for i := range gets {
+		gets[i] = rpcRequest(i+1, "tools/call", map[string]any{"name": "bus_message_get", "arguments": map[string]any{"id": id}})
+	}
+	r = tb.mcpSend(t, header, gets)
+	replies = nil
+	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != remoteBatchMembers {
+		t.Fatalf("status %d, %d replies: %v", r.status, len(replies), err)
+	}
+	ran, refused := 0, 0
+	for _, rep := range replies {
+		switch {
+		case rep.Error == nil:
+			ran++
+		case rep.Error.Code == jsonRPCInvalidRequest:
+			refused++
+		}
+	}
+	if ran == 0 || refused == 0 || ran+refused != remoteBatchMembers {
+		t.Fatalf("%d members ran and %d were refused, want both and %d in all", ran, refused, remoteBatchMembers)
+	}
+	// The budget, the member that crossed it, and a short error per member
+	// refused.
+	if limit := remoteBatchReplyBytes + one + refused*512; len(r.body) > limit {
+		t.Errorf("the reply is %d bytes, above %d", len(r.body), limit)
+	}
+}
