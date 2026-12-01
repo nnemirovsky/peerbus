@@ -292,10 +292,16 @@ func (c *Core) handleBatch(ctx context.Context, bus Bus, raw []byte) ([]byte, bo
 	if len(replies) == 0 {
 		return nil, false
 	}
-	out := make([]byte, 0, size+len(replies)+1)
-	out = append(out, '[')
-	out = append(out, bytes.Join(replies, []byte{','})...)
-	return append(out, ']'), true
+	var out bytes.Buffer
+	out.WriteByte('[')
+	for i, b := range replies {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(b)
+	}
+	out.WriteByte(']')
+	return out.Bytes(), true
 }
 
 // encode is framing.JSON for a reply of this package. A marshal failure on
