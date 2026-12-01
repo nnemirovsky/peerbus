@@ -43,15 +43,23 @@ func record(t *testing.T, id string, seq int64, from string, kind wire.Kind, to 
 	return msg
 }
 
-// filter runs Filter under a background context and fails the test on an
-// error: the records of these tests are never unchecked.
+// filter runs FilterHeld under a background context and fails the test on
+// a log held back: the records of these tests are never unchecked.
 func filter(t *testing.T, r *client.Receiver, msgs []wire.Message) ([]trust.Surfaced, []wire.AckEntry) {
 	t.Helper()
-	surface, acks, err := r.Filter(context.Background(), msgs)
+	surface, acks, err := filterAll(context.Background(), r, msgs)
 	if err != nil {
-		t.Fatalf("Filter: %v", err)
+		t.Fatalf("FilterHeld: %v", err)
 	}
 	return surface, acks
+}
+
+// filterAll runs FilterHeld over one batch with a holdback of its own and
+// returns the errors of the logs it held back.
+func filterAll(ctx context.Context, r *client.Receiver, msgs []wire.Message) ([]trust.Surfaced, []wire.AckEntry, error) {
+	var held client.Holdback
+	surface, acks, _ := r.FilterHeld(ctx, msgs, &held)
+	return surface, acks, held.Err()
 }
 
 func TestReceiverFilter(t *testing.T) {

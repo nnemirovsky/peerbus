@@ -299,8 +299,9 @@ func (d *apiDriver) Receive(timeout time.Duration) []Received {
 		if err != nil {
 			d.t.Fatalf("api pull: %v", err)
 		}
-		surfaced, acks, err := d.rcv.Filter(ctx, reply.Messages)
-		if err != nil {
+		var held client.Holdback
+		surfaced, acks, _ := d.rcv.FilterHeld(ctx, reply.Messages, &held)
+		if err := held.Err(); err != nil {
 			d.t.Fatalf("api filter: %v", err)
 		}
 		for _, s := range surfaced {

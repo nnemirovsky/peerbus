@@ -197,7 +197,7 @@ func TestReceiverFilterHandsOverWhatCameBeforeAnUncheckedRecord(t *testing.T) {
 	m3 := record(t, idOf("3"), 3, "alice/laptop", wire.KindTopic, topicName, aliceKey.signer)
 	batch := []wire.Message{m1, m2, m3}
 
-	surface, acks, err := r.Filter(ctx, batch)
+	surface, acks, err := filterAll(ctx, r, batch)
 	var unchecked *client.UncheckedError
 	if !errors.As(err, &unchecked) || unchecked.ID != m2.ID {
 		t.Fatalf("err = %v, want an UncheckedError for the second record", err)
@@ -213,7 +213,7 @@ func TestReceiverFilterHandsOverWhatCameBeforeAnUncheckedRecord(t *testing.T) {
 	}
 
 	res.setDownFor("bob", false)
-	surface, acks, err = r.Filter(ctx, batch)
+	surface, acks, err = filterAll(ctx, r, batch)
 	if err != nil {
 		t.Fatalf("Filter after the recovery: %v", err)
 	}
@@ -426,7 +426,7 @@ func TestReceiverFilterHoldsBackOnlyTheLogOfAnUncheckedRecord(t *testing.T) {
 		record(t, idOf("4"), 1, "bob/desk", wire.KindTopic, topicName, good.signer),
 		record(t, idOf("5"), 2, "bob/desk", wire.KindTopic, topicName, good.signer),
 	}
-	surface, acks, err := r.Filter(context.Background(), append(append([]wire.Message{}, inbox...), topic...))
+	surface, acks, err := filterAll(context.Background(), r, append(append([]wire.Message{}, inbox...), topic...))
 	var unchecked *client.UncheckedError
 	if !errors.As(err, &unchecked) || unchecked.ID != idOf("2") || unchecked.Log != inbox[1].Log || unchecked.Seq != 2 {
 		t.Fatalf("err = %v, want the UncheckedError of the second inbox record", err)

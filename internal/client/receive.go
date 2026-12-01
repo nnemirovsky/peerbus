@@ -132,29 +132,19 @@ func (r *Receiver) ForgetAll() {
 	}
 }
 
-// Filter examines a batch in order. It returns the records to show and the
-// cumulative ack per log that covers every record examined, dropped ones
-// included, in the order the logs first appear. The ids of the batch stay in
-// the seen-id cache until the caller, having sent those acks, calls Forget
-// for them.
-//
-// A record Examine reports as unchecked holds back its log: it and the
-// records behind it in that log are not examined and covered by no ack, so
-// the caller keeps none of them; the records of the other logs are examined
-// as usual. err is then the *UncheckedError of each log held back (the
-// first one when there is one, joined otherwise). FilterHeld is Filter with
-// the holdback in the caller's hands.
-func (r *Receiver) Filter(ctx context.Context, msgs []wire.Message) (surface []trust.Surfaced, acks []wire.AckEntry, err error) {
-	var held Holdback
-	surface, acks, _ = r.FilterHeld(ctx, msgs, &held)
-	return surface, acks, held.Err()
-}
-
-// FilterHeld is Filter for a consumer that reads several batches in one
-// pass: a record of a log held already is skipped (not examined, not acked),
-// and an unchecked record adds its log to held. consumed is the records that
+// FilterHeld examines a batch in order. It returns the records to show and
+// the cumulative ack per log that covers every record examined, dropped ones
+// included, in the order the logs first appear; consumed is the records that
 // were examined and are covered by acks, in order: the ones shown and the
-// ones dropped.
+// ones dropped. The ids of the batch stay in the seen-id cache until the
+// caller, having sent those acks, calls Forget for them.
+//
+// A record Examine reports as unchecked holds back its log: it is added to
+// held, and it and the records behind it in that log are not examined and
+// covered by no ack, so the caller keeps none of them; the records of the
+// other logs are examined as usual. A consumer that reads several batches in
+// one pass hands the same held to each, so a record of a log held already is
+// skipped. held.Err says which logs are held.
 func (r *Receiver) FilterHeld(ctx context.Context, msgs []wire.Message, held *Holdback) (surface []trust.Surfaced, acks []wire.AckEntry, consumed []wire.Message) {
 	for _, msg := range msgs {
 		if held.Holds(msg.Log) {
@@ -207,19 +197,10 @@ func (h *Holdback) Holds(log wire.LogRef) bool {
 	return false
 }
 
-// Len is the number of logs held back.
-func (h *Holdback) Len() int { return len(h.held) }
-
-// Err returns nil when no log is held back, the *UncheckedError of the one
-// log that is, or the errors of all of them joined, in the order they were
-// held (errors.As finds the first).
+// Err returns nil when no log is held back, and otherwise the
+// *UncheckedError of each log held, joined in the order they were held
+// (errors.As finds the first).
 func (h *Holdback) Err() error {
-	switch len(h.held) {
-	case 0:
-		return nil
-	case 1:
-		return h.held[0]
-	}
 	errs := make([]error, len(h.held))
 	for i, e := range h.held {
 		errs[i] = e

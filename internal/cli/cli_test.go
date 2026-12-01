@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -163,8 +164,9 @@ func TestSenderAndReceiverHelpers(t *testing.T) {
 				t.Fatalf("receiver = %+v", r)
 			}
 			// Self is alice/laptop: classify the record as a receiver would.
-			surfaced, _, err := r.Filter(ctx, []wire.Message{rec})
-			if err != nil {
+			var held client.Holdback
+			surfaced, _, _ := r.FilterHeld(ctx, []wire.Message{rec}, &held)
+			if err := held.Err(); err != nil {
 				t.Fatal(err)
 			}
 			if len(surfaced) != 1 || surfaced[0].Tier != tt.tier {
