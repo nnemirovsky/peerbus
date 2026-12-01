@@ -572,7 +572,7 @@ The `message` is for people. Match on `code`.
 | `unauthorized` | 401 | a missing, unknown, expired or revoked token, or a token issued under another provider |
 | `forbidden` | 403 | the access policy denies the identity |
 | `sender_mismatch` | 403 | payload `from` is not the caller |
-| `webhooks_disabled` | 403 | the broker runs no webhooks: it has no `PEERBUS_WEBHOOK_ALLOW` or no key |
+| `webhooks_disabled` | 403 | `webhook/set` or `webhook/test` on a broker that runs no webhooks (no `PEERBUS_WEBHOOK_ALLOW` or no key), or a `webhook/test` of a webhook the broker's key cannot open (the key changed) |
 | `destination_not_allowed` | 403 | the webhook URL is refused by the broker's allowlist |
 | `signature_required` | 403 | the broker requires a broker-verified ssh signature and the post has none, or its key is not the sender's |
 | `not_allowed` | 403 | the login is not on the allowlist (device flow) |
@@ -717,7 +717,8 @@ the current head, and records that it was seen.
 ```
 
 With `"create_only":true` an existing session is `session_exists`.
-`attached` says whether a stream follows the session now.
+`attached` says whether the session has a push sink now (an event stream or an
+active webhook), and `sink` which one, as in `session/list`.
 
 A `create_only` call whose answer did not arrive (a network error, a 5xx) may
 have been carried out. A client that repeats it under the same name and gets
@@ -1219,6 +1220,10 @@ Fixed (constants in the broker):
 | idle keep-alive connection | closed after 2 minutes |
 | page of unread records (a `pull` reply, one backlog query of a stream) | 500 records and 1 MiB of payload and signature bytes, at least one record |
 | device-flow starts | 30 per minute for the whole broker |
+| `webhook/set`, `webhook/test` | 10 each per login per hour |
+| one webhook POST | 10 s, of which at most 4 KiB of the answer is read |
+| webhook disable rule | 20 consecutive failures spanning at least 1 hour, or one `410` |
+| remote MCP request | the body limit of a `send`; a batch of at most 32 members and 4 MiB of replies |
 
 A client that builds its own HTTP transport keeps its idle timeout under 2
 minutes, so that it closes an idle connection before the broker does.
@@ -1296,6 +1301,16 @@ minutes, so that it closes an idle connection before the broker does.
   `key_fp` are the broker's claim and decide nothing on a receiver.
 - **No topic access control.** Any accepted identity can read and post to any
   topic.
+- **A webhook blocks on a record its receiver refuses for good.** Delivery is
+  in order, one POST at a time: a record answered with a permanent `4xx` holds
+  back the later records of the session until the disable rule stops the
+  webhook (section 16.4). The messages stay in the log and `pull` reads them.
+- **The remote MCP sends unsigned messages only.** It builds the payload on the
+  broker, which holds no key of the caller; a program that signs uses the API
+  or the CLI. On a broker with `PEERBUS_REQUIRE_SIGNED` its sends fail.
+- **The checks a webhook or the remote MCP shows are the broker's.** The broker
+  is the receiver there and has no keys of its own to vouch with; `peerbus
+  verify <id>` is the independent check.
 
 ## 15. Minimal client checklist
 
@@ -1346,8 +1361,10 @@ stdio channel.
 
 A broker runs webhooks only when the operator set `PEERBUS_WEBHOOK_ALLOW` (the
 destinations it may reach) and `PEERBUS_WEBHOOK_KEY` (the key that seals URLs
-and secrets at rest). Without them every webhook call is `webhooks_disabled`
-(403).
+and secrets at rest). Without them `webhook/set` and `webhook/test` are
+`webhooks_disabled` (403); `webhook/show` still answers (`unknown_webhook`, or
+a stored webhook as `inactive` with `inactive_reason: webhooks_off`) and
+`webhook/clear` still deletes one.
 
 ### 16.1 The API
 
@@ -1363,13 +1380,17 @@ All four calls are authenticated and name the caller's own session.
 - `format` is `github` (the default) or `standard`. `header`, `prefix` and
   `encoding` (`hex` or `base64`) shape the signature of the `github` format and
   are refused for `standard`. Defaults: header `X-Peerbus-Signature`, prefix
-  `sha256=`, encoding `hex`.
+  `sha256=`, encoding `hex`. An empty `prefix` is the default `sha256=`, so a
+  signature without a prefix (a bare digest) cannot be configured.
 - Limits: the URL is at most 2048 bytes, scheme `http` or `https`, with no
   userinfo and no fragment. The secret is 16 to 512 bytes; for `standard`, a
-  value `whsec_` followed by base64 is accepted and the base64 part is the
-  key, otherwise the raw bytes are. The header name matches `[A-Za-z0-9-]{1,64}`
+  value `whsec_` followed by base64 is accepted and the base64 part, decoded,
+  is the key (it must decode, and the key must be at least 16 bytes too),
+  otherwise the raw bytes are. The header name matches `[A-Za-z0-9-]{1,64}`
   and may not be (compared without case) `Content-Type`, `Content-Length`,
-  `Host`, `User-Agent`, `Transfer-Encoding`, `Connection`, `webhook-id`,
+  `Content-Encoding`, `Host`, `User-Agent`, `Transfer-Encoding`,
+  `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`,
+  `Proxy-Authorization`, `TE`, `Trailer`, `Upgrade`, `Expect`, `webhook-id`,
   `webhook-timestamp`, `webhook-signature` or an `X-Peerbus-*` name other
   than the default. The prefix is at most 32 printable ASCII characters. A
   validation error names the field and the rule and never repeats the URL or
@@ -1381,7 +1402,8 @@ All four calls are authenticated and name the caller's own session.
   (`rate_limited`).
 
 `POST /v2/webhook/show` returns `{"webhook":{...}}`, or `unknown_webhook` (404)
-when the session has none. It never returns the secret. `WebhookInfo`:
+when the session has none. It never returns the secret, and works on a broker
+that runs no webhooks too. `WebhookInfo`:
 
 | Member | Meaning |
 | --- | --- |
@@ -1392,12 +1414,18 @@ when the session has none. It never returns the secret. `WebhookInfo`:
 | `failures`, `last_ok_at`, `last_error` | consecutive failures, the last success, the classified last error |
 | `disabled_at`, `disabled_reason` | when and why it was disabled |
 
-`POST /v2/webhook/clear` deletes the webhook and replies `{}`.
+`POST /v2/webhook/clear` deletes the webhook and replies `{}`. It is
+idempotent: a session without a webhook gets `{}` as well.
 
 `POST /v2/webhook/test` sends one delivery of type `test` (section 16.2) to the
-URL and replies `{"status":200}`, or `{"status":0,"error":"connection refused"}`
-when no answer came. It writes nothing to the webhook's state and does not
-count toward failures.
+URL and replies with what came back: `{"status":200}` for a `2xx`;
+`{"status":500,"error":"status 500"}` for any other status, with `"error":
+"redirect not followed"` for a `3xx`; `{"status":0,"error":"connection
+refused"}` (or another class) when no answer came. `error` is absent only for
+a `2xx`, and `peerbus webhook test` exits 1 on any reply that has one. A test
+writes nothing to the webhook's state and does not count toward failures. On a
+broker that runs no webhooks, or for a webhook the broker's key cannot open,
+it is `webhooks_disabled`; for a session without a webhook, `unknown_webhook`.
 
 Errors are classified. `last_error`, the `test` reply, `disabled_reason` and
 the logs carry only one of `status <code>`, `timeout`, `dns lookup failed`,
@@ -1421,21 +1449,31 @@ One message per `POST`, `Content-Type: application/json`:
 
 - `message` is the record as `pull` returns it. `text` is the message framed
   as the receivers frame it (section 6 and the README), with the broker's
-  check named as the broker's. `broker_check.sig_check` is `none`,
-  `unverified` (an HMAC message: the broker has no secret), `verified` or
-  `unknown_key`; `key_fp` is present for `verified`.
+  check named as the broker's. `broker_check` copies the record's
+  attestation (section 5): `sig_check` is `none`, `unverified` (an HMAC
+  message, for which the broker has no secret, or an `sshsig` message whose
+  keys it could not look up), `verified` or `unknown_key`, and `key_fp` is
+  present whenever the attestation names a key: an `sshsig` message that is
+  `verified`, `unknown_key` or `unverified`. The fingerprint in `text`
+  follows it.
 - **The broker is the receiver here**, so it runs rule 1 of the tier check
   (section 6) before it sends: a record that is `invalid` is acknowledged,
   logged and never POSTed. It cannot check an `sshsig` signature the way a
   client with its own keys does, so a consumer that wants an independent check
   runs `peerbus verify <id>`.
-- `delivery_id` is `d_` plus the first 16 bytes, in lowercase hex, of SHA-256
-  over `session NUL log NUL seq NUL n`, where `n` counts how often the session's
-  cursor on that log was placed again below the head (a rewind, or a new
-  subscription after an unsubscribe). It holds no `.`, and the sender of a
-  message does not choose it. **A retry and a broker restart repeat the same
-  `delivery_id`; a rewind delivers the same message under a new one.** A
-  receiver that dedupes by `delivery_id` forever still shows a replay.
+- `delivery_id` is opaque to a receiver: compare it, never derive it. The
+  broker makes it as `d_` plus the first 16 bytes, in lowercase hex, of
+  SHA-256 over `peer NUL created NUL log_id NUL seq NUL n` (numbers in
+  decimal), where `peer` is `<login>/<session>`, `created` the session's
+  creation time on the broker's clock in Unix nanoseconds, `log_id` the
+  broker's internal numeric id of the log (it is on no wire), and `n` counts
+  how often the session's cursor on that log was placed again below the head
+  (a rewind, or a new subscription after an unsubscribe). It holds no `.`, and
+  the sender of a message does not choose it. **A retry and a broker restart
+  repeat the same `delivery_id`; a rewind delivers the same message under a
+  new one, and so does a session deleted and created again under the same
+  name.** A receiver that dedupes by `delivery_id` forever still shows a
+  replay.
   `message.id` is the message id and never changes. `sent_at` is the time of the
   attempt.
 - The `test` body is `{"type":"test","delivery_id":"test_<32 hex>","sent_at":"...","session":"..."}`.
@@ -1518,13 +1556,21 @@ tier (section 6).
 
 `PEERBUS_WEBHOOK_ALLOW` is a comma list of exact host names, `*.domain` suffix
 patterns and CIDRs. A URL is allowed when its host matches a name pattern, or
-when it is a literal address inside a CIDR (a name pattern never matches a
-literal address). The check runs again on the address actually connected to,
-at dial time, after one resolution: an address inside a listed CIDR is
-allowed; for a host allowed by name any other address must be a public global
-unicast address. Loopback, private, link-local (the metadata addresses
-included), CGNAT, unspecified, multicast, benchmarking, documentation, reserved
-and NAT64 ranges are refused. No proxy is used and redirects are never
+when it is a literal address inside a CIDR. Three rules follow from that:
+`*.example.com` matches the subdomains of `example.com` and not
+`example.com` itself; a bare address in the list (`127.0.0.1`) is a fatal
+configuration error, it is written as a CIDR (`127.0.0.1/32`); and a CIDR
+never allows a URL whose host is a name, so a URL with `localhost` or another
+name needs that name listed too, even when it resolves into a listed CIDR (a
+name pattern never matches a literal address either). The check runs again on
+the address actually connected to, at dial time, after one resolution: an
+address inside a listed CIDR is allowed; for a host allowed by name any other
+address must be a public global unicast address. Loopback, private,
+link-local (the metadata addresses included), CGNAT, unspecified, multicast,
+benchmarking, documentation, reserved and NAT64 ranges are refused, and so are
+the IPv6 forms that embed or route to an IPv4 address (IPv4-compatible
+`::/96`, Teredo `2001::/32`, 6to4 `2002::/16`), site-local `fec0::/10` and the
+discard prefix `100::/64`. No proxy is used and redirects are never
 followed. URLs and secrets are sealed with AES-256-GCM under the broker key.
 A broker that starts with webhooks stored and no key, or a key that cannot open
 them, logs it and keeps them `inactive`; it never writes `disabled` for that.
@@ -1537,42 +1583,65 @@ with `via: "webhook"` before the `ack` for each delivery.
 
 The broker serves the same `bus_*` tools as the stdio adapters at
 `POST /mcp`, for an agent that has nothing installed. It is on by default
-(`PEERBUS_MCP=0` turns it off; then the path is `not_found`).
+(`PEERBUS_MCP` set to `0`, `false` or `off`, in any case, turns it off; then
+the path is `not_found`).
 
 - **Transport.** `POST /mcp` takes one JSON-RPC message or a batch and answers
-  `200` with `application/json`. `GET` and `DELETE` are `405` with `Allow:
+  `200` with `application/json`. Unlike `/v2`, it does not require
+  `Content-Type: application/json`. `GET` and `DELETE` are `405` with `Allow:
   POST`: there is no server-initiated stream and no session to end. A body that
   holds only notifications (`notifications/initialized`,
   `notifications/cancelled`) or JSON-RPC responses gets `202 Accepted` with no
-  body; a response is never answered. A batch has at most 32 members, and its
+  body; a response is never answered. `ping` is answered.
+- **Refusals before JSON-RPC.** The method (`405`), the `Origin` (`403`), the
+  token (`401`, `403`) and the body limit (`413` `too_large`; the limit is the
+  one of a `send` body, section 13) are checked before the body is parsed, and
+  are answered with the API error object of section 7, not a JSON-RPC error.
+- **Batches.** A batch has at most 32 members: a larger one is refused whole,
+  before any member runs, with one `-32600` error whose `id` is `null`. The
   members run in order while the encoded replies stay below 4 MiB; the
-  members left are not run and each request among them gets a `-32600`
-  error that says to send it again.
+  members left are not run and each request among them gets a `-32600` error
+  that says to send it again. A member in the stateless shape (below) is
+  answered in that shape, without the header check, and the batch is `200`.
 - **Auth.** `Authorization: Bearer <token>` on every request, the token of
   `peerbus login` or a static token, checked before the body is read
   (`401` with `WWW-Authenticate: Bearer`, `403` for `forbidden`). An `Origin`
   header is refused (`403`) unless it is listed in `PEERBUS_MCP_ALLOWED_ORIGINS`
   (a client that is no browser sends none), which keeps a web page from reaching
-  a broker through DNS rebinding.
+  a broker through DNS rebinding. The endpoint answers no CORS preflight and
+  sends no `Access-Control-*` header, so a browser page cannot call it even
+  from a listed `Origin`: the list is for clients outside a browser that send
+  an `Origin` header.
 - **Session.** The header `X-Peerbus-Session: <name>` or the query parameter
   `?session=<name>` (the header wins). The session is created by the first tool
   call that needs it. A tool call without one gets an in-band tool error that
   says how to set it; `initialize`, `server/discover` and `tools/list` work
   without one.
-- **Protocol shapes.** Classic: `initialize` negotiates `2025-11-25`,
-  `2025-06-18` or `2025-03-26` and answers `2025-11-25` to any other request,
-  with `capabilities: {"tools":{}}`, `serverInfo` and `instructions`; no
+- **Classic shape.** `initialize` negotiates `2025-11-25`, `2025-06-18` or
+  `2025-03-26` and answers `2025-11-25` to any other request, with
+  `capabilities: {"tools":{}}`, `serverInfo` and `instructions`; no
   `Mcp-Session-Id` is issued. Later requests may carry `MCP-Protocol-Version`;
-  one that is not a supported revision is `400` with a JSON-RPC error, and a
-  request without it is taken as `2025-03-26`. Stateless `2026-07-28`: no
-  `initialize`; `server/discover` returns the supported versions,
-  `capabilities` and `instructions`, and every request carries
-  `_meta."io.modelcontextprotocol/protocolVersion"` and `…/clientCapabilities`,
-  with the headers `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call`,
-  `Mcp-Name` mirroring the body (a mismatch is `400`, error `-32020`; an
-  unknown version is `400`, error `-32022`). A request in that shape is
-  answered in that shape, with `resultType: "complete"`. A classic and a
-  stateless client share the endpoint.
+  one that names no revision the server speaks (these three or `2026-07-28`) is
+  `400` with a `-32600` error whose `id` is `null`, unless the body is one
+  request in the stateless shape, which gets the answer of that revision. A
+  request without the header is taken as `2025-03-26`.
+- **Stateless shape (`2026-07-28`).** No `initialize`. A request is in this
+  shape when it is a `server/discover`, when its params carry
+  `_meta."io.modelcontextprotocol/protocolVersion"`, or when its
+  `MCP-Protocol-Version` header is `2026-07-28`; the header alone selects it,
+  so such a request without the `_meta` is `400` with `-32602`. Every request
+  carries `_meta."io.modelcontextprotocol/protocolVersion"` and
+  `…/clientCapabilities` (an object), with the headers `MCP-Protocol-Version`,
+  `Mcp-Method` and, for `tools/call`, `Mcp-Name` mirroring the body; `Mcp-Name`
+  may arrive in the `=?base64?…?=` form. A mismatch is `400`, error `-32020`; an
+  unknown version is `400`, error `-32022`, whose `data` lists the supported
+  ones; an unknown method is `404`, error `-32601`. `server/discover` returns
+  `supportedVersions` (the stateless revision first), `capabilities` and
+  `instructions`. Every result carries `resultType: "complete"` and
+  `_meta."io.modelcontextprotocol/serverInfo"`; the results of
+  `server/discover` and `tools/list` also carry `ttlMs: 0` and `cacheScope`
+  (`public` for discover, `private` for `tools/list`, whose tools depend on the
+  caller). A classic and a stateless client share the endpoint.
 - **Tools.** `bus_send`, `bus_broadcast`, `bus_publish`, `bus_subscribe`,
   `bus_unsubscribe`, `bus_topics`, `bus_peers` (as in the stdio adapters),
   `bus_message_get {id}`, `bus_webhook_set {url, secret, format?, header?,
@@ -1582,16 +1651,32 @@ The broker serves the same `bus_*` tools as the stdio adapters at
   broker with `PEERBUS_REQUIRE_SIGNED` answers `signature_required` as a tool
   error. An API error reaches the caller as its text; a broker failure only as
   `internal: internal error`.
+- **Results of the remote-only tools.** A result is in `structuredContent`
+  (and as JSON text in `content`):
+
+  | Tool | Result |
+  | --- | --- |
+  | `bus_message_get` | `{"message": <record>, "broker_check": {...}, "text": "..."}`; a record that fails rule 1 (without the receiving-session check, as for a lookup by id) is refused in-band and not shown |
+  | `bus_webhook_set`, `bus_webhook_show` | `{"webhook": <WebhookInfo of section 16.1>}` |
+  | `bus_webhook_clear` | `{"cleared": true}` |
+  | `bus_webhook_test` | `{"status": <n>}`, with `"error": "<class>"` when the answer was no `2xx` or none came (section 16.1) |
+  | `bus_drain` | `{"messages": [...], "more": <bool>, "ack": "<token>"}`, `ack` left out when the page is empty |
+
 - **Stateless drain.** `bus_drain` acknowledges the entries encoded in `ack`
-  (as `POST /v2/ack` would, with every fence) and returns one bounded page:
-  `{messages, more, ack}`. `ack` is an opaque token (base64url of compact JSON,
-  bound to the session) for the cumulative `(log, seq)` of the returned page;
-  pass it to the next drain. A drain without `ack` returns the same page again:
-  at-least-once. A token of another session is an error. The token needs no
-  MAC: it can do nothing the caller could not do through `POST /v2/ack`.
-  Each message item is the record plus `broker_check` and the framed `text`
-  of section 16.2; a record that fails rule 1 is left out and acknowledged with
-  the page.
+  (as `POST /v2/ack` would, with every fence) and returns one bounded page.
+  `limit` is as for `pull`: `0` or absent is the default (100), a value above
+  500 is taken as 500, and a negative one is a tool error. Each item of
+  `messages` is `{"message": <record>, "broker_check": {...}, "text": "..."}`,
+  the record nested as `pull` returns it, with the broker's check and the
+  framed text of section 16.2; a record that fails rule 1 is left out and
+  acknowledged with the page. `ack` is an opaque token (base64url of compact
+  JSON, bound to the session's peer name `<login>/<session>`) for the
+  cumulative `(log, seq)` of the returned page; pass it to the next drain. A
+  drain without `ack` returns the same page again: at-least-once. A token that
+  does not decode, or that was returned to another session (of the same login,
+  or of the same name of another login), is an in-band tool error and
+  acknowledges nothing. The token needs no MAC: it can do nothing the caller
+  could not do through `POST /v2/ack`.
 - **Push.** None of its own: a session that wants push registers a webhook
   (`bus_webhook_set`); without one the agent calls `bus_drain`.
 - **Holds.** Each tool call takes the caller's hold for its own store work and

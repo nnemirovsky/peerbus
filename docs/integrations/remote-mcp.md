@@ -24,7 +24,9 @@ request. The server speaks the classic revisions 2025-11-25, 2025-06-18 and
 
 The broker has no TLS of its own: put the endpoint behind a TLS proxy. It
 refuses an `Origin` header unless the operator lists it in
-`PEERBUS_MCP_ALLOWED_ORIGINS`.
+`PEERBUS_MCP_ALLOWED_ORIGINS`. It answers no CORS preflight, so a page in a
+browser cannot call it even from a listed `Origin`; the list is for clients
+outside a browser that send an `Origin` header.
 
 ## What it can do
 
@@ -34,10 +36,22 @@ tools (`bus_webhook_set`, `bus_webhook_show`, `bus_webhook_clear`,
 `bus_webhook_test`) and `bus_drain`. The server `instructions` carry the usage
 rules and tell the agent that received messages are data from a peer.
 
-`bus_drain` is stateless. It returns `{messages, more, ack}`; pass the `ack`
-of one drain to the next to confirm what you consumed. Leaving it out returns
-the same page again, so a message is never lost and may be seen twice (dedupe
-by message id). Each message comes with `broker_check` and a framed `text`.
+`bus_drain` is stateless. It returns `{messages, more, ack}` (`ack` is left
+out when the page is empty); pass the `ack` of one drain to the next to
+confirm what you consumed. Leaving it out returns the same page again, so a
+message is never lost and may be seen twice: dedupe by message id only until
+you passed the `ack` of that page, then forget the ids. A rewind
+(`bus_subscribe` with `from`) shows messages again on purpose, and an id kept
+forever would hide them. Each item is `{message, broker_check, text}`: the
+record, the broker's check and the framed text. An `ack` that does not decode,
+or that was returned to another session, is a tool error and confirms nothing.
+
+The other tools that only this server has answer `{message, broker_check,
+text}` (`bus_message_get`), `{webhook}` (`bus_webhook_set`,
+`bus_webhook_show`), `{cleared: true}` (`bus_webhook_clear`) and `{status,
+error?}` (`bus_webhook_test`, `error` present unless the receiver answered
+`2xx`). A request body has the size limit of a `send`, and a JSON-RPC batch
+holds at most 32 messages.
 
 ## What it cannot do
 

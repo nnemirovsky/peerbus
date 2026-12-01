@@ -41,7 +41,7 @@ peerbus moves messages between AI agents that act on what they receive, so who m
 - a private key, or anything else put in `PEERBUS_SSH_KEY` that is neither a fingerprint nor the path of a file, printed by a command or an adapter
 - a webhook delivered to a destination the operator's `PEERBUS_WEBHOOK_ALLOW` does not allow, or to a non-public address of a host allowed by name (loopback, private, link-local, cloud metadata), including after a DNS change, through a redirect or through a proxy
 - a webhook URL, secret or receiver response body appearing in a reply, a log, an audit row or an error, or stored without encryption
-- a webhook delivery that carries a wrong signature, or the same `delivery_id` for a rewind, or a webhook that keeps delivering after the token that set it was revoked, or after its login changed hands
+- a webhook delivery that carries a wrong signature, or the same `delivery_id` for a rewind or for a session deleted and created again under its name, or a webhook that keeps delivering after the token that set it was revoked, or after its login changed hands
 - a message that fails the broker's basic checks (an `invalid` record) delivered to a webhook or returned by the remote MCP
 - the remote MCP accepting a request without a valid bearer token, an `Origin` that is not allowed, or acting on a session or ack token of another login
 

@@ -402,7 +402,7 @@ MCP tools (underscore names):
 | `bus_subscribe` | `topic`, `from?` | both | subscribe; `from` is `start`, `end`, `seq:N` or `session:NAME`. A new subscription replays the whole retained topic unless `from` is `end` |
 | `bus_unsubscribe` | `topic` | both | stop receiving a topic |
 | `bus_topics` | `prefix?` | both | list topics |
-| `bus_peers` | none | both | `{self, peers}`: the other sessions that are attached or were seen in the last 24 hours, each with `attached` and `last_seen_at` |
+| `bus_peers` | none | both | `{self, peers}`: the other sessions that are attached or were seen in the last 24 hours, each with `attached` (a push sink follows it: a stream or an active webhook), `sink` (`stream`, `webhook`, or absent) and `last_seen_at` |
 | `bus_drain` | none | generic, and cc with push off | `{messages, more}`: messages since the last drain |
 
 `bus_drain` returns each message with its tier and its framed text, and
@@ -530,9 +530,10 @@ the code enforces, no more.
 - **Destinations are an operator decision.** Webhooks are off until
   `PEERBUS_WEBHOOK_ALLOW` and `PEERBUS_WEBHOOK_KEY` are set. A host allowed by
   name may reach only public addresses: loopback, private, link-local (cloud
-  metadata included), CGNAT and other reserved ranges are refused unless a CIDR
-  of the list covers them. The check runs on the address actually connected to,
-  on every POST. No proxy is used and a redirect is never followed.
+  metadata included), CGNAT, other reserved ranges and the IPv6 forms that
+  embed an IPv4 address are refused unless a CIDR of the list covers them. The
+  check runs on the address actually connected to, on every POST. No proxy is
+  used and a redirect is never followed.
 - **URLs and secrets are encrypted at rest** with the broker key (AES-256-GCM),
   and never appear in an error, a log or a reply; `webhook show` prints the URL
   shortened and never the secret.
@@ -542,7 +543,9 @@ the code enforces, no more.
 - **The remote MCP sends unsigned messages** and holds no keys. A broker with
   `PEERBUS_REQUIRE_SIGNED` refuses them. Its `Origin` check
   (`PEERBUS_MCP_ALLOWED_ORIGINS`) keeps a web page from reaching it through
-  DNS rebinding.
+  DNS rebinding. It answers no CORS preflight, so no browser page can call it,
+  even from a listed `Origin`: the list is for clients outside a browser that
+  send an `Origin` header.
 
 ### The tiers
 
@@ -774,11 +777,24 @@ set.
 - A reverse proxy in front of the broker must not buffer the event stream.
   The broker sends `X-Accel-Buffering: no`. Other proxies need an equivalent
   setting.
+- **Webhooks have fixed limits.** A login may set a webhook 10 times and test
+  one 10 times per hour. One POST may take 10 s, and at most 4 KiB of the
+  answer is read. Delivery is in order, one POST at a time, so a record the
+  receiver refuses for good (a permanent `4xx`) holds back the later ones
+  until the webhook is disabled (20 consecutive failures over at least an
+  hour, or a `410`); the messages stay in the log for `pull`.
+- **The remote MCP has fixed limits and sends unsigned only.** A request body
+  has the limit of a `send`; a JSON-RPC batch has at most 32 members, and its
+  members stop running once their replies reach 4 MiB. Its sends are unsigned:
+  a program that signs uses the API or the CLI.
 
 ## Audit log
 
 An append-only chain. The broker appends a row for each login, token
-revocation, session and topic change, post, delivery, ack and migration. Each
+revocation, session and topic change, post, delivery, ack and migration, and
+for webhooks `webhook_set` (the session, the host only and the format),
+`webhook_clear` and `webhook_disable` (with the classified reason); a webhook
+delivery is a `deliver` row with `via: "webhook"`, before its `ack`. Each
 row's hash is `blake3(prev_hash || canonical_event)`. A post row carries the
 blake3 of the payload, so the chain commits to what was posted, and the
 signature algorithm, the broker's `sig_check` and the fingerprint of the key
@@ -818,10 +834,10 @@ and `PEERBUS_GITHUB_CLIENT_ID` is required.
 | `PEERBUS_RATE_LIMIT` | `30` | sends per session per log per window; `0` switches it off |
 | `PEERBUS_RATE_WINDOW` | `10m` | the window |
 | `PEERBUS_MAX_MESSAGE_BYTES` | `262144` | payload size limit |
-| `PEERBUS_WEBHOOK_ALLOW` | | webhook destinations: exact host names, `*.domain` patterns and CIDRs; empty turns webhooks off |
+| `PEERBUS_WEBHOOK_ALLOW` | | webhook destinations: exact host names, `*.domain` patterns (subdomains only, not the domain itself) and CIDRs; a bare address is fatal (write it as a CIDR, `/32` or `/128`), and a CIDR allows only URLs with a literal address in it, never a host name (list the name too); empty turns webhooks off |
 | `PEERBUS_WEBHOOK_KEY` | | 32-byte base64 key that seals webhook URLs and secrets; required when the allowlist is set (fatal otherwise) |
-| `PEERBUS_MCP` | `1` | serve the remote MCP at `/mcp`; `0` turns it off |
-| `PEERBUS_MCP_ALLOWED_ORIGINS` | | `Origin` values the remote MCP accepts; empty refuses any `Origin` |
+| `PEERBUS_MCP` | `1` | serve the remote MCP at `/mcp`; `1`/`true`/`on` or `0`/`false`/`off`, in any case; any other value is fatal |
+| `PEERBUS_MCP_ALLOWED_ORIGINS` | | `Origin` values the remote MCP accepts, for clients outside a browser that send one (it answers no CORS preflight); empty refuses any `Origin` |
 
 At least one allowed org or user is required with the github provider.
 `PEERBUS_TOKENS` (v1) is a fatal error. The operator commands `peerbus token

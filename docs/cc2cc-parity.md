@@ -7,11 +7,18 @@ behavior, the peerbus v2 mechanism that subsumes it, and the tests in
 `internal/integration` that prove it.
 
 The suite drives a real broker (`internal/brokertest`, a SQLite file) through
-four surfaces behind one `Driver` interface: the raw API client, the CLI, the
-`cc` adapter and the `generic` adapter. `TestParityMatrix` sends every kind
-of message (topic, direct, broadcast), unsigned and HMAC-signed, from every
-surface to every surface (16 ordered pairs) and checks sender, kind, topic,
-body, tier and framing, and that the message shows exactly once.
+the client surfaces behind one `Driver` interface: the raw API client, the
+CLI, the `cc` adapter, the `generic` adapter, the remote MCP of the broker (in
+its classic and its stateless shape) and a webhook receiver that verifies each
+delivery with its own code.
+`TestParityMatrix` sends every kind of message (topic, direct, broadcast),
+unsigned, HMAC-signed and SSH-signed, from each of the five surfaces that send
+to each of the seven that receive (35 ordered pairs; the remote MCP sends
+unsigned only, as it holds no key) and checks sender, kind, topic, body and
+framing, and that the message shows exactly once: the tier where the receiver
+computes one, and the broker's check (`none`, `unverified`, `verified`, with
+the key fingerprint) on the webhook and the remote MCP, where the broker is
+the receiver.
 
 | # | Parity row | cc2cc behavior | peerbus v2 mechanism | Proving test(s) |
 |---|------------|----------------|----------------------|-----------------|
@@ -34,6 +41,13 @@ body, tier and framing, and that the message shows exactly once.
 | Rewind | `from start` on a read topic shows it again, also when another client asks (stream surfaces), whether the records had arrived as backlog or live | `TestScenarioRewind` |
 | Header and control-character safety | a body cannot forge a header or reach the terminal | `TestScenarioHeaderImitation`, `TestScenarioControlCharacters` |
 | Rate limit, paging, retention | loop backstop, byte-budget pages, pruning | `TestScenarioRateLimit`, `TestScenarioPagedBacklog`, `TestScenarioRetention` |
+| One push sink per session | a webhook ends a stream (the `cc` adapter and `pull --follow` say why), no stream attaches while it is active, clearing it lets one attach | `TestPushScenarioSinkExclusivity` |
+| Webhook outage, disable, re-enable | a failing receiver is retried with the same `delivery_id` and catches up; sustained failure disables, `webhook set` re-enables | `TestPushScenarioWebhookOutageThenRecovery`, `TestPushScenarioWebhookDisableAndReenable` |
+| Webhook rewind | a rewind delivers the records again under new `delivery_id`s | `TestPushScenarioWebhookRewindRedelivers` |
+| Webhook bound to its token | logout or revoked tokens disable it and nothing more is posted; the messages wait | `TestPushScenarioWebhookStopsWhenTheTokenStops` |
+| Webhook signatures | a changed body or timestamp fails the documented check; the standard format and `webhook test` verify | `TestPushScenarioWebhookTamperedBodyFailsTheSignature`, `TestPushScenarioWebhookStandardFormatAndTest` |
+| Broker-checked surfaces drop `invalid` | the broker is the receiver on the webhook and the remote MCP and runs rule 1 itself | `TestPushScenarioBrokerCheckSurfacesDropInvalid` |
+| Remote MCP | the stateless drain is at least once until its ack is passed, sends are unsigned, a revoked token stops it | `TestPushScenarioRemoteMCPDrainIsAtLeastOnce`, `TestPushScenarioRemoteMCPSendsUnsigned`, `TestPushScenarioRemoteMCPStopsWithTheToken` |
 
 ## Push-wake: in-process proxy vs. real session
 
