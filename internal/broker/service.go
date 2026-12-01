@@ -25,10 +25,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// defaultGitHubAPIURL is the API address of GitHub when the configuration
-// names none.
-const defaultGitHubAPIURL = "https://api.github.com"
-
 // Service is the broker API. It has one method per operation; each takes
 // typed values and knows nothing about HTTP. What does is the api type
 // (http.go), which Handler returns and Serve runs.
@@ -149,7 +145,7 @@ func (s *Service) defaultKeyResolver() (keys.Prober, error) {
 	case identity.ProviderGitHub:
 		apiURL := strings.TrimRight(s.cfg.GitHubAPIURL, "/")
 		if apiURL == "" {
-			apiURL = defaultGitHubAPIURL
+			apiURL = keys.DefaultGitHubAPIURL
 		}
 		return keys.NewCache(keys.CacheConfig{
 			Source: &keys.GitHub{APIURL: apiURL, Token: s.cfg.GitHubOrgToken, Logger: s.log},
