@@ -114,7 +114,10 @@ type CacheConfig struct {
 // when the source fails), and a miss of any key. So a source that fails costs
 // at most one request per login per FailBackoff, whatever the lookups ask
 // for. A lookup that would join a request in flight still joins it, and a
-// successful answer ends the backoff. Fresh ignores the backoff.
+// successful answer ends the backoff. Fresh ignores the backoff. A request
+// whose error wraps ErrLookupFinal starts the backoff too, and every lookup
+// of the login the backoff answers then wraps that error as well: the answer
+// it stands for cannot change by asking again, so neither can the lookup's.
 //
 // Concurrent lookups of one login share one request. That request runs on a
 // context of its own, with the values of the caller that started it but not
@@ -133,8 +136,15 @@ type Cache struct {
 	refresh map[refreshKey]time.Time
 	flights map[string]*flight
 	// failed holds when the last request for a login failed, while its
-	// backoff lasts.
-	failed map[string]time.Time
+	// backoff lasts, and its error when that is final (ErrLookupFinal).
+	failed map[string]failure
+}
+
+// failure is a failed request for a login: when it ended and, when it can
+// not change by asking again, its error.
+type failure struct {
+	at    time.Time
+	final error
 }
 
 // refreshKey names the key of a login a miss refresh was for.
@@ -186,7 +196,7 @@ func NewCache(cfg CacheConfig) *Cache {
 		entries: make(map[string]*cacheEntry),
 		refresh: make(map[refreshKey]time.Time),
 		flights: make(map[string]*flight),
-		failed:  make(map[string]time.Time),
+		failed:  make(map[string]failure),
 	}
 }
 
@@ -255,8 +265,12 @@ type decision struct {
 func (c *Cache) decide(now time.Time, login, want string) decision {
 	_, inFlight := c.flights[login]
 	var backoff error
-	if at, ok := c.failed[login]; ok && !inFlight && now.Sub(at) < c.cfg.FailBackoff {
-		backoff = fmt.Errorf("%w: it failed %s ago", ErrSourceBackoff, now.Sub(at).Round(time.Second))
+	if f, ok := c.failed[login]; ok && !inFlight && now.Sub(f.at) < c.cfg.FailBackoff {
+		backoff = fmt.Errorf("%w: it failed %s ago", ErrSourceBackoff, now.Sub(f.at).Round(time.Second))
+		if f.final != nil {
+			// the answer the backoff stands for is final: so is this one
+			backoff = fmt.Errorf("%w: %w", f.final, backoff)
+		}
 	}
 	e := c.entries[login]
 	if e == nil {
@@ -286,6 +300,9 @@ func (c *Cache) decide(now time.Time, login, want string) decision {
 		// MissRefresh ago that lacks it is the source's answer for that
 		// moment: asking again would ask about the same moment.
 		return decision{step: stepAnswer, set: cur}
+	}
+	if backoff != nil && errors.Is(backoff, ErrLookupFinal) {
+		return decision{step: stepAnswer, err: fmt.Errorf("%w: %w", ErrKeyUnconfirmed, backoff)}
 	}
 	if last, ok := c.refresh[refreshKey{login, want}]; ok && !inFlight && now.Sub(last) < c.cfg.MissRefresh {
 		return decision{step: stepAnswer, err: fmt.Errorf("%w: a refresh for this key was tried %s ago",
@@ -403,12 +420,16 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 		// A final answer, not a failure: there is nothing to back off from.
 		delete(c.failed, login)
 	default:
-		for l, t := range c.failed {
-			if now.Sub(t) >= c.cfg.FailBackoff {
+		for l, f := range c.failed {
+			if now.Sub(f.at) >= c.cfg.FailBackoff {
 				delete(c.failed, l)
 			}
 		}
-		c.failed[login] = now
+		fl := failure{at: now}
+		if errors.Is(err, ErrLookupFinal) {
+			fl.final = err
+		}
+		c.failed[login] = fl
 	}
 	f.set, f.err = set, err
 	c.mu.Unlock()

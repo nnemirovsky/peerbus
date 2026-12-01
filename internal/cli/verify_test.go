@@ -95,6 +95,17 @@ func TestVerifyTiersAndExitCodes(t *testing.T) {
 		rec := k.bobSends(hs, "with a secret")
 		runCLI(t, k.env, "verify", rec.ID).wantCode(t, ExitOK)
 	})
+	t.Run("a GitHub that refuses for good is attested, not could-not-check", func(t *testing.T) {
+		k := newKeyEnv(t, "github")
+		signer, pub := newTestSSHSigner(t)
+		k.gh.AddSigningKey("bob", pub)
+		rec := k.bobSends(signer, "refused")
+		k.gh.FailNext(http.StatusUnauthorized)
+		r := runCLI(t, k.env, "verify", rec.ID).wantCode(t, ExitFailed)
+		if !strings.Contains(r.stdout, "attested") || !strings.Contains(r.stdout, "asking again will not help") {
+			t.Fatalf("stdout = %q", r.stdout)
+		}
+	})
 	t.Run("an unknown message is a failure", func(t *testing.T) {
 		k := newKeyEnv(t, "github")
 		runCLI(t, k.env, "verify", "01JZZZZZZZZZZZZZZZZZZZZZZZ").wantCode(t, ExitFailed)

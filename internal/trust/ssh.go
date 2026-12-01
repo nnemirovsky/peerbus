@@ -25,6 +25,7 @@ const (
 	noteSSHUnknownKey  = "ssh signature by a key not known for %s"
 	noteSSHNoSource    = "ssh signature not checked here: no key source for %s"
 	noteSSHFailed      = "ssh signature not checked here: %s"
+	noteSSHFinal       = "ssh signature not checked here, and asking again will not help: %s"
 )
 
 // DefaultSSHTimeout is the bound on the key lookup of one signature on a
@@ -120,6 +121,11 @@ func (v SSHVerifier) Verify(ctx context.Context, payload []byte, sig wire.Sig, f
 	switch {
 	case errors.Is(err, keys.ErrNoSource):
 		return Binding{KeyFP: fp, Unbound: true, Note: fmt.Sprintf(noteSSHNoSource, login)}, nil
+	case errors.Is(err, keys.ErrLookupFinal):
+		// The source answered, and its answer will not become a key list:
+		// final, so a receiver that accepts signed messages only drops the
+		// message instead of holding it back for good.
+		return Binding{KeyFP: fp, Unbound: true, Note: fmt.Sprintf(noteSSHFinal, err.Error())}, nil
 	case err != nil:
 		reason := err.Error()
 		if errors.Is(err, context.DeadlineExceeded) {

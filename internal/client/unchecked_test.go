@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ type fakeResolver struct {
 	down     bool
 	downFor  map[string]bool
 	calls    atomic.Int64
+	downErr  error         // the error of a lookup while down; nil is a plain failure
 	started  chan struct{} // gets a value when a lookup begins
 	blocking bool          // a lookup waits for its context
 }
@@ -94,6 +96,9 @@ func (r *fakeResolver) Keys(ctx context.Context, login, _ string) (keys.Set, err
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.down || r.downFor[login] {
+		if r.downErr != nil {
+			return keys.Set{}, r.downErr
+		}
 		return keys.Set{}, errors.New("the key source is down")
 	}
 	return r.keys[login], nil
@@ -115,6 +120,7 @@ func TestReceiverAccept(t *testing.T) {
 		signer     trust.Signer
 		knownKey   bool
 		down       bool
+		final      bool
 		wantTier   trust.Tier
 		wantShown  bool
 		wantErr    bool
@@ -130,6 +136,8 @@ func TestReceiverAccept(t *testing.T) {
 		{name: "any: unknown key is surfaced", accept: client.AcceptAny, signer: bobKey.signer, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1},
 		{name: "any: unchecked is surfaced as attested", accept: client.AcceptAny, signer: bobKey.signer, knownKey: true, down: true, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1, wantUncked: true},
 		{name: "signed: unchecked is held back", accept: client.AcceptSigned, signer: bobKey.signer, knownKey: true, down: true, wantTier: trust.TierAttested, wantErr: true, wantUncked: true},
+		{name: "signed: a lookup that failed for good is dropped", accept: client.AcceptSigned, signer: bobKey.signer, knownKey: true, down: true, final: true, wantTier: trust.TierAttested},
+		{name: "any: a lookup that failed for good is surfaced as attested", accept: client.AcceptAny, signer: bobKey.signer, knownKey: true, down: true, final: true, wantTier: trust.TierAttested, wantShown: true, wantSeen: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ids := map[string]sshIdentity{}
@@ -138,6 +146,9 @@ func TestReceiverAccept(t *testing.T) {
 			}
 			res := newFakeResolver(ids)
 			res.setDown(tt.down)
+			if tt.final {
+				res.downErr = fmt.Errorf("%w: answered 401 Unauthorized", keys.ErrLookupFinal)
+			}
 			r := &client.Receiver{
 				Self:      selfPeer,
 				Accept:    tt.accept,

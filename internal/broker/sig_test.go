@@ -149,6 +149,12 @@ func TestSend_SSHSignatureChecks(t *testing.T) {
 			wantCheck: wire.SigCheckUnverified, wantFP: fp(alice),
 		},
 		{
+			name:      "a lookup that fails for good",
+			setup:     func(tb *testBroker) { tb.gh.FailNextAt("/users/alice/", http.StatusUnauthorized) },
+			signer:    func(t *testing.T, p string) *wire.Sig { return sshSig(t, alice, p) },
+			wantCheck: wire.SigCheckUnknownKey, wantFP: fp(alice),
+		},
+		{
 			name: "the login of the caller and not the one of a key that is bob's",
 			setup: func(tb *testBroker) {
 				tb.gh.AddSigningKey("bob", bob.PublicKey())

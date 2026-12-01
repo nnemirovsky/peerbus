@@ -58,7 +58,8 @@ func (c Config) keyLookupTimeout() time.Duration {
 // exact payload bytes, and then looks for the key among the keys of the
 // caller's login (caller.Login, never the "from" of the payload): the key is
 // "verified" when it is one of them, "unknown_key" when the lookup answered
-// and it is not, and "unverified" when the lookup failed or ran out of time,
+// and it is not or failed for good (keys.ErrLookupFinal), and "unverified"
+// when the lookup failed otherwise or ran out of time,
 // or would ask the key source while the login's lookup budget is spent. A
 // request that is not well formed is left for Send to refuse.
 func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRequest) (sigBinding, error) {
@@ -95,7 +96,10 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 	defer cancel()
 	set, err := s.keys.Keys(lctx, caller.Login, fp)
 	switch {
-	case errors.Is(err, keys.ErrNoSource):
+	case errors.Is(err, keys.ErrNoSource), errors.Is(err, keys.ErrLookupFinal):
+		// No key can bind, now or on a retry: a lookup that failed for good
+		// (a key list over the page limit) is no outage to answer with
+		// keys_unavailable, which a sender retries.
 		return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
 	case err != nil:
 		s.log.Debug("key lookup failed", "login", caller.Login, "err", err)

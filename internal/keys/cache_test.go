@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -357,6 +358,73 @@ func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
 			t.Fatalf("%s: set %v", st.name, fingerprints(set))
 		}
 	}
+}
+
+// TestCacheFinalFailureStaysFinal: a request that fails for good
+// (ErrLookupFinal) is final for the lookup that made it and for every lookup
+// its backoff answers, missing entry and key miss alike, while a stale entry
+// that holds the key still binds; a failure that can change never is.
+func TestCacheFinalFailureStaysFinal(t *testing.T) {
+	held, other := newKey(t), newKey(t)
+	finalErr := fmt.Errorf("%w: github ssh_signing_keys of alice run over 10 pages", keys.ErrLookupFinal)
+
+	t.Run("no entry", func(t *testing.T) {
+		src, clock := newStub(), newClock()
+		src.fail(finalErr)
+		c := newCache(src, clock, "src")
+		for i, name := range []string{"the request", "the backoff"} {
+			_, asked, err := missKey(t, c, src, held)
+			if !errors.Is(err, keys.ErrLookupFinal) || asked != (i == 0) {
+				t.Fatalf("%s: err %v, asked %v; want a final failure", name, err, asked)
+			}
+		}
+	})
+	t.Run("a miss of a stale entry", func(t *testing.T) {
+		src, clock := newStub(), newClock()
+		src.put("alice", held)
+		c := newCache(src, clock, "src")
+		if _, err := lookup(t, c, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		clock.advance(keys.DefaultTTL + time.Minute)
+		src.fail(finalErr)
+		// the stale entry settles the question for the key it holds
+		if set, _, err := missKey(t, c, src, held); err != nil || len(set.Keys) != 1 {
+			t.Fatalf("held key: set %v err %v, want the stale entry", fingerprints(set), err)
+		}
+		for _, name := range []string{"miss after the failure", "the same miss again"} {
+			_, _, err := missKey(t, c, src, other)
+			if !errors.Is(err, keys.ErrLookupFinal) {
+				t.Fatalf("%s: err %v, want a final failure", name, err)
+			}
+		}
+	})
+	t.Run("a refresh of a miss", func(t *testing.T) {
+		src, clock := newStub(), newClock()
+		src.put("alice", held)
+		c := newCache(src, clock, "src")
+		if _, err := lookup(t, c, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		clock.advance(keys.DefaultMissRefresh)
+		src.fail(finalErr)
+		for i, name := range []string{"the refresh", "the same key inside the minute"} {
+			_, asked, err := missKey(t, c, src, other)
+			if !errors.Is(err, keys.ErrLookupFinal) || asked != (i == 0) {
+				t.Fatalf("%s: err %v, asked %v; want a final failure", name, err, asked)
+			}
+		}
+	})
+	t.Run("a failure that can change", func(t *testing.T) {
+		src, clock := newStub(), newClock()
+		src.fail(errors.New("answered 503 Service Unavailable"))
+		c := newCache(src, clock, "src")
+		for _, name := range []string{"the request", "the backoff"} {
+			if _, _, err := missKey(t, c, src, held); err == nil || errors.Is(err, keys.ErrLookupFinal) {
+				t.Fatalf("%s: err %v, want a failure that is not final", name, err)
+			}
+		}
+	})
 }
 
 func TestCacheNoSourceIsFinalAndNotCached(t *testing.T) {

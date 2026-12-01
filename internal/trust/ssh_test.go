@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +199,11 @@ func TestClassifySSH(t *testing.T) {
 		{
 			name: "lookup failed", msg: signed, keys: &fakeKeys{err: failed},
 			wantTier: TierAttested, wantNote: "ssh signature not checked here: github is down", wantFP: true, wantUnchek: true,
+		},
+		{
+			name: "lookup failed for good is final", msg: signed,
+			keys:     &fakeKeys{err: fmt.Errorf("%w: github ssh_signing_keys of alice run over 10 pages", keys.ErrLookupFinal)},
+			wantTier: TierAttested, wantNote: "asking again will not help", wantFP: true,
 		},
 		{
 			name: "the signature does not verify", wantTier: TierInvalid, keys: &fakeKeys{set: setOf(keys.SourcePinned, alice1.PublicKey())},

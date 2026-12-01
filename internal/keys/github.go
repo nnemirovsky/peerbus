@@ -115,7 +115,9 @@ func (g *GitHub) list(ctx context.Context, login, kind string) (keyList, error) 
 	out := keyList{found: true}
 	for page := 1; ; page++ {
 		if page > maxPages {
-			return keyList{}, fmt.Errorf("keys: github %s of %s run over %d pages", kind, login, maxPages)
+			// The account holds more keys than a lookup reads: asking
+			// again reads the same pages.
+			return keyList{}, fmt.Errorf("%w: github %s of %s run over %d pages", ErrLookupFinal, kind, login, maxPages)
 		}
 		entries, link, found, err := g.page(ctx, next)
 		if err != nil {
@@ -173,12 +175,23 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return nil, "", false, nil
-	case http.StatusForbidden, http.StatusTooManyRequests:
+	case http.StatusTooManyRequests:
 		if note := rateLimitNote(resp); note != "" {
 			return nil, "", false, errors.New(note)
 		}
-		return nil, "", false, fmt.Errorf("answered %s", resp.Status)
+		return nil, "", false, errors.New("rate limited by GitHub")
+	case http.StatusForbidden:
+		if note := rateLimitNote(resp); note != "" {
+			return nil, "", false, errors.New(note)
+		}
+		if secondaryRateLimit(resp) {
+			return nil, "", false, errors.New("rate limited by GitHub")
+		}
+		return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
 	default:
+		if refusedForGood(resp.StatusCode) {
+			return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
+		}
 		return nil, "", false, fmt.Errorf("answered %s", resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
@@ -214,6 +227,29 @@ func rateLimitNote(resp *http.Response) string {
 		return fmt.Sprintf("rate limited by GitHub, retry in %d seconds", secs)
 	}
 	return "rate limited by GitHub"
+}
+
+// refusedForGood reports whether a status (not 200, 403, 404 or 429) is a
+// refusal that asking again does not change: a 4xx, except the ones that
+// are about this side's network or timing (407, 408, 425). A redirect, which
+// is not followed, and a 5xx can change.
+func refusedForGood(status int) bool {
+	switch status {
+	case http.StatusProxyAuthRequired, http.StatusRequestTimeout, http.StatusTooEarly:
+		return false
+	}
+	return status >= 400 && status < 500
+}
+
+// maxRateLimitBody bounds how much of a 403 is read to tell a secondary rate
+// limit.
+const maxRateLimitBody = 4096
+
+// secondaryRateLimit reports whether a 403 without the rate-limit headers is
+// GitHub's secondary rate limit, whose message says so in the body.
+func secondaryRateLimit(resp *http.Response) bool {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxRateLimitBody))
+	return strings.Contains(strings.ToLower(string(body)), "rate limit")
 }
 
 // scrub renders a transport error without the request URL, which the error

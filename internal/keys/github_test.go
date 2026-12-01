@@ -331,13 +331,61 @@ func TestGitHubPageCap(t *testing.T) {
 		_, _ = w.Write([]byte("[]"))
 	}))
 	t.Cleanup(srv.Close)
-	if _, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice"); err == nil {
+	_, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
+	if err == nil {
 		t.Fatal("no error for an endless list")
+	}
+	if !errors.Is(err, keys.ErrLookupFinal) {
+		t.Fatalf("err = %v, want ErrLookupFinal: asking again reads the same pages", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if hits != 10 {
 		t.Fatalf("%d requests, want exactly 10 pages", hits)
+	}
+}
+
+// TestGitHubFailureIsFinalOnlyWhenAskingAgainCannotHelp: a refusal that is no
+// rate limit is final (ErrLookupFinal); a rate limit, a server error, a
+// timeout status and a redirect can change and are not.
+func TestGitHubFailureIsFinalOnlyWhenAskingAgainCannotHelp(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		status  int
+		headers map[string]string
+		body    string
+		final   bool
+	}{
+		{"401", http.StatusUnauthorized, nil, "", true},
+		{"403 without a rate limit", http.StatusForbidden, nil, `{"message":"Must have admin rights"}`, true},
+		{"410", http.StatusGone, nil, "", true},
+		{"422", http.StatusUnprocessableEntity, nil, "", true},
+		{"403 rate limit by header", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0"}, "", false},
+		{"403 secondary rate limit", http.StatusForbidden, nil, `{"message":"You have exceeded a secondary rate limit."}`, false},
+		{"429 without headers", http.StatusTooManyRequests, nil, "", false},
+		{"407", http.StatusProxyAuthRequired, nil, "", false},
+		{"408", http.StatusRequestTimeout, nil, "", false},
+		{"500", http.StatusInternalServerError, nil, "", false},
+		{"503", http.StatusServiceUnavailable, nil, "", false},
+		{"302", http.StatusFound, map[string]string{"Location": "/elsewhere"}, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tt.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			_, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
+			if err == nil || errors.Is(err, keys.ErrNoSource) {
+				t.Fatalf("err = %v, want a failed lookup", err)
+			}
+			if got := errors.Is(err, keys.ErrLookupFinal); got != tt.final {
+				t.Fatalf("err = %v: final %v, want %v", err, got, tt.final)
+			}
+		})
 	}
 }
 
@@ -439,6 +487,7 @@ func TestGitHubRateLimitIsNamed(t *testing.T) {
 			"retry in 42 seconds",
 		},
 		{"403 without a rate-limit header", http.StatusForbidden, nil, "answered 403"},
+		{"429 without a header", http.StatusTooManyRequests, nil, "rate limited by GitHub"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

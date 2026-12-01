@@ -7,10 +7,12 @@
 // receiver's pins. Every Set records which source vouched for each key, so a
 // tier note can say where a key came from.
 //
-// A lookup has three kinds of outcome: a Set (possibly empty: the login is
+// A lookup has four kinds of outcome: a Set (possibly empty: the login is
 // known to have no keys here), ErrNoSource (final: no source covers this
-// login) and any other error (the lookup failed, and a later one may
-// succeed). A caller never reads a failed lookup as "no keys".
+// login), an error that wraps ErrLookupFinal (the lookup failed for a reason
+// that asking again does not change) and any other error (the lookup failed,
+// and a later one may succeed). A caller never reads a failed lookup as "no
+// keys".
 package keys
 
 import (
@@ -38,6 +40,15 @@ const (
 // ErrNoSource reports that no key source covers a login. It is final: asking
 // again changes nothing until the configuration does.
 var ErrNoSource = errors.New("keys: no key source for the login")
+
+// ErrLookupFinal marks a failed lookup that asking again does not change: the
+// source answered, and the answer is not a key list it will ever turn into
+// one (a list that runs over the page limit, a refusal that is no rate
+// limit). A receiver takes the signature as checked and not bound (attested,
+// final) rather than holding the message back for good; a failure that can
+// change (the network, a server error, a rate limit, a timeout, a backoff)
+// does not wrap it.
+var ErrLookupFinal = errors.New("keys: the lookup cannot succeed by asking again")
 
 // Set is the keys of one login. Source names the source of each key by its
 // fingerprint.
