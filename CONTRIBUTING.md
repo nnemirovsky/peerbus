@@ -65,12 +65,10 @@ existing history: `feat(scope): ...`, `fix: ...`, `refactor: ...`,
   [`docs/wire-protocol.md`](docs/wire-protocol.md). Adapter integration
   guides live in [`docs/integrations/`](docs/integrations/).
 
-## License and sign-off
+## License
 
 peerbus is [MIT](LICENSE) licensed. By contributing you agree your
-contributions are licensed under the MIT License and you certify the
-[Developer Certificate of Origin](https://developercertificate.org/) —
-sign off your commits with `git commit -s` (`Signed-off-by:` trailer).
+contributions are licensed under the MIT License.
 
 ## Where to look
 
