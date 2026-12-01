@@ -42,11 +42,15 @@ const PathMCP = "/mcp"
 // webhook delivery, the peer name of the session it is for. MCPSessionParam
 // is the query parameter that names the session when no header does.
 // HeaderMCPProtocolVersion is the header a Model Context Protocol client
-// sends on every request after initialize.
+// sends on every request after initialize. HeaderMCPMethod and
+// HeaderMCPName mirror the method and the tool name of a request of the
+// 2026-07-28 revision.
 const (
 	HeaderSession            = "X-Peerbus-Session"
 	MCPSessionParam          = "session"
 	HeaderMCPProtocolVersion = "MCP-Protocol-Version"
+	HeaderMCPMethod          = "Mcp-Method"
+	HeaderMCPName            = "Mcp-Name"
 )
 
 // The values of the HTTP headers the API uses: the media type of every

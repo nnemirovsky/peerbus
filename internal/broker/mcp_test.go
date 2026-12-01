@@ -311,7 +311,7 @@ func TestMCP_ProtocolVersionHeader(t *testing.T) {
 	token := tb.token(t, "alice")
 	ping := rpcRequest(1, "ping", nil)
 
-	for _, v := range []string{"", "2025-11-25", "2025-06-18", "2025-03-26", "2026-07-28"} {
+	for _, v := range []string{"", "2025-11-25", "2025-06-18", "2025-03-26"} {
 		extra := map[string]string{}
 		if v != "" {
 			extra[wire.HeaderMCPProtocolVersion] = v
@@ -319,6 +319,11 @@ func TestMCP_ProtocolVersionHeader(t *testing.T) {
 		if r := tb.mcpSend(t, mcpHeaders(token, "", extra), ping); r.status != http.StatusOK {
 			t.Errorf("header %q: status %d: %s", v, r.status, r.body)
 		}
+	}
+	// The stateless revision's header without its _meta is a malformed request
+	// of that revision, not a classic one.
+	if r := tb.mcpSend(t, mcpHeaders(token, "", map[string]string{wire.HeaderMCPProtocolVersion: "2026-07-28"}), ping); r.status != http.StatusBadRequest {
+		t.Errorf("header 2026-07-28 without _meta: status %d, want 400: %s", r.status, r.body)
 	}
 	for _, v := range []string{"2024-11-05", "2099-01-01", "latest"} {
 		r := tb.mcpSend(t, mcpHeaders(token, "", map[string]string{wire.HeaderMCPProtocolVersion: v}), ping)
@@ -666,5 +671,131 @@ func TestMCP_HandoverInsideABatch(t *testing.T) {
 	}
 	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
 		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
+	}
+}
+
+// statelessMeta is the `_meta` every request of the 2026-07-28 revision carries.
+func statelessMeta(version string) map[string]any {
+	return map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    version,
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "test", "version": "1"},
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+	}
+}
+
+// statelessHeaders are the headers of a request of the 2026-07-28 revision.
+func statelessHeaders(token, session, method, name string) map[string]string {
+	h := map[string]string{
+		wire.HeaderMCPProtocolVersion: "2026-07-28",
+		wire.HeaderMCPMethod:          method,
+	}
+	if name != "" {
+		h[wire.HeaderMCPName] = name
+	}
+	return mcpHeaders(token, session, h)
+}
+
+func TestMCP_Stateless(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+
+	// server/discover works without a session and says what is spoken.
+	r := tb.mcpSend(t, statelessHeaders(token, "", "server/discover", ""),
+		rpcRequest("d1", "server/discover", map[string]any{"_meta": statelessMeta("2026-07-28")}))
+	rpc := decodeRPC(t, r)
+	var disc struct {
+		ResultType        string         `json:"resultType"`
+		SupportedVersions []string       `json:"supportedVersions"`
+		Capabilities      map[string]any `json:"capabilities"`
+		Instructions      string         `json:"instructions"`
+		CacheScope        string         `json:"cacheScope"`
+		Meta              map[string]any `json:"_meta"`
+	}
+	if err := json.Unmarshal(rpc.Result, &disc); err != nil {
+		t.Fatalf("discover %s: %v", rpc.Result, err)
+	}
+	if disc.ResultType != "complete" || disc.CacheScope == "" || disc.Meta["io.modelcontextprotocol/serverInfo"] == nil ||
+		!slices.Equal(disc.SupportedVersions, []string{"2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"}) ||
+		!strings.Contains(disc.Instructions, "peerbus verify") {
+		t.Errorf("discover = %+v", disc)
+	}
+	if got := r.header.Get("Mcp-Session-Id"); got != "" {
+		t.Errorf("Mcp-Session-Id = %q, want none", got)
+	}
+
+	// tools/list needs no session; tools/call needs the session of the request.
+	r = tb.mcpSend(t, statelessHeaders(token, "", "tools/list", ""),
+		rpcRequest(1, "tools/list", map[string]any{"_meta": statelessMeta("2026-07-28")}))
+	if rpc = decodeRPC(t, r); !strings.Contains(string(rpc.Result), `"bus_drain"`) || !strings.Contains(string(rpc.Result), `"resultType":"complete"`) {
+		t.Errorf("tools/list = %s", rpc.Result)
+	}
+	call := func(session, name string, args any) (reply, rpcReply) {
+		r := tb.mcpSend(t, statelessHeaders(token, session, "tools/call", name),
+			rpcRequest(2, "tools/call", map[string]any{"name": name, "arguments": args, "_meta": statelessMeta("2026-07-28")}))
+		return r, decodeRPC(t, r)
+	}
+	_, rpc = call("", "bus_peers", map[string]any{})
+	if out := outcomeOf(t, rpc.Result); !out.isError || !strings.Contains(out.text, "session") {
+		t.Errorf("tools/call without a session = %+v, want the in-band session error", out)
+	}
+	_, rpc = call("s1", "bus_peers", map[string]any{})
+	if out := outcomeOf(t, rpc.Result); out.isError || !strings.Contains(string(rpc.Result), `"resultType":"complete"`) {
+		t.Errorf("tools/call = %s", rpc.Result)
+	}
+
+	// The classic shape still works on the same endpoint, with the same token.
+	if out := tb.okTool(t, "alice", "s1", "bus_peers", map[string]any{}); out.isError {
+		t.Errorf("classic tools/call = %+v", out)
+	}
+}
+
+func TestMCP_StatelessRefusals(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+	list := func(meta map[string]any) map[string]any {
+		return rpcRequest(1, "tools/list", map[string]any{"_meta": meta})
+	}
+	tests := []struct {
+		name   string
+		header map[string]string
+		rpc    any
+		status int
+		code   int
+	}{
+		{"unsupported version in both", statelessHeaders(token, "", "tools/list", ""), list(statelessMeta("1900-01-01")), 400, -32020},
+		{
+			"unsupported version, header agrees",
+			mcpHeaders(token, "", map[string]string{wire.HeaderMCPProtocolVersion: "1900-01-01", wire.HeaderMCPMethod: "tools/list"}),
+			list(statelessMeta("1900-01-01")), 400, -32022,
+		},
+		{"header differs from _meta", statelessHeaders(token, "", "tools/list", ""), list(statelessMeta("2025-11-25")), 400, -32020},
+		{"method header differs", statelessHeaders(token, "", "tools/call", ""), list(statelessMeta("2026-07-28")), 400, -32020},
+		{
+			"missing capabilities", statelessHeaders(token, "", "tools/list", ""),
+			list(map[string]any{"io.modelcontextprotocol/protocolVersion": "2026-07-28"}), 400, -32602,
+		},
+		{
+			"unknown method", statelessHeaders(token, "", "ping", ""),
+			rpcRequest(1, "ping", map[string]any{"_meta": statelessMeta("2026-07-28")}), 404, -32601,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tb.mcpSend(t, tt.header, tt.rpc)
+			rpc := decodeRPCStatus(t, r)
+			if r.status != tt.status || rpc.Error == nil || rpc.Error.Code != tt.code {
+				t.Fatalf("status %d, reply %s, want %d with code %d", r.status, r.body, tt.status, tt.code)
+			}
+		})
+	}
+	// The unsupported-version reply names what the server speaks.
+	r := tb.mcpSend(t, tests[1].header, tests[1].rpc)
+	if !strings.Contains(string(r.body), `"supported":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"]`) ||
+		!strings.Contains(string(r.body), `"requested":"1900-01-01"`) {
+		t.Errorf("reply = %s", r.body)
+	}
+	// An authenticated check still comes first.
+	if r := tb.mcpSend(t, statelessHeaders("", "", "tools/list", ""), list(statelessMeta("2026-07-28"))); r.status != http.StatusUnauthorized {
+		t.Errorf("no token: status %d, want 401", r.status)
 	}
 }

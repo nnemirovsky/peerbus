@@ -18,7 +18,7 @@ var remoteVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
 const (
 	remoteFallback  = "2025-11-25"
-	remoteStateless = "2026-07-28"
+	remoteStateless = mcp.StatelessVersion
 )
 
 // jsonRPCInvalidRequest is the JSON-RPC code of a request the endpoint refuses
@@ -38,6 +38,7 @@ func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
 		mcp.WithCoreInstructions(remoteInstructions),
+		mcp.WithStateless(),
 	)
 }
 
@@ -96,23 +97,30 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, err)
 		return
 	}
-	if v := r.Header.Get(wire.HeaderMCPProtocolVersion); v != "" && !supportedHeaderVersion(v) {
-		a.writeMCPRefusal(w, http.StatusBadRequest, "unsupported "+wire.HeaderMCPProtocolVersion+": this server speaks "+
-			strings.Join(append(slices.Clone(remoteVersions), remoteStateless), ", "))
-		return
-	}
 	body, err := a.readBody(w, r, wire.BodyLimit(a.s.cfg.MaxMessageBytes))
 	if err != nil {
 		a.writeError(w, r, err)
 		return
 	}
+	// A header that names no revision this server speaks is refused, unless
+	// the body is in the stateless shape: that one is answered with the
+	// error the revision defines for it.
+	if v := r.Header.Get(wire.HeaderMCPProtocolVersion); v != "" && !supportedHeaderVersion(v) && !mcp.StatelessShape(body) {
+		a.writeMCPRefusal(w, http.StatusBadRequest, "unsupported "+wire.HeaderMCPProtocolVersion+": this server speaks "+
+			strings.Join(append(slices.Clone(remoteVersions), remoteStateless), ", "))
+		return
+	}
 	bus := &mcpBus{s: a.s, caller: caller, session: sessionOf(r)}
-	reply, ok := a.mcp.Handle(r.Context(), bus, body)
+	reply, status, ok := a.mcp.HandleHTTP(r.Context(), bus, body, mcp.RequestHeaders{
+		ProtocolVersion: r.Header.Get(wire.HeaderMCPProtocolVersion),
+		Method:          r.Header.Get(wire.HeaderMCPMethod),
+		Name:            r.Header.Get(wire.HeaderMCPName),
+	})
 	if !ok {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	a.writeBody(w, http.StatusOK, reply)
+	a.writeBody(w, status, reply)
 }
 
 // writeMCPRefusal writes a JSON-RPC error with a null id as the reply of a

@@ -343,11 +343,11 @@ Commit: `feat(mcp): answer the stateless 2026-07-28 revision`
 - Modify: `internal/mcp/core.go`, `internal/mcp/core_test.go`, `internal/broker/mcp.go`, `internal/broker/mcp_test.go`
 - Create: `internal/mcp/testdata/2026-07-28/` fixtures (each with the spec URL it was taken from)
 
-- [ ] fetch https://modelcontextprotocol.io/specification/2026-07-28 (basic transport, lifecycle and discovery, the `_meta` fields, error codes) and https://modelcontextprotocol.io/specification/2026-07-28/changelog; if either cannot be fetched, add a ⚠️ blocker to this plan and stop the task; never invent shapes
-- [ ] record the exact request and response shapes relied on, and the rule that tells a 2026-07-28 request from a classic one (protocol version in `_meta` and/or the `MCP-Protocol-Version` header, as the spec says), as fixtures with their source URL
-- [ ] implement `server/discover` and per-request `_meta` in the core behind `WithStateless()`; the broker enables it, stdio never does; requests in that shape are answered in that shape
-- [ ] tests pinned to the fixtures, the detection rule, a classic and a stateless client on the same endpoint, the stdio server answers `server/discover` as an unknown method
-- [ ] run `go test -race -count=1 ./internal/mcp/... ./internal/broker/...` - must pass before task 12
+- [x] fetch https://modelcontextprotocol.io/specification/2026-07-28 (basic transport, lifecycle and discovery, the `_meta` fields, error codes) and https://modelcontextprotocol.io/specification/2026-07-28/changelog; if either cannot be fetched, add a ⚠️ blocker to this plan and stop the task; never invent shapes
+- [x] record the exact request and response shapes relied on, and the rule that tells a 2026-07-28 request from a classic one (protocol version in `_meta` and/or the `MCP-Protocol-Version` header, as the spec says), as fixtures with their source URL
+- [x] implement `server/discover` and per-request `_meta` in the core behind `WithStateless()`; the broker enables it, stdio never does; requests in that shape are answered in that shape
+- [x] tests pinned to the fixtures, the detection rule, a classic and a stateless client on the same endpoint, the stdio server answers `server/discover` as an unknown method
+- [x] run `go test -race -count=1 ./internal/mcp/... ./internal/broker/...` - must pass before task 12
 
 ### Task 12: Remote MCP instructions and tool descriptions (chunk B gate)
 

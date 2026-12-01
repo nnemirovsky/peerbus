@@ -69,6 +69,9 @@ type rpcResponse struct {
 	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
+	// status is the HTTP status a transport gives the reply of a single
+	// request; zero is 200. It is never written to the wire.
+	status int
 }
 
 func resultOf(id json.RawMessage, result any) *rpcResponse {
@@ -105,6 +108,9 @@ type Core struct {
 	// extraCaps holds additional capabilities merged into the initialize
 	// result (the cc adapter's experimental["claude/channel"]).
 	extraCaps map[string]any
+	// stateless makes the core answer a request of the 2026-07-28 revision
+	// (per-request _meta, server/discover) in that shape; see stateless.go.
+	stateless bool
 }
 
 // CoreOption configures a Core at construction.
@@ -129,6 +135,14 @@ func WithCoreInstructions(text string) CoreOption {
 // WithCoreServerName sets the serverInfo.name of the initialize result.
 func WithCoreServerName(name string) CoreOption {
 	return func(c *Core) { c.serverName = name }
+}
+
+// WithStateless makes the core answer the stateless revision 2026-07-28 next
+// to the classic ones: a request that carries the protocol version in its
+// `_meta`, or is a server/discover, is answered in that shape. The stdio
+// server never enables it.
+func WithStateless() CoreOption {
+	return func(c *Core) { c.stateless = true }
 }
 
 // NewCore builds a Core. Without options it speaks the stdio revisions.
@@ -224,6 +238,9 @@ func (c *Core) handle(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse
 	if len(req.ID) == 0 {
 		return nil
 	}
+	if c.stateless && statelessShaped(req) {
+		return c.handleStateless(ctx, bus, req, nil)
+	}
 	switch req.Method {
 	case methodInitialize:
 		return c.handleInitialize(req)
@@ -263,29 +280,39 @@ func (c *Core) handleInitialize(req rpcRequest) *rpcResponse {
 	return resultOf(req.ID, result)
 }
 
-func (c *Core) handleToolsCall(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse {
+// splitToolsCall reads the name and arguments of a tools/call, or returns the
+// protocol error that answers a malformed one.
+func splitToolsCall(req rpcRequest) (name string, args json.RawMessage, bad *rpcResponse) {
 	var call struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &call); err != nil {
-		return errorOf(req.ID, errInvalidParams, "invalid params", err.Error())
+		return "", nil, errorOf(req.ID, errInvalidParams, "invalid params", err.Error())
 	}
 	if call.Name == "" {
-		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: missing tool name")
+		return "", nil, errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: missing tool name")
 	}
 	// MCP tools/call arguments MUST be a JSON object (or absent). Reject a
 	// non-object (string/array/number) as invalid params before dispatch so
 	// a malformed call is a protocol error, not a tool isError result.
 	if a := bytes.TrimSpace(call.Arguments); len(a) > 0 && string(a) != "null" && a[0] != '{' {
-		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: arguments must be an object")
+		return "", nil, errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: arguments must be an object")
 	}
-	res, err := callTool(ctx, bus, call.Name, call.Arguments)
+	return call.Name, call.Arguments, nil
+}
+
+func (c *Core) handleToolsCall(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse {
+	name, args, bad := splitToolsCall(req)
+	if bad != nil {
+		return bad
+	}
+	res, err := callTool(ctx, bus, name, args)
 	if err != nil {
 		// An unknown tool is a JSON-RPC error; every other failure, bad
 		// arguments included, is an isError tool result (see callTool).
 		if errors.Is(err, errUnknownTool) {
-			return errorOf(req.ID, errMethodNotFound, "unknown tool", call.Name)
+			return errorOf(req.ID, errMethodNotFound, "unknown tool", name)
 		}
 		return resultOf(req.ID, toolErrorResult(err.Error()))
 	}
