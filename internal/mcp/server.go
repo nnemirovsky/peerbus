@@ -32,89 +32,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
-	"github.com/nnemirovsky/peerbus/internal/version"
 )
-
-// JSON-RPC 2.0 error codes used by this server (subset of the spec plus the
-// MCP convention of returning tool failures as isError results, not
-// protocol errors — see callTool).
-const (
-	errParse          = -32700
-	errInvalidRequest = -32600
-	errMethodNotFound = -32601
-	errInvalidParams  = -32602
-	errInternal       = -32603
-)
-
-// jsonrpcVersion is the "jsonrpc" member of every message.
-const jsonrpcVersion = "2.0"
-
-// The methods of a host this server knows.
-const (
-	methodInitialize  = "initialize"
-	methodInitialized = "notifications/initialized"
-	// methodInitializedBare is how some hosts spell the notification.
-	methodInitializedBare = "initialized"
-	methodCancelled       = "notifications/cancelled"
-	methodPing            = "ping"
-	methodToolsList       = "tools/list"
-	methodToolsCall       = "tools/call"
-)
-
-// protocolVersion is the MCP protocol version this server answers when the
-// client asks for a revision it does not support, or for none.
-const protocolVersion = "2025-06-18"
-
-// supportedVersions are the MCP revisions this server speaks. A client asking
-// for one of them gets it echoed; anything else is answered with
-// protocolVersion, so an unknown revision is never echoed back as if it were
-// understood.
-var supportedVersions = []string{protocolVersion, "2025-03-26", "2024-11-05"}
-
-// negotiateVersion picks the protocolVersion of the initialize result.
-func negotiateVersion(requested string) string {
-	if slices.Contains(supportedVersions, requested) {
-		return requested
-	}
-	return protocolVersion
-}
-
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-// rpcResponse is one JSON-RPC reply. The id member is always written: a
-// reply to something whose id could not be read (a parse error, an invalid
-// request) carries "id": null, as JSON-RPC 2.0 asks.
-type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
-}
-
-func resultOf(id json.RawMessage, result any) *rpcResponse {
-	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Result: result}
-}
-
-func errorOf(id json.RawMessage, code int, msg string, data any) *rpcResponse {
-	return &rpcResponse{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: msg, Data: data}}
-}
 
 // rpcNotification is a server -> client JSON-RPC notification (no id, no
 // result). It shares the single serialised writer with the responses, so a
@@ -129,9 +52,8 @@ type rpcNotification struct {
 // dispatch; all bus behaviour is delegated to the injected Bus.
 type Server struct {
 	bus Bus
-	// drainer is the bus when it can drain, nil otherwise. Without it
-	// bus_drain is not a tool: neither listed nor callable.
-	drainer Drainer
+	// core answers the requests; the bus decides which tools it offers.
+	core *Core
 
 	wmu sync.Mutex // serialises writes to out
 	out *bufio.Writer
@@ -181,19 +103,6 @@ type toolCall struct {
 	run   *runningCall
 	hooks *callHooks
 }
-
-// batchState is what the members of one JSON-RPC batch share. Only the
-// goroutine that runs the batch touches it.
-type batchState struct {
-	// drained says that a bus_drain of this batch has handed its messages
-	// over. Their reply goes out with the reply of the whole batch, so until
-	// then the host has not seen them.
-	drained bool
-}
-
-// batchKey is the context key of the batchState of a call that is a member
-// of a batch.
-type batchKey struct{}
 
 // answeredCall is a call whose reply was handed to the writer, with what has
 // to be taken back when the reply turns out not to count.
@@ -307,11 +216,24 @@ func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Serv
 		initialized: make(chan struct{}),
 		running:     make(map[string]*runningCall),
 	}
-	s.drainer, _ = bus.(Drainer)
 	for _, o := range opts {
 		o(s)
 	}
+	s.core = NewCore(
+		WithCoreServerName(s.serverName),
+		WithCoreInstructions(s.instructions),
+	)
+	s.core.extraCaps = s.extraCaps
 	return s
+}
+
+// handle answers one request on the stdio server: the core's answer, after
+// the initialized notification was noted.
+func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
+	if req.Method == methodInitialized || req.Method == methodInitializedBare {
+		s.signalInitialized()
+	}
+	return s.core.handle(ctx, s.bus, req)
 }
 
 // Notify emits a server -> client JSON-RPC notification (no id). It shares
@@ -691,85 +613,6 @@ func (s *Server) cancelCall(params json.RawMessage) {
 	if late != nil {
 		late.undelivered()
 	}
-}
-
-// handle answers one request. It returns nil for a notification, which gets
-// no reply whatever its method.
-func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
-	if req.Method == methodInitialized || req.Method == methodInitializedBare {
-		s.signalInitialized()
-		return nil
-	}
-	if len(req.ID) == 0 {
-		return nil
-	}
-	switch req.Method {
-	case methodInitialize:
-		return s.handleInitialize(req)
-	case methodPing:
-		return resultOf(req.ID, struct{}{})
-	case methodToolsList:
-		return resultOf(req.ID, s.toolsList())
-	case methodToolsCall:
-		return s.handleToolsCall(ctx, req)
-	default:
-		return errorOf(req.ID, errMethodNotFound, "method not found", req.Method)
-	}
-}
-
-func (s *Server) handleInitialize(req rpcRequest) *rpcResponse {
-	var p struct {
-		ProtocolVersion string `json:"protocolVersion"`
-	}
-	_ = json.Unmarshal(req.Params, &p) // params optional/forgiving
-	pv := negotiateVersion(p.ProtocolVersion)
-	caps := map[string]any{
-		"tools": map[string]any{},
-	}
-	for k, v := range s.extraCaps {
-		caps[k] = v
-	}
-	result := map[string]any{
-		"protocolVersion": pv,
-		"capabilities":    caps,
-		"serverInfo": map[string]any{
-			"name":    s.serverName,
-			"version": version.Version,
-		},
-	}
-	if s.instructions != "" {
-		result["instructions"] = s.instructions
-	}
-	return resultOf(req.ID, result)
-}
-
-func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcResponse {
-	var call struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	}
-	if err := json.Unmarshal(req.Params, &call); err != nil {
-		return errorOf(req.ID, errInvalidParams, "invalid params", err.Error())
-	}
-	if call.Name == "" {
-		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: missing tool name")
-	}
-	// MCP tools/call arguments MUST be a JSON object (or absent). Reject a
-	// non-object (string/array/number) as invalid params before dispatch so
-	// a malformed call is a protocol error, not a tool isError result.
-	if a := bytes.TrimSpace(call.Arguments); len(a) > 0 && string(a) != "null" && a[0] != '{' {
-		return errorOf(req.ID, errInvalidParams, "invalid params", "tools/call: arguments must be an object")
-	}
-	res, err := s.callTool(ctx, call.Name, call.Arguments)
-	if err != nil {
-		// An unknown tool is a JSON-RPC error; every other failure, bad
-		// arguments included, is an isError tool result (see callTool).
-		if errors.Is(err, errUnknownTool) {
-			return errorOf(req.ID, errMethodNotFound, "unknown tool", call.Name)
-		}
-		return resultOf(req.ID, toolErrorResult(err.Error()))
-	}
-	return resultOf(req.ID, res)
 }
 
 // reply writes one reply (or one array of replies) and flushes, so the host

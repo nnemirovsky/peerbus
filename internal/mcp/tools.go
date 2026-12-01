@@ -129,12 +129,13 @@ type tool struct {
 	// accurate, so a host can validate a call before it sends it.
 	required []string
 	props    map[string]any
-	// drains marks a tool that exists only for a bus that can drain (a
-	// Drainer). For any other bus the tool is neither listed nor known.
-	drains bool
+	// needs gates a tool on an optional interface of the bus (a Drainer).
+	// For a bus that fails it the tool is neither listed nor known. Nil
+	// means every bus has the tool.
+	needs func(Bus) bool
 	// call decodes the arguments, invokes the bus and returns the value of
 	// the tool result.
-	call func(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error)
+	call func(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error)
 }
 
 // stringProp is the schema of a string argument.
@@ -210,21 +211,27 @@ var tools = []tool{
 		name:        toolDrain,
 		description: "Return {messages, more}: the messages received since the last drain. They are acknowledged by the next drain, so drain again once they are handled; 'more' is true when further messages are waiting for that next drain." + dataNote,
 		props:       map[string]any{},
-		drains:      true,
+		needs:       isDrainer,
 		call:        callDrain,
 	},
 }
 
-// offers reports whether the server has the tool: every tool but the ones
-// that drain, and those too when the bus can drain (the cc adapter, which
-// pushes, cannot).
-func (s *Server) offers(t tool) bool { return !t.drains || s.drainer != nil }
+// isDrainer reports whether the bus can drain (the cc adapter, which pushes,
+// cannot).
+func isDrainer(bus Bus) bool {
+	_, ok := bus.(Drainer)
+	return ok
+}
 
-// toolsList is the tools/list payload: the tools this server offers.
-func (s *Server) toolsList() map[string]any {
+// offers reports whether bus has the tool: every tool without a gate, and the
+// gated ones when the bus implements the interface that gate asks for.
+func offers(t tool, bus Bus) bool { return t.needs == nil || t.needs(bus) }
+
+// toolsList is the tools/list payload: the tools offered for bus.
+func toolsList(bus Bus) map[string]any {
 	list := make([]map[string]any, 0, len(tools))
 	for _, t := range tools {
-		if !s.offers(t) {
+		if !offers(t, bus) {
 			continue
 		}
 		schema := map[string]any{"type": "object", "properties": t.props}
@@ -286,12 +293,12 @@ func requireString(tool, name, value string) error {
 //   - errUnknownTool                  -> JSON-RPC method not found
 //   - any other error (bad arguments included) -> in-band isError result
 //   - nil error + result map          -> normal tool result
-func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage) (map[string]any, error) {
+func callTool(ctx context.Context, bus Bus, name string, args json.RawMessage) (map[string]any, error) {
 	for _, t := range tools {
-		if t.name != name || !s.offers(t) {
+		if t.name != name || !offers(t, bus) {
 			continue
 		}
-		res, err := t.call(ctx, s, args)
+		res, err := t.call(ctx, bus, args)
 		if err != nil {
 			return nil, err
 		}
@@ -300,7 +307,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 	return nil, errUnknownTool
 }
 
-func callSend(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callSend(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		To   string          `json:"to"`
 		Body json.RawMessage `json:"body"`
@@ -314,13 +321,13 @@ func callSend(ctx context.Context, s *Server, args json.RawMessage) (map[string]
 	if err := requireBody(toolSend, a.Body); err != nil {
 		return nil, err
 	}
-	if err := s.bus.Send(ctx, a.To, a.Body); err != nil {
+	if err := bus.Send(ctx, a.To, a.Body); err != nil {
 		return nil, err
 	}
 	return map[string]any{"sent": true, "to": a.To}, nil
 }
 
-func callBroadcast(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callBroadcast(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		Body json.RawMessage `json:"body"`
 	}
@@ -330,13 +337,13 @@ func callBroadcast(ctx context.Context, s *Server, args json.RawMessage) (map[st
 	if err := requireBody(toolBroadcast, a.Body); err != nil {
 		return nil, err
 	}
-	if err := s.bus.Broadcast(ctx, a.Body); err != nil {
+	if err := bus.Broadcast(ctx, a.Body); err != nil {
 		return nil, err
 	}
 	return map[string]any{"broadcast": true}, nil
 }
 
-func callPublish(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callPublish(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		Topic string          `json:"topic"`
 		Body  json.RawMessage `json:"body"`
@@ -350,13 +357,13 @@ func callPublish(ctx context.Context, s *Server, args json.RawMessage) (map[stri
 	if err := requireBody(toolPublish, a.Body); err != nil {
 		return nil, err
 	}
-	if err := s.bus.Publish(ctx, a.Topic, a.Body); err != nil {
+	if err := bus.Publish(ctx, a.Topic, a.Body); err != nil {
 		return nil, err
 	}
 	return map[string]any{"published": true, "topic": a.Topic}, nil
 }
 
-func callSubscribe(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callSubscribe(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		Topic string `json:"topic"`
 		From  string `json:"from"`
@@ -367,13 +374,13 @@ func callSubscribe(ctx context.Context, s *Server, args json.RawMessage) (map[st
 	if err := requireString(toolSubscribe, "topic", a.Topic); err != nil {
 		return nil, err
 	}
-	if err := s.bus.Subscribe(ctx, a.Topic, a.From); err != nil {
+	if err := bus.Subscribe(ctx, a.Topic, a.From); err != nil {
 		return nil, err
 	}
 	return map[string]any{"subscribed": true, "topic": a.Topic}, nil
 }
 
-func callUnsubscribe(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callUnsubscribe(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		Topic string `json:"topic"`
 	}
@@ -383,20 +390,20 @@ func callUnsubscribe(ctx context.Context, s *Server, args json.RawMessage) (map[
 	if err := requireString(toolUnsubscribe, "topic", a.Topic); err != nil {
 		return nil, err
 	}
-	if err := s.bus.Unsubscribe(ctx, a.Topic); err != nil {
+	if err := bus.Unsubscribe(ctx, a.Topic); err != nil {
 		return nil, err
 	}
 	return map[string]any{"unsubscribed": true, "topic": a.Topic}, nil
 }
 
-func callTopics(ctx context.Context, s *Server, args json.RawMessage) (map[string]any, error) {
+func callTopics(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	var a struct {
 		Prefix string `json:"prefix"`
 	}
 	if err := unmarshalArgs(args, &a); err != nil {
 		return nil, err
 	}
-	topics, err := s.bus.Topics(ctx, a.Prefix)
+	topics, err := bus.Topics(ctx, a.Prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -407,8 +414,8 @@ func callTopics(ctx context.Context, s *Server, args json.RawMessage) (map[strin
 }
 
 // callPeers takes no argument and reads none.
-func callPeers(ctx context.Context, s *Server, _ json.RawMessage) (map[string]any, error) {
-	self, peers, err := s.bus.Peers(ctx)
+func callPeers(ctx context.Context, bus Bus, _ json.RawMessage) (map[string]any, error) {
+	self, peers, err := bus.Peers(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -429,12 +436,12 @@ func callPeers(ctx context.Context, s *Server, _ json.RawMessage) (map[string]an
 // reply of the first bus_drain goes out with the reply of the whole batch,
 // after the second one ran. So a batch drains once, and a further bus_drain
 // in it is refused without the bus hearing of it.
-func callDrain(ctx context.Context, s *Server, _ json.RawMessage) (map[string]any, error) {
+func callDrain(ctx context.Context, bus Bus, _ json.RawMessage) (map[string]any, error) {
 	batch, _ := ctx.Value(batchKey{}).(*batchState)
 	if batch != nil && batch.drained {
 		return nil, errDrainTwiceInBatch
 	}
-	d, err := s.drainer.Drain(ctx)
+	d, err := bus.(Drainer).Drain(ctx)
 	if err != nil {
 		return nil, err
 	}

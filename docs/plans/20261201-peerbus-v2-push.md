@@ -305,10 +305,10 @@ Commit: `refactor(mcp): separate the json-rpc core and tool table from the stdio
 - Modify: `internal/mcp/server.go`, `internal/mcp/tools.go`, `internal/mcp/server_test.go`
 - Create: `internal/mcp/core.go`, `internal/mcp/core_test.go`, `internal/mcp/testdata/tools-list-stdio.golden`
 
-- [ ] the core per "MCP core split": `Core.Handle(ctx, bus, raw)`, `WithVersions`, `WithInstructions`, tool gating by optional interfaces (`Drainer` today; `AckDrainer`, `MessageGetter`, `Webhooks` declared with their table entries in Tasks 9-10)
-- [ ] the stdio `Server` uses the core; no behaviour change on stdio
-- [ ] tests that drive the core directly (single, batch, unknown method, a bus per call); the golden stdio `tools/list` for the cc and generic buses, byte for byte; every existing test still passes unchanged in meaning
-- [ ] run `go test -race -count=1 ./internal/mcp/... ./internal/adapter/... ./internal/channel/...` - must pass before task 9
+- [x] the core per "MCP core split": `Core.Handle(ctx, bus, raw)`, `WithVersions`, `WithInstructions`, tool gating by optional interfaces (`Drainer` today; `AckDrainer`, `MessageGetter`, `Webhooks` declared with their table entries in Tasks 9-10)
+- [x] the stdio `Server` uses the core; no behaviour change on stdio
+- [x] tests that drive the core directly (single, batch, unknown method, a bus per call); the golden stdio `tools/list` for the cc and generic buses, byte for byte; every existing test still passes unchanged in meaning
+- [x] run `go test -race -count=1 ./internal/mcp/... ./internal/adapter/... ./internal/channel/...` - must pass before task 9
 
 ### Task 9: Remote MCP transport, auth and classic protocol
 
