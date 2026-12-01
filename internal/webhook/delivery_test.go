@@ -140,13 +140,13 @@ func TestSignGitHub(t *testing.T) {
 		{"empty encoding is hex", "X-Sig", "v0=", "", "X-Sig", hex.DecodeString},
 	}
 	// The reference value: independent of Sign's own code path.
-	ref := Sign(FormatGitHub, secret, "H", "", EncodingHex, body, "", 0).Get("H")
+	ref := Signature{Format: FormatGitHub, Header: "H", Encoding: EncodingHex}.Sign(secret, body, "", 0).Get("H")
 	if len(ref) != 64 {
 		t.Fatalf("reference signature %q", ref)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := Sign(FormatGitHub, secret, tt.header, tt.pre, tt.enc, body, "ignored", 1)
+			h := Signature{Format: FormatGitHub, Header: tt.header, Prefix: tt.pre, Encoding: tt.enc}.Sign(secret, body, "ignored", 1)
 			if len(h) != 1 {
 				t.Fatalf("headers = %v, want exactly one", h)
 			}
@@ -176,7 +176,7 @@ func TestSignStandardVector(t *testing.T) {
 	if len(body) != 20 {
 		t.Fatalf("payload is %d bytes", len(body))
 	}
-	h := Sign(FormatStandard, secret, "ignored", "ignored", "ignored", body, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
+	h := Signature{Format: FormatStandard, Header: "ignored", Prefix: "ignored", Encoding: "ignored"}.Sign(secret, body, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
 	want := map[string]string{
 		"webhook-id":        "msg_p5jXN8AQM9LWM0D4loKWxJek",
 		"webhook-timestamp": "1614265330",
@@ -226,8 +226,9 @@ func TestParseSecret(t *testing.T) {
 		})
 	}
 	// Both secret forms sign alike.
-	a := Sign(FormatStandard, whsec, "", "", "", []byte("b"), "id", 5)
-	b := Sign(FormatStandard, raw, "", "", "", []byte("b"), "id", 5)
+	std := Signature{Format: FormatStandard}
+	a := std.Sign(whsec, []byte("b"), "id", 5)
+	b := std.Sign(raw, []byte("b"), "id", 5)
 	if a.Get("webhook-signature") != b.Get("webhook-signature") {
 		t.Fatal("whsec_ form and raw form of one key sign differently")
 	}
@@ -270,13 +271,15 @@ func TestSpecificationPrintsTheExamples(t *testing.T) {
 	}
 	text := string(doc)
 	body := `{"type":"test","delivery_id":"test_0123456789abcdef0123456789abcdef","sent_at":"2026-12-01T10:00:00Z","session":"alice/laptop"}`
-	gh := Sign(FormatGitHub, []byte("example-webhook-secret"), DefaultHeader, DefaultPrefix, DefaultEncoding, []byte(body), "", 0)
-	std := Sign(FormatStandard, []byte("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"), "", "", "", []byte(`{"test": 2432232314}`),
+	gh := Signature{Format: FormatGitHub, Header: DefaultHeader, Prefix: DefaultPrefix, Encoding: DefaultEncoding}.
+		Sign([]byte("example-webhook-secret"), []byte(body), "", 0)
+	stdSecret := string(secretFrom("whsec_", "MfKQ9r8GKYqrTwjU", "PD8ILPZIo2LaLaSw"))
+	std := Signature{Format: FormatStandard}.Sign([]byte(stdSecret), []byte(`{"test": 2432232314}`),
 		"msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
 	for what, want := range map[string]string{
 		"the github body":        body,
 		"the github header":      DefaultHeader + ": " + gh.Get(DefaultHeader),
-		"the standard secret":    "`whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw`",
+		"the standard secret":    "`" + stdSecret + "`",
 		"the standard id":        "`msg_p5jXN8AQM9LWM0D4loKWxJek`",
 		"the standard timestamp": "`1614265330`",
 		"the standard body":      "`{\"test\": 2432232314}`",
@@ -284,6 +287,46 @@ func TestSpecificationPrintsTheExamples(t *testing.T) {
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("docs/wire-protocol.md does not print %s: %s", what, want)
+		}
+	}
+}
+
+func TestNewSignature(t *testing.T) {
+	ok := []struct {
+		name                             string
+		format, header, prefix, encoding string
+		want                             Signature
+	}{
+		{"defaults", "", "", "", "", Signature{FormatGitHub, DefaultHeader, DefaultPrefix, DefaultEncoding}},
+		{
+			"github with settings", FormatGitHub, "X-Hub-Signature-256", "v1=", EncodingBase64,
+			Signature{FormatGitHub, "X-Hub-Signature-256", "v1=", EncodingBase64},
+		},
+		{"standard", FormatStandard, "", "", "", Signature{Format: FormatStandard}},
+	}
+	for _, tt := range ok {
+		got, err := NewSignature(tt.format, tt.header, tt.prefix, tt.encoding)
+		if err != nil || got != tt.want {
+			t.Errorf("%s: NewSignature = %+v, %v, want %+v", tt.name, got, err, tt.want)
+		}
+	}
+	bad := []struct {
+		name                             string
+		format, header, prefix, encoding string
+		field                            string
+	}{
+		{"format", "svix", "", "", "", "format:"},
+		{"standard with a header", FormatStandard, "X-Sig", "", "", "github format only"},
+		{"header", "", "X Sig", "", "", "header:"},
+		{"reserved header", "", "Trailer", "", "", "header:"},
+		{"long prefix", "", "", strings.Repeat("p", MaxPrefixLen+1), "", "prefix:"},
+		{"control in prefix", "", "", "a\nb", "", "prefix:"},
+		{"encoding", "", "", "", "base32", "encoding:"},
+	}
+	for _, tt := range bad {
+		_, err := NewSignature(tt.format, tt.header, tt.prefix, tt.encoding)
+		if err == nil || !strings.HasPrefix(err.Error(), tt.field) && !strings.Contains(err.Error(), tt.field) {
+			t.Errorf("%s: NewSignature error = %v, want one about %q", tt.name, err, tt.field)
 		}
 	}
 }

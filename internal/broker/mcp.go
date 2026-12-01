@@ -13,17 +13,11 @@ import (
 // The MCP revisions the remote endpoint speaks. A client that asks for one of
 // remoteVersions at initialize gets it, and any other request is answered with
 // remoteFallback, as the specification asks. The header of a later request may
-// also name remoteStateless, the revision without an initialize.
+// also name the stateless revision (mcp.StatelessVersion), which has no
+// initialize.
 var remoteVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
-const (
-	remoteFallback  = "2025-11-25"
-	remoteStateless = mcp.StatelessVersion
-)
-
-// jsonRPCInvalidRequest is the JSON-RPC code of a request the endpoint refuses
-// before it reaches the protocol.
-const jsonRPCInvalidRequest = -32600
+const remoteFallback = "2025-11-25"
 
 // What one batch on the remote endpoint may cost. Revision 2025-03-26, the one
 // a request without the version header is taken as, has JSON-RPC batches, so
@@ -43,9 +37,7 @@ func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
 		mcp.WithCoreInstructions(framing.RemoteInstructions),
-		mcp.WithStateless(),
-		mcp.WithResponsesIgnored(),
-		mcp.WithBatchLimits(remoteBatchMembers, remoteBatchReplyBytes),
+		mcp.WithRemote(remoteBatchMembers, remoteBatchReplyBytes),
 	)
 }
 
@@ -66,12 +58,6 @@ func (a *api) originAllowed(r *http.Request) bool {
 	})
 }
 
-// supportedHeaderVersion reports whether v is a revision the endpoint speaks,
-// for the MCP-Protocol-Version header of a request.
-func supportedHeaderVersion(v string) bool {
-	return v == remoteStateless || slices.Contains(remoteVersions, v)
-}
-
 // sessionOf returns the session name of a remote MCP request: the header
 // wins over the query parameter. It is "" when the request names none.
 func sessionOf(r *http.Request) string {
@@ -87,7 +73,9 @@ func sessionOf(r *http.Request) string {
 // header, which also covers GET and DELETE: there is no server-initiated
 // stream and no session to end), the Origin rule ("forbidden"), the bearer
 // token ("unauthorized" with WWW-Authenticate, "forbidden"; checked before the
-// body is read) and the protocol version header (400 with a JSON-RPC error).
+// body is read) and the body limit ("too_large"), each answered with the API
+// error object. The protocol version header (400 with a JSON-RPC error) is
+// the core's to check (mcp.Core.HandleHTTP).
 //
 // Nothing here holds the login of the caller across the request: each tool
 // call takes the hold for its own store work (mcpBus) and releases it, and the
@@ -112,14 +100,6 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, err)
 		return
 	}
-	// A header that names no revision this server speaks is refused, unless
-	// the body is in the stateless shape: that one is answered with the
-	// error the revision defines for it.
-	if v := r.Header.Get(wire.HeaderMCPProtocolVersion); v != "" && !supportedHeaderVersion(v) && !mcp.StatelessShape(body) {
-		a.writeMCPRefusal(w, http.StatusBadRequest, "unsupported "+wire.HeaderMCPProtocolVersion+": this server speaks "+
-			strings.Join(append(slices.Clone(remoteVersions), remoteStateless), ", "))
-		return
-	}
 	bus := &mcpBus{s: a.s, caller: caller, session: sessionOf(r)}
 	reply, status, ok := a.mcp.HandleHTTP(r.Context(), bus, body, mcp.RequestHeaders{
 		ProtocolVersion: r.Header.Get(wire.HeaderMCPProtocolVersion),
@@ -131,18 +111,4 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.writeBody(w, status, reply)
-}
-
-// writeMCPRefusal writes a JSON-RPC error with a null id as the reply of a
-// request the endpoint refused before it parsed it.
-func (a *api) writeMCPRefusal(w http.ResponseWriter, status int, message string) {
-	body, err := framing.JSON(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      nil,
-		"error":   map[string]any{"code": jsonRPCInvalidRequest, "message": message},
-	})
-	if err != nil {
-		body = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}`)
-	}
-	a.writeBody(w, status, body)
 }

@@ -284,7 +284,7 @@ func batchOf(msgs ...string) string { return "[" + strings.Join(msgs, ",") + "]"
 func TestCoreBatchLimits(t *testing.T) {
 	t.Run("members", func(t *testing.T) {
 		bus := &fakeBus{self: "alice/s1"}
-		c := mcp.NewCore(mcp.WithBatchLimits(2, 0))
+		c := mcp.NewCore(mcp.WithRemote(2, 0))
 		reply, ok := handle(t, c, bus, batchOf(sendCall(1), sendCall(2), sendCall(3)))
 		if !ok || strings.HasPrefix(reply, "[") || !strings.Contains(reply, "-32600") ||
 			!strings.Contains(reply, "at most 2") {
@@ -301,7 +301,7 @@ func TestCoreBatchLimits(t *testing.T) {
 		bus := &fakeBus{self: "alice/s1"}
 		// One reply of bus_send is far above 10 bytes: the first member runs,
 		// and every member after it is refused unrun.
-		c := mcp.NewCore(mcp.WithBatchLimits(0, 10))
+		c := mcp.NewCore(mcp.WithRemote(0, 10))
 		reply, ok := handle(t, c, bus, batchOf(sendCall(1),
 			`{"jsonrpc":"2.0","method":"notifications/initialized"}`, sendCall(2), `[1]`, sendCall(3)))
 		if !ok {
@@ -344,7 +344,7 @@ func TestCoreBatchLimits(t *testing.T) {
 	})
 }
 
-// TestCoreResponses: with WithResponsesIgnored a JSON-RPC response gets no
+// TestCoreResponses: with WithRemote a JSON-RPC response gets no
 // reply, alone, in a batch or under the header of the stateless revision; a
 // core without it (the stdio server) answers it as an unknown method.
 func TestCoreResponses(t *testing.T) {
@@ -352,7 +352,7 @@ func TestCoreResponses(t *testing.T) {
 	const errResp = `{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"no"}}`
 	const notice = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
 	bus := &fakeBus{self: "alice/s1"}
-	c := mcp.NewCore(mcp.WithStateless(), mcp.WithResponsesIgnored())
+	c := mcp.NewCore(mcp.WithRemote(0, 0))
 	for name, raw := range map[string]string{
 		"result":                 resp,
 		"error":                  errResp,

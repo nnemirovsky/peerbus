@@ -231,11 +231,12 @@ type hub struct {
 	webhooks map[store.SessionKey]*webhookSink
 	// closed is set by shutdown: the hub takes no stream or webhook any more.
 	closed bool
-	// runCtx and spawn are set by run, once the broker's background work
-	// started: the context the webhook workers live in and what each of them
-	// runs. A sink that arrives before gets its worker then.
-	runCtx context.Context
+	// spawn is what the worker of a sink runs (Service.runDeliverer), set
+	// when the Service builds the hub. runCtx is set by run, once the
+	// broker's background work started: the context the webhook workers live
+	// in. A sink that arrives before gets its worker then.
 	spawn  func(context.Context, *webhookSink)
+	runCtx context.Context
 	// stopped is set by stop: no worker is started any more.
 	stopped bool
 	// workers counts the running webhook workers.
@@ -334,12 +335,12 @@ func (h *hub) startWorker(sink *webhookSink) {
 	}()
 }
 
-// run lets the webhook workers start: spawn runs one per sink in ctx, for the
-// sinks that are there and for every later one.
-func (h *hub) run(ctx context.Context, spawn func(context.Context, *webhookSink)) {
+// run lets the webhook workers start: h.spawn runs one per sink in ctx, for
+// the sinks that are there and for every later one.
+func (h *hub) run(ctx context.Context) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.runCtx, h.spawn = ctx, spawn
+	h.runCtx = ctx
 	for _, sink := range h.webhooks {
 		h.startWorker(sink)
 	}
@@ -426,11 +427,6 @@ func (h *hub) end(st *stream, why ending) {
 	delete(h.streams, st.key)
 	st.end = why
 	close(st.done)
-}
-
-// attached reports whether a push sink follows the session.
-func (h *hub) attached(key store.SessionKey) bool {
-	return h.sink(key) != ""
 }
 
 // sink names the push sink of the session: wire.SinkStream, wire.SinkWebhook

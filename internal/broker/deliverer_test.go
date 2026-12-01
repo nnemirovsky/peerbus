@@ -1018,8 +1018,8 @@ func TestDeliverer_NoWriteAfterTheContextEnded(t *testing.T) {
 	if out := w.settle(ctx, p, http.StatusOK, nil); out != outStop {
 		t.Errorf("settle after the context ended = %v, want stop", out)
 	}
-	if out := w.keepAlive(ctx); out != outStop {
-		t.Errorf("keepAlive after the context ended = %v, want stop", out)
+	if w.keepAlive(ctx) {
+		t.Error("keepAlive after the context ended = go on, want stop")
 	}
 	if got := seen(); !got.Equal(before) {
 		t.Errorf("the session was touched after the context ended: %v, was %v", got, before)

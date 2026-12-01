@@ -28,8 +28,6 @@ const (
 	// minWebhookSecretBytes and maxWebhookSecretBytes bound a webhook secret.
 	minWebhookSecretBytes = 16
 	maxWebhookSecretBytes = 512
-	// maxWebhookPrefixBytes is the longest signature prefix.
-	maxWebhookPrefixBytes = 32
 	// webhookIDBytes is the number of random bytes of a webhook generation id.
 	webhookIDBytes = 16
 )
@@ -95,36 +93,26 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	return rawURL, ""
 }
 
-// activeWebhook reports whether the stored webhook gets a push sink: it is
-// not disabled, the broker runs webhooks, its key opens the row and the
-// allowlist allows the URL.
-func (s *Service) activeWebhook(row store.Webhook) bool {
-	if !row.Disabled.IsZero() {
-		return false
-	}
-	_, inactive := s.inspectWebhook(row)
-	return inactive == ""
-}
-
 // loadWebhooks turns the active webhooks of the store into sinks of the hub,
-// before the first request is served. A webhook this broker cannot run stays
-// inactive: it is logged (session and reason, never the URL) and nothing is
-// written, so restoring the key or the allowlist brings it back at the next
-// start.
+// before the first request is served: a row that is not disabled, on a broker
+// that runs webhooks, whose key opens the row and whose allowlist allows the
+// URL. A webhook this broker cannot run stays inactive: it is logged (session
+// and reason, never the URL) and nothing is written, so restoring the key or
+// the allowlist brings it back at the next start.
 func (s *Service) loadWebhooks() error {
 	rows, err := s.store.ListWebhooks()
 	if err != nil {
 		return fmt.Errorf("broker: load the webhooks: %w", err)
 	}
 	for _, row := range rows {
-		if s.activeWebhook(row) {
-			s.hub.setWebhook(row.Key(), row.ID, Caller{Login: row.Login, TokenHash: row.TokenHash})
+		if !row.Disabled.IsZero() {
 			continue
 		}
-		if row.Disabled.IsZero() {
-			_, inactive := s.inspectWebhook(row)
+		if _, inactive := s.inspectWebhook(row); inactive != "" {
 			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactive)
+			continue
 		}
+		s.hub.setWebhook(row.Key(), row.ID, Caller{Login: row.Login, TokenHash: row.TokenHash})
 	}
 	return nil
 }
@@ -181,19 +169,16 @@ func webhookInfo(row store.Webhook, rawURL, inactive string) wire.WebhookInfo {
 // webhookSpec is a validated webhook set request, with the defaults of its
 // format filled in.
 type webhookSpec struct {
-	url      *url.URL
-	secret   []byte
-	format   string
-	header   string
-	prefix   string
-	encoding string
+	url    *url.URL
+	secret []byte
+	sig    webhook.Signature
 }
 
 // checkWebhookRequest validates a webhook/set request against "Defaults and
 // limits". The errors name the field and the rule and never repeat the URL or
 // the secret. A URL the allowlist refuses is "destination_not_allowed".
 func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, error) {
-	spec := webhookSpec{secret: []byte(req.Secret), format: req.Format}
+	spec := webhookSpec{secret: []byte(req.Secret)}
 	if len(req.URL) == 0 || len(req.URL) > maxWebhookURLBytes {
 		return spec, wire.BadRequest(fmt.Sprintf("url: must be 1 to %d bytes", maxWebhookURLBytes))
 	}
@@ -205,28 +190,17 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 	if n := len(spec.secret); n < minWebhookSecretBytes || n > maxWebhookSecretBytes {
 		return spec, wire.BadRequest(fmt.Sprintf("secret: must be %d to %d bytes", minWebhookSecretBytes, maxWebhookSecretBytes))
 	}
-	switch spec.format {
-	case "":
-		spec.format = webhook.FormatGitHub
-	case webhook.FormatGitHub, webhook.FormatStandard:
-	default:
-		return spec, wire.BadRequest("format: must be github or standard")
+	if spec.sig, err = webhook.NewSignature(req.Format, req.Header, req.Prefix, req.Encoding); err != nil {
+		return spec, wire.BadRequest(err.Error())
 	}
 	// The size rule holds for the HMAC key too: a whsec_ secret is its base64
 	// part, decoded, which is shorter than the text.
-	key, err := webhook.ParseSecret(spec.format, spec.secret)
+	key, err := webhook.ParseSecret(spec.sig.Format, spec.secret)
 	if err != nil {
 		return spec, wire.BadRequest("secret: " + err.Error())
 	}
 	if len(key) < minWebhookSecretBytes {
 		return spec, wire.BadRequest(fmt.Sprintf("secret: the key of a whsec_ secret (its base64 part, decoded) must be at least %d bytes", minWebhookSecretBytes))
-	}
-	if spec.format == webhook.FormatStandard {
-		if req.Header != "" || req.Prefix != "" || req.Encoding != "" {
-			return spec, wire.BadRequest("header, prefix and encoding apply to the github format only")
-		}
-	} else if err := checkGitHubSignature(&spec, req); err != nil {
-		return spec, err
 	}
 	if err := s.webhooks.policy.AllowURL(u); err != nil {
 		if errors.Is(err, webhook.ErrDestinationNotAllowed) {
@@ -235,36 +209,6 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 		return spec, wire.BadRequest("url: " + strings.TrimPrefix(err.Error(), "webhook url "))
 	}
 	return spec, nil
-}
-
-// checkGitHubSignature fills the signature header, prefix and encoding of a
-// github-format spec from the request and its defaults.
-func checkGitHubSignature(spec *webhookSpec, req wire.WebhookSetRequest) error {
-	spec.header, spec.prefix, spec.encoding = req.Header, req.Prefix, req.Encoding
-	if spec.header == "" {
-		spec.header = webhook.DefaultHeader
-	} else if err := webhook.ValidateHeaderName(spec.header); err != nil {
-		return wire.BadRequest("header: " + strings.TrimPrefix(err.Error(), "header "))
-	}
-	if spec.prefix == "" {
-		spec.prefix = webhook.DefaultPrefix
-	}
-	if len(spec.prefix) > maxWebhookPrefixBytes {
-		return wire.BadRequest(fmt.Sprintf("prefix: at most %d characters", maxWebhookPrefixBytes))
-	}
-	for i := 0; i < len(spec.prefix); i++ {
-		if c := spec.prefix[i]; c < 0x20 || c > 0x7e {
-			return wire.BadRequest("prefix: printable ASCII only")
-		}
-	}
-	switch spec.encoding {
-	case "":
-		spec.encoding = webhook.DefaultEncoding
-	case webhook.EncodingHex, webhook.EncodingBase64:
-	default:
-		return wire.BadRequest("encoding: must be hex or base64")
-	}
-	return nil
 }
 
 // newWebhookID returns the generation id of a webhook: 16 random bytes in hex.
@@ -325,7 +269,7 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	row, err := s.putWebhook(key, store.Webhook{
 		Login: key.Login, Session: key.Name, ID: id, TokenHash: caller.TokenHash,
 		URLEnc: urlEnc, SecretEnc: secretEnc,
-		Format: spec.format, Header: spec.header, Prefix: spec.prefix, Encoding: spec.encoding,
+		Format: spec.sig.Format, Header: spec.sig.Header, Prefix: spec.sig.Prefix, Encoding: spec.sig.Encoding,
 	}, Caller{Login: caller.Login, TokenHash: caller.TokenHash})
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.WebhookReply{}, unknownSession(key.Name)
@@ -333,24 +277,19 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	s.auditEvent(webhookSetEvent{Session: key.Peer(), Host: strings.ToLower(spec.url.Hostname()), Format: spec.format})
-	s.log.Info("webhook set", "session", key.Peer(), "format", spec.format, "url", redactURL(req.URL))
+	s.auditEvent(webhookSetEvent{Session: key.Peer(), Host: strings.ToLower(spec.url.Hostname()), Format: spec.sig.Format})
+	s.log.Info("webhook set", "session", key.Peer(), "format", spec.sig.Format, "url", redactURL(req.URL))
 	return wire.WebhookReply{Webhook: webhookInfo(row, req.URL, "")}, nil
 }
 
-// changeWebhook takes the webhook change lock of the session
-// (hub.holdWebhookChange) until the returned function is called.
-func (s *Service) changeWebhook(key store.SessionKey) (release func()) {
-	return s.hub.holdWebhookChange(key, s.hooks.webhookWaits)
-}
-
 // putWebhook stores row as the webhook of the session and makes it the push
-// sink, owned by owner, as one change of the session's webhook: no other set
-// or clear of the session comes between the store write and the hub update.
+// sink, owned by owner, as one change of the session's webhook (under the
+// session's webhook change lock, hub.holdWebhookChange): no other set or clear
+// of the session comes between the store write and the hub update.
 // Both happen under the hold of the caller, so a hand-over cannot come
 // between them either.
 func (s *Service) putWebhook(key store.SessionKey, row store.Webhook, owner Caller) (store.Webhook, error) {
-	defer s.changeWebhook(key)()
+	defer s.hub.holdWebhookChange(key, s.hooks.webhookWaits)()
 	stored, err := s.store.PutWebhook(row)
 	if err != nil {
 		return store.Webhook{}, err
@@ -366,7 +305,7 @@ func (s *Service) putWebhook(key store.SessionKey, row store.Webhook, owner Call
 // generation it removed, as one change of the session's webhook. It reports
 // whether there was a webhook.
 func (s *Service) deleteWebhook(key store.SessionKey) (bool, error) {
-	defer s.changeWebhook(key)()
+	defer s.hub.holdWebhookChange(key, s.hooks.webhookWaits)()
 	id, err := s.store.DeleteWebhook(key)
 	if err != nil || id == "" {
 		return false, err
@@ -423,13 +362,10 @@ func (s *Service) WebhookClear(caller Caller, req wire.SessionRequest) (wire.Emp
 // webhookTarget is a stored webhook opened for one POST: where it goes and how
 // it is signed.
 type webhookTarget struct {
-	key      store.SessionKey
-	url      string
-	secret   []byte
-	format   string
-	header   string
-	prefix   string
-	encoding string
+	key    store.SessionKey
+	url    string
+	secret []byte
+	sig    webhook.Signature
 }
 
 // headers returns the request headers of one delivery body: the content type,
@@ -440,7 +376,7 @@ func (t webhookTarget) headers(body []byte, deliveryID string, now time.Time) ht
 	h.Set("User-Agent", "peerbus/"+version.Version)
 	h.Set("X-Peerbus-Delivery", deliveryID)
 	h.Set(wire.HeaderSession, t.key.Peer())
-	for name, values := range webhook.Sign(t.format, t.secret, t.header, t.prefix, t.encoding, body, deliveryID, now.Unix()) {
+	for name, values := range t.sig.Sign(t.secret, body, deliveryID, now.Unix()) {
 		h[name] = values
 	}
 	return h
@@ -460,7 +396,7 @@ func (s *Service) openWebhook(row store.Webhook) (webhookTarget, error) {
 	}
 	return webhookTarget{
 		key: row.Key(), url: string(rawURL), secret: secret,
-		format: row.Format, header: row.Header, prefix: row.Prefix, encoding: row.Encoding,
+		sig: webhook.Signature{Format: row.Format, Header: row.Header, Prefix: row.Prefix, Encoding: row.Encoding},
 	}, nil
 }
 

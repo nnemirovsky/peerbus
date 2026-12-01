@@ -16,7 +16,6 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/trust"
-	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // The signature formats of a webhook.
@@ -102,15 +101,14 @@ func ValidateHeaderName(name string) error {
 }
 
 // body is the JSON of a message delivery. The member order is the order of
-// the fields.
+// the fields, the members of the embedded item (message, broker_check, text)
+// last.
 type body struct {
-	Type        string            `json:"type"`
-	DeliveryID  string            `json:"delivery_id"`
-	SentAt      string            `json:"sent_at"`
-	Session     string            `json:"session"`
-	Message     wire.Message      `json:"message"`
-	BrokerCheck map[string]string `json:"broker_check"`
-	Text        string            `json:"text"`
+	Type       string `json:"type"`
+	DeliveryID string `json:"delivery_id"`
+	SentAt     string `json:"sent_at"`
+	Session    string `json:"session"`
+	framing.BrokerItem
 }
 
 // testBody is the JSON of a test delivery.
@@ -124,15 +122,12 @@ type testBody struct {
 // Build returns the body of one message delivery to session, encoded with
 // framing.JSON. The broker's check comes from the record's attestation.
 func Build(record trust.Surfaced, deliveryID, session string, now time.Time) ([]byte, error) {
-	m := record.Message
 	return framing.JSON(body{
-		Type:        "message",
-		DeliveryID:  deliveryID,
-		SentAt:      now.UTC().Format(time.RFC3339),
-		Session:     session,
-		Message:     m,
-		BrokerCheck: framing.BrokerCheckMeta(m.Attestation.SigCheck, m.Attestation.KeyFP),
-		Text:        framing.BrokerText(record, m.Attestation.SigCheck, m.Attestation.KeyFP),
+		Type:       "message",
+		DeliveryID: deliveryID,
+		SentAt:     now.UTC().Format(time.RFC3339),
+		Session:    session,
+		BrokerItem: framing.BrokerItemOf(record),
 	})
 }
 
@@ -173,14 +168,72 @@ func ParseSecret(format string, secret []byte) ([]byte, error) {
 	return key, nil
 }
 
+// MaxPrefixLen is the longest prefix of a github-format signature.
+const MaxPrefixLen = 32
+
+// Signature is how a webhook signs its deliveries: the format and, for the
+// github format, the header, the prefix and the encoding.
+type Signature struct {
+	Format   string
+	Header   string
+	Prefix   string
+	Encoding string
+}
+
+// NewSignature checks the signature settings of a webhook against "Defaults
+// and limits" and fills in the defaults: format github, and for it the header
+// X-Peerbus-Signature, the prefix "sha256=" (an empty prefix is the default)
+// and the encoding hex. The standard format takes none of the three. An error
+// names the field and the rule and never repeats the value.
+func NewSignature(format, header, prefix, encoding string) (Signature, error) {
+	sig := Signature{Format: format, Header: header, Prefix: prefix, Encoding: encoding}
+	switch sig.Format {
+	case "":
+		sig.Format = FormatGitHub
+	case FormatGitHub, FormatStandard:
+	default:
+		return sig, errors.New("format: must be github or standard")
+	}
+	if sig.Format == FormatStandard {
+		if header != "" || prefix != "" || encoding != "" {
+			return sig, errors.New("header, prefix and encoding apply to the github format only")
+		}
+		return sig, nil
+	}
+	if sig.Header == "" {
+		sig.Header = DefaultHeader
+	} else if err := ValidateHeaderName(sig.Header); err != nil {
+		return sig, errors.New("header: " + strings.TrimPrefix(err.Error(), "header "))
+	}
+	if sig.Prefix == "" {
+		sig.Prefix = DefaultPrefix
+	}
+	if len(sig.Prefix) > MaxPrefixLen {
+		return sig, fmt.Errorf("prefix: at most %d characters", MaxPrefixLen)
+	}
+	for i := 0; i < len(sig.Prefix); i++ {
+		if c := sig.Prefix[i]; c < 0x20 || c > 0x7e {
+			return sig, errors.New("prefix: printable ASCII only")
+		}
+	}
+	switch sig.Encoding {
+	case "":
+		sig.Encoding = DefaultEncoding
+	case EncodingHex, EncodingBase64:
+	default:
+		return sig, errors.New("encoding: must be hex or base64")
+	}
+	return sig, nil
+}
+
 // Sign returns the signature headers of a delivery body. For FormatStandard
 // they are webhook-id (id), webhook-timestamp (ts, unix seconds) and
 // webhook-signature "v1,<base64 HMAC-SHA256(key, id.ts.body)>"; header, prefix
 // and encoding are ignored. For any other format it is the one header, named
-// header, holding prefix and the HMAC-SHA256 of the body in the given
+// Header, holding Prefix and the HMAC-SHA256 of the body in the given
 // encoding (base64 or, by default, hex).
-func Sign(format string, secret []byte, header, prefix, encoding string, body []byte, id string, ts int64) http.Header {
-	key, err := ParseSecret(format, secret)
+func (sig Signature) Sign(secret, body []byte, id string, ts int64) http.Header {
+	key, err := ParseSecret(sig.Format, secret)
 	if err != nil {
 		// A stored secret passed ParseSecret when it was set; this is not
 		// reached.
@@ -188,7 +241,7 @@ func Sign(format string, secret []byte, header, prefix, encoding string, body []
 	}
 	h := http.Header{}
 	mac := hmac.New(sha256.New, key)
-	if format == FormatStandard {
+	if sig.Format == FormatStandard {
 		stamp := strconv.FormatInt(ts, 10)
 		mac.Write([]byte(id + "." + stamp + "."))
 		mac.Write(body)
@@ -200,11 +253,11 @@ func Sign(format string, secret []byte, header, prefix, encoding string, body []
 	mac.Write(body)
 	sum := mac.Sum(nil)
 	var enc string
-	if encoding == EncodingBase64 {
+	if sig.Encoding == EncodingBase64 {
 		enc = base64.StdEncoding.EncodeToString(sum)
 	} else {
 		enc = hex.EncodeToString(sum)
 	}
-	h.Set(header, prefix+enc)
+	h.Set(sig.Header, sig.Prefix+enc)
 	return h
 }

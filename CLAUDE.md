@@ -71,7 +71,8 @@ before changing behaviour. Do not duplicate the protocol here.
   `deliverer.go` (one worker per webhook sink). Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side
-  classification and the `broker_check` and framed `text` of both.
+  classification (`surfaced`, `surfaceOf`) of both, whose items are
+  `framing.BrokerItem` (the record, `broker_check` and framed `text`).
 - `internal/brokertest` — a real broker inside a test, with a controllable
   clock, probes of a session's state and the one polling wait
   (`Eventually`).
@@ -82,9 +83,11 @@ before changing behaviour. Do not duplicate the protocol here.
   `cli.Dial`, the start-up every client process shares.
 - `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and
   the handler of each) and two users of it: `mcp.Core`, the transport-
-  independent JSON-RPC dispatch (`Handle`, `HandleHTTP`; options
-  `WithVersions`, `WithCoreInstructions`, `WithStateless`,
-  `WithResponsesIgnored`, `WithBatchLimits`), and the stdio `Server`, which
+  independent JSON-RPC dispatch (`Handle`, `HandleHTTP`, which also checks
+  the `MCP-Protocol-Version` header; options `WithVersions`,
+  `WithCoreInstructions`, `WithCoreServerName` and `WithRemote`: the
+  stateless revision, responses ignored and the batch bounds, the broker's
+  alone), and the stdio `Server`, which
   keeps its read loop, call queue, cancellation and `Undelivered` bookkeeping
   and calls the core. Tools are offered by optional interfaces of the bus:
   `Drainer` (stdio `bus_drain`), `AckDrainer` (stateless `bus_drain`),
@@ -428,7 +431,7 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   decides nothing never does. A worker writes nothing after its context ended.
 - **No network call under `Service.hold`.** No webhook POST, no GitHub call:
   `webhook/test` and `bus_webhook_test` load under the hold (`webhookTestPrepare`)
-  and POST after it (`webhookTestPost`, `afterHold`); the remote MCP takes a
+  and POST after it (`webhookTestPost`, `api.serveWebhookTest`); the remote MCP takes a
   hold per tool call and never one that spans a request, a body read or a reply
   write.
 - **The broker runs rule 1 on its own surfaces.** A webhook delivery and the

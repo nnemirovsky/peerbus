@@ -171,36 +171,35 @@ func (s *Store) ListWebhooks() ([]Webhook, error) {
 // RecordWebhookResult records the outcome of one delivery on the webhook with
 // the given generation id: a success clears the failure run and the last
 // error and stamps the time, a failure counts it, starts the run when it is
-// the first and keeps class as the last error. It reports whether a row with
-// that id existed; for a row that is gone (replaced, deleted, handed over)
-// nothing changes.
-func (s *Store) RecordWebhookResult(id string, ok bool, class string, now time.Time) (bool, error) {
+// the first and keeps class as the last error. For a row that is gone
+// (replaced, deleted, handed over) nothing changes.
+func (s *Store) RecordWebhookResult(id string, ok bool, class string, now time.Time) error {
 	if err := s.ready(); err != nil {
-		return false, err
+		return err
 	}
-	var n int
 	var err error
 	if ok {
-		n, err = execCount(s.db, `
+		_, err = s.db.Exec(`
 			UPDATE webhooks SET failures = 0, first_failure = 0, last_error = '', last_ok = ?
 			WHERE id = ?`, toNanos(now), id)
 	} else {
-		n, err = execCount(s.db, `
+		_, err = s.db.Exec(`
 			UPDATE webhooks SET
 				first_failure = CASE WHEN failures = 0 THEN ? ELSE first_failure END,
 				failures = failures + 1, last_error = ?
 			WHERE id = ?`, toNanos(now), class, id)
 	}
 	if err != nil {
-		return false, fmt.Errorf("record webhook result: %w", err)
+		return fmt.Errorf("record webhook result: %w", err)
 	}
-	return n > 0, nil
+	return nil
 }
 
 // DisableWebhook marks the webhook with the given generation id disabled, with
-// a reason, at now. It reports whether a row with that id existed; a row that
-// is gone is left alone, so a late disable of a replaced webhook cannot touch
-// its successor. Disabling a disabled webhook keeps the first time and reason.
+// a reason, at now. It reports whether this call disabled it: a row that is
+// gone is left alone, so a late disable of a replaced webhook cannot touch its
+// successor, and a row that is disabled already keeps its first time and
+// reason, and is reported as false.
 func (s *Store) DisableWebhook(id, reason string, now time.Time) (bool, error) {
 	if err := s.ready(); err != nil {
 		return false, err
@@ -211,18 +210,7 @@ func (s *Store) DisableWebhook(id, reason string, now time.Time) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("disable webhook: %w", err)
 	}
-	if n > 0 {
-		return true, nil
-	}
-	var one int
-	err = s.db.QueryRow(`SELECT 1 FROM webhooks WHERE id = ?`, id).Scan(&one)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("disable webhook: %w", err)
-	}
-	return true, nil
+	return n > 0, nil
 }
 
 // Rewinds returns, per log id, how often the cursor of the session of key was

@@ -55,8 +55,28 @@ const RemoteInstructions = Instructions +
 
 // Header returns the header line of a surfaced message, without a newline.
 func Header(s trust.Surfaced) string {
-	p := s.Payload
 	var b strings.Builder
+	writeHeaderStart(&b, s)
+	b.WriteString(" · tier ")
+	b.WriteString(field(string(s.Tier)))
+	switch {
+	case s.Tier == trust.TierSigned && s.SigAlg != "":
+		b.WriteString(" (" + field(s.SigAlg))
+		if s.KeyFP != "" {
+			b.WriteString(" " + field(shortFP(s.KeyFP)))
+		}
+		b.WriteByte(')')
+	case s.Note != "":
+		b.WriteString(" (" + field(s.Note) + ")")
+	}
+	writeHeaderEnd(&b, s)
+	return b.String()
+}
+
+// writeHeaderStart writes what every header line starts with: the prefix,
+// the kind (and the topic of a topic message) and the sender.
+func writeHeaderStart(b *strings.Builder, s trust.Surfaced) {
+	p := s.Payload
 	b.WriteString(HeaderPrefix)
 	b.WriteByte(' ')
 	switch p.Kind {
@@ -72,23 +92,15 @@ func Header(s trust.Surfaced) string {
 	}
 	b.WriteString(" · from ")
 	b.WriteString(field(p.From))
-	b.WriteString(" · tier ")
-	b.WriteString(field(string(s.Tier)))
-	switch {
-	case s.Tier == trust.TierSigned && s.SigAlg != "":
-		b.WriteString(" (" + field(s.SigAlg))
-		if s.KeyFP != "" {
-			b.WriteString(" " + field(shortFP(s.KeyFP)))
-		}
-		b.WriteByte(')')
-	case s.Note != "":
-		b.WriteString(" (" + field(s.Note) + ")")
-	}
+}
+
+// writeHeaderEnd writes what every header line ends with: the message id and
+// the time the sender stamped.
+func writeHeaderEnd(b *strings.Builder, s trust.Surfaced) {
 	b.WriteString(" · id ")
 	b.WriteString(field(s.Message.ID))
 	b.WriteString(" · sent ")
-	b.WriteString(field(p.TS))
-	return b.String()
+	b.WriteString(field(s.Payload.TS))
 }
 
 // fpPrefix starts every key fingerprint, as OpenSSH prints it.
@@ -383,55 +395,62 @@ const (
 // brokerHint ends the notice of a message that carries the broker's check.
 const brokerHint = "The broker checked this message; run `peerbus verify %s` for your own check."
 
-// BrokerHeader returns the header line of a message a consumer without its
+// BrokerItem is what a consumer of a surface the broker serves itself (a
+// webhook, the remote MCP) receives of one record that passed rule 1: the
+// record, the broker's check, labelled as the broker's word, and the framed
+// text. The member order of its JSON is the order of the fields, also when it
+// is embedded.
+type BrokerItem struct {
+	Message wire.Message `json:"message"`
+	// BrokerCheck is the broker's check: sig_check always, and key_fp
+	// whenever the attestation names a key (see brokerCheckMeta).
+	BrokerCheck map[string]string `json:"broker_check"`
+	// Text is the record framed for a reader that cannot verify signatures:
+	// the broker header, the notice, and the prefixed body.
+	Text string `json:"text"`
+}
+
+// BrokerItemOf builds the item of a surfaced record, with the broker's check
+// taken from the record's attestation.
+func BrokerItemOf(s trust.Surfaced) BrokerItem {
+	att := s.Message.Attestation
+	return BrokerItem{Message: s.Message, BrokerCheck: brokerCheckMeta(att.SigCheck, att.KeyFP), Text: brokerText(s)}
+}
+
+// brokerHeader returns the header line of a message a consumer without its
 // own keys receives: it names the broker's check (the attestation's sig_check,
 // the signature algorithm and the key fingerprint when there is one) in place
 // of a tier, because the receiver could not compute one.
-func BrokerHeader(s trust.Surfaced, sigCheck, keyFP string) string {
-	p := s.Payload
+func brokerHeader(s trust.Surfaced) string {
+	att := s.Message.Attestation
 	var b strings.Builder
-	b.WriteString(HeaderPrefix)
-	b.WriteByte(' ')
-	switch p.Kind {
-	case wire.KindTopic:
-		b.WriteString("topic ")
-		b.WriteString(field(p.To))
-	case wire.KindDirect:
-		b.WriteString("direct")
-	case wire.KindBroadcast:
-		b.WriteString("broadcast")
-	default:
-		b.WriteString(field(string(p.Kind)))
-	}
-	b.WriteString(" · from ")
-	b.WriteString(field(p.From))
+	writeHeaderStart(&b, s)
 	b.WriteString(" · broker check: ")
-	b.WriteString(field(sigCheck))
+	b.WriteString(field(att.SigCheck))
 	if s.SigAlg != "" {
 		b.WriteString(" " + field(s.SigAlg))
 	}
-	if keyFP != "" {
-		b.WriteString(" " + field(shortFP(keyFP)))
+	if att.KeyFP != "" {
+		b.WriteString(" " + field(shortFP(att.KeyFP)))
 	}
-	b.WriteString(" · id ")
-	b.WriteString(field(s.Message.ID))
-	b.WriteString(" · sent ")
-	b.WriteString(field(p.TS))
+	writeHeaderEnd(&b, s)
 	return b.String()
 }
 
-// BrokerText returns the framed message for a consumer that receives the
+// brokerText returns the framed message for a consumer that receives the
 // broker's check: the broker header, the fixed notice with the hint to run
 // peerbus verify, and the prefixed body, separated by newlines and without a
 // trailing newline.
-func BrokerText(s trust.Surfaced, sigCheck, keyFP string) string {
-	return BrokerHeader(s, sigCheck, keyFP) + "\n" + Notice + " " +
+func brokerText(s trust.Surfaced) string {
+	return brokerHeader(s) + "\n" + Notice + " " +
 		fmt.Sprintf(brokerHint, field(s.Message.ID)) + "\n" + BodyLines(BodyText(s.Payload.Body))
 }
 
-// BrokerCheckMeta returns the broker's check as a JSON-ready object: sig_check
-// always, key_fp only when the broker verified a key.
-func BrokerCheckMeta(sigCheck, keyFP string) map[string]string {
+// brokerCheckMeta returns the broker's check as a JSON-ready object: sig_check
+// always, and key_fp whenever the attestation names a key: an sshsig message
+// that is verified, has an unknown key, or whose keys the broker could not
+// look up (unverified).
+func brokerCheckMeta(sigCheck, keyFP string) map[string]string {
 	meta := map[string]string{BrokerCheckSig: sigCheck}
 	if keyFP != "" {
 		meta[BrokerCheckKeyFP] = keyFP

@@ -121,7 +121,7 @@ func newAPI(s *Service) *api {
 		wire.PathWebhookSet:    operation(a, s.WebhookSet),
 		wire.PathWebhookShow:   operation(a, s.WebhookShow),
 		wire.PathWebhookClear:  operation(a, s.WebhookClear),
-		wire.PathWebhookTest:   afterHold(a, s.webhookTestPrepare, s.webhookTestPost),
+		wire.PathWebhookTest:   http.HandlerFunc(a.serveWebhookTest),
 	}
 	if !s.cfg.DisableMCP {
 		a.mcp = newMCPCore()
@@ -265,35 +265,28 @@ func serve[Req, Prep, Resp any](
 	})
 }
 
-// afterHold returns the HTTP handler of an authenticated operation that has
-// work to do after its hold is released: op runs under the hold of the caller
-// and returns what after needs, and after gets the context of the HTTP
-// request and runs once the hold has ended. A network call to a destination
-// the caller chose (a webhook test) belongs in after, because the hold stops
-// a hand-over of a login (Service.admit) and, through its pending writer,
-// every hold that comes after it. An error of op is the error of the call.
-func afterHold[Req, Mid, Resp any](
-	a *api,
-	op func(Caller, Req) (Mid, error),
-	after func(context.Context, Mid) (Resp, error),
-) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		caller, req, ok := readRequest[Req](a, w, r, true)
-		if !ok {
-			return
-		}
-		mid, err := run(a.s, true, caller, func() (Mid, error) { return op(caller, req) })
-		if err != nil {
-			a.writeError(w, r, err)
-			return
-		}
-		resp, err := after(r.Context(), mid)
-		if err != nil {
-			a.writeError(w, r, err)
-			return
-		}
-		a.writeJSON(w, http.StatusOK, resp)
-	})
+// serveWebhookTest answers webhook/test, the one operation that has work to do
+// after its hold is released: the webhook is loaded and opened under the hold
+// of the caller, and the test delivery is posted once the hold has ended. A
+// network call to a destination the caller chose must not run under the
+// hold, which stops a hand-over of a login (Service.admit) and, through its
+// pending writer, every hold that comes after it.
+func (a *api) serveWebhookTest(w http.ResponseWriter, r *http.Request) {
+	caller, req, ok := readRequest[wire.SessionRequest](a, w, r, true)
+	if !ok {
+		return
+	}
+	target, err := run(a.s, true, caller, func() (webhookTarget, error) { return a.s.webhookTestPrepare(caller, req) })
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	reply, err := a.s.webhookTestPost(r.Context(), target)
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	a.writeJSON(w, http.StatusOK, reply)
 }
 
 // readRequest does what every POST operation does before its work: it

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -48,17 +49,9 @@ type RequestHeaders struct {
 	Name            string
 }
 
-// StatelessShape reports whether raw is one JSON-RPC request in the shape of
-// the stateless revision: a server/discover, or a request whose params carry
-// the protocol version in `_meta`. A classic request never does.
-func StatelessShape(raw []byte) bool {
-	var req rpcRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return false
-	}
-	return statelessShaped(req)
-}
-
+// statelessShaped reports whether req is in the shape of the stateless
+// revision: a server/discover, or a request whose params carry the protocol
+// version in `_meta`. A classic request never is.
 func statelessShaped(req rpcRequest) bool {
 	if req.Method == methodDiscover {
 		return true
@@ -83,18 +76,36 @@ func (c *Core) allVersions() []string {
 	return append([]string{StatelessVersion}, c.versions...)
 }
 
+// speaks reports whether v, the MCP-Protocol-Version header of a request, is
+// a revision the core speaks.
+func (c *Core) speaks(v string) bool {
+	return slices.Contains(c.versions, v) || (c.remote && v == StatelessVersion)
+}
+
 // HandleHTTP answers one raw message that arrived over HTTP, with the status
-// of the reply. A request in the stateless shape (or one whose
-// MCP-Protocol-Version header names the stateless revision) is answered in
-// that shape, after its mirrored headers were checked against the body;
-// anything else, and every batch, goes through Handle and gets status 200.
-// ok is false when nothing needs an answer: a notification, and with
-// WithResponsesIgnored a response, whichever revision the header names.
+// of the reply. An MCP-Protocol-Version header that names no revision the
+// core speaks is refused with 400 and a JSON-RPC error with a null id, unless
+// the body is one request in the stateless shape: that one is answered with
+// the error the revision defines for it. A request in the stateless shape (or
+// one whose header names the stateless revision) is answered in that shape,
+// after its mirrored headers were checked against the body; anything else,
+// and every batch, goes through Handle and gets status 200. ok is false when
+// nothing needs an answer: a notification, and with WithRemote a response,
+// whichever revision the header names.
 func (c *Core) HandleHTTP(ctx context.Context, bus Bus, raw []byte, h RequestHeaders) (reply []byte, status int, ok bool) {
 	var req rpcRequest
 	trimmed := bytes.TrimSpace(raw)
-	if !c.stateless || len(trimmed) == 0 || trimmed[0] == '[' || json.Unmarshal(trimmed, &req) != nil ||
-		(!statelessShaped(req) && h.ProtocolVersion != StatelessVersion) {
+	single := len(trimmed) > 0 && trimmed[0] != '[' && json.Unmarshal(trimmed, &req) == nil
+	shaped := c.remote && single && statelessShaped(req)
+	if h.ProtocolVersion != "" && !c.speaks(h.ProtocolVersion) && !shaped {
+		spoken := slices.Clone(c.versions)
+		if c.remote {
+			spoken = append(spoken, StatelessVersion)
+		}
+		return encode(errorOf(nil, errInvalidRequest, "unsupported MCP-Protocol-Version: this server speaks "+
+			strings.Join(spoken, ", "), nil)), http.StatusBadRequest, true
+	}
+	if !single || !c.remote || (!shaped && h.ProtocolVersion != StatelessVersion) {
 		reply, ok = c.Handle(ctx, bus, raw)
 		return reply, http.StatusOK, ok
 	}

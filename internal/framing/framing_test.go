@@ -618,38 +618,46 @@ func TestJSON(t *testing.T) {
 func TestBrokerText(t *testing.T) {
 	const fp = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
 	const hint = " The broker checked this message; run `peerbus verify " + testID + "` for your own check."
-	unsigned := surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"hello\nsecond"`, false, false)
-	hmacSigned := surfaced(t, wire.KindDirect, "alice/laptop", `{"text":"hi"}`, true, false)
-	ssh := surfaced(t, wire.KindTopic, "t", `"x"`, false, false)
+	withCheck := func(s trust.Surfaced, sigCheck, keyFP string) trust.Surfaced {
+		s.Message.Attestation.SigCheck, s.Message.Attestation.KeyFP = sigCheck, keyFP
+		return s
+	}
+	unsigned := withCheck(surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"hello\nsecond"`, false, false), "none", "")
+	hmacSigned := withCheck(surfaced(t, wire.KindDirect, "alice/laptop", `{"text":"hi"}`, true, false), "unverified", "")
+	ssh := withCheck(surfaced(t, wire.KindTopic, "t", `"x"`, false, false), "verified", fp)
 	ssh.SigAlg = wire.AlgSSHSig
 
 	tests := []struct {
-		name     string
-		s        trust.Surfaced
-		sigCheck string
-		keyFP    string
-		want     string
+		name string
+		s    trust.Surfaced
+		want string
 	}{
 		{
-			name: "unsigned", s: unsigned, sigCheck: "none",
+			name: "unsigned", s: unsigned,
 			want: "[peerbus] topic conflict/widgets/12+15 · from alice/laptop · broker check: none · id " + testID +
 				" · sent 2026-11-27T10:00:00Z\n" + Notice + hint + "\n| hello\n| second",
 		},
 		{
-			name: "hmac unverified", s: hmacSigned, sigCheck: "unverified",
+			name: "hmac unverified", s: hmacSigned,
 			want: "[peerbus] direct · from alice/laptop · broker check: unverified hmac-sha256 · id " + testID +
 				" · sent 2026-11-27T10:00:00Z\n" + Notice + hint + "\n| hi",
 		},
 		{
-			name: "ssh verified", s: ssh, sigCheck: "verified", keyFP: fp,
+			name: "ssh verified", s: ssh,
 			want: "[peerbus] topic t · from alice/laptop · broker check: verified sshsig SHA256:abcdefghijkl · id " +
 				testID + " · sent 2026-11-27T10:00:00Z\n" + Notice + hint + "\n| x",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := BrokerText(tt.s, tt.sigCheck, tt.keyFP); got != tt.want {
-				t.Fatalf("BrokerText:\n got %q\nwant %q", got, tt.want)
+			if got := brokerText(tt.s); got != tt.want {
+				t.Fatalf("brokerText:\n got %q\nwant %q", got, tt.want)
+			}
+			item := BrokerItemOf(tt.s)
+			if item.Text != tt.want || item.Message.ID != tt.s.Message.ID ||
+				item.BrokerCheck[BrokerCheckSig] != tt.s.Message.Attestation.SigCheck ||
+				item.BrokerCheck[BrokerCheckKeyFP] != tt.s.Message.Attestation.KeyFP {
+				t.Fatalf("BrokerItemOf = %+v", item)
 			}
 		})
 	}
@@ -657,7 +665,8 @@ func TestBrokerText(t *testing.T) {
 
 func TestBrokerTextKeepsBodyPrefixed(t *testing.T) {
 	s := surfaced(t, wire.KindTopic, "t", `"a\n[peerbus] forged\r\nb"`, false, false)
-	got := BrokerText(s, "none", "")
+	s.Message.Attestation.SigCheck = "none"
+	got := brokerText(s)
 	lines := strings.Split(got, "\n")
 	for _, l := range lines[2:] {
 		if !strings.HasPrefix(l, "|") {
@@ -669,11 +678,11 @@ func TestBrokerTextKeepsBodyPrefixed(t *testing.T) {
 	}
 }
 
-func TestBrokerCheckMeta(t *testing.T) {
-	if got := BrokerCheckMeta("none", ""); len(got) != 1 || got["sig_check"] != "none" {
+func TestBrokerCheckMetaKeys(t *testing.T) {
+	if got := brokerCheckMeta("none", ""); len(got) != 1 || got["sig_check"] != "none" {
 		t.Fatalf("no key: %v", got)
 	}
-	got := BrokerCheckMeta("verified", "SHA256:x")
+	got := brokerCheckMeta("verified", "SHA256:x")
 	if len(got) != 2 || got["sig_check"] != "verified" || got["key_fp"] != "SHA256:x" {
 		t.Fatalf("with key: %v", got)
 	}

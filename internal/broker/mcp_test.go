@@ -899,7 +899,7 @@ func TestMCP_ResponsesGetNoReply(t *testing.T) {
 		"result":                {nil, result},
 		"error":                 {nil, failure},
 		"batch with a notice":   {nil, []any{result, rpcRequest(nil, "notifications/initialized", nil), failure}},
-		"stateless header":      {map[string]string{wire.HeaderMCPProtocolVersion: remoteStateless}, result},
+		"stateless header":      {map[string]string{wire.HeaderMCPProtocolVersion: "2026-07-28"}, result},
 		"classic header, batch": {map[string]string{wire.HeaderMCPProtocolVersion: "2025-03-26"}, []any{failure}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -929,7 +929,7 @@ func TestMCP_BatchLimits(t *testing.T) {
 		pings[i] = rpcRequest(i+1, "ping", nil)
 	}
 	rpc := decodeRPC(t, tb.mcpSend(t, header, pings))
-	if rpc.Error == nil || rpc.Error.Code != jsonRPCInvalidRequest {
+	if rpc.Error == nil || rpc.Error.Code != -32600 {
 		t.Fatalf("a batch of %d members = %+v, want one invalid-request error", len(pings), rpc)
 	}
 	r := tb.mcpSend(t, header, pings[:remoteBatchMembers])
@@ -958,7 +958,7 @@ func TestMCP_BatchLimits(t *testing.T) {
 		switch {
 		case rep.Error == nil:
 			ran++
-		case rep.Error.Code == jsonRPCInvalidRequest:
+		case rep.Error.Code == -32600:
 			refused++
 		}
 	}

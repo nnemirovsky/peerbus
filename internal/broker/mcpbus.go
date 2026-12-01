@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/trust"
@@ -81,26 +82,20 @@ var (
 // revoked, the login changed hands, the policy no longer allows it) is the
 // error of the call. The error goes through shown, so a failure of the broker
 // is logged and reaches the caller as "internal" only.
-func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (T, error) {
-	v, err := held(b, fn)
-	return v, b.shown(err)
-}
-
-// held is with without the mapping of the error.
-func held[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (T, error) {
-	var none T
+func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (v T, err error) {
 	if b.session == "" {
-		return none, errNoRemoteSession
+		return v, errNoRemoteSession
 	}
 	release, err := b.s.hold(b.caller)
 	if err != nil {
-		return none, err
+		return v, b.shown(err)
 	}
 	defer release()
 	if _, err := b.s.SessionEnsure(b.caller, wire.SessionEnsureRequest{Session: b.session}); err != nil {
-		return none, err
+		return v, b.shown(err)
 	}
-	return fn(store.SessionKey{Login: b.caller.Login, Name: b.session})
+	v, err = fn(store.SessionKey{Login: b.caller.Login, Name: b.session})
+	return v, b.shown(err)
 }
 
 // post sends an unsigned message of the given kind from the session. The
@@ -199,12 +194,12 @@ func (b *mcpBus) GetMessage(_ context.Context, id string) (map[string]any, error
 		if err != nil {
 			return nil, err
 		}
-		surfaced := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "")}
-		if surfaced.Tier == trust.TierInvalid {
-			return nil, refuse("message %s failed the broker's checks and is not shown: %s", wire.Echo(id), surfaced.Note)
+		s := surfaced(msg, "")
+		if s.Tier == trust.TierInvalid {
+			return nil, refuse("message %s failed the broker's checks and is not shown: %s", wire.Echo(id), s.Note)
 		}
-		item := brokerItemOf(surfaced)
-		return map[string]any{"message": msg, "broker_check": item.BrokerCheck, "text": item.Text}, nil
+		item := framing.BrokerItemOf(s)
+		return map[string]any{"message": item.Message, "broker_check": item.BrokerCheck, "text": item.Text}, nil
 	})
 }
 
@@ -326,14 +321,6 @@ func decodeAckToken(token, session string) ([]wire.AckEntry, error) {
 	return tok.Acks, nil
 }
 
-// drainItem is one message of a stateless drain: the record, the broker's
-// check and the framed text, as a webhook delivery carries them.
-type drainItem struct {
-	Message     wire.Message      `json:"message"`
-	BrokerCheck map[string]string `json:"broker_check"`
-	Text        string            `json:"text"`
-}
-
 // DrainAck acknowledges what the token stands for and returns the next page,
 // both under one hold. The broker is the receiver here, so a record that fails
 // rule 1 is left out of the page; it stays in the token and is acked with the
@@ -355,14 +342,15 @@ func (b *mcpBus) DrainAck(_ context.Context, ack string, limit int) (mcp.AckDrai
 		}
 		items := make([]any, 0, len(page.Messages))
 		for _, msg := range page.Messages {
-			surfaced := trust.Surfaced{Message: msg, Result: trust.Classify(msg, key.Peer())}
-			if surfaced.Tier == trust.TierInvalid {
+			s := surfaced(msg, key.Peer())
+			if s.Tier == trust.TierInvalid {
 				b.s.log.Warn("invalid record not returned by the remote mcp", "session", key.Peer(),
-					"id", msg.ID, "reason", surfaced.Note)
+					"id", msg.ID, "reason", s.Note)
 				continue
 			}
-			item := brokerItemOf(surfaced)
-			items = append(items, drainItem{Message: msg, BrokerCheck: item.BrokerCheck, Text: item.Text})
+			// each item is the record, the broker's check and the framed
+			// text, as a webhook delivery carries them
+			items = append(items, framing.BrokerItemOf(s))
 		}
 		return mcp.AckDrained{Messages: items, More: page.More, Ack: encodeAckToken(key.Peer(), page.Messages)}, nil
 	})

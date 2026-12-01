@@ -1663,3 +1663,8 @@ func TestStream_SubscribeRacingAttachSendsOnce(t *testing.T) {
 		history = append(history, sentinel)
 	}
 }
+
+// attached reports whether a push sink follows the session.
+func (h *hub) attached(key store.SessionKey) bool {
+	return h.sink(key) != ""
+}

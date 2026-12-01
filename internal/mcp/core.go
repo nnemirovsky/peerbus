@@ -119,14 +119,13 @@ type Core struct {
 	// extraCaps holds additional capabilities merged into the initialize
 	// result (the cc adapter's experimental["claude/channel"]).
 	extraCaps map[string]any
-	// stateless makes the core answer a request of the 2026-07-28 revision
-	// (per-request _meta, server/discover) in that shape; see stateless.go.
-	stateless bool
-	// ignoreResponses makes the core answer nothing to a JSON-RPC response
-	// a client sent (WithResponsesIgnored).
-	ignoreResponses bool
+	// remote makes the core the one of a remote HTTP transport (WithRemote):
+	// it answers a request of the 2026-07-28 revision (per-request _meta,
+	// server/discover) in that shape, see stateless.go, and answers nothing
+	// to a JSON-RPC response a client sent.
+	remote bool
 	// batchMembers and batchBytes bound what one batch may cost
-	// (WithBatchLimits); zero is no bound.
+	// (WithRemote); zero is no bound.
 	batchMembers int
 	batchBytes   int
 }
@@ -155,35 +154,26 @@ func WithCoreServerName(name string) CoreOption {
 	return func(c *Core) { c.serverName = name }
 }
 
-// WithStateless makes the core answer the stateless revision 2026-07-28 next
-// to the classic ones: a request that carries the protocol version in its
-// `_meta`, or is a server/discover, is answered in that shape. The stdio
-// server never enables it.
-func WithStateless() CoreOption {
-	return func(c *Core) { c.stateless = true }
-}
-
-// WithResponsesIgnored makes the core take a JSON-RPC response (a message
-// with no method that carries a result or an error) like a notification: it
-// gets no reply, so a body of notifications and responses only is answered
-// with nothing. The stdio server never enables it and keeps answering such a
-// message as an unknown method.
-func WithResponsesIgnored() CoreOption {
-	return func(c *Core) { c.ignoreResponses = true }
-}
-
-// WithBatchLimits bounds what one batch passed to Handle may cost. A batch of
-// more than members members is refused whole, before any of them runs. The
-// members run in order while the encoded replies so far stay below
-// replyBytes; once they reach it, the members left are not run, and each of
-// them that is a request is answered with an error that says to send it
-// again on its own. A reply is thus at most replyBytes plus the reply of one
-// member. Zero leaves that bound off. The stdio server runs its batches
-// itself and never enables it.
-func WithBatchLimits(members, replyBytes int) CoreOption {
+// WithRemote makes the core the one of a remote HTTP transport. It answers
+// the stateless revision 2026-07-28 next to the classic ones: a request that
+// carries the protocol version in its `_meta`, or is a server/discover, is
+// answered in that shape. It takes a JSON-RPC response (a message with no
+// method that carries a result or an error) like a notification: it gets no
+// reply, so a body of notifications and responses only is answered with
+// nothing. And it bounds what one batch passed to Handle may cost: a batch of
+// more than batchMembers members is refused whole, before any of them runs,
+// and the members run in order while the encoded replies so far stay below
+// batchReplyBytes; once they reach it, the members left are not run, and
+// each of them that is a request is answered with an error that says to send
+// it again on its own. A reply is thus at most batchReplyBytes plus the reply
+// of one member. Zero leaves that bound off. The stdio server never enables
+// it: a response stays an unknown method there, and it runs its batches
+// itself.
+func WithRemote(batchMembers, batchReplyBytes int) CoreOption {
 	return func(c *Core) {
-		c.batchMembers = members
-		c.batchBytes = replyBytes
+		c.remote = true
+		c.batchMembers = batchMembers
+		c.batchBytes = batchReplyBytes
 	}
 }
 
@@ -296,27 +286,26 @@ func encode(v any) []byte {
 
 // answers reports whether req gets a reply: it is a request, not a
 // notification (no id, or one of the notification methods) and, with
-// WithResponsesIgnored, not a response.
+// WithRemote, not a response.
 func (c *Core) answers(req rpcRequest) bool {
 	switch {
 	case req.Method == methodInitialized || req.Method == methodInitializedBare || req.Method == methodCancelled:
 		return false
 	case len(req.ID) == 0:
 		return false
-	case c.ignoreResponses && isResponse(req):
+	case c.remote && isResponse(req):
 		return false
 	}
 	return true
 }
 
 // handle answers one request. It returns nil for a notification, which gets
-// no reply whatever its method, and, with WithResponsesIgnored, for a
-// response.
+// no reply whatever its method, and, with WithRemote, for a response.
 func (c *Core) handle(ctx context.Context, bus Bus, req rpcRequest) *rpcResponse {
 	if !c.answers(req) {
 		return nil
 	}
-	if c.stateless && statelessShaped(req) {
+	if c.remote && statelessShaped(req) {
 		return c.handleStateless(ctx, bus, req, nil)
 	}
 	switch req.Method {

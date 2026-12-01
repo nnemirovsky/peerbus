@@ -69,7 +69,7 @@ func TestBrokerItemOf(t *testing.T) {
 	tb := twoPeers(t)
 	sent := tb.sendDirect(t, "bob", "desk", "alice/laptop", "line one\nline two")
 	s := surfaceOf(tb.storedRecord(t, sent.ID), "alice/laptop")
-	item := brokerItemOf(s)
+	item := framing.BrokerItemOf(s)
 	if got := item.BrokerCheck[framing.BrokerCheckSig]; got != wire.SigCheckNone {
 		t.Errorf("broker check = %v", item.BrokerCheck)
 	}

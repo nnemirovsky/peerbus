@@ -159,7 +159,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 // broker runs it in a goroutine of its own and waits for it before it closes
 // the store.
 func (s *Service) RunBackground(ctx context.Context) {
-	s.hub.run(ctx, s.runDeliverer)
+	s.hub.run(ctx)
 	defer func() {
 		if !s.hub.stop(webhook.PostTimeout + time.Second) {
 			s.log.Warn("webhook workers did not stop in time")

@@ -64,15 +64,6 @@ type Server struct {
 	initialized     chan struct{}
 	initializedOnce sync.Once
 
-	// serverName is the serverInfo.name advertised at initialize.
-	serverName string
-	// extraCaps holds additional capabilities merged into the initialize
-	// result (the cc adapter's experimental["claude/channel"]).
-	extraCaps map[string]any
-	// instructions is the optional `instructions` member of the initialize
-	// result: the rules text a client puts in front of its model.
-	instructions string
-
 	// The tool calls that were started and have not ended. lastCall is the
 	// end of the newest one and belongs to the read loop alone; running maps
 	// a request id (its JSON text) to the call, for notifications/cancelled.
@@ -169,12 +160,13 @@ func onUndelivered(ctx context.Context, fn func()) {
 	}
 }
 
-// ServerOption configures a Server at construction.
+// ServerOption configures a Server at construction. The options of the
+// initialize result set the Server's core.
 type ServerOption func(*Server)
 
 // WithServerName overrides the serverInfo.name advertised at initialize.
 func WithServerName(name string) ServerOption {
-	return func(s *Server) { s.serverName = name }
+	return func(s *Server) { s.core.serverName = name }
 }
 
 // channelCapabilityKey is the experimental capability key Claude Code's
@@ -191,7 +183,7 @@ const channelCapabilityKey = "claude/channel"
 // never sets it (tools-only).
 func WithChannelCapability() ServerOption {
 	return func(s *Server) {
-		s.extraCaps = map[string]any{
+		s.core.extraCaps = map[string]any{
 			"experimental": map[string]any{
 				channelCapabilityKey: map[string]any{},
 			},
@@ -199,9 +191,10 @@ func WithChannelCapability() ServerOption {
 	}
 }
 
-// WithInstructions adds an `instructions` member to the initialize result.
+// WithInstructions adds an `instructions` member to the initialize result:
+// the rules text a client puts in front of its model.
 func WithInstructions(text string) ServerOption {
-	return func(s *Server) { s.instructions = text }
+	return func(s *Server) { s.core.instructions = text }
 }
 
 // NewServer builds a Server reading framed JSON-RPC from in and writing
@@ -212,18 +205,13 @@ func NewServer(bus Bus, in io.Reader, out io.Writer, opts ...ServerOption) *Serv
 		bus:         bus,
 		in:          bufio.NewReader(in),
 		out:         bufio.NewWriter(out),
-		serverName:  "peerbus-generic-adapter",
+		core:        NewCore(WithCoreServerName("peerbus-generic-adapter")),
 		initialized: make(chan struct{}),
 		running:     make(map[string]*runningCall),
 	}
 	for _, o := range opts {
 		o(s)
 	}
-	s.core = NewCore(
-		WithCoreServerName(s.serverName),
-		WithCoreInstructions(s.instructions),
-	)
-	s.core.extraCaps = s.extraCaps
 	return s
 }
 

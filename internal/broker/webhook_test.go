@@ -574,7 +574,7 @@ func TestWebhook_FailingState(t *testing.T) {
 	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
 	key := store.SessionKey{Login: "alice", Name: "laptop"}
 	row, _ := tb.store.GetWebhook(key)
-	if _, err := tb.store.RecordWebhookResult(row.ID, false, "status 500", tb.clock.Now()); err != nil {
+	if err := tb.store.RecordWebhookResult(row.ID, false, "status 500", tb.clock.Now()); err != nil {
 		t.Fatalf("RecordWebhookResult: %v", err)
 	}
 	info := decodeReply[wire.WebhookReply](t, tb.hookOp(t, wire.PathWebhookShow, tb.token(t, "alice"), "laptop")).Webhook

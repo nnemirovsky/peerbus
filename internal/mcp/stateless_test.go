@@ -42,7 +42,7 @@ func statelessCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions([]string{"2025-11-25", "2025-06-18", "2025-03-26"}, "2025-11-25"),
 		mcp.WithCoreInstructions("rules"),
-		mcp.WithStateless(),
+		mcp.WithRemote(0, 0),
 	)
 }
 
@@ -307,18 +307,32 @@ func TestStatelessAndClassicShareACore(t *testing.T) {
 	}
 }
 
-func TestStatelessShape(t *testing.T) {
-	for raw, want := range map[string]bool{
+// TestUnsupportedHeader: an MCP-Protocol-Version header that names no
+// revision the core speaks is refused with 400 and -32600 (null id), for a
+// classic request and a batch alike, unless the body is one request in the
+// stateless shape (a server/discover, or _meta with the protocol version),
+// which gets the answer of that revision instead.
+func TestUnsupportedHeader(t *testing.T) {
+	c := statelessCore()
+	for raw, shaped := range map[string]bool{
 		`{"jsonrpc":"2.0","id":1,"method":"server/discover"}`:                                                               true,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"x"}}}`: true,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":1}}}`:                             false,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`:                          false,
-		`[{"jsonrpc":"2.0"}]`: false,
-		`nonsense`:            false,
+		`[{"jsonrpc":"2.0","id":1,"method":"ping"}]`:                                                                        false,
+		`nonsense`: false,
 	} {
-		if got := mcp.StatelessShape([]byte(raw)); got != want {
-			t.Errorf("StatelessShape(%s) = %v, want %v", raw, got, want)
+		reply, status, ok := c.HandleHTTP(context.Background(), &fakeBus{self: "alice/s1"}, []byte(raw), headersFor("1900-01-01", "", ""))
+		refused := ok && status == http.StatusBadRequest && strings.Contains(string(reply), `"id":null`) &&
+			strings.Contains(string(reply), "-32600") && strings.Contains(string(reply), "unsupported MCP-Protocol-Version")
+		if refused == shaped {
+			t.Errorf("%s: status %d, reply %s; stateless shape %v", raw, status, reply, shaped)
 		}
+	}
+	// A supported header is no refusal.
+	if reply, status, _ := c.HandleHTTP(context.Background(), &fakeBus{}, []byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`),
+		headersFor("2025-06-18", "", "")); status != http.StatusOK {
+		t.Errorf("a supported header: status %d, reply %s", status, reply)
 	}
 }
 

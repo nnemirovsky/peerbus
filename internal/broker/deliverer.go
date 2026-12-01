@@ -66,10 +66,9 @@ func deliveryID(session string, created, logID, seq, rewinds int64) string {
 type outcome int
 
 const (
-	// outProgress: a record was delivered or dropped; go on at once.
+	// outProgress: a record was delivered or dropped, or the generation
+	// changed; go on at once.
 	outProgress outcome = iota
-	// outRetry: nothing was decided (the generation changed); go on at once.
-	outRetry
 	// outIdle: there is nothing to deliver; wait for a wake-up.
 	outIdle
 	// outBackoff: the delivery failed; wait before the next try.
@@ -101,7 +100,7 @@ func (s *Service) runDeliverer(ctx context.Context, sink *webhookSink) {
 		switch w.step(ctx) {
 		case outStop:
 			return
-		case outProgress, outRetry:
+		case outProgress:
 		case outIdle:
 			if !w.wait(ctx, tick.C, nil) {
 				return
@@ -146,7 +145,7 @@ func (w *worker) wait(ctx context.Context, tick <-chan time.Time, timer <-chan t
 		case <-timer:
 			return true
 		case <-tick:
-			if w.keepAlive(ctx) == outStop {
+			if !w.keepAlive(ctx) {
 				return false
 			}
 		}
@@ -174,22 +173,23 @@ func (w *worker) holdOwner(ctx context.Context, id string, owner Caller) (func()
 // keepAlive does what is due once per keep-alive interval: it takes the owner's
 // hold, which checks the token and the policy, and records that the session is
 // in use, so a session that only has a webhook does not expire and a token that
-// stopped working is noticed within one interval.
-func (w *worker) keepAlive(ctx context.Context) outcome {
+// stopped working is noticed within one interval. It reports false when the
+// worker is to stop.
+func (w *worker) keepAlive(ctx context.Context) bool {
 	id, owner := w.sink.generation()
 	release, out := w.holdOwner(ctx, id, owner)
 	if release == nil {
-		return out
+		return out != outStop
 	}
 	defer release()
 	err := w.s.store.TouchSession(w.key)
 	switch {
 	case errors.Is(err, store.ErrUnknownSession):
-		return w.leave(id)
+		return w.leave(id) != outStop
 	case err != nil:
 		w.s.log.Warn("webhook keep-alive failed", "session", w.key.Peer(), "err", err)
 	}
-	return outProgress
+	return true
 }
 
 // leave is what a worker does when its generation id has no row to serve: it
@@ -205,7 +205,7 @@ func (w *worker) leave(id string) outcome {
 	if w.s.hub.retire(w.sink, id) {
 		return outStop
 	}
-	return outRetry
+	return outProgress
 }
 
 // lost handles a failed hold of the owner. A token that was revoked or has
@@ -419,7 +419,7 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 		// and the webhook's success. An ack that fails leaves the record for
 		// the next POST, which is a delivery of its own.
 		s.delivered(p.row.ID, w.key.Peer(), viaWebhook)
-		if _, err := s.store.RecordWebhookResult(p.id, true, "", now); err != nil {
+		if err := s.store.RecordWebhookResult(p.id, true, "", now); err != nil {
 			s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
 		}
 		if err := s.ackRow(w.key, p.row); err != nil {
@@ -435,7 +435,7 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 	if row.Failures == 0 {
 		first = now
 	}
-	if _, err := s.store.RecordWebhookResult(p.id, false, class, now); err != nil {
+	if err := s.store.RecordWebhookResult(p.id, false, class, now); err != nil {
 		s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
 	}
 	if status == http.StatusGone || (failures >= webhookDisableFailures && now.Sub(first) >= webhookDisableSpan) {
@@ -460,9 +460,5 @@ func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string
 		return
 	}
 	s.auditEvent(webhookDisableEvent{Session: key.Peer(), Reason: reason})
-	if rawURL != "" {
-		s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
-		return
-	}
-	s.log.Warn("webhook disabled", "session", key.Peer(), "reason", reason)
+	s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
 }

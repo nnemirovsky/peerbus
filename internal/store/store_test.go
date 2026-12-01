@@ -87,8 +87,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"RecordWebhookResult": func() error {
-			_, err := s.RecordWebhookResult("w1", false, "timeout", testEpoch)
-			return err
+			return s.RecordWebhookResult("w1", false, "timeout", testEpoch)
 		},
 		"DisableWebhook": func() error {
 			_, err := s.DisableWebhook("w1", "timeout", testEpoch)

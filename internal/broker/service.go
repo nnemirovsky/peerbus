@@ -235,6 +235,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
+	s.hub.spawn = s.runDeliverer
 	s.webhooks.init(policy, key, s.now)
 	if err := s.loadWebhooks(); err != nil {
 		return nil, err
