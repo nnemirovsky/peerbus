@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,9 +16,11 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // allowAlice is the policy of most GitHub brokers in these tests.
@@ -58,6 +62,7 @@ func TestInfo(t *testing.T) {
 			RetentionSeconds:  2592000,
 			SessionTTLSeconds: 2592000,
 			KeepaliveSeconds:  20,
+			Signing:           wire.InfoSigning{Algorithms: []string{"hmac-sha256", "sshsig"}},
 		}
 		if got := tb.svc.Info(); !reflect.DeepEqual(got, want) {
 			t.Errorf("Info() = %+v, want %+v", got, want)
@@ -72,6 +77,7 @@ func TestInfo(t *testing.T) {
 			c.Retention = time.Hour
 			c.SessionTTL = 2 * time.Hour
 			c.keepAlive = 50 * time.Millisecond
+			c.RequireSigned = true
 		}))
 		want := wire.InfoReply{
 			ProtocolVersion:   "v2",
@@ -81,6 +87,7 @@ func TestInfo(t *testing.T) {
 			RetentionSeconds:  3600,
 			SessionTTLSeconds: 7200,
 			KeepaliveSeconds:  1,
+			Signing:           wire.InfoSigning{Algorithms: []string{"hmac-sha256", "sshsig"}, RequireSigned: true},
 		}
 		if got := tb.svc.Info(); !reflect.DeepEqual(got, want) {
 			t.Errorf("Info() = %+v, want %+v", got, want)
@@ -1022,4 +1029,88 @@ func TestLogs_HoldNoSecret(t *testing.T) {
 			t.Errorf("the log does not hold %q:\n%s", line, tb.log.String())
 		}
 	}
+}
+
+// TestKeyResolver: the service takes the resolver of its provider, and an
+// injected one replaces it.
+func TestKeyResolver(t *testing.T) {
+	t.Run("static broker reads the configured keys", func(t *testing.T) {
+		pub := authorizedKey(t)
+		tb := newTestBroker(t, withConfig(func(c *Config) { c.StaticKeys = "alice=" + pub }))
+		if _, ok := tb.svc.KeyResolver().(*keys.Static); !ok {
+			t.Fatalf("resolver = %T, want *keys.Static", tb.svc.KeyResolver())
+		}
+		set, err := tb.svc.KeyResolver().Keys(context.Background(), "Alice", "")
+		if err != nil || len(set.Keys) != 1 {
+			t.Fatalf("Keys(alice) = %v, %v, want one key", set, err)
+		}
+		if set, err := tb.svc.KeyResolver().Keys(context.Background(), "bob", ""); err != nil || len(set.Keys) != 0 {
+			t.Errorf("Keys(bob) = %v, %v, want an empty set", set, err)
+		}
+	})
+	t.Run("a bad static list is refused", func(t *testing.T) {
+		tb := newTestBroker(t)
+		cfg := Config{StaticKeys: "alice=ssh-ed25519 nope"}
+		if _, err := NewService(cfg, tb.store, identity.NewStatic(nil), nil); err == nil {
+			t.Error("NewService accepted a bad static key list")
+		}
+	})
+	t.Run("github broker asks the fake github through a cache", func(t *testing.T) {
+		tb := newTestBroker(t, withGitHub(allowAlice), withOrgToken("org-token"))
+		if _, ok := tb.svc.KeyResolver().(*keys.Cache); !ok {
+			t.Fatalf("resolver = %T, want *keys.Cache", tb.svc.KeyResolver())
+		}
+		key := publicKey(t)
+		tb.gh.AddUser("alice", 1001)
+		tb.gh.AddSigningKey("alice", key)
+		set, err := tb.svc.KeyResolver().Keys(context.Background(), "alice", ssh.FingerprintSHA256(key))
+		if err != nil || len(set.Keys) != 1 || set.Source[ssh.FingerprintSHA256(key)] != keys.SourceGitHubSigning {
+			t.Fatalf("Keys = %+v, %v, want the signing key", set, err)
+		}
+		requests := tb.gh.Requests()
+		if len(requests) == 0 {
+			t.Fatal("the fake GitHub saw no request")
+		}
+	})
+	t.Run("a github provider with no api url still gets a cache", func(t *testing.T) {
+		tb := newTestBroker(t)
+		st := tb.store
+		svc, err := NewService(Config{GitHubClientID: "x"}, st, stubProvider{name: identity.ProviderGitHub}, nil)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if _, ok := svc.KeyResolver().(*keys.Cache); !ok {
+			t.Errorf("resolver = %T, want *keys.Cache", svc.KeyResolver())
+		}
+	})
+	t.Run("another provider has no key source", func(t *testing.T) {
+		tb := newTestBroker(t)
+		svc, err := NewService(Config{}, tb.store, stubProvider{name: "other"}, nil)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if svc.KeyResolver() != nil {
+			t.Errorf("resolver = %T, want nil", svc.KeyResolver())
+		}
+	})
+	t.Run("an injected resolver wins", func(t *testing.T) {
+		tb := newTestBroker(t, withOption(WithKeyResolver(keys.Lookup{})))
+		if _, ok := tb.svc.KeyResolver().(keys.Lookup); !ok {
+			t.Errorf("resolver = %T, want keys.Lookup", tb.svc.KeyResolver())
+		}
+	})
+}
+
+// publicKey returns a fresh ed25519 public key.
+func publicKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	return key
 }

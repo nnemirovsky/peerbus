@@ -258,11 +258,11 @@ Commit: `feat(broker): configure static keys, require-signed and the github key 
 **Files:**
 - Modify: `internal/broker/config.go`, `internal/broker/config_test.go`, `internal/broker/service.go`, `internal/broker/server_test.go`, `cmd/peerbus/broker.go`, `cmd/peerbus/broker_test.go`, `internal/brokertest/brokertest.go`, `internal/brokertest/brokertest_test.go`
 
-- [ ] config: `PEERBUS_STATIC_KEYS` (static only, keys validated, unknown login fatal), `PEERBUS_REQUIRE_SIGNED` (its parser); the warning when a GitHub broker has no `PEERBUS_GITHUB_ORG_TOKEN`
-- [ ] the service's resolver per provider and `broker.WithKeyResolver`; `cmd/peerbus/broker.go` builds it from the config; `brokertest` builds a `keys.Cache` over `keys.GitHub` against `githubfake` with `b.clock`, and gains `WithStaticKeys` (or a documented `WithConfig` use)
-- [ ] `info` reports `signing`
-- [ ] tests for each config error, the no-token warning, the info shape on both providers, the resolver choice per provider, a brokertest broker never reaching the real GitHub
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/brokertest/... ./cmd/...` - must pass before task 8
+- [x] config: `PEERBUS_STATIC_KEYS` (static only, keys validated, unknown login fatal), `PEERBUS_REQUIRE_SIGNED` (its parser); the warning when a GitHub broker has no `PEERBUS_GITHUB_ORG_TOKEN`
+- [x] the service's resolver per provider and `broker.WithKeyResolver`; `cmd/peerbus/broker.go` builds it from the config; `brokertest` builds a `keys.Cache` over `keys.GitHub` against `githubfake` with `b.clock`, and gains `WithStaticKeys` (or a documented `WithConfig` use)
+- [x] `info` reports `signing`
+- [x] tests for each config error, the no-token warning, the info shape on both providers, the resolver choice per provider, a brokertest broker never reaching the real GitHub
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/brokertest/... ./cmd/...` - must pass before task 8
 
 ### Task 8: Verification at ingest
 

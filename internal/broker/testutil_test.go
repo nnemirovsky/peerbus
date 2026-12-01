@@ -256,6 +256,10 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	if !o.noAudit {
 		appender = audit.NewAppender(st)
 	}
+	if tb.gh != nil && o.config.GitHubAPIURL == "" {
+		// The keys of an account come from the fake, never from github.com.
+		o.config.GitHubAPIURL = tb.gh.URL()
+	}
 	tb.svc, err = NewService(o.config, st, provider, appender,
 		append([]Option{WithClock(tb.clock.Now), WithLogger(tb.log.logger())}, o.options...)...)
 	if err != nil {
