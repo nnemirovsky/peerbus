@@ -112,8 +112,10 @@ type CacheConfig struct {
 // for. A lookup that would join a request in flight still joins it, and a
 // successful answer ends the backoff. Fresh ignores the backoff. A request
 // whose error wraps ErrLookupFinal starts the backoff too, and every lookup
-// of the login the backoff answers then wraps that error as well: the answer
-// it stands for cannot change by asking again, so neither can the lookup's.
+// of the login the backoff answers then wraps that error as well, as does
+// the refresh limit of a key of the login for the rest of its MissRefresh
+// (longer than the backoff on a client): the answer it stands for cannot
+// change by asking again, so neither can the lookup's.
 //
 // Concurrent lookups of one login share one request. That request runs on a
 // context of its own, with the values of the caller that started it but not
@@ -131,7 +133,7 @@ type Cache struct {
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
-	refresh map[refreshKey]time.Time
+	refresh map[refreshKey]refreshTry
 	flights map[string]*flight
 	// failed holds when the last request for a login failed, while its
 	// backoff lasts, and its error when that is final (ErrLookupFinal).
@@ -147,6 +149,16 @@ type failure struct {
 
 // refreshKey names the key of a login a miss refresh was for.
 type refreshKey struct{ login, want string }
+
+// refreshTry is a miss refresh: when it was tried and, once the request it
+// made or joined failed for good (ErrLookupFinal), that error. The refresh
+// limit of the key answers with it for the rest of MissRefresh, which may
+// outlast the backoff of the failure: the answer it stands for cannot change
+// by asking again, so neither can the lookup's.
+type refreshTry struct {
+	at    time.Time
+	final error
+}
 
 type cacheEntry struct {
 	set     Set
@@ -180,7 +192,7 @@ func NewCache(cfg CacheConfig) *Cache {
 		cfg:     cfg,
 		id:      id,
 		entries: make(map[string]*cacheEntry),
-		refresh: make(map[refreshKey]time.Time),
+		refresh: make(map[refreshKey]refreshTry),
 		flights: make(map[string]*flight),
 		failed:  make(map[string]failure),
 	}
@@ -290,9 +302,13 @@ func (c *Cache) decide(now time.Time, login, want string) decision {
 	if backoff != nil && errors.Is(backoff, ErrLookupFinal) {
 		return decision{step: stepAnswer, err: fmt.Errorf("%w: %w", ErrKeyUnconfirmed, backoff)}
 	}
-	if last, ok := c.refresh[refreshKey{login, want}]; ok && !inFlight && now.Sub(last) < c.cfg.MissRefresh {
-		return decision{step: stepAnswer, err: fmt.Errorf("%w: a refresh for this key was tried %s ago",
-			ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))}
+	if last, ok := c.refresh[refreshKey{login, want}]; ok && !inFlight && now.Sub(last.at) < c.cfg.MissRefresh {
+		err := fmt.Errorf("%w: a refresh for this key was tried %s ago",
+			ErrKeyUnconfirmed, now.Sub(last.at).Round(time.Second))
+		if last.final != nil {
+			err = fmt.Errorf("%w: %w", err, last.final)
+		}
+		return decision{step: stepAnswer, err: err}
 	}
 	if backoff != nil {
 		return decision{step: stepAnswer, err: fmt.Errorf("%w: %w", ErrKeyUnconfirmed, backoff)}
@@ -310,11 +326,11 @@ func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
 	}
 	if d.step == stepMiss {
 		for k, t := range c.refresh {
-			if now.Sub(t) >= c.cfg.MissRefresh {
+			if now.Sub(t.at) >= c.cfg.MissRefresh {
 				delete(c.refresh, k)
 			}
 		}
-		c.refresh[refreshKey{login, want}] = now
+		c.refresh[refreshKey{login, want}] = refreshTry{at: now}
 	}
 	// The request starts, or is joined, under the lock the decision was
 	// taken under: a request that ends in between would otherwise be made
@@ -340,6 +356,18 @@ func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
 			return Set{}, fmt.Errorf("%w: %w", ErrKeyUnconfirmed, err)
 		}
 		return set, err
+	}
+}
+
+// markRefreshesLocked records on the refresh limits of login's keys the
+// outcome of its latest request (its error when that is final, else nil):
+// a limit answers with it while it lasts. The caller holds c.mu.
+func (c *Cache) markRefreshesLocked(login string, final error) {
+	for k, try := range c.refresh {
+		if k.login == login {
+			try.final = final
+			c.refresh[k] = try
+		}
 	}
 }
 
@@ -402,6 +430,7 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 	case err == nil:
 		c.entries[login] = &cacheEntry{set: cloneSet(set), fetched: now}
 		delete(c.failed, login)
+		c.markRefreshesLocked(login, nil)
 	case errors.Is(err, ErrNoSource):
 		// A final answer, not a failure: there is nothing to back off from.
 		delete(c.failed, login)
@@ -416,6 +445,7 @@ func (c *Cache) run(ctx context.Context, login string, f *flight) {
 			fl.final = err
 		}
 		c.failed[login] = fl
+		c.markRefreshesLocked(login, fl.final)
 	}
 	f.set, f.err = set, err
 	c.mu.Unlock()

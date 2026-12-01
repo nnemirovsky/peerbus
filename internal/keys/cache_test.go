@@ -416,6 +416,34 @@ func TestCacheFinalFailureStaysFinal(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a refresh of a miss, past the backoff with a longer MissRefresh", func(t *testing.T) {
+		// a client's MissRefresh outlasts the backoff: the refresh limit
+		// of the key answers alone after the backoff, and still finally
+		src, clock := newStub(), newClock()
+		src.put("alice", held)
+		c := keys.NewCache(keys.CacheConfig{Source: src, ID: "src", MissRefresh: 10 * time.Minute, Clock: clock.Now})
+		if _, err := lookup(t, c, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		clock.advance(10 * time.Minute)
+		src.fail(finalErr)
+		if _, asked, err := missKey(t, c, src, other); !errors.Is(err, keys.ErrLookupFinal) || !asked {
+			t.Fatalf("the refresh: err %v, asked %v; want a final failure", err, asked)
+		}
+		clock.advance(keys.DefaultFailBackoff)
+		_, asked, err := missKey(t, c, src, other)
+		if !errors.Is(err, keys.ErrLookupFinal) || !errors.Is(err, keys.ErrKeyUnconfirmed) || asked {
+			t.Fatalf("the same key after the backoff: err %v, asked %v; want a final failure without a request", err, asked)
+		}
+		// a later failure that can change is no longer final for it
+		src.fail(errors.New("answered 503 Service Unavailable"))
+		if _, asked, _ := missKey(t, c, src, newKey(t)); !asked {
+			t.Fatal("another key did not ask after the backoff")
+		}
+		if _, _, err := missKey(t, c, src, other); err == nil || errors.Is(err, keys.ErrLookupFinal) {
+			t.Fatalf("after a failure that can change: err %v, want a failure that is not final", err)
+		}
+	})
 	t.Run("a failure that can change", func(t *testing.T) {
 		src, clock := newStub(), newClock()
 		src.fail(errors.New("answered 503 Service Unavailable"))
