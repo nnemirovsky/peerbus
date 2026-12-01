@@ -62,6 +62,10 @@ type streamHooks struct {
 	// leaving runs when a webhook worker found no row for its generation and
 	// is about to retire it (worker.leave).
 	leaving func(store.SessionKey)
+	// settling runs when a webhook worker found the row of its generation
+	// after a POST and holds the session's webhook change lock, before it
+	// records the result (worker.settle).
+	settling func(store.SessionKey)
 }
 
 // ending is why the hub ended a stream: the event the stream closes with.

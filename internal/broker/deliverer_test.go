@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -607,6 +608,167 @@ func TestDeliverer_SetDuringAPostThatGets410(t *testing.T) {
 	}
 }
 
+// TestDeliverer_SetBetweenTheCheckAndTheAck: a set of the session's webhook
+// that comes after the worker found the row of its generation, and before it
+// acked the record it posted, waits until the record is acked. When the set
+// returns, the replaced generation acks nothing more: a record still unread
+// then is the new webhook's, never acked behind its back.
+func TestDeliverer_SetBetweenTheCheckAndTheAck(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	var tb *testBroker
+	var fresh *receiver
+	var armed atomic.Bool
+	var once sync.Once
+	waits := make(chan struct{}, 1)
+	setDone := make(chan struct{})
+	unreadAtSet := -1
+	hooks := streamHooks{
+		webhookWaits: func(store.SessionKey) {
+			select {
+			case waits <- struct{}{}:
+			default:
+			}
+		},
+		settling: func(store.SessionKey) {
+			if !armed.Load() {
+				return
+			}
+			once.Do(func() {
+				go func() {
+					defer close(setDone)
+					caller := Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+					req := wire.WebhookSetRequest{Session: key.Name, URL: fresh.hookURL(), Secret: webhookSecret}
+					if _, err := tb.svc.WebhookSet(caller, req); err != nil {
+						t.Errorf("WebhookSet: %v", err)
+						return
+					}
+					rows, _, err := tb.store.Unread(key, wire.MaxPullLimit, 1<<20, nil)
+					if err != nil {
+						t.Errorf("Unread: %v", err)
+						return
+					}
+					unreadAtSet = len(rows)
+				}()
+				// The worker goes on once the set waits for the change lock,
+				// or once it went through without waiting.
+				select {
+				case <-waits:
+				case <-setDone:
+				case <-time.After(streamTimeout):
+					t.Error("the set neither waited nor returned")
+				}
+			})
+		},
+	}
+	tb = hookBroker(t, withStreamHooks(hooks))
+	old := newReceiver(t)
+	fresh = newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSetHook(t, key.Login, key.Name, old.hookURL())
+
+	armed.Store(true)
+	id := tb.mailTo(t, "settled while the webhook is replaced")
+	select {
+	case <-setDone:
+	case <-time.After(streamTimeout):
+		t.Fatal("the set did not return")
+	}
+	if unreadAtSet != 0 {
+		t.Fatalf("%d records unread when the set returned, want 0: the replaced generation acked after the set", unreadAtSet)
+	}
+	if got := hookIDs(t, old.requests()); !slices.Equal(got, []string{id}) {
+		t.Errorf("the replaced webhook got %v, want %s", got, id)
+	}
+	after := tb.mailTo(t, "after the set")
+	if got := hookIDs(t, fresh.waitRequests(t, 1)); !slices.Equal(got, []string{after}) {
+		t.Errorf("the new webhook got %v, want only %s", got, after)
+	}
+}
+
+// rawDB opens the database of a test broker a second time, for a test that
+// makes the store fail in a way no API reaches.
+func rawDB(t *testing.T, tb *testBroker) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+tb.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open the database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// TestDeliverer_DisableThatIsNotStoredIsTriedAgain: a disable whose store write
+// fails keeps the sink and its worker, which backs off and comes to the
+// disable again, so the webhook is never left active with nothing delivering
+// to it. Once the store takes the write, the webhook is disabled once.
+func TestDeliverer_DisableThatIsNotStoredIsTriedAgain(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	tests := []struct {
+		name   string
+		reason string
+		// start sets the webhook so that the worker comes to a disable, and
+		// returns the id of the record waiting.
+		start func(t *testing.T, tb *testBroker, rcv *receiver) string
+	}{
+		{"a 410", "status 410", func(t *testing.T, tb *testBroker, rcv *receiver) string {
+			rcv.setStatus(http.StatusGone)
+			id := tb.mailTo(t, "to a gone endpoint")
+			tb.mustSetHook(t, key.Login, key.Name, rcv.hookURL())
+			return id
+		}},
+		{"a token that no longer works", reasonTokenGone, func(t *testing.T, tb *testBroker, rcv *receiver) string {
+			token, _, err := tb.svc.IssueToken(key.Login, labelLogin)
+			if err != nil {
+				t.Fatalf("IssueToken: %v", err)
+			}
+			decodeReply[wire.WebhookReply](t, tb.setHook(t, token, key.Name, func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() }))
+			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+				t.Fatalf("RevokeToken: %v", err)
+			}
+			return tb.mailTo(t, "for a revoked owner")
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tb := hookBroker(t)
+			rcv := newReceiver(t)
+			db := rawDB(t, tb)
+			if _, err := db.Exec(`CREATE TRIGGER refuse_disable BEFORE UPDATE OF disabled ON webhooks
+				WHEN NEW.disabled != 0 BEGIN SELECT RAISE(ABORT, 'disk is full'); END`); err != nil {
+				t.Fatalf("create the trigger: %v", err)
+			}
+			tb.runBackground(t)
+			id := tt.start(t, tb, rcv)
+
+			waitUntil(t, "three failed disables", func() bool { return strings.Count(tb.log.String(), "webhook not disabled") >= 3 })
+			if got := tb.svc.hub.sink(key); got != wire.SinkWebhook {
+				t.Fatalf("sink after a disable that was not stored = %q, want the webhook still", got)
+			}
+			if row := tb.hookRow(t, key.Login, key.Name); !row.Disabled.IsZero() {
+				t.Fatalf("the row is disabled although the store refused: %+v", row)
+			}
+			if got := eventsOf(tb.auditEvents(t), auditWebhookDisable); len(got) != 0 {
+				t.Errorf("webhook_disable events before the disable was stored = %v", got)
+			}
+
+			if _, err := db.Exec(`DROP TRIGGER refuse_disable`); err != nil {
+				t.Fatalf("drop the trigger: %v", err)
+			}
+			waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, key.Login, key.Name).Disabled.IsZero() })
+			waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
+			if got := tb.hookRow(t, key.Login, key.Name).DisabledReason; got != tt.reason {
+				t.Errorf("disabled reason = %q, want %q", got, tt.reason)
+			}
+			if got := eventsOf(tb.auditEvents(t), auditWebhookDisable); len(got) != 1 {
+				t.Errorf("webhook_disable events = %v, want one", got)
+			}
+			if got := tb.unread(t, key.Login, key.Name); !slices.Equal(got, []string{id}) {
+				t.Errorf("unread = %v, want the record to stay for a pull", got)
+			}
+		})
+	}
+}
+
 func TestDeliverer_InvalidRecordIsAckedAndNotPosted(t *testing.T) {
 	tb := hookBroker(t)
 	rcv := newReceiver(t)
@@ -1185,7 +1347,9 @@ func TestWorker_Branches(t *testing.T) {
 	t.Run("a late disable of a replaced generation changes nothing", func(t *testing.T) {
 		tb, _, id, _ := setup(t)
 		tb.mustSetHook(t, key.Login, key.Name, newReceiver(t).hookURL())
-		tb.svc.disableWebhook(key, id, "status 410", "")
+		if err := tb.svc.disableWebhook(key, id, "status 410", ""); err != nil {
+			t.Fatalf("disableWebhook: %v", err)
+		}
 		if row := tb.hookRow(t, key.Login, key.Name); !row.Disabled.IsZero() || row.ID == id {
 			t.Errorf("the new generation was touched: %+v", row)
 		}

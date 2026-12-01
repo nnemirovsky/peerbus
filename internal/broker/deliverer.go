@@ -220,7 +220,9 @@ func (w *worker) leave(id string) outcome {
 func (w *worker) lost(id string, err error) outcome {
 	var apiErr *wire.Error
 	if errors.As(err, &apiErr) && (apiErr.Code == wire.CodeUnauthorized || apiErr.Code == wire.CodeForbidden) {
-		w.s.disableWebhook(w.key, id, reasonTokenGone, "")
+		if w.s.disableWebhook(w.key, id, reasonTokenGone, "") != nil {
+			return outBackoff
+		}
 		return w.leave(id)
 	}
 	w.s.log.Warn("webhook owner not checked", "session", w.key.Peer(), "err", err)
@@ -410,7 +412,17 @@ func (s *Service) ackRow(key store.SessionKey, row store.MessageRow) error {
 // success are recorded and then the record is acked. Otherwise the failure is
 // counted, and the webhook is disabled on a 410 or by the disable rule, which
 // is applied to the failure run the store returns; a failure that could not be
-// recorded backs off.
+// recorded, or a disable that could not be stored, backs off.
+//
+// The check of the row and everything recorded for it run under the session's
+// webhook change lock (hub.holdWebhookChange), as one change of the session's
+// webhook: the owner's hold is shared with a set or clear by the same login,
+// so without the lock a set could replace the row after the check and the old
+// generation would still ack the record, which the session's new webhook
+// then never gets. A set or clear waits until the result is recorded, and
+// one that came first leaves no row to find. The lock order is the owner's
+// hold, then the change lock, then h.mu (leave, hub.retire); the POST runs
+// under none of them.
 func (w *worker) settle(ctx context.Context, p *posting, status int, postErr error) outcome {
 	s := w.s
 	release, out := w.holdOwner(ctx, p.id, p.owner)
@@ -418,9 +430,13 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 		return out
 	}
 	defer release()
+	defer s.hub.holdWebhookChange(w.key, nil)()
 
 	if _, out, ok := w.liveRow(p.id); !ok {
 		return out
+	}
+	if hook := s.hooks.settling; hook != nil {
+		hook(w.key)
 	}
 	class := webhook.ErrorClass(postErr, status)
 	if class == "" {
@@ -451,26 +467,32 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 		return outBackoff
 	}
 	if status == http.StatusGone || (failures >= webhookDisableFailures && s.now().Sub(first) >= webhookDisableSpan) {
-		s.disableWebhook(w.key, p.id, class, p.target.url)
+		if s.disableWebhook(w.key, p.id, class, p.target.url) != nil {
+			return outBackoff
+		}
 		return w.leave(p.id)
 	}
 	return outBackoff
 }
 
-// disableWebhook disables the webhook of the given generation with a reason,
-// records the event and then removes its sink, so whoever sees the sink gone
-// sees the event. A generation that is gone is left alone, so a late disable
-// cannot touch the webhook that replaced it. rawURL is shown in the log
-// redacted, when it is known.
-func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) {
-	defer s.hub.clearWebhook(key, id)
+// disableWebhook disables the webhook of the given generation with a reason
+// and records the event; the caller then leaves the generation (worker.leave),
+// so whoever sees the sink gone sees the event. A generation that is gone, or
+// disabled already, is left alone and is no error, so a late disable cannot
+// touch the webhook that replaced it. A store write that failed is returned
+// and the sink must stay: its row is still active, and a worker that left it
+// would leave a webhook that nothing delivers to and nothing starts again
+// before a restart. The caller backs off and the next step comes to the
+// disable again. rawURL is shown in the log redacted, when it is known.
+func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) error {
 	disabled, err := s.store.DisableWebhook(id, reason)
 	if err != nil {
 		s.log.Warn("webhook not disabled", "session", key.Peer(), "err", err)
+		return err
 	}
-	if !disabled {
-		return
+	if disabled {
+		s.auditEvent(webhookDisableEvent{Session: key.Peer(), Reason: reason})
+		s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
 	}
-	s.auditEvent(webhookDisableEvent{Session: key.Peer(), Reason: reason})
-	s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
+	return nil
 }

@@ -241,9 +241,12 @@ func (h *hub) dropWebhook(key store.SessionKey, id string) bool {
 // the changes of one session reach the store and the hub in the same order
 // and the sink always serves the generation the last change stored. Without
 // it a set that ran between the store write and the hub update of another
-// set or clear would be undone in the hub and not in the store. The lock is
-// taken under the caller's hold and before h.mu. waits, when not nil, runs
-// before the caller waits for a lock that is taken.
+// set or clear would be undone in the hub and not in the store. The worker
+// holds it from its check of the row after a POST until the result is
+// recorded and the record acked (worker.settle), so no set or clear comes
+// between the check and the ack. The lock order is: the caller's hold, then
+// this lock, then h.mu; nobody holds it across a POST. waits, when not nil,
+// runs before the caller waits for a lock that is taken.
 func (h *hub) holdWebhookChange(key store.SessionKey, waits func(store.SessionKey)) (release func()) {
 	m := &h.changes[lockHash(key)%webhookChangeLocks]
 	if !m.TryLock() {

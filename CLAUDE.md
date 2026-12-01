@@ -440,11 +440,16 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 - **The deliverer is bound to the webhook row's `id` and the owner's token.**
   Per record: under `s.hold(owner)` it re-reads the row by id, touches the
   session, reads the page, classifies, `handing`s the record and decrypts;
-  the POST runs outside any hold; under a fresh hold it re-checks the id and
-  acks only on a 2xx (all fences of `Ack`), then records the result by id.
+  the POST runs outside any hold; under a fresh hold and the session's
+  change lock (`hub.holdWebhookChange`, so no `set` or `clear` comes between
+  the check and the ack) it re-checks the id and acks only on a 2xx (all
+  fences of `Ack`), then records the result by id. The lock order is the
+  hold, then the change lock, then `h.mu`, and no lock is held across a POST.
   Every write after `set` names the id and changes nothing when that row is
   gone. A token that no longer works disables the webhook; an answer that
-  decides nothing never does. A worker writes nothing after its context ended.
+  decides nothing never does. A disable that was not stored keeps the sink
+  and is tried again after a backoff: never leave a generation whose row is
+  still active. A worker writes nothing after its context ended.
 - **No network call under `Service.hold`.** No webhook POST, no GitHub call:
   `webhook/test` and `bus_webhook_test` load under the hold (`webhookTestPrepare`)
   and POST after it (`webhookTestPost`, `api.serveWebhookTest`); the remote MCP takes a
