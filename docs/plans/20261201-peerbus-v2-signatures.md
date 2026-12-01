@@ -224,11 +224,11 @@ Commit: `feat(keys): parse static keys and pins and look up pins before github`
 **Files:**
 - Create: `internal/keys/static.go`, `internal/keys/static_test.go`, `internal/keys/pins.go`, `internal/keys/pins_test.go`, `internal/keys/lookup.go`, `internal/keys/lookup_test.go`
 
-- [ ] `keys.Static` (parse `PEERBUS_STATIC_KEYS` as in "Broker"; a `Resolver`)
-- [ ] `keys.Pins` data type (per broker key, per normalised login; parse, marshal, add, remove by fingerprint, list; lines validated)
-- [ ] `keys.Lookup` (pins win; `Next` nil gives `ErrNoSource`)
-- [ ] tests: static parse errors, a comment containing `=`, options refused, logins normalised; pins round trip, a pin of one broker not visible for another, an invalid line refused; pins winning over GitHub (GitHub not asked), no pins and no `Next` is `ErrNoSource`, a pins read error is a failed lookup
-- [ ] run `go test -race -count=1 ./internal/keys/...` - must pass before task 6
+- [x] `keys.Static` (parse `PEERBUS_STATIC_KEYS` as in "Broker"; a `Resolver`)
+- [x] `keys.Pins` data type (per broker key, per normalised login; parse, marshal, add, remove by fingerprint, list; lines validated)
+- [x] `keys.Lookup` (pins win; `Next` nil gives `ErrNoSource`)
+- [x] tests: static parse errors, a comment containing `=`, options refused, logins normalised; pins round trip, a pin of one broker not visible for another, an invalid line refused; pins winning over GitHub (GitHub not asked), no pins and no `Next` is `ErrNoSource`, a pins read error is a failed lookup
+- [x] run `go test -race -count=1 ./internal/keys/...` - must pass before task 6
 
 ### Task 6: SSH signer and verifier in trust, and the new tier rules (chunk A gate)
 
