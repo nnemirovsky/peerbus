@@ -101,6 +101,13 @@ func (s *Service) Send(caller Caller, req wire.SendRequest, binding sigBinding) 
 		return wire.SendReply{}, err
 	}
 
+	if err := s.requireSigned(peer, out, binding); err != nil {
+		if reply, found, serr := s.sentBefore(peer, out); serr != nil || found {
+			return reply, serr
+		}
+		return wire.SendReply{}, err
+	}
+
 	ref := wire.LogRefFor(out.payload)
 	if ref.Kind == wire.KindDirect {
 		if err := s.checkRecipient(ref.Name); err != nil {
@@ -124,6 +131,36 @@ func (s *Service) Send(caller Caller, req wire.SendRequest, binding sigBinding) 
 		s.sends.refund(limit)
 	}
 	return reply, err
+}
+
+// requireSigned is the require-signed switch of the broker: with
+// PEERBUS_REQUIRE_SIGNED a post must carry an sshsig signature the broker
+// verified. It returns nil when the switch is off or the post qualifies, and
+// else the error to refuse it with: "keys_unavailable" (retryable) when the
+// key lookup failed, so a sender that retries gets through once GitHub is
+// back, and "signature_required" for everything the broker cannot vouch for
+// (no signature, the message form, an HMAC, a key that is not the sender's).
+// The caller looks for a stored retry of the message before it refuses, so a
+// retry of a message the broker accepted gets the original reply however its
+// keys fare now.
+func (s *Service) requireSigned(peer string, out outgoing, binding sigBinding) error {
+	if !s.cfg.RequireSigned {
+		return nil
+	}
+	sshSigned := out.sig != nil && out.sig.Alg == wire.AlgSSHSig
+	switch {
+	case sshSigned && binding.check == wire.SigCheckVerified:
+		return nil
+	case sshSigned && binding.check == wire.SigCheckUnverified:
+		return wire.KeysUnavailable(fmt.Sprintf(
+			"this broker requires signed posts, and the ssh keys of %q could not be looked up now: try again", wire.LoginOf(peer)))
+	case sshSigned && binding.check == wire.SigCheckUnknownKey:
+		return wire.SignatureRequired("this broker requires signed posts: the signing key is not one of the keys of " +
+			fmt.Sprintf("%q", wire.LoginOf(peer)))
+	default:
+		return wire.SignatureRequired(
+			"this broker requires an ssh signature (alg sshsig) from a key of the sender on every post")
+	}
 }
 
 // buildPayload builds the payload of the message form of a send for the

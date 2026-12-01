@@ -284,9 +284,9 @@ Commit: `feat(broker): refuse posts without a verified ssh signature when requir
 **Files:**
 - Modify: `internal/broker/send.go`, `internal/broker/send_test.go`
 
-- [ ] with `RequireSigned`, step 2 of "Broker": a stored retry returns the original first; `unverified` → `keys_unavailable` (503); unsigned, `message` form, HMAC and `unknown_key` → `signature_required` (403)
-- [ ] tests for each refused kind, a verified post passing, a retry of a stored message during a GitHub outage returning the original, a `client.Sender` retrying through `keys_unavailable` until GitHub recovers
-- [ ] **chunk B gate** (as in task 6) - must pass before task 10
+- [x] with `RequireSigned`, step 2 of "Broker": a stored retry returns the original first; `unverified` → `keys_unavailable` (503); unsigned, `message` form, HMAC and `unknown_key` → `signature_required` (403)
+- [x] tests for each refused kind, a verified post passing, a retry of a stored message during a GitHub outage returning the original, a `client.Sender` retrying through `keys_unavailable` until GitHub recovers
+- [x] **chunk B gate** (as in task 6) - must pass before task 10
 
 ### Task 10: Client signing sources
 
