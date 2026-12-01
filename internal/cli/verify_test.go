@@ -86,6 +86,10 @@ func TestVerifyTiersAndExitCodes(t *testing.T) {
 		if !strings.Contains(r.stdout, "attested") || !strings.Contains(r.stdout, "not known for bob") || !strings.Contains(r.stdout, "who am I") {
 			t.Fatalf("stdout = %q", r.stdout)
 		}
+		// The key that did not bind is shown without a source.
+		if !strings.Contains(r.stdout, "key:         "+signer.Fingerprint()+"\n") {
+			t.Fatalf("stdout = %q, want the key line without a source", r.stdout)
+		}
 	})
 	t.Run("a hmac signature counts when the secret is configured", func(t *testing.T) {
 		k := newKeyEnv(t, "")

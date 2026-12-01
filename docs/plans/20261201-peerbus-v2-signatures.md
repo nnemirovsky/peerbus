@@ -436,10 +436,57 @@ Commit: `docs: document ssh signatures, key sources and require-signed`
 
 Commit: `docs(plans): complete the ssh signatures plan`
 
-- [ ] every item of Overview and every row of the tier table has code and a test that fails when it breaks (break each once)
-- [ ] full gate; coverage stays at or above the CI floor
-- [ ] smoke by hand: `key init`, sign through a real ssh-agent, `verify` against the fake GitHub, require-signed on the broker
-- [ ] tick the box for moving this plan to `docs/plans/completed/` without moving it (the harness moves it)
+- [x] every item of Overview and every row of the tier table has code and a test that fails when it breaks (break each once); see "Acceptance record"
+- [x] full gate; coverage stays at or above the CI floor (gofumpt, vet -tags e2e, golangci-lint 0 issues, `go test -race ./...`, `make e2e`, `make cross`; total coverage 94.0%, floor 85%)
+- [x] smoke by hand: `key init`, sign through a real ssh-agent, `verify` against the fake GitHub, require-signed on the broker; see "Acceptance record"
+- [x] tick the box for moving this plan to `docs/plans/completed/` without moving it (the harness moves it)
+
+#### Acceptance record
+
+Each claim was broken once in its code and the named test failed; the code was then restored. 63 runs: 60 failed their test at once (the 5 s bound, removed, makes `TestSSHVerifierTimeoutIsUnchecked` hang until the test timeout, which fails it too); one first try did not compile and was redone; two survived as equivalent mutants and were broken again at both layers: `key init` refuses an existing file by `os.Lstat` before the `O_EXCL` create (both removed: `TestKeyInit` fails), and a require-signed `unknown_key` falls through to the same `signature_required` default (made to pass: `TestSend_RequireSignedRefusals` fails).
+
+Tier table (rule 3, `sshsig`), all in `internal/trust/ssh.go` and `TestClassifySSH` (internal/trust/ssh_test.go) unless named:
+
+| Row | Code | Break | Failing test |
+| --- | --- | --- | --- |
+| malformed, wrong namespace, bad hash, math fails → `invalid` | ssh.go:93-106 | skip the math check; a parse error as unbound; bad base64 as unbound | `the_signature_does_not_verify`, `truncated_blob`, `another_namespace`, `malformed_base64_value` |
+| unsupported key → `attested`, final | ssh.go:100 | return the parse error | `unsupported_key` |
+| a pin → `signed` | ssh.go:136-137, bindNote ssh.go:144 | note of another source; empty `KeySource` | `pinned_key` |
+| a GitHub signing key → `signed` | ssh.go:148 | auth note | `github_signing_key` |
+| a GitHub authentication key → `signed` | ssh.go:150 | signing note | `github_authentication_key` |
+| key not among them → `attested`, final | ssh.go:139; cache miss rule internal/keys/cache.go:298 | `Unbound` dropped (would be signed); `Unchecked`; a miss under a minute refreshes; a miss never refreshes | `lookup_succeeded,_key_not_among_them`, `..._with_an_empty_set`; `TestCacheMissRefresh`, `TestCacheRandomKeysNeverFailALookup` (internal/keys/cache_test.go) |
+| no key source → `attested`, final | ssh.go:110, ssh.go:122 | `Unchecked` for a nil resolver; `ErrNoSource` not matched | `no_resolver_at_all`, `no_key_source` |
+| lookup failed for good → `attested`, final | ssh.go:124; internal/keys/github.go:120, github.go:236 | `Unchecked`; no 4xx final; page cap not wrapping `ErrLookupFinal` | `lookup_failed_for_good_is_final`; `TestGitHubFailureIsFinalOnlyWhenAskingAgainCannotHelp`, `TestGitHubPageCap` |
+| lookup failed otherwise → `attested`, `Unchecked` | ssh.go:118, ssh.go:134, internal/trust/trust.go:254 | `Unbound` in place of `Unchecked`; no 5 s bound; `Classify` dropping `Unchecked` | `lookup_failed`, `TestSSHVerifierTimeoutIsUnchecked` |
+
+Overview:
+
+| Claim | Code | Failing test when broken |
+| --- | --- | --- |
+| senders sign through ssh-agent | internal/client/sshkey.go:125 | `TestLoadSSHSignerAgentByEachSelector` (internal/client/sshkey_test.go) |
+| or a key file | internal/client/sshkey.go:132 | `TestLoadSSHSignerKeyFile`, `TestLoadSSHSignerRSASignsSHA512` |
+| an SSH key wins over an HMAC secret | internal/cli/cli.go:437 | `TestDialSigningKey` (internal/cli/dial_test.go) |
+| `key init` makes an ed25519 key, 0600, refuses to overwrite, sets `ssh_key` | internal/cli/key.go:84, key.go:107-142 | `TestKeyInit`, `TestKeyInitFileAndComment`, `TestKeyInitKeepsOtherCredentials` (internal/cli/key_test.go) |
+| GitHub signing keys first, authentication keys only on an empty signing list (by listed entries; not after a 404) | internal/keys/github.go:78-94 | `TestGitHubLists`, `TestGitHubFallbackOnlyOnEmptySigningList`, `TestGitHubFallbackDecidedByTheListedEntries`, `TestGitHubNotFoundIsEmpty` |
+| pins win, GitHub not asked | internal/keys/lookup.go:32; internal/cli/cli.go:451 | `TestLookup` (internal/keys/lookup_test.go); `TestDialVerifiesBySenderKeys/a_pin_binds_without_asking_GitHub` |
+| static keys on a static broker | internal/broker/service.go:142, internal/keys/static.go:68 | `TestSend_SSHStaticKey` (internal/broker/sig_test.go) |
+| the broker verifies before the hold | internal/broker/http.go:261 | moved under `run`: `TestSend_SlowKeyLookupHoldsNothing` |
+| and records the fingerprint, which the audit commits to | internal/broker/send.go:280, send.go:320 | `TestSend_SSHSignatureChecks` (stored row and `post` audit event) |
+| a signature that does not verify is refused (and an unsupported one) | internal/broker/sig.go:82-84 | `TestSend_SSHRefusals` |
+| bound to the caller's login, not the payload | internal/broker/sig.go:97 | `TestSend_SSHSignatureChecks` |
+| receivers never take a verdict from the broker | internal/trust/trust.go:220 (a `sig_check: verified` shortcut added) | `TestClassify/the_broker_calling_it_verified_does_not_make_it_signed`, `TestVerifyInvalidPrintsNoBody` |
+| the provider is recorded at login and bound to the broker URL, never read from `info` later | internal/cli/auth.go:162, internal/cli/config.go:253, internal/cli/cli.go:422 (an `info` read added) | `TestLoginRecordsTheProvider`, `TestResolveSigningSettings`, `TestDialVerifiesBySenderKeys` |
+| `verify` checks with fresh keys, exit 3 when it cannot | internal/cli/verify.go:49, verify.go:124 | `TestVerifyGitHubDownIsExit3` |
+| `verify` prints no framed body for `invalid` (text and `--json`) | internal/cli/verify.go:59-72 | `TestVerifyInvalidPrintsNoBody` |
+| `PEERBUS_REQUIRE_SIGNED`: 403 for unsigned, HMAC, `message` form, unknown key; 503 when the lookup failed; a stored retry gets the original | internal/broker/send.go:104, send.go:146-165 | `TestSend_RequireSignedRefusals`, `TestSend_RequireSignedLookupFailed`, `TestSend_RequireSignedSenderRetriesThroughOutage`, `TestSend_RequireSignedRetryDuringOutage` |
+| `PEERBUS_ACCEPT=signed` drops final `attested`, counts HMAC `signed`, holds back unchecked without ack | internal/client/receive.go:101-107, internal/cli/config.go:264 | `TestReceiverAccept`, `TestReceiverFilterHandsOverWhatCameBeforeAnUncheckedRecord`, `TestPullAcceptSignedStopsAtAnUncheckedRecord` |
+| holding back its own log only | internal/client/receive.go:201, internal/client/follower.go:158 | `TestReceiverFilterHoldsBackOnlyTheLogOfAnUncheckedRecord`, `TestFollowerKeepsOtherLogsFlowingWhileOneIsHeld` |
+
+Smoke by hand (real binary, real `ssh-agent -a`, separate config directories; every process stopped at the end):
+
+- static broker with `PEERBUS_STATIC_KEYS`: `key init`, `ssh-add`, the private key moved away and `PEERBUS_SSH_KEY` set to the `.pub` so only the agent can sign (`key show`: `source: ssh-agent`); a signed send stored `sig_check verified`; the receiver without a pin saw `attested (no key source for alice)` and `verify` exit 1; after `key pin alice @…pub`, `verify` exit 0, `signed (ssh key pinned for alice)`; `PEERBUS_ACCEPT=signed pull` showed the signed message and dropped and acked the unsigned one; `verify` of an unknown id exit 1; after a restart with `PEERBUS_REQUIRE_SIGNED=1` an unsigned send was refused with `signature_required` and a signed one passed.
+- GitHub broker against the fake GitHub: device-flow logins recorded `provider: github`; `key show` said the key is published as a signing key; the receiver saw `signed (ssh signing key on GitHub)` and `verify` exit 0; the key removed from GitHub made `verify` `attested (key not known)` exit 1, never `invalid`; GitHub stopped made `verify` exit 3.
+- Found and fixed: `verify` printed an empty `()` after the fingerprint of a key that did not bind; it now prints the source only when there is one (`TestVerifyTiersAndExitCodes/a_key_GitHub_does_not_list_is_attested` asserts it and fails on the old output).
 
 ## Post-Completion
 

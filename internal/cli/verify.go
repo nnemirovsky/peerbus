@@ -73,8 +73,12 @@ func (a *app) verify(ctx context.Context, args []string) error {
 		return verr
 	}
 	var key string
-	if s.KeyFP != "" {
+	switch {
+	case s.KeyFP != "" && s.KeySource != "":
 		key = fmt.Sprintf("\nkey:         %s (%s)", s.KeyFP, s.KeySource)
+	case s.KeyFP != "":
+		// The key did not bind, so no source vouched for it.
+		key = "\nkey:         " + s.KeyFP
 	}
 	// The broker's attestation is its own claim; it is shown for information
 	// and decides nothing. Only a value this client knows is shown: the
