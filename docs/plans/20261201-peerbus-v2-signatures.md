@@ -298,9 +298,9 @@ Commit: `feat(client): sign with an ssh key from ssh-agent or a key file`
 **Files:**
 - Create: `internal/client/sshkey.go`, `internal/client/sshkey_test.go`
 
-- [ ] `LoadSSHSigner(selector, getenv) (ssh.Signer, Source, error)` per "Client and CLI": agent by public key (including the public key of a passphrase-protected file) or fingerprint, re-dial after a failed sign, unencrypted private key file, refusal of a passphrase-protected file the agent does not hold with the hint
-- [ ] tests with an in-process agent (`agent.NewKeyring` served on a unix socket under `os.MkdirTemp("", "pb")`; skipped on windows), a key file, an encrypted key file held by the agent, an encrypted key file not held, a selector the agent does not hold, a sign after the agent restarted, an RSA key signing with `rsa-sha2-512`
-- [ ] run `go test -race -count=1 ./internal/client/...` - must pass before task 11
+- [x] `LoadSSHSigner(selector, getenv) (ssh.Signer, Source, error)` per "Client and CLI": agent by public key (including the public key of a passphrase-protected file) or fingerprint, re-dial after a failed sign, unencrypted private key file, refusal of a passphrase-protected file the agent does not hold with the hint
+- [x] tests with an in-process agent (`agent.NewKeyring` served on a unix socket under `os.MkdirTemp("", "pb")`; skipped on windows), a key file, an encrypted key file held by the agent, an encrypted key file not held, a selector the agent does not hold, a sign after the agent restarted, an RSA key signing with `rsa-sha2-512`
+- [x] run `go test -race -count=1 ./internal/client/...` - must pass before task 11
 
 ### Task 11: Receiver context, acceptance and unchecked records
 
