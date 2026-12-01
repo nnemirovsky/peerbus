@@ -1,0 +1,186 @@
+package webhook
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// The signature formats of a webhook.
+const (
+	// FormatGitHub signs the body with HMAC-SHA256 into one configurable
+	// header.
+	FormatGitHub = "github"
+	// FormatStandard follows the Standard Webhooks specification.
+	FormatStandard = "standard"
+)
+
+// The encodings of a github-format signature.
+const (
+	EncodingHex    = "hex"
+	EncodingBase64 = "base64"
+)
+
+// Defaults of the github format.
+const (
+	DefaultHeader   = "X-Peerbus-Signature"
+	DefaultPrefix   = "sha256="
+	DefaultEncoding = EncodingHex
+)
+
+// The headers of the standard format.
+const (
+	HeaderWebhookID        = "webhook-id"
+	HeaderWebhookTimestamp = "webhook-timestamp"
+	HeaderWebhookSignature = "webhook-signature"
+)
+
+// secretPrefix starts a Standard Webhooks secret: the key is the base64 part.
+const secretPrefix = "whsec_"
+
+// peerbusHeaderPrefix starts the names the broker reserves for itself.
+const peerbusHeaderPrefix = "x-peerbus-"
+
+// headerNamePattern is what a signature header name may look like.
+var headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// reservedHeaders are the names a signature header may not take, in lower
+// case.
+var reservedHeaders = map[string]bool{
+	"content-type":         true,
+	"content-length":       true,
+	"host":                 true,
+	"user-agent":           true,
+	"transfer-encoding":    true,
+	"connection":           true,
+	HeaderWebhookID:        true,
+	HeaderWebhookTimestamp: true,
+	HeaderWebhookSignature: true,
+}
+
+// ValidateHeaderName checks the name of a github-format signature header: 1 to
+// 64 letters, digits and hyphens, and none of the names the delivery sets
+// itself (compared without case), nor any X-Peerbus-* name other than the
+// default. The error names the rule and never repeats the value.
+func ValidateHeaderName(name string) error {
+	if !headerNamePattern.MatchString(name) {
+		return fmt.Errorf("header must be 1-64 letters, digits or hyphens")
+	}
+	lower := strings.ToLower(name)
+	if reservedHeaders[lower] {
+		return fmt.Errorf("header is a name the delivery sets itself")
+	}
+	if strings.HasPrefix(lower, peerbusHeaderPrefix) && !strings.EqualFold(name, DefaultHeader) {
+		return fmt.Errorf("header may not start with X-Peerbus-")
+	}
+	return nil
+}
+
+// body is the JSON of a message delivery. The member order is the order of
+// the fields.
+type body struct {
+	Type        string            `json:"type"`
+	DeliveryID  string            `json:"delivery_id"`
+	SentAt      string            `json:"sent_at"`
+	Session     string            `json:"session"`
+	Message     wire.Message      `json:"message"`
+	BrokerCheck map[string]string `json:"broker_check"`
+	Text        string            `json:"text"`
+}
+
+// testBody is the JSON of a test delivery.
+type testBody struct {
+	Type       string `json:"type"`
+	DeliveryID string `json:"delivery_id"`
+	SentAt     string `json:"sent_at"`
+	Session    string `json:"session"`
+}
+
+// Build returns the body of one message delivery to session, encoded with
+// framing.JSON. The broker's check comes from the record's attestation.
+func Build(record trust.Surfaced, deliveryID, session string, now time.Time) ([]byte, error) {
+	m := record.Message
+	return framing.JSON(body{
+		Type:        "message",
+		DeliveryID:  deliveryID,
+		SentAt:      now.UTC().Format(time.RFC3339),
+		Session:     session,
+		Message:     m,
+		BrokerCheck: framing.BrokerCheckMeta(m.Attestation.SigCheck, m.Attestation.KeyFP),
+		Text:        framing.BrokerText(record, m.Attestation.SigCheck, m.Attestation.KeyFP),
+	})
+}
+
+// BuildTest returns the body of a test delivery and its delivery id, which is
+// random and starts with "test_".
+func BuildTest(session string, now time.Time) (raw []byte, deliveryID string, err error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, "", fmt.Errorf("webhook: delivery id: %w", err)
+	}
+	deliveryID = "test_" + hex.EncodeToString(id[:])
+	raw, err = framing.JSON(testBody{
+		Type:       "test",
+		DeliveryID: deliveryID,
+		SentAt:     now.UTC().Format(time.RFC3339),
+		Session:    session,
+	})
+	return raw, deliveryID, err
+}
+
+// SigningKey returns the HMAC key of a stored secret. For the standard format
+// a secret that starts with "whsec_" and holds valid base64 after it is that
+// base64 decoded; any other secret is its own bytes.
+func SigningKey(format string, secret []byte) []byte {
+	if format == FormatStandard {
+		if rest, ok := strings.CutPrefix(string(secret), secretPrefix); ok {
+			if key, err := base64.StdEncoding.DecodeString(rest); err == nil {
+				return key
+			}
+		}
+	}
+	return secret
+}
+
+// Sign returns the signature headers of a delivery body. For FormatStandard
+// they are webhook-id (id), webhook-timestamp (ts, unix seconds) and
+// webhook-signature "v1,<base64 HMAC-SHA256(key, id.ts.body)>"; header, prefix
+// and encoding are ignored. For any other format it is the one header, named
+// header, holding prefix and the HMAC-SHA256 of the body in the given
+// encoding (base64 or, by default, hex).
+func Sign(format string, secret []byte, header, prefix, encoding string, body []byte, id string, ts int64) http.Header {
+	key := SigningKey(format, secret)
+	h := http.Header{}
+	mac := hmac.New(sha256.New, key)
+	if format == FormatStandard {
+		stamp := strconv.FormatInt(ts, 10)
+		mac.Write([]byte(id + "." + stamp + "."))
+		mac.Write(body)
+		h.Set(HeaderWebhookID, id)
+		h.Set(HeaderWebhookTimestamp, stamp)
+		h.Set(HeaderWebhookSignature, "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		return h
+	}
+	mac.Write(body)
+	sum := mac.Sum(nil)
+	var enc string
+	if encoding == EncodingBase64 {
+		enc = base64.StdEncoding.EncodeToString(sum)
+	} else {
+		enc = hex.EncodeToString(sum)
+	}
+	h.Set(header, prefix+enc)
+	return h
+}

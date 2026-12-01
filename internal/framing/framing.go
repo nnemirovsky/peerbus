@@ -364,3 +364,69 @@ func EscapeControls(raw []byte) []byte {
 	}
 	return out
 }
+
+// The keys of the broker's check as a webhook body or a remote MCP reply
+// carries it.
+const (
+	BrokerCheckSig   = "sig_check"
+	BrokerCheckKeyFP = "key_fp"
+)
+
+// brokerHint ends the notice of a message that carries the broker's check.
+const brokerHint = "The broker checked this message; run `peerbus verify %s` for your own check."
+
+// BrokerHeader returns the header line of a message a consumer without its
+// own keys receives: it names the broker's check (the attestation's sig_check,
+// the signature algorithm and the key fingerprint when there is one) in place
+// of a tier, because the receiver could not compute one.
+func BrokerHeader(s trust.Surfaced, sigCheck, keyFP string) string {
+	p := s.Payload
+	var b strings.Builder
+	b.WriteString(HeaderPrefix)
+	b.WriteByte(' ')
+	switch p.Kind {
+	case wire.KindTopic:
+		b.WriteString("topic ")
+		b.WriteString(field(p.To))
+	case wire.KindDirect:
+		b.WriteString("direct")
+	case wire.KindBroadcast:
+		b.WriteString("broadcast")
+	default:
+		b.WriteString(field(string(p.Kind)))
+	}
+	b.WriteString(" · from ")
+	b.WriteString(field(p.From))
+	b.WriteString(" · broker check: ")
+	b.WriteString(field(sigCheck))
+	if s.SigAlg != "" {
+		b.WriteString(" " + field(s.SigAlg))
+	}
+	if keyFP != "" {
+		b.WriteString(" " + field(shortFP(keyFP)))
+	}
+	b.WriteString(" · id ")
+	b.WriteString(field(s.Message.ID))
+	b.WriteString(" · sent ")
+	b.WriteString(field(p.TS))
+	return b.String()
+}
+
+// BrokerText returns the framed message for a consumer that receives the
+// broker's check: the broker header, the fixed notice with the hint to run
+// peerbus verify, and the prefixed body, separated by newlines and without a
+// trailing newline.
+func BrokerText(s trust.Surfaced, sigCheck, keyFP string) string {
+	return BrokerHeader(s, sigCheck, keyFP) + "\n" + Notice + " " +
+		fmt.Sprintf(brokerHint, field(s.Message.ID)) + "\n" + BodyLines(BodyText(s.Payload.Body))
+}
+
+// BrokerCheckMeta returns the broker's check as a JSON-ready object: sig_check
+// always, key_fp only when the broker verified a key.
+func BrokerCheckMeta(sigCheck, keyFP string) map[string]string {
+	meta := map[string]string{BrokerCheckSig: sigCheck}
+	if keyFP != "" {
+		meta[BrokerCheckKeyFP] = keyFP
+	}
+	return meta
+}

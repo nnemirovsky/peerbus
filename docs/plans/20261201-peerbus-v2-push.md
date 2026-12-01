@@ -238,10 +238,10 @@ Commit: `feat(webhook): build signed deliveries in github and standard webhooks 
 - Create: `internal/webhook/delivery.go`, `internal/webhook/delivery_test.go`
 - Modify: `internal/framing/framing.go`, `internal/framing/framing_test.go`
 
-- [ ] `framing.BrokerText(record, sigCheck, keyFP)` (header with "broker check", the fixed notice plus the verify hint, prefixed body) and `framing.BrokerCheckMeta`
-- [ ] `webhook.Build(record, deliveryID, session, now) ([]byte, error)`, `webhook.BuildTest(session, now)`, and `Sign(format, secret, header, prefix, encoding, body, id, ts) http.Header` for both formats; `ValidateHeaderName` with the denylist
-- [ ] tests: golden bodies, github hex and base64 with and without prefix, the Standard Webhooks vector quoted in "Delivery" (secret built from parts in the test, with the source URL in a comment), the `whsec_` secret form, header-name validation including each denylisted name in mixed case
-- [ ] run `go test -race -count=1 ./internal/webhook/... ./internal/framing/...` - must pass before task 4
+- [x] `framing.BrokerText(record, sigCheck, keyFP)` (header with "broker check", the fixed notice plus the verify hint, prefixed body) and `framing.BrokerCheckMeta`
+- [x] `webhook.Build(record, deliveryID, session, now) ([]byte, error)`, `webhook.BuildTest(session, now)`, and `Sign(format, secret, header, prefix, encoding, body, id, ts) http.Header` for both formats; `ValidateHeaderName` with the denylist
+- [x] tests: golden bodies, github hex and base64 with and without prefix, the Standard Webhooks vector quoted in "Delivery" (secret built from parts in the test, with the source URL in a comment), the `whsec_` secret form, header-name validation including each denylisted name in mixed case
+- [x] run `go test -race -count=1 ./internal/webhook/... ./internal/framing/...` - must pass before task 4
 
 ### Task 4: Webhook API and the push-sink rule
 
