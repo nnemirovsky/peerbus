@@ -10,6 +10,8 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -22,9 +24,11 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/mcptest"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // Received is one message as a surface showed it to its consumer.
@@ -36,6 +40,9 @@ type Received struct {
 	Tier  string
 	// Note explains a tier where it needs explaining, empty otherwise.
 	Note string
+	// KeyFP and KeySource are the fingerprint and the source of the key a
+	// signed message was verified with, as the receiver computed them.
+	KeyFP, KeySource string
 	// Framed is the text the consumer reads: header, notice and the
 	// prefixed body.
 	Framed string
@@ -103,7 +110,27 @@ type driverConfig struct {
 	secret string
 	// url overrides the address of the broker, for a proxy in front of it.
 	url string
+
+	// ssh is the key the driver signs with. It wins over secret.
+	ssh *sshKey
+	// accept is what the driver lets through, as PEERBUS_ACCEPT says.
+	accept client.Accept
+	// pins are the keys the driver pins by login on the broker.
+	pins map[string][]ssh.PublicKey
+	// github is the GitHub the driver fetches keys from: the provider
+	// recorded at login is github and this proxy is its API URL.
+	github *ghProxy
+	// apiURLOnly is a GitHub API URL the driver is given without a recorded
+	// provider (PEERBUS_GITHUB_API_URL alone): it must never be asked.
+	apiURLOnly *ghProxy
+	// verifySSH makes the driver verify ssh signatures even with no pin and
+	// no GitHub: a signature whose math holds then has no key source.
+	verifySSH bool
 }
+
+// receiverMissRefresh is the miss refresh of the key cache of a client
+// (internal/cli clientMissRefresh).
+const receiverMissRefresh = 10 * time.Minute
 
 func (c driverConfig) self() string {
 	return wire.PeerName(wire.NormalizeLogin(c.login), c.session)
@@ -116,21 +143,45 @@ func (c driverConfig) baseURL(b *brokertest.Broker) string {
 	return b.URL()
 }
 
-// trust returns the signer and the verifiers of the secret, none without it.
-func (c driverConfig) trust(t testing.TB) (trust.Signer, []trust.Verifier) {
+// trust returns the signer and the verifiers of the driver: the ssh key
+// signs when there is one, else the secret; the verifiers are the secret's,
+// and the ssh one when the driver has pins, a GitHub or asks for it. The
+// clock of the key cache is the broker's.
+func (c driverConfig) trust(t testing.TB, b *brokertest.Broker) (trust.Signer, []trust.Verifier) {
 	t.Helper()
-	if c.secret == "" {
-		return nil, nil
+	var signer trust.Signer
+	var verifiers []trust.Verifier
+	if c.secret != "" {
+		s, err := trust.NewHMACSigner([]byte(c.secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := trust.NewHMACVerifier([]byte(c.secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, verifiers = s, []trust.Verifier{v}
 	}
-	s, err := trust.NewHMACSigner([]byte(c.secret))
-	if err != nil {
-		t.Fatal(err)
+	if c.ssh != nil {
+		s, err := trust.NewSSHSigner(c.ssh.signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer = s
 	}
-	v, err := trust.NewHMACVerifier([]byte(c.secret))
-	if err != nil {
-		t.Fatal(err)
+	if c.verifySSH || c.github != nil || len(c.pins) > 0 {
+		pins := func(_ context.Context, login string) ([]ssh.PublicKey, error) { return c.pins[login], nil }
+		lookup := keys.Lookup{Pins: pins}
+		if c.github != nil {
+			lookup.Next = keys.NewCache(keys.CacheConfig{
+				Source:      &keys.GitHub{APIURL: c.github.URL()},
+				MissRefresh: receiverMissRefresh,
+				Clock:       b.Now,
+			})
+		}
+		verifiers = append(verifiers, trust.SSHVerifier{Keys: lookup})
 	}
-	return s, []trust.Verifier{v}
+	return signer, verifiers
 }
 
 // factory starts a driver of one surface.
@@ -171,6 +222,8 @@ func fromSurfaced(s trust.Surfaced) Received {
 		Tier:   string(s.Tier),
 		Note:   s.Note,
 		Framed: framing.Text(s),
+
+		KeyFP: s.KeyFP, KeySource: s.KeySource,
 	}
 	if s.Payload.Kind == wire.KindTopic {
 		r.Topic = s.Payload.To
@@ -203,12 +256,12 @@ func startAPI(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 	if _, err := c.SessionEnsure(context.Background(), wire.SessionEnsureRequest{Session: cfg.session}); err != nil {
 		t.Fatalf("ensure the session %s: %v", cfg.self(), err)
 	}
-	signer, verifiers := cfg.trust(t)
+	signer, verifiers := cfg.trust(t, b)
 	return &apiDriver{
 		t: t, c: c, cfg: cfg,
 		sender: &client.Sender{Client: c, Session: cfg.session, Peer: cfg.self(), Signer: signer},
 		rcv: &client.Receiver{
-			Self: cfg.self(), Verifiers: verifiers, Dedupe: client.NewDedupe(),
+			Self: cfg.self(), Verifiers: verifiers, Accept: cfg.accept, Dedupe: client.NewDedupe(),
 			Logger: testLog{t}.logger(),
 		},
 	}
@@ -296,7 +349,36 @@ func newCLIDriver(t testing.TB, b *brokertest.Broker, cfg driverConfig) *cliDriv
 	if cfg.secret != "" {
 		vars[cli.EnvHMACSecret] = cfg.secret
 	}
-	return &cliDriver{t: t, cfg: cfg, vars: vars, cwd: t.TempDir()}
+	if cfg.ssh != nil {
+		vars[cli.EnvSSHKey] = cfg.ssh.file(t)
+	}
+	if cfg.accept == client.AcceptSigned {
+		vars[cli.EnvAccept] = "signed"
+	}
+	if cfg.apiURLOnly != nil {
+		vars[cli.EnvGitHubAPIURL] = cfg.apiURLOnly.URL()
+	}
+	if cfg.github != nil {
+		// what `peerbus login` records for a broker that uses GitHub
+		vars[cli.EnvGitHubAPIURL] = cfg.github.URL()
+		creds := cli.Credentials{URL: cfg.baseURL(b), Provider: "github"}
+		if err := cli.SaveCredentials(vars[cli.EnvConfigDir], creds); err != nil {
+			t.Fatalf("save the credentials: %v", err)
+		}
+	}
+	d := &cliDriver{t: t, cfg: cfg, vars: vars, cwd: t.TempDir()}
+	for login, list := range cfg.pins {
+		for _, key := range list {
+			file := filepath.Join(t.TempDir(), "pin.pub")
+			if err := os.WriteFile(file, ssh.MarshalAuthorizedKey(key), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.do("key", "pin", login, "@"+file); err != nil {
+				t.Fatalf("pin a key of %s: %v", login, err)
+			}
+		}
+	}
+	return d
 }
 
 func (d *cliDriver) Name() string { return "cli" }
@@ -354,9 +436,11 @@ func (d *cliDriver) Subscribe(topic, from string) error {
 // pullRecord is one line of `peerbus pull --json`.
 type pullRecord struct {
 	wire.Message
-	Tier     string `json:"tier"`
-	TierNote string `json:"tier_note"`
-	Text     string `json:"text"`
+	Tier      string `json:"tier"`
+	TierNote  string `json:"tier_note"`
+	KeyFP     string `json:"key_fp"`
+	KeySource string `json:"key_source"`
+	Text      string `json:"text"`
 }
 
 // received converts a line of `pull --json`.
@@ -373,6 +457,7 @@ func (d *cliDriver) received(line []byte) Received {
 	r := Received{
 		ID: rec.ID, From: p.From, Kind: string(rec.Log.Kind),
 		Tier: rec.Tier, Note: rec.TierNote, Framed: rec.Text,
+		KeyFP: rec.KeyFP, KeySource: rec.KeySource,
 	}
 	if rec.Log.Kind == wire.KindTopic {
 		r.Topic = rec.Log.Name
@@ -396,6 +481,23 @@ func (d *cliDriver) Receive(timeout time.Duration) []Received {
 		rs = append(rs, d.received(sc.Bytes()))
 	}
 	return rs
+}
+
+// receiveRaw runs `peerbus pull --json` once and returns the records it
+// printed, its stderr and its exit code, without judging the code: a pull
+// that holds a log back prints the other logs and exits 1.
+func (d *cliDriver) receiveRaw() (rs []Received, stderr string, code int) {
+	d.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	var out bytes.Buffer
+	stderr, code = d.run(ctx, &out, "pull", "--json")
+	sc := bufio.NewScanner(&out)
+	sc.Buffer(nil, 16<<20)
+	for sc.Scan() {
+		rs = append(rs, d.received(sc.Bytes()))
+	}
+	return rs, stderr, code
 }
 
 // ReceiveText runs the plain `peerbus pull`, the form a person reads, and
@@ -618,7 +720,7 @@ func (d *toolDriver) Subscribe(topic, from string) error {
 // adapterConfig is the adapter.Config of a driver.
 func adapterConfig(t testing.TB, b *brokertest.Broker, cfg driverConfig) adapter.Config {
 	t.Helper()
-	signer, verifiers := cfg.trust(t)
+	signer, verifiers := cfg.trust(t, b)
 	return adapter.Config{
 		Push:      true,
 		Client:    client.New(cfg.baseURL(b), b.Token(cfg.login)),
@@ -626,6 +728,7 @@ func adapterConfig(t testing.TB, b *brokertest.Broker, cfg driverConfig) adapter
 		Login:     cfg.login,
 		Signer:    signer,
 		Verifiers: verifiers,
+		Accept:    cfg.accept,
 	}
 }
 
@@ -645,29 +748,54 @@ func startGeneric(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 // Receive calls bus_drain. The ack of the batch is sent by the next drain.
 func (d *genericDriver) Receive(time.Duration) []Received {
 	d.t.Helper()
-	r := d.host.MustCall("bus_drain", map[string]any{})
+	rs, _ := d.drain()
+	return rs
+}
+
+// drain calls bus_drain once and says whether the broker has more for the
+// session behind it (a held log does that).
+func (d *genericDriver) drain() (rs []Received, more bool) {
+	d.t.Helper()
+	rs, more, failure := d.drainOnce()
+	if failure != "" {
+		d.t.Fatalf("bus_drain failed: %s", failure)
+	}
+	return rs, more
+}
+
+// drainOnce is drain that hands an in-band error back: a drain that consumed
+// nothing because every log with something unread is held answers one.
+func (d *genericDriver) drainOnce() (rs []Received, more bool, failure string) {
+	d.t.Helper()
+	r := d.host.Call("bus_drain", map[string]any{})
+	if r.IsError {
+		return nil, false, r.Text
+	}
 	var out struct {
+		More     bool `json:"more"`
 		Messages []struct {
-			ID       string `json:"id"`
-			From     string `json:"from"`
-			Kind     string `json:"kind"`
-			Topic    string `json:"topic"`
-			Tier     string `json:"tier"`
-			TierNote string `json:"tier_note"`
-			Text     string `json:"text"`
+			ID        string `json:"id"`
+			From      string `json:"from"`
+			Kind      string `json:"kind"`
+			Topic     string `json:"topic"`
+			Tier      string `json:"tier"`
+			TierNote  string `json:"tier_note"`
+			KeyFP     string `json:"key_fp"`
+			KeySource string `json:"key_source"`
+			Text      string `json:"text"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(r.Data, &out); err != nil {
 		d.t.Fatalf("decode the drain: %v", err)
 	}
-	var rs []Received
 	for _, m := range out.Messages {
 		rs = append(rs, Received{
 			ID: m.ID, From: m.From, Kind: m.Kind, Topic: m.Topic,
 			Tier: m.Tier, Note: m.TierNote, Framed: m.Text,
+			KeyFP: m.KeyFP, KeySource: m.KeySource,
 		})
 	}
-	return rs
+	return rs, out.More, ""
 }
 
 // ---- cc adapter -------------------------------------------------------------
@@ -723,6 +851,7 @@ func (d *ccDriver) onNote(method string, params json.RawMessage) {
 	r := Received{
 		ID: p.Meta[framing.MetaMsgID], From: p.Meta[framing.MetaFrom], Kind: p.Meta[framing.MetaKind],
 		Topic: p.Meta[framing.MetaTopic], Tier: p.Meta[framing.MetaTier], Framed: p.Content, escaped: true,
+		KeyFP: p.Meta[framing.MetaKeyFP], KeySource: p.Meta[framing.MetaKeySource],
 	}
 	if m := ccHeaderTier.FindStringSubmatch(r.Header()); m != nil && r.Tier != string(trust.TierSigned) {
 		r.Note = m[2]
@@ -767,4 +896,11 @@ func (d *cliFollowDriver) pushed() int { return d.gathered.count() }
 type streamDriver interface {
 	Driver
 	pushed() int
+	// take returns what the stream showed so far, without waiting for the
+	// broker to have nothing unread.
+	take() []Received
 }
+
+func (d *ccDriver) take() []Received { return d.gathered.take() }
+
+func (d *cliFollowDriver) take() []Received { return d.gathered.take() }

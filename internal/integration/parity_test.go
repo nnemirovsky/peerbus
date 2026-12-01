@@ -17,6 +17,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // checkFrame fails the test unless the message is framed the way every
@@ -91,19 +92,33 @@ func TestParityMatrix(t *testing.T) {
 	signings := []struct {
 		name   string
 		secret string
+		ssh    bool
 		tier   trust.Tier
 	}{
-		{"unsigned", "", trust.TierAttested},
-		{"hmac", secretA, trust.TierSigned},
+		{"unsigned", "", false, trust.TierAttested},
+		{"hmac", secretA, false, trust.TierSigned},
+		// the sender signs with an ssh key that a static broker knows and the
+		// receiver pins
+		{"ssh", "", true, trust.TierSigned},
 	}
 	for _, sf := range receivers {
 		for _, rf := range receivers {
 			for _, sg := range signings {
 				for _, k := range matrixKinds {
 					t.Run(sf.name+"->"+rf.name+"/"+sg.name+"/"+k.name, func(t *testing.T) {
-						f := newFixture(t)
-						r := rf.start(t, f.b, driverConfig{login: "bob", session: "recv", secret: sg.secret})
-						s := sf.start(t, f.b, driverConfig{login: "alice", session: "send", secret: sg.secret})
+						var opts []brokertest.Option
+						rcfg := driverConfig{login: "bob", session: "recv", secret: sg.secret}
+						scfg := driverConfig{login: "alice", session: "send", secret: sg.secret}
+						var key *sshKey
+						if sg.ssh {
+							key = newSSHKey(t)
+							opts = append(opts, brokertest.WithStaticKeys(map[string][]ssh.PublicKey{"alice": {key.pub}}))
+							rcfg.pins = map[string][]ssh.PublicKey{"alice": {key.pub}}
+							scfg.ssh = key
+						}
+						f := newFixture(t, opts...)
+						r := rf.start(t, f.b, rcfg)
+						s := sf.start(t, f.b, scfg)
 						if k.prepare != nil {
 							k.prepare(t, r)
 						}
@@ -132,6 +147,16 @@ func TestParityMatrix(t *testing.T) {
 						}
 						if m.Body() != body {
 							t.Errorf("body = %q, want %q", m.Body(), body)
+						}
+						if sg.ssh {
+							if m.KeyFP != key.fp || m.KeySource != "pinned" {
+								t.Errorf("key = %q from %q, want %q pinned", m.KeyFP, m.KeySource, key.fp)
+							}
+							if !strings.Contains(m.Header(), "sshsig "+key.fp[:len("SHA256:")+12]) {
+								t.Errorf("the header does not name the key: %q", m.Header())
+							}
+						} else if m.KeyFP != "" || m.KeySource != "" {
+							t.Errorf("key = %q from %q, want none", m.KeyFP, m.KeySource)
 						}
 						if m.ID == "" {
 							t.Error("the message has no id")
