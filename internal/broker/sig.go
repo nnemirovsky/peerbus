@@ -17,6 +17,21 @@ import (
 // stored, and a lookup that is cut short makes the post "unverified".
 const defaultKeyLookupTimeout = 10 * time.Second
 
+// The lookup budget of a login: how many key lookups that ask the key source
+// (GitHub) the posts of one login may cause per keyLookupWindow, as a token
+// bucket. A lookup the resolver answers from what it holds (a cached entry,
+// the static list, a backoff) costs nothing, so a sender whose keys are
+// cached never meets the budget; a lookup past it is not made and the post
+// is "unverified". prepareSig runs before every other check of a send, so
+// this, not the send limit, is what bounds the requests one caller can make
+// the broker send to GitHub. The cache allows about one source request per
+// login per minute (MissRefresh, FailBackoff); the budget holds a caller well
+// below the 60 requests an hour of a broker without a token.
+const (
+	keyLookupBudget = 10
+	keyLookupWindow = time.Hour
+)
+
 // sigBinding is what the broker found out about the signature of a send
 // before it took the hold of the caller: the sig_check value to store and
 // the fingerprint of the key the signature was made with. The zero value is
@@ -43,8 +58,9 @@ func (c Config) keyLookupTimeout() time.Duration {
 // exact payload bytes, and then looks for the key among the keys of the
 // caller's login (caller.Login, never the "from" of the payload): the key is
 // "verified" when it is one of them, "unknown_key" when the lookup answered
-// and it is not, and "unverified" when the lookup failed or ran out of time.
-// A request that is not well formed is left for Send to refuse.
+// and it is not, and "unverified" when the lookup failed or ran out of time,
+// or would ask the key source while the login's lookup budget is spent. A
+// request that is not well formed is left for Send to refuse.
 func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRequest) (sigBinding, error) {
 	if req.Payload == "" || req.Message != nil || req.Sig == nil || req.Sig.Alg != wire.AlgSSHSig {
 		return sigBinding{}, nil
@@ -71,6 +87,10 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 	if s.keys == nil {
 		return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
 	}
+	if !s.lookupAllowed(caller.Login, fp) {
+		s.log.Debug("key lookup budget spent", "login", caller.Login)
+		return sigBinding{check: wire.SigCheckUnverified, keyFP: fp}, nil
+	}
 	lctx, cancel := context.WithTimeout(ctx, s.cfg.keyLookupTimeout())
 	defer cancel()
 	set, err := s.keys.Keys(lctx, caller.Login, fp)
@@ -85,4 +105,16 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 		return sigBinding{check: wire.SigCheckVerified, keyFP: fp}, nil
 	}
 	return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
+}
+
+// lookupAllowed reports whether a lookup of the key fp for login may go to
+// the resolver, and charges the lookup budget of login when the lookup would
+// ask the key source. A resolver that cannot tell (it is no keys.Prober) is
+// charged for every lookup.
+func (s *Service) lookupAllowed(login, fp string) bool {
+	if p, ok := s.keys.(keys.Prober); ok && !p.WouldFetch(login, fp) {
+		return true
+	}
+	ok, _ := s.keyLookups.allow(limitKey{peer: login})
+	return ok
 }

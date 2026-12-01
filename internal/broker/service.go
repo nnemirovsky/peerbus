@@ -57,6 +57,8 @@ type Service struct {
 	deviceStarts *bucket
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
+	// keyLookups is the lookup budget of each login (keyLookupBudget).
+	keyLookups *rateLimiter
 	// hub holds the event streams of the attached sessions.
 	hub *hub
 	// holders orders the work of the callers against a login changing hands:
@@ -196,6 +198,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
+	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
 	return s, nil
 }
