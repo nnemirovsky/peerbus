@@ -67,6 +67,10 @@ func serveUntil(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		_, _ = fmt.Fprintln(stderr, w)
 	}
 
+	if w := brokerKeyTokenWarning(cfg); w != "" {
+		_, _ = fmt.Fprintln(stderr, w)
+	}
+
 	log := slog.New(slog.NewTextHandler(stderr, nil))
 	b, err := assembleBroker(cfg, log)
 	if err != nil {
@@ -235,4 +239,16 @@ func brokerSecretWarning(getenv func(string) string) string {
 	}
 	return "peerbus: warning: " + cli.EnvHMACSecret + " is set, but the broker does not use it. " +
 		"Remove it from the broker's environment so the broker host cannot sign messages; only the adapters need it."
+}
+
+// brokerKeyTokenWarning returns a warning when a GitHub broker has no org
+// token: its lookups of the SSH keys of a sender are then unauthenticated,
+// GitHub allows 60 of them an hour, and one lookup can cost two requests.
+func brokerKeyTokenWarning(cfg broker.Config) string {
+	if name, err := cfg.Provider(); err != nil || name != identity.ProviderGitHub || cfg.GitHubOrgToken != "" {
+		return ""
+	}
+	return "peerbus: warning: " + broker.EnvGitHubOrgToken + " is not set, so the broker looks up the SSH keys of a sender " +
+		"without a token. GitHub allows 60 such requests an hour and a lookup can cost two. " +
+		"Set a token to raise the limit."
 }

@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"reflect"
 	"strings"
 	"testing"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // configStaticTokens is a valid static-token list for the configuration
@@ -19,7 +22,7 @@ var allEnv = []string{
 	EnvLegacyTokens,
 	EnvListen, EnvDB, EnvStaticTokens,
 	EnvGitHubClientID, EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers,
-	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL,
+	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL, EnvStaticKeys, EnvRequireSigned,
 	EnvTokenTTL, EnvRetention, EnvSessionTTL, EnvRateLimit, EnvRateWindow, EnvMaxMessageBytes,
 }
 
@@ -362,6 +365,145 @@ func TestConfig_RateLimitInStruct(t *testing.T) {
 			cfg := Config{RateLimit: tc.rateLimit}.withDefaults()
 			if got := cfg.rateLimit(); got != tc.want {
 				t.Errorf("rateLimit() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// authorizedKey returns a fresh ed25519 public key in authorized_keys form.
+func authorizedKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+}
+
+func TestLoadConfig_StaticKeys(t *testing.T) {
+	key := authorizedKey(t)
+	t.Run("a valid list", func(t *testing.T) {
+		list := "alice=" + key + " laptop;Bob=" + key + " a=b"
+		setEnv(t, map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: list})
+		cfg, err := LoadConfig(Config{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.StaticKeys != list {
+			t.Errorf("StaticKeys = %q, want %q", cfg.StaticKeys, list)
+		}
+	})
+	t.Run("the struct is the base", func(t *testing.T) {
+		setEnv(t, map[string]string{EnvStaticTokens: configStaticTokens})
+		cfg, err := LoadConfig(Config{StaticKeys: "alice=" + key})
+		if err != nil || cfg.StaticKeys != "alice="+key {
+			t.Errorf("LoadConfig = %q, %v, want the key of the struct", cfg.StaticKeys, err)
+		}
+	})
+	tests := []struct {
+		name string
+		env  map[string]string
+		want []string
+		not  []string
+	}{
+		{
+			name: "a github broker",
+			env: map[string]string{
+				EnvGitHubClientID: "Iv1.client", EnvGitHubAllowedUsers: "alice", EnvStaticKeys: "alice=" + key,
+			},
+			want: []string{EnvStaticKeys, "static provider"},
+		},
+		{
+			name: "a login that has no token",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: "carol=" + key},
+			want: []string{EnvStaticKeys, "carol", EnvStaticTokens},
+		},
+		{
+			name: "an entry that is not a key",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: "alice=ssh-ed25519 nope"},
+			want: []string{EnvStaticKeys, "entry 1"},
+		},
+		{
+			name: "the token list in the keys variable",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: configStaticTokens},
+			want: []string{EnvStaticKeys, "entry 1"},
+		},
+		{
+			name: "the token list with a padded token in the keys variable",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: configStaticTokens + "="},
+			want: []string{EnvStaticKeys, "entry 1"},
+		},
+		{
+			name: "an entry without a login",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: key},
+			want: []string{EnvStaticKeys},
+		},
+		{
+			name: "key options",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: `alice=command="x" ` + key},
+			want: []string{EnvStaticKeys},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnv(t, tc.env)
+			_, err := LoadConfig(Config{})
+			if err == nil {
+				t.Fatal("LoadConfig succeeded, want an error")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not hold %q", err, w)
+				}
+			}
+			for _, part := range []string{"alice-static", "bob-static", "alice:"} {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("error repeats a part of a token entry (%q): %q", part, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfig_RequireSigned(t *testing.T) {
+	tests := []struct {
+		value string
+		base  bool
+		want  bool
+		err   bool
+	}{
+		{value: "", want: false},
+		{value: "", base: true, want: true},
+		{value: "1", want: true},
+		{value: "true", want: true},
+		{value: "TRUE", want: true},
+		{value: "On", want: true},
+		{value: "0", base: true, want: false},
+		{value: "false", base: true, want: false},
+		{value: "OFF", base: true, want: false},
+		{value: "yes", err: true},
+		{value: "2", err: true},
+		{value: "enabled", err: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			setEnv(t, map[string]string{EnvStaticTokens: configStaticTokens, EnvRequireSigned: tc.value})
+			cfg, err := LoadConfig(Config{RequireSigned: tc.base})
+			if tc.err {
+				if err == nil || !strings.Contains(err.Error(), EnvRequireSigned) {
+					t.Fatalf("LoadConfig = %v, want an error naming %s", err, EnvRequireSigned)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.RequireSigned != tc.want {
+				t.Errorf("RequireSigned = %v, want %v", cfg.RequireSigned, tc.want)
 			}
 		})
 	}

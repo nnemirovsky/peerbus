@@ -13,9 +13,6 @@ import (
 	"lukechampine.com/blake3"
 )
 
-// maxSigValueLen is the longest signature value a send may carry, in bytes.
-const maxSigValueLen = 8192
-
 // outgoing is a message that passed the checks of a send and waits to be
 // appended to its log.
 type outgoing struct {
@@ -72,7 +69,13 @@ func unknownRecipient(peer string) *wire.Error {
 //
 // Sends are limited per session and log; past the limit the error is
 // "rate_limited" with the time to wait.
-func (s *Service) Send(caller Caller, req wire.SendRequest) (wire.SendReply, error) {
+//
+// binding is the answer of prepareSig, which the HTTP layer gets before it
+// takes the hold of the caller (a key lookup can take seconds, and must
+// never run under it). Send stores its sig_check and key fingerprint. The
+// zero binding stands for a request that was not examined: its signature, if
+// any, is stored as unverified.
+func (s *Service) Send(caller Caller, req wire.SendRequest, binding sigBinding) (wire.SendReply, error) {
 	switch {
 	case req.Payload != "" && req.Message != nil:
 		return wire.SendReply{}, wire.BadRequest("a send takes either payload or message, not both")
@@ -98,6 +101,13 @@ func (s *Service) Send(caller Caller, req wire.SendRequest) (wire.SendReply, err
 		return wire.SendReply{}, err
 	}
 
+	if err := s.requireSigned(peer, out, binding); err != nil {
+		if reply, found, serr := s.sentBefore(peer, out); serr != nil || found {
+			return reply, serr
+		}
+		return wire.SendReply{}, err
+	}
+
 	ref := wire.LogRefFor(out.payload)
 	if ref.Kind == wire.KindDirect {
 		if err := s.checkRecipient(ref.Name); err != nil {
@@ -116,11 +126,41 @@ func (s *Service) Send(caller Caller, req wire.SendRequest) (wire.SendReply, err
 			"this session posts too fast to this log: the limit is %d messages in %s",
 			s.cfg.rateLimit(), s.cfg.RateWindow), ceilSeconds(retryAfter))
 	}
-	reply, posted, err := s.post(peer, ref, out)
+	reply, posted, err := s.post(peer, ref, out, binding)
 	if !posted {
 		s.sends.refund(limit)
 	}
 	return reply, err
+}
+
+// requireSigned is the require-signed switch of the broker: with
+// PEERBUS_REQUIRE_SIGNED a post must carry an sshsig signature the broker
+// verified. It returns nil when the switch is off or the post qualifies, and
+// else the error to refuse it with: "keys_unavailable" (retryable) when the
+// key lookup failed, so a sender that retries gets through once GitHub is
+// back, and "signature_required" for everything the broker cannot vouch for
+// (no signature, the message form, an HMAC, a key that is not the sender's).
+// The caller looks for a stored retry of the message before it refuses, so a
+// retry of a message the broker accepted gets the original reply however its
+// keys fare now.
+func (s *Service) requireSigned(peer string, out outgoing, binding sigBinding) error {
+	if !s.cfg.RequireSigned {
+		return nil
+	}
+	sshSigned := out.sig != nil && out.sig.Alg == wire.AlgSSHSig
+	switch {
+	case sshSigned && binding.check == wire.SigCheckVerified:
+		return nil
+	case sshSigned && binding.check == wire.SigCheckUnverified:
+		return wire.KeysUnavailable(fmt.Sprintf(
+			"this broker requires signed posts, and the ssh keys of %q could not be looked up now: try again", wire.LoginOf(peer)))
+	case sshSigned && binding.check == wire.SigCheckUnknownKey:
+		return wire.SignatureRequired("this broker requires signed posts: the signing key is not one of the keys of " +
+			fmt.Sprintf("%q", wire.LoginOf(peer)))
+	default:
+		return wire.SignatureRequired(
+			"this broker requires an ssh signature (alg sshsig) from a key of the sender on every post")
+	}
 }
 
 // buildPayload builds the payload of the message form of a send for the
@@ -189,22 +229,18 @@ func (s *Service) checkSize(raw []byte) error {
 
 // checkSig checks the shape of a signature; nil, no signature, is fine. The
 // broker cannot check an HMAC itself, because it never holds the secret: it
-// stores the signature for the receivers to verify.
+// stores the signature for the receivers to verify. An sshsig signature is
+// checked by prepareSig; here it is only held to its encoding.
 func checkSig(sig *wire.Sig) error {
 	if sig == nil {
 		return nil
 	}
-	if sig.Alg != wire.AlgHMAC {
-		return wire.UnsupportedSig(fmt.Sprintf("this broker takes the signature algorithm %q only", wire.AlgHMAC))
+	if sig.Alg != wire.AlgHMAC && sig.Alg != wire.AlgSSHSig {
+		return wire.UnsupportedSig(fmt.Sprintf("this broker takes the signature algorithms %q and %q only",
+			wire.AlgHMAC, wire.AlgSSHSig))
 	}
-	if sig.Value == "" {
-		return wire.BadRequest("sig: the value is empty")
-	}
-	if len(sig.Value) > maxSigValueLen {
-		return wire.BadRequest(fmt.Sprintf("sig: the value is longer than %d bytes", maxSigValueLen))
-	}
-	if _, err := hex.DecodeString(sig.Value); err != nil {
-		return wire.BadRequest("sig: the value is not hex")
+	if err := wire.ValidSigValue(sig.Alg, sig.Value); err != nil {
+		return wire.BadRequest("sig: " + err.Error())
 	}
 	return nil
 }
@@ -230,7 +266,7 @@ func (s *Service) checkRecipient(peer string) error {
 // it: then the audit rows are written and the stream hub wakes the attached
 // sessions that read the log. A retry of a stored message returns the
 // original reply with posted unset.
-func (s *Service) post(peer string, ref wire.LogRef, out outgoing) (reply wire.SendReply, posted bool, err error) {
+func (s *Service) post(peer string, ref wire.LogRef, out outgoing, binding sigBinding) (reply wire.SendReply, posted bool, err error) {
 	row := store.MessageRow{
 		ID:       out.payload.ID,
 		Log:      ref,
@@ -240,6 +276,9 @@ func (s *Service) post(peer string, ref wire.LogRef, out outgoing) (reply wire.S
 	}
 	if out.sig != nil {
 		row.SigAlg, row.SigValue, row.SigCheck = out.sig.Alg, out.sig.Value, wire.SigCheckUnverified
+		if binding.check != "" {
+			row.SigCheck, row.KeyFP = binding.check, binding.keyFP
+		}
 	}
 	res, err := s.store.Append(row, ref.Kind == wire.KindTopic)
 	switch {
@@ -313,6 +352,9 @@ func sameMessage(stored store.MessageRow, peer string, out outgoing) bool {
 	if stored.Sender != peer {
 		return false
 	}
+	if !sameSig(stored, out.sig) {
+		return false
+	}
 	if !out.built {
 		return bytes.Equal(stored.Payload, out.raw)
 	}
@@ -322,6 +364,16 @@ func sameMessage(stored store.MessageRow, peer string, out outgoing) bool {
 	}
 	return p.Kind == out.payload.Kind && p.To == out.payload.To &&
 		p.Source == out.payload.Source && sameJSON(p.Body, out.payload.Body)
+}
+
+// sameSig reports whether sig is the signature the stored message carries:
+// both have none, or both have the same algorithm and value. A retry of a
+// payload with another signature is another message.
+func sameSig(stored store.MessageRow, sig *wire.Sig) bool {
+	if sig == nil {
+		return stored.SigAlg == "" && stored.SigValue == ""
+	}
+	return stored.SigAlg == sig.Alg && stored.SigValue == sig.Value
 }
 
 // sameJSON reports whether two JSON texts are equal once the whitespace

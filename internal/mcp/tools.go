@@ -77,16 +77,20 @@ type Drained struct {
 // needs explaining. Source is a label the sender chose: only From, which the
 // broker binds to the authenticated login, and Tier say who sent a message.
 type InboundMessage struct {
-	ID       string          `json:"id"`
-	From     string          `json:"from"`
-	Source   string          `json:"source"`
-	Kind     string          `json:"kind"`
-	Topic    string          `json:"topic,omitempty"`
-	TS       string          `json:"ts"`
-	Tier     string          `json:"tier"`
-	TierNote string          `json:"tier_note,omitempty"`
-	Body     json.RawMessage `json:"body"`
-	Text     string          `json:"text"`
+	ID       string `json:"id"`
+	From     string `json:"from"`
+	Source   string `json:"source"`
+	Kind     string `json:"kind"`
+	Topic    string `json:"topic,omitempty"`
+	TS       string `json:"ts"`
+	Tier     string `json:"tier"`
+	TierNote string `json:"tier_note,omitempty"`
+	// KeyFP and KeySource come from the receiver's own check: the key of an
+	// ssh signature and what bound it to the sender.
+	KeyFP     string          `json:"key_fp,omitempty"`
+	KeySource string          `json:"key_source,omitempty"`
+	Body      json.RawMessage `json:"body"`
+	Text      string          `json:"text"`
 }
 
 // errDrainTwiceInBatch is the tool error of a bus_drain that follows another

@@ -109,7 +109,7 @@ func newAPI(s *Service) *api {
 		wire.PathSubscribe:     operation(a, s.Subscribe),
 		wire.PathUnsubscribe:   operation(a, s.Unsubscribe),
 		wire.PathSubscriptions: operation(a, s.Subscriptions),
-		wire.PathSend:          operation(a, s.Send),
+		wire.PathSend:          prepared(a, s.prepareSig, s.Send),
 		wire.PathPull:          operation(a, s.Pull),
 		wire.PathAck:           operation(a, s.Ack),
 		wire.PathMessageGet:    operation(a, s.MessageGet),
@@ -201,6 +201,37 @@ func (a *api) info(w http.ResponseWriter, r *http.Request) {
 // that was good when the header arrived says nothing about who holds its
 // login when the request is finally complete.
 func handle[Req, Resp any](a *api, authenticated bool, op func(context.Context, Caller, Req) (Resp, error)) http.Handler {
+	return serve(a, authenticated,
+		func(context.Context, Caller, Req) (struct{}, error) { return struct{}{}, nil },
+		func(ctx context.Context, caller Caller, req Req, _ struct{}) (Resp, error) {
+			return op(ctx, caller, req)
+		})
+}
+
+// prepared returns the HTTP handler of an authenticated operation that has
+// work to do before it takes the hold of its caller: prepare gets the
+// context of the HTTP request, the caller and the request, runs outside the
+// hold, and what it returns goes to op. Anything slow that needs no state of
+// the broker (a call to GitHub) belongs in prepare, because the hold stops a
+// hand-over of a login (Service.admit) and, through its pending writer, every
+// hold that comes after it. An error of prepare is the error of the call.
+func prepared[Req, Prep, Resp any](
+	a *api,
+	prepare func(context.Context, Caller, Req) (Prep, error),
+	op func(Caller, Req, Prep) (Resp, error),
+) http.Handler {
+	return serve(a, true, prepare, func(_ context.Context, caller Caller, req Req, prep Prep) (Resp, error) {
+		return op(caller, req, prep)
+	})
+}
+
+// serve is handle with the step before the hold: see handle and prepared.
+func serve[Req, Prep, Resp any](
+	a *api,
+	authenticated bool,
+	prepare func(context.Context, Caller, Req) (Prep, error),
+	op func(context.Context, Caller, Req, Prep) (Resp, error),
+) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.allowMethod(w, r, http.MethodPost) {
 			return
@@ -227,8 +258,13 @@ func handle[Req, Resp any](a *api, authenticated bool, op func(context.Context, 
 			a.writeError(w, r, err)
 			return
 		}
+		prep, err := prepare(r.Context(), caller, req)
+		if err != nil {
+			a.writeError(w, r, err)
+			return
+		}
 		resp, err := run(a.s, authenticated, caller, func() (Resp, error) {
-			return op(r.Context(), caller, req)
+			return op(r.Context(), caller, req, prep)
 		})
 		if err != nil {
 			a.writeError(w, r, err)

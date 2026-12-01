@@ -55,6 +55,10 @@ type Config struct {
 	Signer trust.Signer
 	// Verifiers check the signatures of incoming messages.
 	Verifiers []trust.Verifier
+	// Accept is what the receivers of the adapter let through: AcceptAny (the
+	// zero value) surfaces attested messages, AcceptSigned drops them and
+	// holds back what it cannot check.
+	Accept client.Accept
 	// Stdin and Stdout carry the MCP traffic. Nil means os.Stdin and
 	// os.Stdout.
 	Stdin  io.Reader
@@ -68,6 +72,10 @@ type Config struct {
 	// Logger receives the adapter's diagnostics. It must not write to
 	// stdout, which is the MCP channel. Nil means none are written.
 	Logger *slog.Logger
+	// HeldPause is the shortest pause before the cc adapter reads a log it
+	// holds back again (client.Follower.HeldPause). Zero means
+	// client.DefaultHeldPause; tests in other packages shorten it.
+	HeldPause time.Duration
 
 	// What follows are knobs for tests; zero means the default.
 

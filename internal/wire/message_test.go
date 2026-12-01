@@ -219,10 +219,12 @@ func TestAPIShapes(t *testing.T) {
 				ProtocolVersion: ProtocolVersion, BrokerVersion: "2.0.0",
 				Auth:             InfoAuth{Provider: "github", DeviceFlow: true},
 				Limits:           InfoLimits{MaxMessageBytes: DefaultMaxMessageBytes, RateLimit: 30, RateWindowSeconds: 600},
+				Signing:          InfoSigning{Algorithms: []string{AlgHMAC, AlgSSHSig}, RequireSigned: true},
 				RetentionSeconds: 2592000, SessionTTLSeconds: 2592000, KeepaliveSeconds: 20,
 			},
 			`{"protocol_version":"v2","broker_version":"2.0.0","auth":{"provider":"github","device_flow":true},` +
 				`"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},` +
+				`"signing":{"algorithms":["hmac-sha256","sshsig"],"require_signed":true},` +
 				`"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}`,
 		},
 	}
@@ -260,5 +262,47 @@ func TestSendRequestDecodesBothForms(t *testing.T) {
 	}
 	if m := messageForm.Message; m.Kind != KindDirect || m.To != "bob/desktop" || string(m.Body) != `{ "z": 1 }` || m.ID != "" || m.Source != "" {
 		t.Fatalf("message = %+v (body %s)", m, m.Body)
+	}
+}
+
+func TestValidSigValue(t *testing.T) {
+	cases := []struct {
+		name, alg, value string
+		ok               bool
+	}{
+		{"hmac hex", AlgHMAC, "00ff", true},
+		{"hmac upper hex", AlgHMAC, "00FF", true},
+		{"hmac not hex", AlgHMAC, "xyz1", false},
+		{"hmac odd length", AlgHMAC, "abc", false},
+		{"hmac empty", AlgHMAC, "", false},
+		{"sshsig base64", AlgSSHSig, "U1NIU0lH", true},
+		{"sshsig padded", AlgSSHSig, "U1NIU0k=", true},
+		{"sshsig unpadded", AlgSSHSig, "U1NIU0k", false},
+		{"sshsig embedded newline", AlgSSHSig, "U1NI\nU0lH", false},
+		{"sshsig trailing newline", AlgSSHSig, "U1NIU0lH\n", false},
+		{"sshsig carriage return", AlgSSHSig, "U1NI\rU0lH", false},
+		{"sshsig url alphabet", AlgSSHSig, "_-8=", false},
+		{"sshsig non-canonical padding bits", AlgSSHSig, "U1NIU0l=", false},
+		{"sshsig hex is not base64 of itself", AlgSSHSig, "not base64!", false},
+		{"sshsig empty", AlgSSHSig, "", false},
+		{"unknown algorithm", "rot13", "abcd", false},
+		{"hmac at the limit", AlgHMAC, strings.Repeat("ab", MaxSigValueLen/2), true},
+		{"hmac over the limit", AlgHMAC, strings.Repeat("ab", MaxSigValueLen/2+1), false},
+		{"sshsig at the limit", AlgSSHSig, strings.Repeat("QUJD", MaxSigValueLen/4), true},
+		{"sshsig over the limit", AlgSSHSig, strings.Repeat("QUJD", MaxSigValueLen/4+1), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidSigValue(tc.alg, tc.value)
+			if (err == nil) != tc.ok {
+				t.Fatalf("ValidSigValue(%q, %.20q) = %v, want ok=%v", tc.alg, tc.value, err, tc.ok)
+			}
+		})
+	}
+}
+
+func TestSigCheckValues(t *testing.T) {
+	if SigCheckUnknownKey != "unknown_key" || AlgSSHSig != "sshsig" {
+		t.Fatalf("SigCheckUnknownKey = %q, AlgSSHSig = %q", SigCheckUnknownKey, AlgSSHSig)
 	}
 }

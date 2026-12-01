@@ -152,7 +152,18 @@ For every machine that runs a client or an adapter:
 
 6. If you sign messages, keep the same shared secret in
    `PEERBUS_HMAC_SECRET` (or `peerbus hmac set`). Every peer of the group must
-   run v2 before a `signed` message verifies.
+   run v2 before a `signed` message verifies. Per-sender signatures with an SSH
+   key are new in this release and optional: `peerbus key init` makes a key
+   and sets it as `ssh_key` (or set `PEERBUS_SSH_KEY` to a key you have), and
+   publish it on GitHub as a signing key, or have receivers pin it (`peerbus
+   key pin LOGIN @FILE`) on a static broker. Receivers fetch GitHub keys only
+   after a `peerbus login` that recorded the broker's provider, so log in again
+   once with the new binary (on a GitHub Enterprise broker pass
+   `--github-api-url` with the instance's API address). `PEERBUS_ACCEPT=signed`
+   makes a receiver show `signed` messages only. Upgrade the broker first: one
+   that predates SSH signatures refuses a send signed with an SSH key
+   (`unsupported_sig`), so a client with `PEERBUS_SSH_KEY` set cannot post to
+   it.
 7. Update prompts and skills that call tools by their old names:
    `bus.send` to `bus_send`, `bus.broadcast` to `bus_broadcast`, `bus.peers`
    to `bus_peers`, `bus.drain` to `bus_drain`. `bus_peers` returns

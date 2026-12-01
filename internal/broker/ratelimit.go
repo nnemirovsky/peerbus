@@ -8,7 +8,7 @@ import (
 )
 
 // limitKey names one bucket of the send limit: the messages one peer posts
-// to one log.
+// to one log. The key lookup budget names a login by peer alone.
 type limitKey struct {
 	peer string
 	log  wire.LogRef

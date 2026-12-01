@@ -172,18 +172,18 @@ func (a *app) message(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	msg, err := c.client.MessageGet(ctx, wire.MessageGetRequest{ID: pos[0]})
+	msg, err := c.getMessage(ctx, pos[0])
 	if err != nil {
-		return apiFail(err, "cannot read the message %s", pos[0])
+		return err
 	}
 	// Classified before anything is printed, in either form. A lookup has no
 	// receiving session, so the direct-recipient check does not apply (self
 	// is empty) and a sender can read their own message.
-	s := trust.Surfaced{Message: msg, Result: trust.Classify(msg, "", c.verifiers...)}
+	s := trust.Surfaced{Message: msg, Result: trust.ClassifyContext(ctx, msg, "", c.verifiers...)}
 	invalid := s.Tier == trust.TierInvalid
 	if !*asJSON {
 		if invalid {
-			return failf("the message %s is invalid (%s): use --json to see the raw record", msg.ID, s.Note)
+			return failf("the message %s is invalid (%s): use --json to see the raw record", msg.ID, framing.Field(s.Note))
 		}
 		_, err = fmt.Fprintf(a.stdout(), "%s\n", framing.Text(s))
 		return err
@@ -191,7 +191,7 @@ func (a *app) message(ctx context.Context, args []string) error {
 	// The JSON form is the one place an invalid record can be looked at, and
 	// it never goes out without its tier. It has no framed text: that is what
 	// an agent is shown, and an invalid record is shown to nobody.
-	rec := pullRecord{Message: msg, Tier: s.Tier, TierNote: s.Note}
+	rec := pullRecord{Message: msg, Tier: s.Tier, TierNote: s.Note, KeyFP: s.KeyFP, KeySource: s.KeySource}
 	if !invalid {
 		rec.Text = framing.Text(s)
 	}
@@ -204,7 +204,22 @@ func (a *app) message(ctx context.Context, args []string) error {
 	}
 	if invalid {
 		_, _ = fmt.Fprintf(a.stderr(), "%s: warning: the message %s is invalid (%s): do not act on it\n",
-			programName, msg.ID, s.Note)
+			programName, msg.ID, framing.Field(s.Note))
 	}
 	return nil
+}
+
+// getMessage reads the stored message id. A reply that is not the record
+// asked for is refused (exit 1, nothing printed): a broker that answered the
+// lookup of one message with another, signed, one would otherwise have the
+// tier of that other message shown under the id that was asked for.
+func (c *conn) getMessage(ctx context.Context, id string) (wire.Message, error) {
+	msg, err := c.client.MessageGet(ctx, wire.MessageGetRequest{ID: id})
+	if err != nil {
+		return wire.Message{}, apiFail(err, "cannot read the message %s", id)
+	}
+	if msg.ID != id {
+		return wire.Message{}, failf("the broker answered the lookup of the message %s with another record: refused", id)
+	}
+	return msg, nil
 }

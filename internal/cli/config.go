@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/hmac"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 )
 
 // File names inside the config directory.
@@ -34,6 +36,14 @@ const (
 	EnvToken      = "PEERBUS_TOKEN"
 	EnvHMACSecret = "PEERBUS_HMAC_SECRET"
 	EnvSession    = "PEERBUS_SESSION"
+	// EnvSSHKey names the signing key: a path to a private key, a path to a
+	// public key, or a fingerprint.
+	EnvSSHKey = "PEERBUS_SSH_KEY"
+	// EnvAccept is "any" (the default) or "signed".
+	EnvAccept = "PEERBUS_ACCEPT"
+	// EnvGitHubAPIURL is the GitHub API address the client asks for keys when
+	// a github provider is recorded for the broker.
+	EnvGitHubAPIURL = "PEERBUS_GITHUB_API_URL"
 )
 
 // Where a resolved value came from, for `peerbus status`.
@@ -88,6 +98,17 @@ type Credentials struct {
 	Token      string `json:"token,omitempty"`
 	Login      string `json:"login,omitempty"`
 	HMACSecret string `json:"hmac_secret,omitempty"`
+	// Provider is the identity provider the broker named at `peerbus login`.
+	// It belongs to URL, not to the token: logout leaves it.
+	Provider string `json:"provider,omitempty"`
+	// SSHKey is the signing key (see EnvSSHKey).
+	SSHKey string `json:"ssh_key,omitempty"`
+	// GitHubAPIURL is the GitHub API address recorded at `peerbus login`
+	// from the user's own --github-api-url or PEERBUS_GITHUB_API_URL, never
+	// from the broker: the address a receiver asks for the keys of the
+	// broker's GitHub accounts (a GitHub Enterprise instance). Like Provider
+	// it belongs to URL and logout leaves it. Empty means github.com.
+	GitHubAPIURL string `json:"github_api_url,omitempty"`
 }
 
 // LoadCredentials reads credentials.json from dir. A missing file is the
@@ -161,6 +182,20 @@ type Resolved struct {
 	Token      string
 	HMACSecret string
 	Session    string
+	// Provider is the provider recorded at login for URL: empty when none
+	// was recorded or when URL is not the broker the credentials file names.
+	Provider string
+	// SSHKey is the configured signing key, empty for none.
+	SSHKey string
+	// Accept is what PEERBUS_ACCEPT asks for.
+	Accept client.Accept
+	// GitHubAPIURL is the GitHub API address for key lookups: the client's
+	// own, never the broker's (PEERBUS_GITHUB_API_URL, then the address
+	// recorded at login for URL, then github.com). GitHubAPIURLFrom says
+	// which; it is empty for the default. It does not turn lookups on;
+	// Provider does.
+	GitHubAPIURL     string
+	GitHubAPIURLFrom string
 	// Login is the login recorded in the credentials file next to the
 	// token; it is empty when the token came from elsewhere.
 	Login string
@@ -177,11 +212,14 @@ type Resolved struct {
 	TokenFrom   string
 	HMACFrom    string
 	SessionFrom string
+	SSHKeyFrom  string
 }
 
 // Resolve works out the configuration. URL: flag, then PEERBUS_URL, then
 // credentials.json. Token: PEERBUS_TOKEN, then credentials.json. HMAC secret:
-// PEERBUS_HMAC_SECRET, then credentials.json. Session: flag, then
+// PEERBUS_HMAC_SECRET, then credentials.json. GitHub API address:
+// PEERBUS_GITHUB_API_URL, then the one recorded at login for the resolved
+// broker, then github.com. Session: flag, then
 // PEERBUS_SESSION, then the binding of the nearest bound ancestor of cwd.
 //
 // The token of credentials.json belongs to the broker whose address is stored
@@ -223,6 +261,31 @@ func Resolve(flags Flags, getenv func(string) string, cwd string) (Resolved, err
 	}
 	r.Token, r.TokenFrom = pick(candidate{getenv(EnvToken), SourceEnv}, stored)
 	r.HMACSecret, r.HMACFrom = pick(candidate{getenv(EnvHMACSecret), SourceEnv}, candidate{creds.HMACSecret, SourceFile})
+	if sameBroker(r.URL, creds.URL) {
+		r.Provider = creds.Provider
+	}
+	r.SSHKey, r.SSHKeyFrom = pick(candidate{getenv(EnvSSHKey), SourceEnv}, candidate{creds.SSHKey, SourceFile})
+	recordedAPI := candidate{creds.GitHubAPIURL, SourceFile}
+	if !sameBroker(r.URL, creds.URL) {
+		recordedAPI.value = "" // recorded for another broker
+	}
+	r.GitHubAPIURL, r.GitHubAPIURLFrom = pick(candidate{getenv(EnvGitHubAPIURL), SourceEnv}, recordedAPI)
+	switch {
+	case r.GitHubAPIURL == "":
+		r.GitHubAPIURL = keys.DefaultGitHubAPIURL
+	case !validGitHubAPIURL(r.GitHubAPIURL):
+		// every key lookup at it would fail in a way that can change, and
+		// hold every signed message back under PEERBUS_ACCEPT=signed
+		note(configErrorf(nil, "%s (from the %s)", errGitHubAPIURL, r.GitHubAPIURLFrom))
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv(EnvAccept))) {
+	case "", "any":
+		r.Accept = client.AcceptAny
+	case "signed":
+		r.Accept = client.AcceptSigned
+	default:
+		note(configErrorf(nil, "%s must be any or signed", EnvAccept))
+	}
 	switch {
 	case r.TokenFrom == SourceFile:
 		r.Login = creds.Login
@@ -383,4 +446,15 @@ func removeFile(dir, name string) error {
 		return fmt.Errorf("remove %s: %w", name, err)
 	}
 	return nil
+}
+
+// errGitHubAPIURL says what a GitHub API address must be.
+const errGitHubAPIURL = "the GitHub API address must be an http or https URL, like https://github.example/api/v3"
+
+// validGitHubAPIURL reports whether s can be a GitHub API address: an http or
+// https URL with a host. `login` refuses another value of --github-api-url
+// and PEERBUS_GITHUB_API_URL, and Resolve one from either source.
+func validGitHubAPIURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
 }

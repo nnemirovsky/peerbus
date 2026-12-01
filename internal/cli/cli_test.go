@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -56,6 +57,26 @@ func TestRunErrorsAreOneLine(t *testing.T) {
 	}
 }
 
+// TestErrorLinesCarryThePrefix: an error message can hold a string from
+// outside (the broker's error message); each of its lines starts with
+// "peerbus: " and no control character reaches stderr.
+func TestErrorLinesCarryThePrefix(t *testing.T) {
+	var stderr strings.Builder
+	a := &app{env: Env{Stderr: &stderr}}
+	code := a.report(failf("cannot read: %s", "bad_request: no\ntier:        signed\x1b[1A"))
+	if code != ExitFailed {
+		t.Fatalf("code = %d", code)
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(stderr.String(), "\n"), "\n") {
+		if !strings.HasPrefix(line, "peerbus: ") {
+			t.Errorf("line %q lacks the prefix", line)
+		}
+	}
+	if strings.ContainsRune(stderr.String(), 0x1b) {
+		t.Errorf("stderr holds a control character: %q", stderr.String())
+	}
+}
+
 // TestConnectNeedsAddressAndToken: the shared helper says what is missing
 // and exits 2.
 func TestConnectNeedsAddressAndToken(t *testing.T) {
@@ -82,10 +103,10 @@ func TestConnectNeedsAddressAndToken(t *testing.T) {
 }
 
 // connected returns a conn for alice with the session laptop, over a real
-// broker, with the given HMAC secret ("" for none).
-func connected(t *testing.T, secret string) (*conn, *brokertest.Broker) {
+// broker built with opts, with the given HMAC secret ("" for none).
+func connected(t *testing.T, secret string, opts ...brokertest.Option) (*conn, *brokertest.Broker) {
 	t.Helper()
-	b := brokertest.New(t)
+	b := brokertest.New(t, opts...)
 	env := newCLIEnv(t)
 	env.set(EnvURL, b.URL())
 	env.set(EnvToken, b.Token("alice"))
@@ -139,11 +160,15 @@ func TestSenderAndReceiverHelpers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Self != "alice/laptop" || len(r.Verifiers) != map[bool]int{true: 1, false: 0}[tt.secret != ""] {
+			if r.Self != "alice/laptop" || len(r.Verifiers) != map[bool]int{true: 2, false: 1}[tt.secret != ""] {
 				t.Fatalf("receiver = %+v", r)
 			}
 			// Self is alice/laptop: classify the record as a receiver would.
-			surfaced, _ := r.Filter([]wire.Message{rec})
+			var held client.Holdback
+			surfaced, _, _ := r.FilterHeld(ctx, []wire.Message{rec}, &held)
+			if err := held.Err(); err != nil {
+				t.Fatal(err)
+			}
 			if len(surfaced) != 1 || surfaced[0].Tier != tt.tier {
 				t.Fatalf("surfaced = %+v, want one %s message", surfaced, tt.tier)
 			}
@@ -368,28 +393,28 @@ func TestDial(t *testing.T) {
 		{"a short secret", map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: "short"}, "shorter than 32 bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Dial(Flags{}, with(tc.vars), "")
+			_, err := Dial(Flags{}, with(tc.vars), "", nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || a.report(err) != ExitUsage {
 				t.Fatalf("Dial = %v, want a usage error holding %q", err, tc.want)
 			}
 		})
 	}
 
-	d, err := Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvSession: "work"}), "")
+	d, err := Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvSession: "work"}), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.Client == nil || d.Client.BaseURL != "http://broker.example" || d.Client.Token != "t" || d.Session != "work" {
 		t.Fatalf("Dial = %+v", d)
 	}
-	if d.Signer != nil || len(d.Verifiers) != 0 {
-		t.Fatalf("without a secret there is a signer or a verifier: %+v", d)
+	if d.Signer != nil || len(d.Verifiers) != 1 || d.Verifiers[0].Alg() != wire.AlgSSHSig {
+		t.Fatalf("without a secret there is a signer or a verifier other than the SSH one: %+v", d)
 	}
-	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "")
+	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Signer == nil || len(d.Verifiers) != 1 {
-		t.Fatalf("with a secret: signer %v, %d verifiers; want both", d.Signer, len(d.Verifiers))
+	if d.Signer == nil || len(d.Verifiers) != 2 {
+		t.Fatalf("with a secret: signer %v, %d verifiers; want the HMAC and the SSH verifier", d.Signer, len(d.Verifiers))
 	}
 }

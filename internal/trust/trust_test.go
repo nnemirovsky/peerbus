@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -90,20 +91,21 @@ func verifier(t *testing.T, secret []byte) HMACVerifier {
 // stubVerifier is a verifier of any algorithm with a fixed answer. It records
 // what it was asked to verify.
 type stubVerifier struct {
-	alg   string
-	err   error
-	calls int
-	from  string
-	raw   string
+	alg     string
+	err     error
+	binding Binding
+	calls   int
+	from    string
+	raw     string
 }
 
 func (s *stubVerifier) Alg() string { return s.alg }
 
-func (s *stubVerifier) Verify(payload []byte, _ wire.Sig, from string) error {
+func (s *stubVerifier) Verify(_ context.Context, payload []byte, _ wire.Sig, from string) (Binding, error) {
 	s.calls++
 	s.from = from
 	s.raw = string(payload)
-	return s.err
+	return s.binding, s.err
 }
 
 func TestClassify(t *testing.T) {
@@ -774,14 +776,14 @@ func TestHMACConstructorsCopyTheSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	if err := verifier(t, secret).Verify(payload, sig, alice); err != nil {
+	if _, err := verifier(t, secret).Verify(context.Background(), payload, sig, alice); err != nil {
 		t.Errorf("the signer no longer signs with the original secret: %v", err)
 	}
 	want, err := signer(t, secret).Sign(payload)
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	if err := v.Verify(payload, want, alice); err != nil {
+	if _, err := v.Verify(context.Background(), payload, want, alice); err != nil {
 		t.Errorf("the verifier no longer verifies with the original secret: %v", err)
 	}
 }
@@ -820,7 +822,7 @@ func TestHMACVerifier(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.verifier.Verify(tc.payload, tc.sig, tc.from)
+			_, err := tc.verifier.Verify(context.Background(), tc.payload, tc.sig, tc.from)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Verify error = %v, want %v", err, tc.want)
 			}

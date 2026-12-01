@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,7 +36,7 @@ func TestHTTP_Info(t *testing.T) {
 	tb := newTestBroker(t)
 	r := tb.send(t, http.MethodGet, wire.PathInfo, nil, nil)
 	got := decodeReply[wire.InfoReply](t, r)
-	if got != tb.svc.Info() {
+	if !reflect.DeepEqual(got, tb.svc.Info()) {
 		t.Errorf("GET info = %+v, want %+v", got, tb.svc.Info())
 	}
 	for name, want := range map[string]string{

@@ -13,8 +13,10 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // Exit codes of the commands.
@@ -168,6 +170,12 @@ func commands() []command {
 			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
 			summary: "manage the session of this directory", run: (*app).session,
 		},
+		{
+			name: "key", usage: "key init|show|fetch|pin|unpin|pins",
+			detail: "key init [--file PATH] [--comment TEXT] | show | fetch LOGIN [--fresh] | " +
+				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
+			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
+		},
 		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",
@@ -189,6 +197,10 @@ func commands() []command {
 			summary: "send a message", run: (*app).send,
 		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
+		{
+			name: "verify", usage: "verify ID [--json]",
+			summary: "check a stored message against fresh keys of its sender", run: (*app).verify,
+		},
 		{
 			name:    "pull",
 			usage:   "pull [--follow] [--json] [--no-ack] [--limit N]",
@@ -262,16 +274,29 @@ func (a *app) report(err error) int {
 	var ee *exitError
 	if errors.As(err, &ee) {
 		if msg := ee.Error(); msg != "" {
-			_, _ = fmt.Fprintf(a.stderr(), "%s: %s\n", programName, msg)
+			a.printError(msg)
 		}
 		return ee.code
 	}
-	_, _ = fmt.Fprintf(a.stderr(), "%s: %v\n", programName, err)
+	a.printError(err.Error())
 	var ce *ConfigError
 	if errors.As(err, &ce) {
 		return ExitUsage
 	}
 	return ExitFailed
+}
+
+// printError writes an error message to stderr, every line of it after
+// "peerbus: ". A message can hold strings from outside (the broker's error
+// message, a key server's answer), so its control characters are replaced
+// and each of its lines carries the prefix: it can neither act on a terminal
+// nor print a line that looks like the output of a command.
+func (a *app) printError(msg string) {
+	var b strings.Builder
+	for line := range strings.SplitSeq(framing.PlainText(msg), "\n") {
+		b.WriteString(programName + ": " + line + "\n")
+	}
+	_, _ = io.WriteString(a.stderr(), b.String())
 }
 
 // flagSet returns a flag set that prints its complaints to stderr.
@@ -345,24 +370,42 @@ const (
 )
 
 // Dialed is what a client process has before it talks to the broker: the
-// resolved configuration, a client that carries the token, and the signer and
-// the verifiers of the HMAC secret when one is configured.
+// resolved configuration, a client that carries the token, the signer, and
+// the verifiers and the key lookup of incoming signatures.
 type Dialed struct {
 	Resolved
 	// Client is the broker client, with the token.
 	Client *client.Client
-	// Signer signs outgoing messages; nil without a secret.
+	// Signer signs outgoing messages: the SSH key when one is configured,
+	// else the HMAC secret, else nil.
 	Signer trust.Signer
-	// Verifiers check incoming signatures; none without a secret.
+	// SSHSource says where the SSH signing key lives; the zero value when
+	// there is none. SSHFingerprint is the key's fingerprint.
+	SSHSource      client.Source
+	SSHFingerprint string
+	// Verifiers check incoming signatures: the HMAC secret's when one is
+	// configured, and always the SSH one (pins, and GitHub keys when the
+	// provider recorded at login is github).
 	Verifiers []trust.Verifier
+	// Keys is the lookup behind the SSH verifier. FreshKeys is the same
+	// lookup that always asks the source (`verify`, `key fetch`).
+	Keys, FreshKeys keys.Resolver
+	// Accept is what the receivers of this process let through.
+	Accept client.Accept
 }
+
+// clientMissRefresh is how old a cached entry must be before a key miss asks
+// GitHub again on a client. It is longer than the broker's, so a sender that
+// signs with fresh keys cannot use up the quota of an unauthenticated client.
+const clientMissRefresh = 10 * time.Minute
 
 // Dial resolves the configuration of a client process (the commands of this
 // package and the adapters share it) and builds what the process works with.
 // It needs a broker address and a token and says how to get them when one is
 // missing. Every error it returns is a usage or configuration error: the
-// process exits 2 with it.
-func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
+// process exits 2 with it. clock is the source of time of the key cache
+// (cli.Env.Clock); nil means time.Now.
+func Dial(flags Flags, getenv func(string) string, cwd string, clock func() time.Time) (Dialed, error) {
 	r, err := Resolve(flags, getenv, cwd)
 	if err != nil {
 		return Dialed{Resolved: r}, err
@@ -373,16 +416,130 @@ func Dial(flags Flags, getenv func(string) string, cwd string) (Dialed, error) {
 	if r.Token == "" {
 		return Dialed{Resolved: r}, usagef("%s", r.NoTokenHint())
 	}
-	d := Dialed{Resolved: r, Client: client.New(r.URL, r.Token)}
-	if d.Signer, d.Verifiers, err = hmacKeys(r.HMACSecret); err != nil {
+	d := Dialed{Resolved: r, Client: client.New(r.URL, r.Token), Accept: r.Accept}
+	hmacSigner, verifiers, err := hmacKeys(r.HMACSecret)
+	if err != nil {
 		return d, err
 	}
+	d.Signer = hmacSigner
+	if r.SSHKey != "" {
+		s, src, err := client.LoadSSHSigner(r.SSHKey, getenv)
+		if err != nil {
+			return d, configErrorf(err, "the SSH key (%s)", EnvSSHKey)
+		}
+		signer, err := trust.NewSSHSigner(s)
+		if err != nil {
+			return d, configErrorf(err, "the SSH key (%s)", EnvSSHKey)
+		}
+		d.Signer, d.SSHSource, d.SSHFingerprint = signer, src, signer.Fingerprint()
+	}
+	if d.Keys, d.FreshKeys, err = keyLookups(r, clock); err != nil {
+		return d, err
+	}
+	// the lookup of one signature is bound by trust.DefaultSSHTimeout, well
+	// under the idle watchdog of the stream
+	d.Verifiers = append(verifiers, trust.SSHVerifier{Keys: d.Keys})
 	return d, nil
 }
 
-// hmacKeys returns the HMAC signer and verifier for a secret, and neither for
-// an empty one. A secret that is too short is a configuration error, never a
-// silently unsigned message.
+// keyLookups builds the two lookups of the keys a sender may sign with: the
+// receiver's pins for the broker first, then, when the provider recorded at
+// login for this broker is github, the cached GitHub keys. Nothing but that
+// record turns GitHub on; the broker's own answers never do. The second
+// lookup always asks GitHub. clock is the cache's source of time.
+func keyLookups(r Resolved, clock func() time.Time) (lookup, fresh keys.Resolver, err error) {
+	if _, err := LoadPins(r.ConfigDir); err != nil { // a corrupt file stops the start
+		return nil, nil, err
+	}
+	broker := brokerKey(r.URL)
+	pins := func(_ context.Context, login string) ([]ssh.PublicKey, error) {
+		p, err := LoadPins(r.ConfigDir)
+		if err != nil {
+			return nil, err
+		}
+		return p.Keys(broker, login), nil
+	}
+	if r.Provider != providerGitHub {
+		l := keys.Lookup{Pins: pins}
+		return l, l, nil
+	}
+	cache := keys.NewCache(keys.CacheConfig{
+		Source:      &keys.GitHub{APIURL: r.GitHubAPIURL},
+		MissRefresh: clientMissRefresh,
+		Clock:       clock,
+	})
+	cache.Load(LoadKeyCache(r.ConfigDir))
+	saved := &savingResolver{cache: cache, dir: r.ConfigDir}
+	return keys.Lookup{Pins: pins, Next: saved},
+		keys.Lookup{Pins: pins, Next: &savingResolver{cache: cache, dir: r.ConfigDir, fresh: true}}, nil
+}
+
+// providerGitHub is the provider whose keys a client fetches from GitHub.
+const providerGitHub = "github"
+
+// savingResolver is a keys.Cache that saves itself to keys-cache.json after
+// every lookup that asked GitHub, so the next process starts with the answer,
+// or, when the request failed, with the failure backoff it started: a short
+// process (`pull`, `verify` in a loop) then does not ask GitHub again inside
+// that backoff either (a minute, ten for a final failure). A lookup whose
+// deadline (the 5 s bound of trust.SSHVerifier) ends before GitHub answers
+// leaves the request running in the cache; the save waits for it, up to
+// saveTimeout, so a slow answer or failure is not kept in memory only.
+type savingResolver struct {
+	cache *keys.Cache
+	dir   string
+	fresh bool
+	// waiting, when set, is called before the save waits for a request
+	// that outlived the lookup's deadline. Tests only.
+	waiting func()
+}
+
+// saveTimeout bounds the wait for the config lock after a lookup.
+const saveTimeout = 5 * time.Second
+
+// Keys implements keys.Resolver.
+func (s *savingResolver) Keys(ctx context.Context, login, want string) (keys.Set, error) {
+	asks := s.fresh || s.cache.WouldFetch(login, want)
+	var (
+		set keys.Set
+		err error
+	)
+	if s.fresh {
+		set, err = s.cache.Fresh().Keys(ctx, login, want)
+	} else {
+		set, err = s.cache.Keys(ctx, login, want)
+	}
+	if !asks {
+		return set, err
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	switch cerr := ctx.Err(); {
+	case errors.Is(cerr, context.DeadlineExceeded):
+		// The lookup's deadline ended, not GitHub's answer: the request
+		// runs on in the cache. Wait for it to be stored, then save it.
+		if s.waiting != nil {
+			s.waiting()
+		}
+		select {
+		case <-s.cache.Settled(login):
+		case <-sctx.Done():
+			return set, err
+		}
+	case cerr != nil:
+		// the caller gave up (the process is ending): no answer to save
+		return set, err
+	}
+	snap := s.cache.Snapshot()
+	if serr := UpdateKeyCache(sctx, s.dir, func(into keys.Snapshot) { MergeKeyCache(into, snap) }); serr != nil {
+		slog.Warn("cannot save the key cache", "err", serr)
+	}
+	return set, err
+}
+
+// hmacKeys returns the HMAC signer and verifiers for a secret, and neither
+// for an empty one. A secret that is too short is a configuration error,
+// never a silently unsigned message.
 func hmacKeys(secret string) (trust.Signer, []trust.Verifier, error) {
 	if secret == "" {
 		return nil, nil, nil
@@ -399,24 +556,26 @@ func hmacKeys(secret string) (trust.Signer, []trust.Verifier, error) {
 }
 
 // conn is a command's connection to the broker: what Dial built, the resolved
-// configuration, a client carrying the token, and the signer and the
-// verifiers of the HMAC secret when one is configured.
+// configuration, a client carrying the token, the signer, the verifiers and
+// what the receivers accept.
 type conn struct {
 	a         *app
 	r         Resolved
+	d         Dialed
 	client    *client.Client
 	signer    trust.Signer
 	verifiers []trust.Verifier
+	accept    client.Accept
 }
 
 // connect resolves the configuration and builds a client. It needs a
 // broker address and a token and says how to get them when one is missing.
 func (a *app) connect() (*conn, error) {
-	d, err := Dial(Flags{}, a.getenv, a.env.Cwd)
+	d, err := Dial(Flags{}, a.getenv, a.env.Cwd, a.env.Clock)
 	if err != nil {
 		return nil, err
 	}
-	return &conn{a: a, r: d.Resolved, client: d.Client, signer: d.Signer, verifiers: d.Verifiers}, nil
+	return &conn{a: a, r: d.Resolved, d: d, client: d.Client, signer: d.Signer, verifiers: d.Verifiers, accept: d.Accept}, nil
 }
 
 // session returns the resolved session name, or a usage error with the hint
@@ -492,6 +651,7 @@ func (c *conn) receiver(ctx context.Context) (*client.Receiver, error) {
 	return &client.Receiver{
 		Self:      peer,
 		Verifiers: c.verifiers,
+		Accept:    c.accept,
 		Dedupe:    client.NewDedupe(),
 		Logger:    slog.New(slog.NewTextHandler(c.a.stderr(), nil)),
 	}, nil

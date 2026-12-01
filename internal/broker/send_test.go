@@ -345,13 +345,13 @@ func TestSend_Refused(t *testing.T) {
 		{"a direct message to a session that does not exist", payloadRequest(rawPayload(id, "alice/laptop", "bob/nosuch", "direct", `1`)), wire.CodeUnknownRecipient},
 		{"a direct message to a login that does not exist", messageRequest(`{"kind":"direct","to":"carol/desk","body":1}`), wire.CodeUnknownRecipient},
 
-		{"an unsupported algorithm", sigRequest(`{"alg":"sshsig","value":"` + hexValue + `"}`), wire.CodeUnsupportedSig},
+		{"an unsupported algorithm", sigRequest(`{"alg":"ed25519","value":"` + hexValue + `"}`), wire.CodeUnsupportedSig},
 		{"no algorithm", sigRequest(`{"value":"` + hexValue + `"}`), wire.CodeUnsupportedSig},
 		{"an algorithm in another case", sigRequest(`{"alg":"HMAC-SHA256","value":"` + hexValue + `"}`), wire.CodeUnsupportedSig},
 		{"an empty signature value", sigRequest(`{"alg":"hmac-sha256","value":""}`), wire.CodeBadRequest},
 		{"a signature value that is no hex", sigRequest(`{"alg":"hmac-sha256","value":"not hex at all"}`), wire.CodeBadRequest},
 		{"a signature value of half a byte", sigRequest(`{"alg":"hmac-sha256","value":"abc"}`), wire.CodeBadRequest},
-		{"a signature value that is too long", sigRequest(`{"alg":"hmac-sha256","value":"` + strings.Repeat("ab", maxSigValueLen/2+1) + `"}`), wire.CodeBadRequest},
+		{"a signature value that is too long", sigRequest(`{"alg":"hmac-sha256","value":"` + strings.Repeat("ab", wire.MaxSigValueLen/2+1) + `"}`), wire.CodeBadRequest},
 		{"a signature that is no object", sigRequest(`"` + hexValue + `"`), wire.CodeBadRequest},
 	}
 
@@ -389,7 +389,7 @@ func TestSend_Refused(t *testing.T) {
 func TestSend_LongestSignature(t *testing.T) {
 	tb := twoPeers(t)
 	payload := payloadText(t, wire.Payload{From: "alice/laptop", To: topicName, Kind: wire.KindTopic})
-	sig := &wire.Sig{Alg: wire.AlgHMAC, Value: strings.Repeat("AB", maxSigValueLen/2)}
+	sig := &wire.Sig{Alg: wire.AlgHMAC, Value: strings.Repeat("AB", wire.MaxSigValueLen/2)}
 	sent := decodeReply[wire.SendReply](t, tb.sendPayload(t, "alice", "laptop", payload, sig))
 	got := decodeReply[wire.Message](t, tb.getMessage(t, "bob", sent.ID))
 	if got.Sig == nil || *got.Sig != *sig || got.Attestation.SigCheck != wire.SigCheckUnverified {
@@ -609,12 +609,11 @@ func TestSend_SamePayloadAgain(t *testing.T) {
 			t.Errorf("retry %d = %+v, want %+v", i+1, again, sent)
 		}
 	}
-	// A retry with another signature is the same message: the first one
-	// stays.
+	// The same payload with another signature, or with none, is another
+	// message under the same id.
 	other := &wire.Sig{Alg: wire.AlgHMAC, Value: strings.Repeat("00", 32)}
-	if again := decodeReply[wire.SendReply](t, tb.sendPayload(t, "alice", "laptop", first, other)); again != sent {
-		t.Errorf("retry with another signature = %+v, want %+v", again, sent)
-	}
+	wantError(t, tb.sendPayload(t, "alice", "laptop", first, other), wire.CodeIDConflict)
+	wantError(t, tb.sendPayload(t, "alice", "laptop", first, nil), wire.CodeIDConflict)
 	if row := tb.storedMessage(t, sent.ID); row.SigValue != sig.Value || !row.Received.Equal(tb.clock.Now().Add(-time.Second)) {
 		t.Errorf("a retry changed the stored row: %+v", row)
 	}
@@ -801,7 +800,7 @@ func TestSend_ConcurrentSameID(t *testing.T) {
 			for range callers {
 				go func() {
 					<-start
-					reply, err := tb.svc.Send(alice, req)
+					reply, err := tb.svc.Send(alice, req, sigBinding{})
 					results <- result{reply, err}
 				}()
 			}
@@ -854,7 +853,7 @@ func TestSend_ConcurrentSenders(t *testing.T) {
 			go func() {
 				reply, err := tb.svc.Send(sender.caller, wire.SendRequest{Session: sender.session, Message: &wire.SendMessage{
 					Kind: wire.KindBroadcast, To: wire.BroadcastTo, Body: textBody("hello"),
-				}})
+				}}, sigBinding{})
 				if err != nil {
 					errs <- err
 					return
@@ -984,12 +983,12 @@ func TestSend_StoreFailure(t *testing.T) {
 		"Send, message form": func() error {
 			_, err := tb.svc.Send(alice, wire.SendRequest{Session: "laptop", Message: &wire.SendMessage{
 				Kind: wire.KindTopic, To: topicName, Body: textBody("after"),
-			}})
+			}}, sigBinding{})
 			return err
 		},
 		"Send, payload form": func() error {
 			_, err := tb.svc.Send(alice, wire.SendRequest{Session: "laptop", Payload: payloadText(t,
-				wire.Payload{From: "alice/laptop", To: "bob/desk", Kind: wire.KindDirect})})
+				wire.Payload{From: "alice/laptop", To: "bob/desk", Kind: wire.KindDirect})}, sigBinding{})
 			return err
 		},
 		"MessageGet": func() error {
@@ -1001,7 +1000,7 @@ func TestSend_StoreFailure(t *testing.T) {
 		"post": func() error {
 			_, _, err := tb.svc.post("alice/laptop", topicLog(topicName), outgoing{
 				payload: wire.Payload{ID: "store-failure-0001"}, raw: []byte(`{}`),
-			})
+			}, sigBinding{})
 			return err
 		},
 		"sentBefore": func() error {
@@ -1032,7 +1031,7 @@ func TestSend_RecipientDeletedMeanwhile(t *testing.T) {
 		payload: wire.Payload{ID: "late-recipient-0001"},
 		raw:     []byte(rawPayload("late-recipient-0001", "alice/laptop", "bob/gone", "direct", `1`)),
 	}
-	_, posted, err := tb.svc.post("alice/laptop", inboxLog("bob/gone"), out)
+	_, posted, err := tb.svc.post("alice/laptop", inboxLog("bob/gone"), out, sigBinding{})
 	var apiErr *wire.Error
 	if posted || !errors.As(err, &apiErr) || apiErr.Code != wire.CodeUnknownRecipient {
 		t.Errorf("post to a missing inbox = posted %v, %v, want unknown_recipient", posted, err)

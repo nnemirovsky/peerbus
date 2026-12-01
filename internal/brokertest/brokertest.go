@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,8 +33,10 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -78,6 +82,23 @@ func WithGitHub(policy identity.Policy) Option {
 // harness's and are ignored.
 func WithConfig(edit func(*broker.Config)) Option {
 	return func(o *options) { edit(&o.config) }
+}
+
+// WithStaticKeys gives the logins of a static broker SSH keys, as the
+// PEERBUS_STATIC_KEYS list of a real one would (the service parses it the
+// same way). It has no effect on a GitHub broker, which takes the keys of an
+// account from the fake GitHub: a test adds them with GitHub().AddSigningKey.
+func WithStaticKeys(byLogin map[string][]ssh.PublicKey) Option {
+	return func(o *options) {
+		var entries []string
+		for login, list := range byLogin {
+			for _, key := range list {
+				entries = append(entries, login+"="+strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))))
+			}
+		}
+		sort.Strings(entries)
+		o.config.StaticKeys = strings.Join(entries, ";")
+	}
 }
 
 // WithKeepAlive sets the keep-alive interval of the event streams.
@@ -214,10 +235,22 @@ func (b *Broker) start() {
 		provider = static
 	}
 
+	// The keys of a GitHub account come from the fake GitHub, through a cache
+	// on the test's clock, so a broker of a test never reaches the real
+	// GitHub. A static broker takes the default of the service, which reads
+	// the configured keys.
+	var resolver keys.Prober
+	if b.opts.policy != nil {
+		resolver = keys.NewCache(keys.CacheConfig{
+			Source: &keys.GitHub{APIURL: b.gh.URL(), Token: b.opts.config.GitHubOrgToken, Logger: logger},
+			TTL:    10 * time.Minute,
+			Clock:  b.clock.Now,
+		})
+	}
 	svc, err := broker.NewService(b.opts.config, b.store, provider, b.appender,
 		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
 		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
-		broker.WithPageBytes(b.opts.pageBytes))
+		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver))
 	if err != nil {
 		b.t.Fatalf("brokertest: the service: %v", err)
 	}

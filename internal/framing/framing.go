@@ -68,7 +68,11 @@ func Header(s trust.Surfaced) string {
 	b.WriteString(field(string(s.Tier)))
 	switch {
 	case s.Tier == trust.TierSigned && s.SigAlg != "":
-		b.WriteString(" (" + field(s.SigAlg) + ")")
+		b.WriteString(" (" + field(s.SigAlg))
+		if s.KeyFP != "" {
+			b.WriteString(" " + field(shortFP(s.KeyFP)))
+		}
+		b.WriteByte(')')
 	case s.Note != "":
 		b.WriteString(" (" + field(s.Note) + ")")
 	}
@@ -77,6 +81,26 @@ func Header(s trust.Surfaced) string {
 	b.WriteString(" · sent ")
 	b.WriteString(field(p.TS))
 	return b.String()
+}
+
+// fpPrefix starts every key fingerprint, as OpenSSH prints it.
+const fpPrefix = "SHA256:"
+
+// fpShown is how many characters of a fingerprint follow its prefix in the
+// header.
+const fpShown = 12
+
+// shortFP cuts a fingerprint for the header: the prefix, then the first
+// characters after it.
+func shortFP(fp string) string {
+	rest, ok := strings.CutPrefix(fp, fpPrefix)
+	if !ok {
+		return fp
+	}
+	if r := []rune(rest); len(r) > fpShown {
+		rest = string(r[:fpShown])
+	}
+	return fpPrefix + rest
 }
 
 // BodyText renders an opaque body as text. Rules, applied in order: a JSON
@@ -223,11 +247,16 @@ const (
 	MetaSource = "msg_source"
 	MetaSig    = "sig"
 	MetaTS     = "ts"
+
+	MetaKeyFP     = "key_fp"
+	MetaKeySource = "key_source"
 )
 
 // ChannelMeta returns the attributes of the Claude channel notification:
 // from, tier, kind, topic (topic messages only), msg_id, msg_source, sig (the
-// algorithm, or none) and ts. Keys are identifiers and values hold no quotes,
+// algorithm, or none) and ts, plus key_fp (the full fingerprint of the key of
+// a signature whose math holds) and key_source (what bound that key to the
+// sender) when the receiver's own check found them. Keys are identifiers and values hold no quotes,
 // angle brackets or line breaks.
 //
 // Only from (which the broker binds to the authenticated login) and tier say
@@ -251,8 +280,26 @@ func ChannelMeta(s trust.Surfaced) map[string]string {
 	if p.Kind == wire.KindTopic {
 		meta[MetaTopic] = attr(p.To)
 	}
+	if s.KeyFP != "" {
+		meta[MetaKeyFP] = attr(s.KeyFP)
+	}
+	if s.KeySource != "" {
+		meta[MetaKeySource] = attr(s.KeySource)
+	}
 	return meta
 }
+
+// Field makes a value safe for one line of a surface: every line break and
+// control character becomes a space. A command prints a string that came from
+// outside (the broker, a key server) through it, so that the string can
+// neither start a line of its own nor act on a terminal.
+func Field(v string) string { return field(v) }
+
+// PlainText is BodyLines without the prefix: every line break becomes "\n",
+// a tab stays, and every other control character and invalid UTF-8 becomes
+// Replacement. A command prints a text of several lines that may hold strings
+// from outside (an error message) through it.
+func PlainText(text string) string { return plainBody(text) }
 
 // field makes a value safe for the one-line header: every line break and
 // control character becomes a space. Names, ids and timestamps taken from a

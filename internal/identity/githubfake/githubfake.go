@@ -9,6 +9,10 @@
 // it adds users, approves or denies a device code and breaks things on
 // purpose.
 //
+// The fake also serves the public SSH key lists of an account
+// (/users/{login}/ssh_signing_keys and /users/{login}/keys), paginated with a
+// Link header, for the key sources of internal/keys.
+//
 // The fake copies the behaviour a client depends on: it answers the OAuth
 // routes form-encoded unless JSON was asked for, it accepts only the access
 // tokens it issued, it refuses a membership lookup made without the read:org
@@ -27,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // ClientID is the OAuth app client id the fake accepts.
@@ -60,6 +66,9 @@ type user struct {
 	id    int64
 	login string
 	orgs  map[string]bool // lowercase org name → member
+
+	signing []ssh.PublicKey // SSH signing keys, in the order they were added
+	auth    []ssh.PublicKey // SSH authentication keys, in the order they were added
 }
 
 // device is one device-flow login.
@@ -95,6 +104,7 @@ type Server struct {
 	slowDown      bool
 	failNext      int
 	failAt        string // the path prefix failNext waits for; empty for any
+	keyPageSize   int    // 0 for the page size the client asked for
 	requests      []string
 }
 
@@ -113,6 +123,8 @@ func New(t testing.TB) *Server {
 	mux.HandleFunc("POST /login/oauth/access_token", s.accessToken)
 	mux.HandleFunc("GET /user", s.currentUser)
 	mux.HandleFunc("GET /users/{login}", s.userByLogin)
+	mux.HandleFunc("GET /users/{login}/ssh_signing_keys", s.signingKeys)
+	mux.HandleFunc("GET /users/{login}/keys", s.authKeys)
 	mux.HandleFunc("GET /user/memberships/orgs/{org}", s.ownMembership)
 	mux.HandleFunc("GET /orgs/{org}/members/{login}", s.orgMember)
 	mux.HandleFunc("GET /orgs/{org}/public_members/{login}", s.publicMember)
@@ -174,6 +186,50 @@ func (s *Server) RemoveFromOrg(login, org string) {
 		return
 	}
 	delete(u.orgs, strings.ToLower(org))
+}
+
+// AddSigningKey registers key as an SSH signing key of login.
+func (s *Server) AddSigningKey(login string, key ssh.PublicKey) {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.mustUser("AddSigningKey", login); u != nil {
+		u.signing = append(u.signing, key)
+	}
+}
+
+// AddAuthKey registers key as an SSH authentication key of login.
+func (s *Server) AddAuthKey(login string, key ssh.PublicKey) {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.mustUser("AddAuthKey", login); u != nil {
+		u.auth = append(u.auth, key)
+	}
+}
+
+// RemoveKey removes key from both key lists of login. A key the account does
+// not hold is ignored.
+func (s *Server) RemoveKey(login string, key ssh.PublicKey) {
+	s.t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := s.mustUser("RemoveKey", login)
+	if u == nil {
+		return
+	}
+	same := func(k ssh.PublicKey) bool { return ssh.FingerprintSHA256(k) == ssh.FingerprintSHA256(key) }
+	u.signing = slices.DeleteFunc(u.signing, same)
+	u.auth = slices.DeleteFunc(u.auth, same)
+}
+
+// SetKeyPageSize makes the key lists answer at most n keys a page, whatever
+// per_page asks for, so a test can reach the second page with a few keys. 0
+// restores the page size the request asks for.
+func (s *Server) SetKeyPageSize(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyPageSize = n
 }
 
 // Approve lets login approve the device code shown as userCode. The next
@@ -285,6 +341,17 @@ func (s *Server) byLogin(login string) *user {
 		}
 	}
 	return nil
+}
+
+// mustUser returns the account with the given login and fails the test when
+// there is none. s.mu is held.
+func (s *Server) mustUser(op, login string) *user {
+	s.t.Helper()
+	u := s.byLogin(login)
+	if u == nil {
+		s.t.Fatalf("githubfake: %s(%q): no such user", op, login)
+	}
+	return u
 }
 
 // byUserCode returns the device code shown as userCode, or nil. s.mu is
@@ -426,6 +493,59 @@ func (s *Server) userByLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"login": u.login, "id": u.id})
+}
+
+// signingKeys serves GET /users/{login}/ssh_signing_keys.
+func (s *Server) signingKeys(w http.ResponseWriter, r *http.Request) {
+	s.serveKeys(w, r, func(u *user) []ssh.PublicKey { return u.signing })
+}
+
+// authKeys serves GET /users/{login}/keys.
+func (s *Server) authKeys(w http.ResponseWriter, r *http.Request) {
+	s.serveKeys(w, r, func(u *user) []ssh.PublicKey { return u.auth })
+}
+
+// serveKeys answers one page of a key list of the account in the path. The
+// list is public: no token is needed and none is checked. A page that has a
+// successor carries a Link header with rel="next".
+func (s *Server) serveKeys(w http.ResponseWriter, r *http.Request, list func(*user) []ssh.PublicKey) {
+	s.mu.Lock()
+	u := s.byLogin(r.PathValue("login"))
+	var keys []ssh.PublicKey
+	if u != nil {
+		keys = slices.Clone(list(u))
+	}
+	size := s.keyPageSize
+	s.mu.Unlock()
+	if u == nil {
+		notFound(w)
+		return
+	}
+	if perPage, err := strconv.Atoi(r.URL.Query().Get("per_page")); size == 0 && err == nil && perPage > 0 {
+		size = perPage
+	}
+	if size == 0 {
+		size = 30
+	}
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+	lo := min((page-1)*size, len(keys))
+	hi := min(lo+size, len(keys))
+	body := make([]map[string]any, 0, hi-lo)
+	for i, k := range keys[lo:hi] {
+		body = append(body, map[string]any{
+			"id":  lo + i + 1,
+			"key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k))),
+		})
+	}
+	if hi < len(keys) {
+		next := url.Values{"per_page": {strconv.Itoa(size)}, "page": {strconv.Itoa(page + 1)}}
+		w.Header().Set("Link", "<"+s.srv.URL+r.URL.Path+"?"+next.Encode()+`>; rel="next"`)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 // ownMembership serves GET /user/memberships/orgs/{org}.

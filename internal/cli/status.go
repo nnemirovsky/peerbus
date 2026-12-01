@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/sshsig"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -32,6 +34,9 @@ type statusBroker struct {
 	Provider        string `json:"provider,omitempty"`
 	Mismatch        string `json:"mismatch,omitempty"`
 	Error           string `json:"error,omitempty"`
+	// RequireSigned is the broker's own statement that it refuses a post
+	// without a broker-verified SSH signature; nil when it was not read.
+	RequireSigned *bool `json:"require_signed,omitempty"`
 }
 
 type statusIdentity struct {
@@ -57,6 +62,24 @@ type statusSession struct {
 type statusSigning struct {
 	HMAC bool   `json:"hmac"`
 	From string `json:"from,omitempty"`
+	// SSHKey is the configured key, with where it lives and whether it is
+	// published; SSHError says why it cannot be used.
+	SSHKey         string `json:"ssh_key,omitempty"`
+	SSHSource      string `json:"ssh_source,omitempty"`
+	SSHFingerprint string `json:"ssh_fingerprint,omitempty"`
+	SSHPublished   string `json:"ssh_published,omitempty"`
+	SSHError       string `json:"ssh_error,omitempty"`
+	// Accept is PEERBUS_ACCEPT of this client: any or signed.
+	Accept string `json:"accept"`
+	// Provider is the provider recorded at `peerbus login` for this broker;
+	// empty means pins only.
+	Provider string `json:"provider,omitempty"`
+	// SenderKeys says where the keys of senders come from, GitHubAPIURL is
+	// the GitHub API address they are looked up at (for a github provider)
+	// and KeyWarning is set when that is github.com (see KeyDescription).
+	SenderKeys   string `json:"sender_keys"`
+	GitHubAPIURL string `json:"github_api_url,omitempty"`
+	KeyWarning   string `json:"key_warning,omitempty"`
 }
 
 // status implements `peerbus status`. It reports what it can and exits 0
@@ -75,12 +98,20 @@ func (a *app) status(ctx context.Context, args []string) error {
 	if err != nil {
 		rep.Problems = append(rep.Problems, err.Error())
 	}
-	rep.Signing = statusSigning{HMAC: r.HMACSecret != "", From: r.HMACFrom}
+	desc := DescribeKeys(r, "", "")
+	rep.Signing = statusSigning{
+		HMAC: r.HMACSecret != "", From: r.HMACFrom, Accept: desc.Accept, Provider: r.Provider,
+		SenderKeys: desc.SenderKeys, KeyWarning: desc.Warning,
+	}
+	if r.Provider == providerGitHub {
+		rep.Signing.GitHubAPIURL = r.GitHubAPIURL
+	}
 
 	c := client.New(r.URL, r.Token)
 	reachable := a.statusBroker(ctx, &rep, r, c)
 	a.statusIdentity(ctx, &rep, r, c, reachable)
 	a.statusSession(ctx, &rep, r, c)
+	a.statusSSH(ctx, &rep, r)
 
 	if *asJSON {
 		out, err := jsonLine(rep)
@@ -110,6 +141,7 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	}
 	b.Reachable = true
 	b.ProtocolVersion, b.BrokerVersion, b.Provider = info.ProtocolVersion, info.BrokerVersion, info.Auth.Provider
+	b.RequireSigned = &info.Signing.RequireSigned
 	switch {
 	case info.ProtocolVersion != wire.ProtocolVersion:
 		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
@@ -177,10 +209,44 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	}
 }
 
+// statusSSH fills the SSH key of the signing part.
+func (a *app) statusSSH(ctx context.Context, rep *statusReport, r Resolved) {
+	if r.SSHKey == "" {
+		return
+	}
+	g := &rep.Signing
+	// The setting is shown only when it is a fingerprint or names a file:
+	// otherwise it may hold the private key itself.
+	g.SSHKey = client.ShownSSHKeySelector(r.SSHKey)
+	signer, src, err := client.LoadSSHSigner(r.SSHKey, a.getenv)
+	if err != nil {
+		g.SSHError = err.Error()
+		return
+	}
+	if err := sshsig.CheckSigner(signer); err != nil {
+		// what Dial refuses at start: a key that can never sign
+		g.SSHError = "the key cannot sign: " + err.Error()
+		return
+	}
+	g.SSHSource = src.String()
+	g.SSHFingerprint = sshsig.Fingerprint(signer.PublicKey())
+	g.SSHPublished = a.keyPublished(ctx, r, g.SSHFingerprint)
+}
+
 // printStatus writes the human form of the report: one line per part.
 func (a *app) printStatus(rep statusReport) {
 	w := a.stdout()
-	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+	// Most values of the report came from outside (the broker's answers and
+	// error messages, a key server's answer): none may start a line of its
+	// own or act on a terminal.
+	p := func(format string, args ...any) {
+		for i, arg := range args {
+			if s, ok := arg.(string); ok {
+				args[i] = framing.Field(s)
+			}
+		}
+		_, _ = fmt.Fprintf(w, format, args...)
+	}
 
 	p("peerbus %s\n", rep.Version)
 	for _, problem := range rep.Problems {
@@ -232,10 +298,44 @@ func (a *app) printStatus(rep statusReport) {
 		}
 	}
 
-	if rep.Signing.HMAC {
-		p("signing:  %s (secret from the %s)\n", wire.AlgHMAC, rep.Signing.From)
-	} else {
+	g := rep.Signing
+	switch {
+	case g.SSHError != "":
+		p("ssh key:  %s is unusable: %s\n", g.SSHKey, g.SSHError)
+	case g.SSHKey != "":
+		p("ssh key:  %s (%s); published: %s\n", g.SSHFingerprint, g.SSHSource, g.SSHPublished)
+	default:
+		p("ssh key:  none: run `peerbus key init`, or set %s\n", EnvSSHKey)
+	}
+	switch {
+	case g.SSHKey != "" && g.SSHError == "":
+		p("signing:  %s (messages are signed with the ssh key", wire.AlgSSHSig)
+		if g.HMAC {
+			p("; the HMAC secret is not used for sending")
+		}
+		p(")\n")
+	case g.HMAC:
+		p("signing:  %s (secret from the %s)\n", wire.AlgHMAC, g.From)
+	default:
 		p("signing:  none: messages are sent unsigned\n")
+	}
+	switch {
+	case rep.Broker.RequireSigned == nil:
+		p("require-signed (broker): unknown\n")
+	case *rep.Broker.RequireSigned:
+		p("require-signed (broker): yes, a post needs an ssh signature the broker verified\n")
+	default:
+		p("require-signed (broker): no\n")
+	}
+	p("accept:   %s (%s)\n", g.Accept, EnvAccept)
+	if g.Provider == "" {
+		p("provider: none recorded\n")
+	} else {
+		p("provider: %s (recorded at login)\n", g.Provider)
+	}
+	p("sender keys: %s\n", g.SenderKeys)
+	if g.KeyWarning != "" {
+		p("warning:  %s\n", g.KeyWarning)
 	}
 }
 

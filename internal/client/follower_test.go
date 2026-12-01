@@ -60,6 +60,7 @@ func newHarness(t *testing.T, c *client.Client, handler func(text string) error)
 		OnConnect:  func() { h.connected <- struct{}{} },
 		MinBackoff: 5 * time.Millisecond,
 		MaxBackoff: 40 * time.Millisecond,
+		HeldPause:  5 * time.Millisecond,
 	}
 	return h
 }

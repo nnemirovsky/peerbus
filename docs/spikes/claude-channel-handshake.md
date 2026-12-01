@@ -57,7 +57,7 @@ A JSON-RPC **notification** (no `id`):
   "method": "notifications/claude/channel",
   "params": {
     "content": "<framed message: header, notice, prefixed and escaped body>",
-    "meta": { "from": "...", "tier": "...", "kind": "...", "msg_id": "...", "msg_source": "peer-bus", "sig": "...", "ts": "..." }
+    "meta": { "from": "...", "tier": "...", "kind": "...", "msg_id": "...", "msg_source": "peer-bus", "sig": "...", "ts": "...", "key_fp": "SHA256:...", "key_source": "github-signing" }
   }
 }
 ```
@@ -74,7 +74,8 @@ A JSON-RPC **notification** (no `id`):
   only); keys with hyphens or special characters are silently dropped
   (CHANNELS_SCHEMA.md §3). The cc adapter therefore uses identifier-safe
   meta keys: `from`, `tier`, `kind`, `topic` (topic messages only), `msg_id`,
-  `msg_source`, `sig` and `ts`. Its own notices carry `kind` (`system`),
+  `msg_source`, `sig` and `ts`, and `key_fp` and `key_source` for an SSH
+  signature the receiver checked. Its own notices carry `kind` (`system`),
   `self` and `event`.
 - `source` is an attribute Claude Code sets itself, from the MCP server's
   configured name (CHANNELS_SCHEMA.md §3), and it identifies the channel. The

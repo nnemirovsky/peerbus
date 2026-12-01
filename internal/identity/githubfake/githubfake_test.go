@@ -2,6 +2,8 @@ package githubfake_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"golang.org/x/crypto/ssh"
 )
 
 const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
@@ -55,7 +58,7 @@ func send(t *testing.T, req *http.Request) reply {
 		ctype:    resp.Header.Get("Content-Type"),
 		raw:      string(body),
 	}
-	if strings.HasPrefix(out.ctype, "application/json") {
+	if strings.HasPrefix(out.ctype, "application/json") && !strings.HasPrefix(out.raw, "[") {
 		if err := json.Unmarshal(body, &out.json); err != nil {
 			t.Fatalf("%s %s: reply is not JSON: %v", req.Method, req.URL.Path, err)
 		}
@@ -537,6 +540,21 @@ func TestMisuseFailsTheTest(t *testing.T) {
 			func(gh *githubfake.Server, code string) { gh.Approve(code, "alice"); gh.Deny(code) },
 			"not pending any more",
 		},
+		{
+			"add a signing key to an unknown user",
+			func(gh *githubfake.Server, _ string) { gh.AddSigningKey("carol", testKey(t)) },
+			"no such user",
+		},
+		{
+			"add an auth key to an unknown user",
+			func(gh *githubfake.Server, _ string) { gh.AddAuthKey("carol", testKey(t)) },
+			"no such user",
+		},
+		{
+			"remove a key of an unknown user",
+			func(gh *githubfake.Server, _ string) { gh.RemoveKey("carol", testKey(t)) },
+			"no such user",
+		},
 		{"expire an unknown code", func(gh *githubfake.Server, _ string) { gh.Expire("NOPE-NOPE") }, "no such user code"},
 		{"scope of an unknown code", func(gh *githubfake.Server, _ string) { gh.Scope("NOPE-NOPE") }, "no such user code"},
 		{"add a taken login", func(gh *githubfake.Server, _ string) { gh.AddUser("ALICE", 3003) }, "the login is taken"},
@@ -565,4 +583,115 @@ func TestMisuseFailsTheTest(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testKey returns a fresh SSH public key.
+func testKey(t testing.TB) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// keyLines returns the "key" members of a JSON key list.
+func keyLines(t *testing.T, raw string) []string {
+	t.Helper()
+	var list []struct {
+		ID  int    `json:"id"`
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatalf("not a key list: %v: %s", err, raw)
+	}
+	out := make([]string, 0, len(list))
+	for _, e := range list {
+		out = append(out, e.Key)
+	}
+	return out
+}
+
+func authorized(k ssh.PublicKey) string {
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))
+}
+
+func TestKeyLists(t *testing.T) {
+	gh := githubfake.New(t)
+	gh.AddUser("Alice", 1001)
+	sign1, sign2, auth := testKey(t), testKey(t), testKey(t)
+	gh.AddSigningKey("alice", sign1)
+	gh.AddSigningKey("alice", sign2)
+	gh.AddAuthKey("alice", auth)
+
+	t.Run("signing keys, no token needed", func(t *testing.T) {
+		r := get(t, gh.URL()+"/users/alice/ssh_signing_keys", "")
+		if r.status != http.StatusOK {
+			t.Fatalf("status %d: %s", r.status, r.raw)
+		}
+		want := []string{authorized(sign1), authorized(sign2)}
+		if got := keyLines(t, r.raw); !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("authentication keys", func(t *testing.T) {
+		r := get(t, gh.URL()+"/users/ALICE/keys", "")
+		if got, want := keyLines(t, r.raw), []string{authorized(auth)}; !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("an account without keys answers an empty list", func(t *testing.T) {
+		gh.AddUser("bob", 1002)
+		r := get(t, gh.URL()+"/users/bob/ssh_signing_keys", "")
+		if r.status != http.StatusOK || strings.TrimSpace(r.raw) != "[]" {
+			t.Fatalf("status %d: %s", r.status, r.raw)
+		}
+	})
+	t.Run("an unknown account is a 404", func(t *testing.T) {
+		for _, path := range []string{"/users/carol/ssh_signing_keys", "/users/carol/keys"} {
+			if r := get(t, gh.URL()+path, ""); r.status != http.StatusNotFound {
+				t.Fatalf("%s: status %d", path, r.status)
+			}
+		}
+	})
+	t.Run("pages are linked", func(t *testing.T) {
+		gh.SetKeyPageSize(1)
+		defer gh.SetKeyPageSize(0)
+		req, err := http.NewRequest(http.MethodGet, gh.URL()+"/users/alice/ssh_signing_keys?per_page=100", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		link := resp.Header.Get("Link")
+		if want := "<" + gh.URL() + "/users/alice/ssh_signing_keys?page=2&per_page=1>; rel=\"next\""; link != want {
+			t.Fatalf("Link = %q, want %q", link, want)
+		}
+		last := get(t, gh.URL()+"/users/alice/ssh_signing_keys?page=2&per_page=1", "")
+		if got, want := keyLines(t, last.raw), []string{authorized(sign2)}; !slices.Equal(got, want) {
+			t.Fatalf("page 2 = %v, want %v", got, want)
+		}
+	})
+	t.Run("a removed key leaves both lists", func(t *testing.T) {
+		gh.RemoveKey("alice", sign1)
+		r := get(t, gh.URL()+"/users/alice/ssh_signing_keys", "")
+		if got, want := keyLines(t, r.raw), []string{authorized(sign2)}; !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+	t.Run("FailNextAt reaches the key routes", func(t *testing.T) {
+		gh.FailNextAt("/users/alice/keys", http.StatusBadGateway)
+		if r := get(t, gh.URL()+"/users/alice/keys", ""); r.status != http.StatusBadGateway {
+			t.Fatalf("status %d", r.status)
+		}
+	})
 }

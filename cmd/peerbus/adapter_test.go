@@ -3,9 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,6 +26,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // adapterEnv builds the Env of an adapter run from a map of variables.
@@ -70,6 +78,11 @@ func TestAdapterFailFast(t *testing.T) {
 		{"cc: invalid session name", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
 		{"cc: bad PEERBUS_PUSH", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "maybe"}, `PEERBUS_PUSH must be`},
 		{"cc: bad PEERBUS_SERVER_NAME", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "", "PEERBUS_SERVER_NAME": "a b"}, `PEERBUS_SERVER_NAME`},
+		{"unknown PEERBUS_ACCEPT", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
+		{"unusable ssh key", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", "PEERBUS_SSH_KEY": pastedKey}, "PEERBUS_SSH_KEY"},
+		{"cc: a private key pasted in place of its path", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SSH_KEY": pastedKey}, "PEERBUS_SSH_KEY"},
+		{"cc: unknown PEERBUS_ACCEPT", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_ACCEPT": "maybe"}, "PEERBUS_ACCEPT must be any or signed"},
+		{"cc: ssh key that is no file", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SSH_KEY": "/no/such/key"}, "PEERBUS_SSH_KEY"},
 		{"secret of the right length is not an error by itself", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": long}, "needs a session"},
 	}
 	for _, tc := range tests {
@@ -84,9 +97,24 @@ func TestAdapterFailFast(t *testing.T) {
 			if out.Len() != 0 {
 				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
 			}
+			// the key setting is never repeated: it may be the key itself
+			if key := tc.vars["PEERBUS_SSH_KEY"]; key != "" {
+				for _, part := range append(strings.Split(key, "\n"), "PRIVATE KEY") {
+					if part = strings.TrimSpace(part); len(part) > 4 && strings.Contains(errb.String(), part) {
+						t.Fatalf("stderr = %q repeats the key setting (%q)", errb.String(), part)
+					}
+				}
+			}
 		})
 	}
 }
+
+// pastedKey is what PEERBUS_SSH_KEY holds when a private key is pasted in
+// place of its path. The marker lines are split so no scanner takes the
+// source for a key; the body is not a key either.
+var pastedKey = "-----BEGIN OPENSSH " + "PRIVATE KEY-----\n" +
+	strings.Repeat("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB", 2) + "\n" +
+	"-----END OPENSSH " + "PRIVATE KEY-----\n"
 
 // TestAdapterStoredLoginIsNotSentToAnotherBroker: a stored login belongs to
 // the broker that issued it. With PEERBUS_URL naming another address and no
@@ -402,5 +430,248 @@ func TestAdapterCCPushOff(t *testing.T) {
 	}
 	if want := "push is off for this session"; !strings.Contains(errb.String(), want) || !strings.Contains(errb.String(), "PEERBUS_PUSH=0") {
 		t.Errorf("stderr = %q, want one line that says %q and why", errb.String(), want)
+	}
+}
+
+// TestAdapterStartLogNamesTheKeySource: the start log says how the adapter
+// signs, where it takes the keys of its senders from and what it accepts, in
+// the words of `peerbus status`, so a receiver with pins only is not taken
+// for one that asks GitHub, and one that asks github.com for a GitHub
+// Enterprise broker is warned.
+func TestAdapterStartLogNamesTheKeySource(t *testing.T) {
+	keyFile, keyFP := writeKeyFile(t)
+	secret := strings.Repeat("s", 32)
+	tests := []struct {
+		name     string
+		provider string
+		vars     map[string]string
+		want     []string
+		notWant  []string
+	}{
+		{
+			"pins only", "", nil,
+			[]string{"pins only", "run `peerbus login` to enable GitHub keys", "accept=any", "signing=none"},
+			[]string{"github.com"},
+		},
+		{
+			"static recorded", "static", nil,
+			[]string{"pins only (the static provider", "peerbus key pin"},
+			[]string{"run `peerbus login`", "github.com"},
+		},
+		{
+			"github recorded", "github",
+			map[string]string{cli.EnvGitHubAPIURL: "https://github.example/api", cli.EnvAccept: "signed"},
+			[]string{"pins, then GitHub (https://github.example/api)", "accept=signed"},
+			[]string{"level=WARN"},
+		},
+		{
+			"github recorded, looked up on github.com", "github", nil,
+			[]string{"pins, then GitHub (https://api.github.com)", "level=WARN", "GitHub Enterprise", cli.EnvGitHubAPIURL},
+			nil,
+		},
+		{
+			"signing with an ssh key file", "",
+			map[string]string{cli.EnvSSHKey: keyFile, cli.EnvHMACSecret: secret},
+			[]string{`signing="ssh ` + keyFP + ` (key file `},
+			[]string{"signing=hmac-sha256"},
+		},
+		{
+			"signing with an hmac secret", "",
+			map[string]string{cli.EnvHMACSecret: secret},
+			[]string{"signing=hmac-sha256"},
+			nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			dir := t.TempDir()
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work",
+				cli.EnvConfigDir: dir,
+			}
+			for k, v := range tc.vars {
+				vars[k] = v
+			}
+			if tc.provider != "" {
+				err := cli.UpdateCredentials(context.Background(), dir, func(c *cli.Credentials) error {
+					c.URL, c.Provider = b.URL(), tc.provider
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			env, _, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=generic"}, env); code != 0 {
+				t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(errb.String(), w) {
+					t.Errorf("stderr = %q, want it to contain %q", errb.String(), w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(errb.String(), w) {
+					t.Errorf("stderr = %q, want it not to contain %q", errb.String(), w)
+				}
+			}
+		})
+	}
+}
+
+// writeKeyFile writes a new unencrypted ed25519 private key in the OpenSSH
+// format (0600) and returns its path and fingerprint.
+func writeKeyFile(t *testing.T) (path, fingerprint string) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, ssh.FingerprintSHA256(signer.PublicKey())
+}
+
+// TestAdapterRefusesAKeyThatCannotSign: an SSH key that sshsig never signs
+// with (an RSA key under 2048 bits) stops either mode at start with exit 2
+// and a message that names the setting, instead of a start that reports
+// signing and a send that fails every time.
+func TestAdapterRefusesAKeyThatCannotSign(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := filepath.Join(t.TempDir(), "id_rsa_weak")
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			vars := map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", cli.EnvSSHKey: keyFile, "SSH_AUTH_SOCK": ""}
+			env, out, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=" + mode}, env); code != 2 {
+				t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
+			}
+			if msg := errb.String(); !strings.Contains(msg, cli.EnvSSHKey) || !strings.Contains(msg, "2048") || strings.Contains(msg, keyFile) {
+				t.Fatalf("stderr = %q, want it to name %s and the reason, not the setting", msg, cli.EnvSSHKey)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
+			}
+		})
+	}
+}
+
+// TestAdapterRefusesABadGitHubAPIURL: a PEERBUS_GITHUB_API_URL that is no
+// http or https URL with a host stops either mode at start with exit 2, like
+// every other bad client setting, instead of a start whose every key lookup
+// fails and holds signed messages back.
+func TestAdapterRefusesABadGitHubAPIURL(t *testing.T) {
+	for _, mode := range []string{"generic", "cc"} {
+		t.Run(mode, func(t *testing.T) {
+			vars := map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "work", cli.EnvGitHubAPIURL: "github.example/api/v3"}
+			env, out, errb := adapterEnv(t, vars, strings.NewReader(""))
+			if code := adapterRun(context.Background(), []string{"--adapter=" + mode}, env); code != 2 {
+				t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
+			}
+			if msg := errb.String(); !strings.Contains(msg, "GitHub API address") {
+				t.Fatalf("stderr = %q, want it to say what is wrong with the GitHub API address", msg)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("stdout = %q, want nothing: it is the MCP channel", out.String())
+			}
+		})
+	}
+}
+
+// TestAdapterAcceptReachesTheReceivers: PEERBUS_ACCEPT of the shipped
+// adapter reaches the receiver of its mode. Under signed, an unsigned message
+// is never handed to the host and is acked all the same (the generic adapter
+// acks a batch at the next drain); under any it is handed over attested.
+func TestAdapterAcceptReachesTheReceivers(t *testing.T) {
+	const body = "an unsigned message from bob"
+	for _, tc := range []struct {
+		accept string
+		shown  bool
+	}{{"signed", false}, {"any", true}} {
+		t.Run(tc.accept, func(t *testing.T) {
+			b := brokertest.New(t)
+			ctx := context.Background()
+			alice := client.New(b.URL(), b.Token("alice"))
+			if _, err := alice.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "work"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := alice.Subscribe(ctx, wire.SubscribeRequest{Session: "work", Topic: "accept/topic"}); err != nil {
+				t.Fatal(err)
+			}
+			bob := client.New(b.URL(), b.Token("bob"))
+			if _, err := bob.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "desk"}); err != nil {
+				t.Fatal(err)
+			}
+			s := &client.Sender{Client: bob, Session: "desk", Peer: "bob/desk"}
+			if _, err := s.Send(ctx, wire.KindTopic, "accept/topic", []byte(`"`+body+`"`)); err != nil {
+				t.Fatal(err)
+			}
+
+			vars := map[string]string{
+				cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), cli.EnvSession: "work", cli.EnvAccept: tc.accept,
+			}
+			in := newHeldStdin(t)
+			env, _, errb := adapterEnv(t, vars, in)
+			out := &lineWriter{lines: make(chan string, 16)}
+			env.Stdout = out
+			runCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			done := make(chan int, 1)
+			go func() { done <- adapterRun(runCtx, []string{"--adapter=generic"}, env) }()
+
+			drain := func(id int) string {
+				t.Helper()
+				in.lines <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"bus_drain"}}`+"\n", id)
+				select {
+				case line := <-out.lines:
+					return line
+				case code := <-done:
+					t.Fatalf("the adapter ended with exit %d (stderr=%q)", code, errb.String())
+				case <-time.After(10 * time.Second):
+					t.Fatalf("no answer to bus_drain (stderr=%q)", errb.String())
+				}
+				return ""
+			}
+			first := drain(1)
+			if strings.Contains(first, body) != tc.shown {
+				t.Fatalf("PEERBUS_ACCEPT=%s: first drain = %q, shown %v", tc.accept, first, !tc.shown)
+			}
+			if tc.shown && !strings.Contains(first, `"tier":"attested"`) {
+				t.Fatalf("first drain = %q, want the message attested", first)
+			}
+			second := drain(2)
+			if strings.Contains(second, body) {
+				t.Fatalf("second drain = %q, the message came again", second)
+			}
+			b.WaitCursor("alice", "work", wire.LogRef{Kind: wire.KindTopic, Name: "accept/topic"}, 1)
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adapter did not end")
+			}
+		})
 	}
 }

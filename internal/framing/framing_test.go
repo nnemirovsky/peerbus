@@ -117,6 +117,102 @@ func TestHeader(t *testing.T) {
 	}
 }
 
+const testFP = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
+
+// sshSurfaced is a fixture as the receiver's own check would have left it.
+func sshSurfaced(t *testing.T, tier trust.Tier, note, fp, source string) trust.Surfaced {
+	t.Helper()
+	s := surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"hi"`, false, false)
+	s.Tier, s.SigAlg, s.Note, s.KeyFP, s.KeySource = tier, wire.AlgSSHSig, note, fp, source
+	return s
+}
+
+func TestHeaderSSHTiers(t *testing.T) {
+	const head = "[peerbus] topic conflict/widgets/12+15 · from alice/laptop · tier "
+	const tail = " · id " + testID + " · sent 2026-11-27T10:00:00Z"
+	tests := []struct {
+		name string
+		s    trust.Surfaced
+		want string
+	}{
+		{
+			"signed by a github key", sshSurfaced(t, trust.TierSigned, "ssh signing key on GitHub", testFP, "github-signing"),
+			head + "signed (sshsig SHA256:abcdefghijkl)" + tail,
+		},
+		{
+			"signed by a pin", sshSurfaced(t, trust.TierSigned, "ssh key pinned for alice", testFP, "pinned"),
+			head + "signed (sshsig SHA256:abcdefghijkl)" + tail,
+		},
+		{
+			"signed with a short fingerprint", sshSurfaced(t, trust.TierSigned, "", "SHA256:abc", "pinned"),
+			head + "signed (sshsig SHA256:abc)" + tail,
+		},
+		{
+			"signed without a fingerprint", sshSurfaced(t, trust.TierSigned, "", "", ""),
+			head + "signed (sshsig)" + tail,
+		},
+		{
+			"attested by an unknown key", sshSurfaced(t, trust.TierAttested, "ssh signature by a key not known for alice", testFP, ""),
+			head + "attested (ssh signature by a key not known for alice)" + tail,
+		},
+		{
+			"attested with no key source", sshSurfaced(t, trust.TierAttested, "ssh signature not checked here: no key source for alice", testFP, ""),
+			head + "attested (ssh signature not checked here: no key source for alice)" + tail,
+		},
+		{
+			"attested with an unsupported key", sshSurfaced(t, trust.TierAttested, "ssh signature with an unsupported key, not checked here", "", ""),
+			head + "attested (ssh signature with an unsupported key, not checked here)" + tail,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Header(tc.s); got != tc.want {
+				t.Fatalf("Header =\n%s\nwant\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShortFP(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"SHA256:abcdefghijklmnop", "SHA256:abcdefghijkl"},
+		{"SHA256:abcdefghijkl", "SHA256:abcdefghijkl"},
+		{"SHA256:abc", "SHA256:abc"},
+		{"SHA256:", "SHA256:"},
+		{"MD5:aa:bb", "MD5:aa:bb"},
+	}
+	for _, tc := range tests {
+		if got := shortFP(tc.in); got != tc.want {
+			t.Errorf("shortFP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestHeaderAndMetaShowTheReceiversKey: the fingerprint comes from the
+// receiver's result, never from the attestation the broker put on the record.
+func TestHeaderAndMetaShowTheReceiversKey(t *testing.T) {
+	s := sshSurfaced(t, trust.TierSigned, "ssh signing key on GitHub", testFP, "github-signing")
+	s.Message.Attestation.KeyFP = "SHA256:BROKERCLAIMEDBROKERCLAIMED"
+	if h := Header(s); !strings.Contains(h, "sshsig SHA256:abcdefghijkl)") || strings.Contains(h, "BROKER") {
+		t.Fatalf("header = %q", h)
+	}
+	meta := ChannelMeta(s)
+	if meta[MetaKeyFP] != testFP || meta[MetaKeySource] != "github-signing" || meta[MetaSig] != "sshsig" {
+		t.Fatalf("meta = %v", meta)
+	}
+	s.KeyFP, s.KeySource = "", ""
+	if h := Header(s); strings.Contains(h, "BROKER") || strings.Contains(h, "SHA256") {
+		t.Fatalf("header takes the key from the attestation: %q", h)
+	}
+	meta = ChannelMeta(s)
+	if _, ok := meta[MetaKeyFP]; ok {
+		t.Fatalf("meta takes the key from the attestation: %v", meta)
+	}
+	if _, ok := meta[MetaKeySource]; ok {
+		t.Fatalf("meta has a key source without a result: %v", meta)
+	}
+}
+
 func TestTextGolden(t *testing.T) {
 	s := surfaced(t, wire.KindTopic, "conflict/widgets/12+15",
 		`{"text":"taking the parser change, rebasing after yours"}`, true, true)
@@ -354,9 +450,52 @@ func TestChannelMeta(t *testing.T) {
 // TestMetaKeyConstants: the Meta* constants name exactly the attributes
 // ChannelMeta sets, and all are identifiers (Claude Code drops any other
 // key).
+// TestChannelMetaSSH: the meta of an ssh-signed message names the algorithm,
+// the full fingerprint and the source, and every value is attribute-safe.
+func TestChannelMetaSSH(t *testing.T) {
+	tests := []struct {
+		name string
+		s    trust.Surfaced
+		want map[string]string
+	}{
+		{"signed", sshSurfaced(t, trust.TierSigned, "ssh signing key on GitHub", testFP, "github-signing"), map[string]string{
+			"tier": "signed", "sig": "sshsig", "key_fp": testFP, "key_source": "github-signing",
+		}},
+		{"attested with an unbound key", sshSurfaced(t, trust.TierAttested, "ssh signature by a key not known for alice", testFP, ""), map[string]string{
+			"tier": "attested", "sig": "sshsig", "key_fp": testFP,
+		}},
+		{"attested, unsupported key", sshSurfaced(t, trust.TierAttested, "ssh signature with an unsupported key, not checked here", "", ""), map[string]string{
+			"tier": "attested", "sig": "sshsig",
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := ChannelMeta(tc.s)
+			for k, want := range tc.want {
+				if meta[k] != want {
+					t.Errorf("meta[%s] = %q, want %q", k, meta[k], want)
+				}
+			}
+			for _, k := range []string{MetaKeyFP, MetaKeySource} {
+				if _, want := tc.want[k]; !want {
+					if _, ok := meta[k]; ok {
+						t.Errorf("meta has %s: %v", k, meta)
+					}
+				}
+			}
+		})
+	}
+	s := sshSurfaced(t, trust.TierSigned, "", "SHA256:a\"b<c>\nd", "x\"y")
+	for _, k := range []string{MetaKeyFP, MetaKeySource} {
+		if v := ChannelMeta(s)[k]; strings.ContainsAny(v, "\"'<>\n") {
+			t.Errorf("meta[%s] = %q holds a forbidden character", k, v)
+		}
+	}
+}
+
 func TestMetaKeyConstants(t *testing.T) {
 	ident := regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	keys := []string{MetaFrom, MetaTier, MetaKind, MetaTopic, MetaMsgID, MetaSource, MetaSig, MetaTS}
+	keys := []string{MetaFrom, MetaTier, MetaKind, MetaTopic, MetaMsgID, MetaSource, MetaSig, MetaTS, MetaKeyFP, MetaKeySource}
 	known := map[string]bool{}
 	for _, k := range keys {
 		if !ident.MatchString(k) {
@@ -367,7 +506,7 @@ func TestMetaKeyConstants(t *testing.T) {
 		}
 		known[k] = true
 	}
-	meta := ChannelMeta(surfaced(t, wire.KindTopic, "conflict/widgets/12+15", `"x"`, false, false))
+	meta := ChannelMeta(sshSurfaced(t, trust.TierSigned, "ssh key pinned for alice", testFP, "pinned"))
 	for k := range meta {
 		if !known[k] {
 			t.Fatalf("ChannelMeta sets %q, which has no constant", k)

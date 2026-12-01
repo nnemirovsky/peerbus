@@ -10,13 +10,16 @@ package broker
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -41,12 +44,18 @@ type Service struct {
 	cfg   Config
 	now   func() time.Time
 	log   *slog.Logger
+	// keys finds the SSH keys of a login: a cache over GitHub on a GitHub
+	// broker, the configured list on a static one. It tells whether a
+	// lookup would ask the key source, which the lookup budget charges.
+	keys keys.Prober
 
 	// deviceStarts limits how many device-flow logins are started, over all
 	// callers.
 	deviceStarts *bucket
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
+	// keyLookups is the lookup budget of each login (keyLookupBudget).
+	keyLookups *rateLimiter
 	// hub holds the event streams of the attached sessions.
 	hub *hub
 	// holders orders the work of the callers against a login changing hands:
@@ -106,6 +115,51 @@ func WithPageBytes(n int) Option {
 	}
 }
 
+// WithKeyResolver replaces the resolver of the SSH keys of a login, which is
+// otherwise built from the configuration and the provider: a keys.Cache over
+// keys.GitHub on a GitHub broker, keys.Static on a static one. Tests inject
+// one to keep the broker away from the real GitHub. A nil resolver changes
+// nothing.
+func WithKeyResolver(r keys.Prober) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.keys = r
+		}
+	}
+}
+
+// brokerKeyTTL is how long the broker serves an answer with keys: shorter than
+// a client's, so a key removed from GitHub stops verifying sooner.
+const brokerKeyTTL = 10 * time.Minute
+
+// defaultKeyResolver builds the resolver for the provider of s. A provider
+// with another name has no key source, and the resolver is then nil.
+func (s *Service) defaultKeyResolver() (keys.Prober, error) {
+	switch s.provider.Name() {
+	case identity.ProviderStatic:
+		static, err := keys.ParseStatic(s.cfg.StaticKeys)
+		if err != nil {
+			return nil, fmt.Errorf("broker: %s: %w", EnvStaticKeys, err)
+		}
+		return static, nil
+	case identity.ProviderGitHub:
+		apiURL := strings.TrimRight(s.cfg.GitHubAPIURL, "/")
+		if apiURL == "" {
+			apiURL = keys.DefaultGitHubAPIURL
+		}
+		return keys.NewCache(keys.CacheConfig{
+			Source: &keys.GitHub{APIURL: apiURL, Token: s.cfg.GitHubOrgToken, Logger: s.log},
+			TTL:    brokerKeyTTL,
+			Clock:  s.now,
+		}), nil
+	}
+	return nil, nil
+}
+
+// KeyResolver returns the resolver the broker finds the SSH keys of a login
+// with. It is nil for a provider that has no key source.
+func (s *Service) KeyResolver() keys.Prober { return s.keys }
+
 // NewService returns the broker API over st, with provider as the one
 // identity provider. appender is the single audit writer of this broker; nil
 // switches the audit log off. Fields of cfg that are not set take their
@@ -132,8 +186,16 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.keys == nil {
+		r, err := s.defaultKeyResolver()
+		if err != nil {
+			return nil, err
+		}
+		s.keys = r
+	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
+	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
 	return s, nil
 }
@@ -165,6 +227,10 @@ func (s *Service) Info() wire.InfoReply {
 		Auth: wire.InfoAuth{
 			Provider:   s.provider.Name(),
 			DeviceFlow: deviceFlow,
+		},
+		Signing: wire.InfoSigning{
+			Algorithms:    []string{wire.AlgHMAC, wire.AlgSSHSig},
+			RequireSigned: s.cfg.RequireSigned,
 		},
 		Limits: wire.InfoLimits{
 			MaxMessageBytes:   s.cfg.MaxMessageBytes,

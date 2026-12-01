@@ -33,10 +33,22 @@ peerbus moves messages between AI agents that act on what they receive, so who m
 - an edited audit chain that `peerbus audit verify` reports as intact
 - the broker, the CLI or an adapter writing a token, the HMAC secret or a message body to its log
 - a stored token sent to a broker other than the one that issued it
+- a receiver showing `signed` for an `sshsig` message whose signature does not verify over the exact payload, whose value is not the canonical base64 of its blob, or whose embedded key the receiver did not bind itself, from its own pins or from the GitHub keys of the sender's login that it fetched at its own GitHub API address
+- a receiver taking a key, a key source, a GitHub API address or a tier from anything the broker says: `attestation.sig_check`, `attestation.key_fp`, the `info` reply after `peerbus login`, or a redirect
+- a broker that controls the broker host making a receiver show a message as `signed (sshsig)` from a sender whose key it does not hold
+- the broker storing a post as `sig_check: verified` for a key that is not one of the authenticated caller's keys, or binding the key to the payload's `from` instead of the caller
+- a receiver under `PEERBUS_ACCEPT=signed` acknowledging a message whose keys could not be fetched, or showing an `attested` one
+- a private key, or anything else put in `PEERBUS_SSH_KEY` that is neither a fingerprint nor the path of a file, printed by a command or an adapter
 
 Out of scope:
 
-- anything done by a party that holds the shared HMAC secret. Every peer of the group holds it, so the `signed` tier proves "someone who holds the secret sent this", not which sender. A holder can sign as any sender. Per-sender signatures are planned for a later release.
+- anything done by a party that holds the shared HMAC secret. Every peer of the group holds it, so the `signed (hmac-sha256)` tier proves "someone who holds the secret sent this", not which sender. A holder can sign as any sender. Per-sender signatures are the `sshsig` tier.
+- anything done with a sender's own SSH key by whoever holds it (a stolen key signs until it is removed from GitHub and the caches below expire, or until the pin is removed).
+- the replay of a genuine `signed (sshsig)` message, by the broker or by anyone who can read the log, to the same receiver after its id was forgotten, to another receiver of the same topic, or to another broker of the same GitHub user (a direct message replayed into another session is `invalid`, and that is in scope above). A signature proves authorship of the payload, not freshness.
+- the windows of the key caches: a key removed from GitHub that still binds for up to 1 hour (24 hours while GitHub fails, 10 minutes on the broker), and a key added on GitHub that is `attested` within the miss-refresh window of the last fetch (10 minutes on a client, 1 minute on the broker).
+- the binding of a GitHub key to a login name rather than to the account: a renamed or released name taken by another account, and a user outside the broker's org policy, are not detected by receivers.
+- a receiver of a GitHub Enterprise broker that looks keys up on github.com because neither `PEERBUS_GITHUB_API_URL` nor `peerbus login --github-api-url` names the instance. `peerbus status` and the adapter's start log warn about it.
+- a FIDO key whose user-presence flag says a person touched it, not who.
 - a forged `attested` message from a compromised or malicious broker. `attested` means the broker vouches for the sender and nothing more.
 - plain HTTP traffic read on the network. The broker has no TLS: put it behind a TLS proxy, or on a private network, when it is reachable beyond one machine. Tokens and bodies are exposed otherwise.
 - message bodies being readable by the broker host and in the database. Bodies are signed, not encrypted.
@@ -45,4 +57,4 @@ Out of scope:
 - any identity reading or posting to any topic. Topics have no access control by design.
 - what an agent does with a genuine message it receives, including instructions in the message body. Escalation and trust policy belong to the consuming agent's prompt.
 - duplicate deliveries. Delivery is at-least-once by design and clients drop repeated ids.
-- anything that needs an attacker who already controls the broker host or a peer's machine
+- anything that needs an attacker who already controls a peer's machine, or the broker host, except the `sshsig` guarantees above, which are meant to hold against a compromised broker

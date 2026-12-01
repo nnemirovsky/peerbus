@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/keys"
+	"golang.org/x/crypto/ssh"
 )
 
 // lockPath is the lock file of a config directory.
@@ -383,5 +386,110 @@ func TestSessionUseConcurrently(t *testing.T) {
 	}
 	if len(got) != len(want) {
 		t.Errorf("%d bindings in the file, want %d", len(got), len(want))
+	}
+}
+
+// TestUpdateKeyCacheKeepsBothSaves: two processes that save the key cache at
+// the same moment keep each other's entries.
+func TestUpdateKeyCacheKeepsBothSaves(t *testing.T) {
+	dir := t.TempDir()
+	const logins = 8
+	var wg sync.WaitGroup
+	for i := range logins {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			snap := keys.Snapshot{"https://api.example": {
+				fmt.Sprintf("user%d", i): {Keys: []string{}, Sources: []keys.Source{}, Fetched: time.Unix(int64(100+i), 0).UTC()},
+			}}
+			if err := UpdateKeyCache(context.Background(), dir, func(into keys.Snapshot) { MergeKeyCache(into, snap) }); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := LoadKeyCache(dir)["https://api.example"]; len(got) != logins {
+		t.Fatalf("the cache holds %d entries, want %d: %v", len(got), logins, got)
+	}
+}
+
+// TestMergeKeyCacheKeepsTheNewerEntry and a corrupt file is ignored.
+func TestMergeKeyCacheKeepsTheNewerEntry(t *testing.T) {
+	older := keys.EntrySnapshot{Keys: []string{"a"}, Sources: []keys.Source{keys.SourceGitHubAuth}, Fetched: time.Unix(1, 0).UTC()}
+	newer := keys.EntrySnapshot{Keys: []string{"b"}, Sources: []keys.Source{keys.SourceGitHubAuth}, Fetched: time.Unix(2, 0).UTC()}
+	into := keys.Snapshot{"s": {"alice": newer}}
+	MergeKeyCache(into, keys.Snapshot{"s": {"alice": older}})
+	if into["s"]["alice"].Keys[0] != "b" {
+		t.Fatalf("an older entry replaced a newer one: %v", into)
+	}
+	into = keys.Snapshot{"s": {"alice": older}}
+	MergeKeyCache(into, keys.Snapshot{"s": {"alice": newer}})
+	if into["s"]["alice"].Keys[0] != "b" {
+		t.Fatalf("a newer entry did not replace an older one: %v", into)
+	}
+}
+
+func TestLoadKeyCacheIgnoresACorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, keyCacheFile), []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadKeyCache(dir); len(got) != 0 {
+		t.Fatalf("LoadKeyCache = %v, want an empty cache", got)
+	}
+	if err := UpdateKeyCache(context.Background(), dir, func(keys.Snapshot) {}); err != nil {
+		t.Fatalf("UpdateKeyCache over a corrupt file: %v", err)
+	}
+}
+
+func TestUpdatePins(t *testing.T) {
+	dir := t.TempDir()
+	_, pub := newTestSSHSigner(t)
+	line := string(ssh.MarshalAuthorizedKey(pub))
+	add := func(broker string) {
+		t.Helper()
+		err := UpdatePins(context.Background(), dir, func(p *keys.Pins) (bool, error) {
+			_, err := p.Add(broker, "bob", line)
+			return true, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("http://one.example")
+	add("http://two.example")
+	p, err := LoadPins(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Keys("http://one.example", "bob")) != 1 || len(p.Keys("http://two.example", "bob")) != 1 || len(p.Keys("http://three.example", "bob")) != 0 {
+		t.Fatalf("pins = %v", p)
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(filepath.Join(dir, pinsFile)); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("pins.json: %v, %v; want 0600", info, err)
+		}
+	}
+	// nothing is written when fn reports no change, or fails
+	before, _ := os.ReadFile(filepath.Join(dir, pinsFile))
+	if err := UpdatePins(context.Background(), dir, func(*keys.Pins) (bool, error) { return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdatePins(context.Background(), dir, func(p *keys.Pins) (bool, error) {
+		p.Remove("http://one.example", "bob", ssh.FingerprintSHA256(pub))
+		return true, errors.New("boom")
+	}); err == nil {
+		t.Fatal("an error of fn was swallowed")
+	}
+	if after, _ := os.ReadFile(filepath.Join(dir, pinsFile)); string(after) != string(before) {
+		t.Fatalf("pins.json changed without a save:\n%s\n%s", before, after)
+	}
+	// a corrupt file is a *ConfigError
+	if err := os.WriteFile(filepath.Join(dir, pinsFile), []byte("[1]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var ce *ConfigError
+	if err := UpdatePins(context.Background(), dir, func(*keys.Pins) (bool, error) { return true, nil }); !errors.As(err, &ce) {
+		t.Fatalf("err = %v, want a *ConfigError", err)
 	}
 }

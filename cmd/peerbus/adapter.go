@@ -70,11 +70,12 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 
 	// the configuration every client process needs, resolved as the CLI
 	// commands resolve it
-	d, err := cli.Dial(cli.Flags{}, getenv, env.Cwd)
+	d, err := cli.Dial(cli.Flags{}, getenv, env.Cwd, env.Clock)
 	if err != nil {
 		return usage("%v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	logKeys(logger, d)
 	var push adapter.PushDecision
 	if *mode == adapter.ModeCC {
 		// decided once, here: the mode never looks at the process tree
@@ -93,6 +94,7 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		Login:     d.Login,
 		Signer:    d.Signer,
 		Verifiers: d.Verifiers,
+		Accept:    d.Accept,
 		Stdin:     env.Stdin,
 		Stdout:    env.Stdout,
 		Push:      push.On,
@@ -112,4 +114,15 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		return cli.ExitFailed
 	}
 	return cli.ExitOK
+}
+
+// logKeys says at start where the adapter signs from and where it takes the
+// keys of its senders from, so a receiver that checks nothing against GitHub
+// is not a surprise. The words are the ones of `peerbus status`.
+func logKeys(logger *slog.Logger, d cli.Dialed) {
+	desc := cli.DescribeKeys(d.Resolved, d.SSHFingerprint, d.SSHSource.String())
+	logger.Info("signing and verification", "signing", desc.Signing, "sender_keys", desc.SenderKeys, "accept", desc.Accept)
+	if desc.Warning != "" {
+		logger.Warn(desc.Warning)
+	}
 }

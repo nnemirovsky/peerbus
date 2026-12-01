@@ -138,19 +138,21 @@ func (s *Store) Append(row MessageRow, createTopic bool) (AppendResult, error) {
 }
 
 // lookupDuplicate looks for a stored message with the id of row. It returns
-// the stored position with Duplicate set when the payload bytes match,
-// ErrIDConflict when they differ, and a zero result when the id is free.
+// the stored position with Duplicate set when the payload bytes and the
+// signature (algorithm and value) match, ErrIDConflict when either differs,
+// and a zero result when the id is free.
 func lookupDuplicate(tx *sql.Tx, row MessageRow) (AppendResult, error) {
 	var res AppendResult
 	var payload []byte
-	err := tx.QueryRow(`SELECT log_id, seq, payload FROM messages WHERE id = ?`, row.ID).
-		Scan(&res.LogID, &res.Seq, &payload)
+	var sigAlg, sigValue string
+	err := tx.QueryRow(`SELECT log_id, seq, payload, sig_alg, sig_value FROM messages WHERE id = ?`, row.ID).
+		Scan(&res.LogID, &res.Seq, &payload, &sigAlg, &sigValue)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return AppendResult{}, nil
 	case err != nil:
 		return AppendResult{}, err
-	case !bytes.Equal(payload, row.Payload):
+	case !bytes.Equal(payload, row.Payload) || sigAlg != row.SigAlg || sigValue != row.SigValue:
 		return AppendResult{}, ErrIDConflict
 	}
 	res.Duplicate = true

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -32,6 +33,9 @@ type pendingLogin struct {
 	Handle    string    `json:"handle"`
 	Interval  int       `json:"interval"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// GitHubAPIURL is the --github-api-url (or PEERBUS_GITHUB_API_URL) of
+	// `login --start`, recorded by --finish unless that names its own.
+	GitHubAPIURL string `json:"github_api_url,omitempty"`
 }
 
 // Outcomes of polling a login that are not a token.
@@ -49,6 +53,9 @@ type loginOptions struct {
 	finish     bool
 	asJSON     bool
 	wait       time.Duration
+	// githubAPIURL is the GitHub API address to record for a github
+	// provider: --github-api-url, else PEERBUS_GITHUB_API_URL.
+	githubAPIURL string
 }
 
 // loginFlags parses the flags of `peerbus login` and refuses the
@@ -62,8 +69,20 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	fs.BoolVar(&o.finish, "finish", false, "complete a login that --start began")
 	fs.BoolVar(&o.asJSON, "json", false, "with --start: print one JSON object")
 	fs.DurationVar(&o.wait, "wait", defaultFinishWait, "with --finish: how long to wait for the approval")
+	fs.StringVar(&o.githubAPIURL, "github-api-url", "",
+		"the GitHub API address to look sender keys up at, for a GitHub Enterprise broker (default: "+
+			EnvGitHubAPIURL+", else github.com)")
 	if err := parse(fs, args); err != nil {
 		return o, err
+	}
+	if o.githubAPIURL == "" {
+		o.githubAPIURL = a.getenv(EnvGitHubAPIURL)
+	}
+	if o.githubAPIURL != "" {
+		if !validGitHubAPIURL(o.githubAPIURL) {
+			return o, usagef("%s", errGitHubAPIURL)
+		}
+		o.githubAPIURL = strings.TrimRight(o.githubAPIURL, "/")
 	}
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
@@ -95,7 +114,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return err
 	}
 	if o.finish {
-		return a.loginFinish(ctx, r, o.wait)
+		return a.loginFinish(ctx, r, o.wait, o.githubAPIURL)
 	}
 	if r.URL == "" {
 		return usagef("no broker address: pass --url or set %s", EnvURL)
@@ -111,21 +130,21 @@ func (a *app) login(ctx context.Context, args []string) error {
 			return failf("this broker uses the %s provider, which has no device-flow login: "+
 				"use `peerbus login --token-stdin`", info.Auth.Provider)
 		}
-		return a.loginWithToken(ctx, r)
+		return a.loginWithToken(ctx, r, info.Auth.Provider, o.githubAPIURL)
 	}
-	return a.loginDevice(ctx, c, r, o)
+	return a.loginDevice(ctx, c, r, o, info)
 }
 
 // loginDevice begins a device-flow login. With --start it records the login
 // and returns; otherwise it shows the code and waits for the approval.
-func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o loginOptions) error {
+func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o loginOptions, info wire.InfoReply) error {
 	begun, err := c.DeviceStart(ctx)
 	if err != nil {
 		return failWrap(err, "cannot start the login")
 	}
 	expires := a.now().Add(time.Duration(begun.ExpiresIn) * time.Second)
 	if o.start {
-		return a.loginStart(r, begun, expires, o.asJSON)
+		return a.loginStart(r, begun, expires, o.asJSON, o.githubAPIURL)
 	}
 	_, _ = fmt.Fprintf(a.stderr(), "Open %s and enter the code %s\nWaiting for the approval (the code expires at %s)...\n",
 		begun.VerificationURI, begun.UserCode, expires.UTC().Format(time.RFC3339))
@@ -133,12 +152,12 @@ func (a *app) loginDevice(ctx context.Context, c *client.Client, r Resolved, o l
 	if err != nil {
 		return loginError(err)
 	}
-	return a.saveLogin(ctx, r, reply)
+	return a.saveLogin(ctx, r, reply, info.Auth.Provider, o.githubAPIURL)
 }
 
 // loginWithToken logs in with a token read from stdin, after the broker
 // accepted it.
-func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
+func (a *app) loginWithToken(ctx context.Context, r Resolved, provider, githubAPIURL string) error {
 	token, err := a.readSecret(ctx, maxSecretStdin)
 	if err != nil {
 		return err
@@ -150,14 +169,29 @@ func (a *app) loginWithToken(ctx context.Context, r Resolved) error {
 	if err != nil {
 		return failWrap(err, "the broker did not accept the token")
 	}
-	return a.saveLogin(ctx, r, wire.DevicePollReply{Token: token, Login: who.Login})
+	return a.saveLogin(ctx, r, wire.DevicePollReply{Token: token, Login: who.Login}, provider, githubAPIURL)
 }
 
 // saveLogin stores the token of a completed login, keeping the HMAC secret
-// and replacing everything else that identifies the login.
-func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollReply) error {
+// and replacing everything else that identifies the login. provider is the
+// one the broker named in its info; it is recorded with the URL and is the
+// only place a client learns whether to ask GitHub for keys. githubAPIURL is
+// the user's own GitHub API address (--github-api-url or
+// PEERBUS_GITHUB_API_URL), recorded for a github provider only; without one,
+// a login again to the same broker keeps the recorded address. The broker
+// never names one.
+func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollReply, provider, githubAPIURL string) error {
 	err := UpdateCredentials(ctx, r.ConfigDir, func(c *Credentials) error {
-		c.URL, c.Token, c.Login = r.URL, reply.Token, reply.Login
+		if githubAPIURL == "" && sameBroker(c.URL, r.URL) {
+			// a login again to the same broker keeps the address the user
+			// gave before
+			githubAPIURL = c.GitHubAPIURL
+		}
+		if provider != providerGitHub {
+			githubAPIURL = ""
+		}
+		c.URL, c.Token, c.Login, c.Provider = r.URL, reply.Token, reply.Login, provider
+		c.GitHubAPIURL = githubAPIURL
 		return nil
 	})
 	if err != nil {
@@ -169,8 +203,11 @@ func (a *app) saveLogin(ctx context.Context, r Resolved, reply wire.DevicePollRe
 
 // loginStart records a begun device-flow login and tells the user how to
 // approve it.
-func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.Time, asJSON bool) error {
-	pending := pendingLogin{URL: r.URL, Handle: begun.Handle, Interval: begun.Interval, ExpiresAt: expires.UTC()}
+func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.Time, asJSON bool, githubAPIURL string) error {
+	pending := pendingLogin{
+		URL: r.URL, Handle: begun.Handle, Interval: begun.Interval, ExpiresAt: expires.UTC(),
+		GitHubAPIURL: githubAPIURL,
+	}
 	if err := writeJSON(r.ConfigDir, pendingLoginFile, pending); err != nil {
 		return failWrap(err, "cannot save the pending login")
 	}
@@ -194,7 +231,7 @@ func (a *app) loginStart(r Resolved, begun wire.DeviceStartReply, expires time.T
 }
 
 // loginFinish completes a login that --start began.
-func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration) error {
+func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration, githubAPIURL string) error {
 	var pending pendingLogin
 	path := filepath.Join(r.ConfigDir, pendingLoginFile)
 	data, err := os.ReadFile(path)
@@ -214,7 +251,17 @@ func (a *app) loginFinish(ctx context.Context, r Resolved, wait time.Duration) e
 		pending.ExpiresAt, a.now().Add(wait), false)
 	switch {
 	case err == nil:
-		if err := a.saveLogin(ctx, r, reply); err != nil {
+		provider := ""
+		if info, ierr := c.Info(ctx); ierr != nil {
+			_, _ = fmt.Fprintf(a.stderr(), "warning: cannot read the broker's provider (%v): "+
+				"signatures will be checked against pins only; run `peerbus login` again to record it\n", ierr)
+		} else {
+			provider = info.Auth.Provider
+		}
+		if githubAPIURL == "" {
+			githubAPIURL = pending.GitHubAPIURL
+		}
+		if err := a.saveLogin(ctx, r, reply, provider, githubAPIURL); err != nil {
 			return err
 		}
 		return removeFile(r.ConfigDir, pendingLoginFile)

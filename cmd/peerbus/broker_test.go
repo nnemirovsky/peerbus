@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +32,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // testTimeout bounds every wait of these tests for a broker.
@@ -42,6 +46,7 @@ var brokerEnv = []string{
 	broker.EnvGitHubOrgToken, broker.EnvGitHubRecheck, broker.EnvGitHubURL, broker.EnvGitHubAPIURL,
 	broker.EnvTokenTTL, broker.EnvRetention, broker.EnvSessionTTL, broker.EnvRateLimit,
 	broker.EnvRateWindow, broker.EnvMaxMessageBytes, broker.EnvLegacyTokens, cli.EnvHMACSecret,
+	broker.EnvStaticKeys, broker.EnvRequireSigned,
 }
 
 // setBrokerEnv clears the broker's variables and sets the given ones, until
@@ -348,6 +353,32 @@ func TestBrokerServe_ConfigErrors(t *testing.T) {
 			"a static token that is too short",
 			map[string]string{broker.EnvStaticTokens: "alice:short-token"},
 			[]string{broker.EnvStaticTokens, "entry 1"},
+		},
+		{
+			"static keys on a github broker",
+			map[string]string{
+				broker.EnvGitHubClientID: "Iv1.0123456789abcdef", broker.EnvGitHubAllowedUsers: "alice",
+				broker.EnvStaticKeys: "alice=ssh-ed25519 AAAA",
+			},
+			[]string{broker.EnvStaticKeys, "static provider"},
+		},
+		{
+			"static keys of a login without a token",
+			map[string]string{
+				broker.EnvStaticTokens: "alice:" + staticToken("alice"),
+				broker.EnvStaticKeys:   "bob=" + testPublicKey(t),
+			},
+			[]string{broker.EnvStaticKeys, `"bob"`},
+		},
+		{
+			"static keys that are not keys",
+			map[string]string{broker.EnvStaticTokens: "alice:" + staticToken("alice"), broker.EnvStaticKeys: "alice=nope"},
+			[]string{broker.EnvStaticKeys},
+		},
+		{
+			"a require-signed value that is not a switch",
+			map[string]string{broker.EnvStaticTokens: "alice:" + staticToken("alice"), broker.EnvRequireSigned: "maybe"},
+			[]string{broker.EnvRequireSigned},
 		},
 		{
 			"github without an allowlist",
@@ -808,5 +839,84 @@ func TestBrokerAuditVerify(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "audit chain BROKEN") {
 		t.Fatalf("stdout = %q, want 'audit chain BROKEN'", out.String())
+	}
+}
+
+// testPublicKey returns a fresh ed25519 public key in authorized_keys form.
+func testPublicKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+}
+
+// TestBrokerKeyTokenWarning: a GitHub broker without an org token is warned
+// about its key lookups; a broker with a token, and a static one, are not.
+func TestBrokerKeyTokenWarning(t *testing.T) {
+	github := broker.Config{GitHubClientID: "Iv1.0123456789abcdef", GitHubAllowedUsers: []string{"alice"}}
+	if w := brokerKeyTokenWarning(github); !strings.Contains(w, broker.EnvGitHubOrgToken) || !strings.Contains(w, "60") {
+		t.Errorf("warning for a github broker without a token = %q, want it to name %s and the limit", w, broker.EnvGitHubOrgToken)
+	}
+	github.GitHubOrgToken = "org-token"
+	if w := brokerKeyTokenWarning(github); w != "" {
+		t.Errorf("warning for a github broker with a token = %q, want none", w)
+	}
+	if w := brokerKeyTokenWarning(broker.Config{StaticTokens: "alice:" + staticToken("alice")}); w != "" {
+		t.Errorf("warning for a static broker = %q, want none", w)
+	}
+	if w := brokerKeyTokenWarning(broker.Config{}); w != "" {
+		t.Errorf("warning for a broker with no provider = %q, want none", w)
+	}
+}
+
+// TestBrokerServe_NoTokenWarning: serve prints the warning for a GitHub
+// broker without a token before it starts, and not for one with a token.
+func TestBrokerServe_NoTokenWarning(t *testing.T) {
+	env := map[string]string{
+		broker.EnvGitHubClientID: "Iv1.0123456789abcdef", broker.EnvGitHubAllowedUsers: "alice",
+		broker.EnvListen: "127.0.0.1:0",
+	}
+	for _, withToken := range []bool{false, true} {
+		e := maps.Clone(env)
+		if withToken {
+			e[broker.EnvGitHubOrgToken] = "org-token"
+		}
+		setBrokerEnv(t, e)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // the broker stops as soon as it has started
+		var out, errb bytes.Buffer
+		// exit 0 shows the serve got as far as the warning would be, so no
+		// warning in the with-token run is no early failure
+		if code := serveUntil(ctx, []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 0 {
+			t.Fatalf("with a token = %v: serve exited %d, want 0; stderr:\n%s", withToken, code, errb.String())
+		}
+		if got := strings.Contains(errb.String(), "warning: "+broker.EnvGitHubOrgToken); got == withToken {
+			t.Errorf("with a token = %v: warning printed = %v, stderr:\n%s", withToken, got, errb.String())
+		}
+	}
+}
+
+// TestAssembledBroker_Signing: the info of the broker reports the signing
+// switch, and a static broker answers for its configured keys.
+func TestAssembledBroker_Signing(t *testing.T) {
+	pub := testPublicKey(t)
+	b, _ := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"), map[string]string{
+		broker.EnvStaticTokens:  "alice:" + staticToken("alice"),
+		broker.EnvStaticKeys:    "Alice=" + pub,
+		broker.EnvRequireSigned: "on",
+	})
+	info := b.svc.Info()
+	if !info.Signing.RequireSigned || !slices.Equal(info.Signing.Algorithms, []string{wire.AlgHMAC, wire.AlgSSHSig}) {
+		t.Errorf("signing = %+v, want require_signed with both algorithms", info.Signing)
+	}
+	set, err := b.svc.KeyResolver().Keys(context.Background(), "alice", "")
+	if err != nil || len(set.Keys) != 1 {
+		t.Errorf("Keys(alice) = %+v, %v, want the configured key", set, err)
 	}
 }

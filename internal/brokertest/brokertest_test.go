@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +19,9 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
 )
 
 // timeout bounds every request and every wait of these tests.
@@ -381,4 +386,97 @@ func TestClose(t *testing.T) {
 	if _, err := b.Store().GetIdentity("alice"); err == nil {
 		t.Error("the store is still open after Close")
 	}
+}
+
+// testKey returns a fresh ed25519 public key.
+func testKey(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	return key
+}
+
+// TestKeys: a GitHub broker finds keys at the fake GitHub, on the clock of
+// the test and never at the real one, and a static broker reads the keys it
+// was given. Both report their signing info.
+func TestKeys(t *testing.T) {
+	t.Run("github", func(t *testing.T) {
+		b := brokertest.New(t, brokertest.WithGitHub(identity.Policy{AllowedUsers: []string{"alice"}}),
+			brokertest.WithConfig(func(c *broker.Config) { c.RequireSigned = true }))
+		key := testKey(t)
+		b.GitHub().AddUser("alice", 1001)
+		b.GitHub().AddSigningKey("alice", key)
+		fp := ssh.FingerprintSHA256(key)
+
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		set, err := b.Service().KeyResolver().Keys(ctx, "alice", fp)
+		if err != nil || set.Source[fp] != keys.SourceGitHubSigning {
+			t.Fatalf("Keys = %+v, %v, want the signing key", set, err)
+		}
+		before := len(b.GitHub().Requests())
+		if _, err := b.Service().KeyResolver().Keys(ctx, "alice", fp); err != nil {
+			t.Fatalf("Keys again: %v", err)
+		}
+		if after := len(b.GitHub().Requests()); after != before {
+			t.Errorf("a second lookup made %d requests, want it served from the cache", after-before)
+		}
+		// The cache runs on the clock of the test: after its TTL the entry is
+		// asked for again.
+		b.Advance(11 * time.Minute)
+		if _, err := b.Service().KeyResolver().Keys(ctx, "alice", fp); err != nil {
+			t.Fatalf("Keys after the TTL: %v", err)
+		}
+		if after := len(b.GitHub().Requests()); after == before {
+			t.Error("an entry older than its TTL was served without a request")
+		}
+
+		info := getInfo(t, b)
+		if !info.Signing.RequireSigned || !slices.Equal(info.Signing.Algorithms, []string{wire.AlgHMAC, wire.AlgSSHSig}) {
+			t.Errorf("info.signing = %+v", info.Signing)
+		}
+	})
+	t.Run("static", func(t *testing.T) {
+		key := testKey(t)
+		b := brokertest.New(t, brokertest.WithStaticKeys(map[string][]ssh.PublicKey{"alice": {key}}))
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		set, err := b.Service().KeyResolver().Keys(ctx, "alice", "")
+		if err != nil || len(set.Keys) != 1 || set.Source[ssh.FingerprintSHA256(key)] != keys.SourceStatic {
+			t.Fatalf("Keys(alice) = %+v, %v, want the configured key", set, err)
+		}
+		if set, err := b.Service().KeyResolver().Keys(ctx, "bob", ""); err != nil || len(set.Keys) != 0 {
+			t.Errorf("Keys(bob) = %+v, %v, want an empty set", set, err)
+		}
+		if info := getInfo(t, b); info.Signing.RequireSigned {
+			t.Errorf("info.signing = %+v, want require_signed off", info.Signing)
+		}
+	})
+}
+
+// getInfo reads the info of the broker.
+func getInfo(t *testing.T, b *brokertest.Broker) wire.InfoReply {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.URL()+wire.PathInfo, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET info: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var info wire.InfoReply
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode info: %v", err)
+	}
+	return info
 }

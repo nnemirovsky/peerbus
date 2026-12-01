@@ -2,8 +2,11 @@ package client
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/trust"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -14,13 +17,30 @@ const (
 	DefaultMinBackoff = 100 * time.Millisecond
 	// DefaultMaxBackoff is the longest pause between two attaches.
 	DefaultMaxBackoff = 5 * time.Second
+	// DefaultHeldPause is the shortest pause before a log held back is read
+	// again: the failure backoff of the key cache, during which a lookup of
+	// the same login fails again without asking the key source, so reading
+	// the log sooner would only make the broker send it (and write a
+	// deliver audit row for each record) once more for nothing.
+	DefaultHeldPause = keys.DefaultFailBackoff
 )
 
 // Follower keeps the event stream of one session attached and hands every
 // record to a handler, one at a time, in arrival order.
 //
 // A record is acked only after the handler returned nil (or after it was
-// dropped as invalid or as a duplicate). When the handler fails, the follower
+// dropped as invalid, as a duplicate, or as not signed under AcceptSigned). A
+// record that a receiver under AcceptSigned could not check (its keys could
+// not be looked up) holds back its own log: it is not acked, and the records
+// behind it in that log are skipped (neither handed to the handler nor
+// acked), while the records of every other log are consumed as usual. After
+// a pause the follower closes the stream and attaches again at once, so the
+// log held back is read again from its cursor; the pause is the backoff,
+// which grows while records stay unchecked, and at least HeldPause. The
+// stream is never closed for that before its caught-up: the broker sends the
+// backlog log by log, and a held log whose backlog takes longer than the
+// pause to arrive would otherwise end every attach before the logs behind
+// it. When the handler fails, the follower
 // forgets the id, acks nothing, processes nothing behind the record, closes
 // the stream and attaches again, so the broker sends everything from the
 // cursor and nothing is lost. The backlog arrives as a plain sequence of
@@ -54,6 +74,14 @@ type Follower struct {
 	// MinBackoff and MaxBackoff bound the jittered exponential pause
 	// between attaches. Zero means 100 ms and 5 s.
 	MinBackoff, MaxBackoff time.Duration
+	// HeldPause is the shortest pause before a log held back is read again.
+	// Zero means DefaultHeldPause.
+	HeldPause time.Duration
+
+	// afterFunc starts the pause of a held log: it calls fn after d and
+	// returns the function that stops it. Nil means time.AfterFunc; tests
+	// replace it to end the pause at a moment of their choosing.
+	afterFunc func(d time.Duration, fn func()) (stop func() bool)
 }
 
 // Run follows the session until it must stop. It returns nil after a
@@ -64,9 +92,15 @@ type Follower struct {
 func (f *Follower) Run(ctx context.Context) error {
 	backoff := NewBackoff(f.MinBackoff, f.MaxBackoff, DefaultMinBackoff, DefaultMaxBackoff)
 	for {
-		stop, caughtUp, err := f.attach(ctx)
+		stop, caughtUp, heldBack, err := f.attach(ctx, backoff)
 		if stop {
 			return err
+		}
+		if heldBack {
+			// the attach paused for the backoff already, while it went on
+			// with the other logs; the backoff keeps growing while a record
+			// stays unchecked
+			continue
 		}
 		if caughtUp {
 			backoff.Reset()
@@ -83,24 +117,41 @@ func fatal(err error) bool {
 }
 
 // attach runs one stream until it ends. stop says Run must return err;
-// caughtUp says the stream got through its backlog.
-func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) {
+// caughtUp says the stream got through its backlog; heldBack says the stream
+// was ended to read a log held back again, after a pause of backoff.
+func (f *Follower) attach(ctx context.Context, backoff *Backoff) (stop, caughtUp, heldBack bool, err error) {
 	stream, err := f.Client.Stream(ctx, f.Session)
 	if err != nil {
 		if ctx.Err() != nil {
-			return true, false, ctx.Err()
+			return true, false, false, ctx.Err()
 		}
-		return fatal(err), false, err
+		return fatal(err), false, false, err
 	}
 	defer func() { _ = stream.Close() }()
+
+	// held is the logs held back by a record that could not be checked; the
+	// first one starts the pause after which the stream is ended, once it
+	// is through its backlog: due says the pause is over, backlogDone that
+	// caught-up came, and whichever comes second ends the stream
+	var held Holdback
+	var reread, due, backlogDone atomic.Bool
+	var stopPause func() bool
+	defer func() {
+		if stopPause != nil {
+			stopPause()
+		}
+	}()
 
 	for {
 		ev, err := stream.Next()
 		if err != nil {
 			if ctx.Err() != nil {
-				return true, caughtUp, ctx.Err()
+				return true, caughtUp, false, ctx.Err()
 			}
-			return false, caughtUp, err
+			if reread.Load() {
+				return false, caughtUp, true, nil
+			}
+			return false, caughtUp, false, err
 		}
 		switch ev := ev.(type) {
 		case Hello:
@@ -114,32 +165,83 @@ func (f *Follower) attach(ctx context.Context) (stop, caughtUp bool, err error) 
 			// lost: it will not be redelivered, so it must not shadow a
 			// later replay.
 			f.Receiver.ForgetAll()
+			backlogDone.Store(true)
+			if due.Load() {
+				// the pause ended while the backlog was still coming
+				reread.Store(true)
+				return false, caughtUp, true, nil
+			}
 		case Replaced:
 			if f.OnReplaced != nil {
 				f.OnReplaced()
 			}
-			return true, caughtUp, nil
+			return true, caughtUp, false, nil
 		case Error:
 			if fatal(ev.Err) {
-				return true, caughtUp, ev.Err
+				return true, caughtUp, false, ev.Err
 			}
-			return false, caughtUp, ev.Err
+			return false, caughtUp, false, ev.Err
 		case Message:
-			if err := f.consume(ctx, ev.Message); err != nil {
-				if ctx.Err() != nil {
-					return true, caughtUp, ctx.Err()
+			if held.Holds(ev.Log) {
+				// behind a record that could not be checked: neither
+				// handled nor acked, it comes again after the next attach
+				continue
+			}
+			err := f.consume(ctx, ev.Message)
+			var unchecked *UncheckedError
+			switch {
+			case err == nil:
+			case ctx.Err() != nil:
+				return true, caughtUp, false, ctx.Err()
+			case errors.As(err, &unchecked):
+				held.Hold(unchecked)
+				if stopPause == nil {
+					stopPause = f.startPause(f.heldPause(backoff), func() {
+						due.Store(true)
+						if backlogDone.Load() {
+							reread.Store(true)
+							_ = stream.Close()
+						}
+					})
 				}
-				return fatal(err), caughtUp, err
+			default:
+				return fatal(err), caughtUp, false, err
 			}
 		}
 	}
 }
 
+// startPause calls fn after d and returns the function that stops it.
+func (f *Follower) startPause(d time.Duration, fn func()) func() bool {
+	if f.afterFunc != nil {
+		return f.afterFunc(d, fn)
+	}
+	return time.AfterFunc(d, fn).Stop
+}
+
+// heldPause returns the pause before a log held back is read again: the
+// next pause of backoff, and at least HeldPause.
+func (f *Follower) heldPause(backoff *Backoff) time.Duration {
+	least := f.HeldPause
+	if least <= 0 {
+		least = DefaultHeldPause
+	}
+	return max(backoff.Next(), least)
+}
+
 // consume handles one record: it classifies it, runs the handler for a
 // surfaced one, acks it and, once the ack is confirmed, forgets its id. A
-// non-nil error ends the stream.
+// non-nil error ends the stream, except an *UncheckedError: the record is
+// not acked, its log is held back, and it comes again after the follower
+// attached anew.
 func (f *Follower) consume(ctx context.Context, msg wire.Message) error {
-	s, surface := f.Receiver.Examine(msg)
+	s, surface, err := f.Receiver.Examine(ctx, msg)
+	if err != nil {
+		// not checkable yet: never acked, and read again after the next
+		// attach, from the cursor
+		f.Receiver.Forget(msg.ID)
+		return err
+	}
 	if surface {
 		if err := f.Handler(ctx, s); err != nil {
 			f.Receiver.Forget(msg.ID)

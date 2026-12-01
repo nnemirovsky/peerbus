@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -23,6 +24,8 @@ const (
 	EnvGitHubAllowedUsers = "PEERBUS_GITHUB_ALLOWED_USERS"
 	EnvGitHubDeniedUsers  = "PEERBUS_GITHUB_DENIED_USERS"
 	EnvGitHubOrgToken     = "PEERBUS_GITHUB_ORG_TOKEN"
+	EnvStaticKeys         = "PEERBUS_STATIC_KEYS"
+	EnvRequireSigned      = "PEERBUS_REQUIRE_SIGNED"
 	EnvGitHubRecheck      = "PEERBUS_GITHUB_RECHECK"
 	EnvGitHubURL          = "PEERBUS_GITHUB_URL"
 	EnvGitHubAPIURL       = "PEERBUS_GITHUB_API_URL"
@@ -94,6 +97,14 @@ type Config struct {
 	// selects the static provider. It holds secrets: never log it.
 	StaticTokens string
 
+	// StaticKeys is the list of SSH public keys of a static-provider broker,
+	// "login=<type> <base64> [comment];…". Only a static broker takes it, and
+	// every login in it must be in StaticTokens.
+	StaticKeys string
+	// RequireSigned makes the broker refuse a post without a broker-verified
+	// SSH signature.
+	RequireSigned bool
+
 	// GitHubClientID is the client id of the OAuth app. Setting it selects
 	// the GitHub provider.
 	GitHubClientID string
@@ -142,6 +153,9 @@ type Config struct {
 	writeTimeout  time.Duration
 	readTimeout   time.Duration
 	pageBytes     int
+	// keyTimeout is the bound on the key lookup of one send; zero means
+	// defaultKeyLookupTimeout.
+	keyTimeout time.Duration
 }
 
 // LoadConfig returns the effective configuration: base, overridden by every
@@ -156,6 +170,9 @@ func LoadConfig(base Config) (Config, error) {
 	}
 	cfg := base
 	loadText(&cfg)
+	if err := loadRequireSigned(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurations(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -183,6 +200,7 @@ func loadText(c *Config) {
 		{EnvListen, &c.ListenAddr},
 		{EnvDB, &c.DBPath},
 		{EnvStaticTokens, &c.StaticTokens},
+		{EnvStaticKeys, &c.StaticKeys},
 		{EnvGitHubClientID, &c.GitHubClientID},
 		{EnvGitHubOrgToken, &c.GitHubOrgToken},
 		{EnvGitHubURL, &c.GitHubURL},
@@ -204,6 +222,34 @@ func loadText(c *Config) {
 			*v.dst = splitList(s)
 		}
 	}
+}
+
+// loadRequireSigned replaces the require-signed switch of c with its
+// variable, when that is set and not empty.
+func loadRequireSigned(c *Config) error {
+	s := os.Getenv(EnvRequireSigned)
+	if s == "" {
+		return nil
+	}
+	on, err := ParseSwitch(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvRequireSigned, err)
+	}
+	c.RequireSigned = on
+	return nil
+}
+
+// ParseSwitch parses an on/off value: 1, true or on, and 0, false or off, in
+// any case. Any other value is an error, so a typo does not silently leave a
+// safety switch off.
+func ParseSwitch(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "on":
+		return true, nil
+	case "0", "false", "off":
+		return false, nil
+	}
+	return false, errors.New("want 1, true or on, or 0, false or off")
 }
 
 // loadDurations replaces the durations of c with their variables. A duration has
@@ -361,14 +407,35 @@ func (c Config) checkProvider() error {
 	if name == identity.ProviderStatic {
 		// The error of ParseStaticTokens names an entry by its position and
 		// never repeats a part of it.
-		if _, err := identity.ParseStaticTokens(c.StaticTokens); err != nil {
+		tokens, err := identity.ParseStaticTokens(c.StaticTokens)
+		if err != nil {
 			return fmt.Errorf("broker config: %s: %w", EnvStaticTokens, err)
 		}
-		return nil
+		return c.checkStaticKeys(tokens)
+	}
+	if c.StaticKeys != "" {
+		return fmt.Errorf("broker config: %s needs the static provider (%s); a GitHub broker takes the keys of an account from GitHub",
+			EnvStaticKeys, EnvStaticTokens)
 	}
 	if err := c.Policy().Validate(); err != nil {
 		return fmt.Errorf("broker config: the github access lists (%s, %s, %s): %w",
 			EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers, err)
+	}
+	return nil
+}
+
+// checkStaticKeys validates the static key list against the logins of the
+// static-token list. An error names an entry by its position, or by its login
+// once the login is known to be valid; it never repeats a token.
+func (c Config) checkStaticKeys(tokens map[string]string) error {
+	static, err := keys.ParseStatic(c.StaticKeys)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvStaticKeys, err)
+	}
+	for _, login := range static.Logins() {
+		if _, ok := tokens[login]; !ok {
+			return fmt.Errorf("broker config: %s: the login %q is not in %s", EnvStaticKeys, login, EnvStaticTokens)
+		}
 	}
 	return nil
 }
