@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -140,13 +141,13 @@ func TestSignGitHub(t *testing.T) {
 		{"empty encoding is hex", "X-Sig", "v0=", "", "X-Sig", hex.DecodeString},
 	}
 	// The reference value: independent of Sign's own code path.
-	ref := Signature{Format: FormatGitHub, Header: "H", Encoding: EncodingHex}.Sign(secret, body, "", 0).Get("H")
+	ref := sign(t, Signature{Format: FormatGitHub, Header: "H", Encoding: EncodingHex}, secret, body, "", 0).Get("H")
 	if len(ref) != 64 {
 		t.Fatalf("reference signature %q", ref)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := Signature{Format: FormatGitHub, Header: tt.header, Prefix: tt.pre, Encoding: tt.enc}.Sign(secret, body, "ignored", 1)
+			h := sign(t, Signature{Format: FormatGitHub, Header: tt.header, Prefix: tt.pre, Encoding: tt.enc}, secret, body, "ignored", 1)
 			if len(h) != 1 {
 				t.Fatalf("headers = %v, want exactly one", h)
 			}
@@ -176,7 +177,7 @@ func TestSignStandardVector(t *testing.T) {
 	if len(body) != 20 {
 		t.Fatalf("payload is %d bytes", len(body))
 	}
-	h := Signature{Format: FormatStandard, Header: "ignored", Prefix: "ignored", Encoding: "ignored"}.Sign(secret, body, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
+	h := sign(t, Signature{Format: FormatStandard, Header: "ignored", Prefix: "ignored", Encoding: "ignored"}, secret, body, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
 	want := map[string]string{
 		"webhook-id":        "msg_p5jXN8AQM9LWM0D4loKWxJek",
 		"webhook-timestamp": "1614265330",
@@ -227,11 +228,39 @@ func TestParseSecret(t *testing.T) {
 	}
 	// Both secret forms sign alike.
 	std := Signature{Format: FormatStandard}
-	a := std.Sign(whsec, []byte("b"), "id", 5)
-	b := std.Sign(raw, []byte("b"), "id", 5)
+	a := sign(t, std, whsec, []byte("b"), "id", 5)
+	b := sign(t, std, raw, []byte("b"), "id", 5)
 	if a.Get("webhook-signature") != b.Get("webhook-signature") {
 		t.Fatal("whsec_ form and raw form of one key sign differently")
 	}
+}
+
+// TestSignerRefusesASecretThatDoesNotParse: a signer is made only from a
+// secret ParseSecret takes, so no delivery is signed with the text of a whsec_
+// secret whose base64 part does not decode.
+func TestSignerRefusesASecretThatDoesNotParse(t *testing.T) {
+	secret := []byte("whsec_" + strings.Repeat("!", 24))
+	signer, err := Signature{Format: FormatStandard}.Signer(secret)
+	if err == nil {
+		t.Fatalf("Signer = %+v, want an error", signer)
+	}
+	if strings.Contains(err.Error(), string(secret)) {
+		t.Fatalf("error %q repeats the secret", err)
+	}
+	// The same text is a plain key for the github format.
+	if _, err := (Signature{Format: FormatGitHub}).Signer(secret); err != nil {
+		t.Fatalf("github Signer = %v", err)
+	}
+}
+
+// sign signs body as a webhook with sig and secret would.
+func sign(t *testing.T, sig Signature, secret, body []byte, id string, ts int64) http.Header {
+	t.Helper()
+	signer, err := sig.Signer(secret)
+	if err != nil {
+		t.Fatalf("Signer: %v", err)
+	}
+	return signer.Sign(body, id, ts)
 }
 
 func TestValidateHeaderName(t *testing.T) {
@@ -271,10 +300,10 @@ func TestSpecificationPrintsTheExamples(t *testing.T) {
 	}
 	text := string(doc)
 	body := `{"type":"test","delivery_id":"test_0123456789abcdef0123456789abcdef","sent_at":"2026-12-01T10:00:00Z","session":"alice/laptop"}`
-	gh := Signature{Format: FormatGitHub, Header: DefaultHeader, Prefix: DefaultPrefix, Encoding: DefaultEncoding}.
-		Sign([]byte("example-webhook-secret"), []byte(body), "", 0)
+	gh := sign(t, Signature{Format: FormatGitHub, Header: DefaultHeader, Prefix: DefaultPrefix, Encoding: DefaultEncoding},
+		[]byte("example-webhook-secret"), []byte(body), "", 0)
 	stdSecret := string(secretFrom("whsec_", "MfKQ9r8GKYqrTwjU", "PD8ILPZIo2LaLaSw"))
-	std := Signature{Format: FormatStandard}.Sign([]byte(stdSecret), []byte(`{"test": 2432232314}`),
+	std := sign(t, Signature{Format: FormatStandard}, []byte(stdSecret), []byte(`{"test": 2432232314}`),
 		"msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
 	for what, want := range map[string]string{
 		"the github body":        body,

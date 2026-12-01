@@ -85,48 +85,48 @@ var reservedHeaders = map[string]bool{
 // ValidateHeaderName checks the name of a github-format signature header: 1 to
 // 64 letters, digits and hyphens, and none of the names the delivery sets
 // itself (compared without case), nor any X-Peerbus-* name other than the
-// default. The error names the rule and never repeats the value.
+// default. The error states the rule without naming the field, which the
+// caller adds, and never repeats the value.
 func ValidateHeaderName(name string) error {
 	if !headerNamePattern.MatchString(name) {
-		return fmt.Errorf("header must be 1-64 letters, digits or hyphens")
+		return errors.New("must be 1-64 letters, digits or hyphens")
 	}
 	lower := strings.ToLower(name)
 	if reservedHeaders[lower] {
-		return fmt.Errorf("header is a name the delivery sets itself")
+		return errors.New("is a name the delivery sets itself")
 	}
 	if strings.HasPrefix(lower, peerbusHeaderPrefix) && !strings.EqualFold(name, DefaultHeader) {
-		return fmt.Errorf("header may not start with X-Peerbus-")
+		return errors.New("may not start with X-Peerbus-")
 	}
 	return nil
 }
 
-// body is the JSON of a message delivery. The member order is the order of
-// the fields, the members of the embedded item (message, broker_check, text)
-// last.
-type body struct {
+// envelope is the members every delivery body starts with: the type of the
+// delivery, its id, when it was sent and the session it is for.
+type envelope struct {
 	Type       string `json:"type"`
 	DeliveryID string `json:"delivery_id"`
 	SentAt     string `json:"sent_at"`
 	Session    string `json:"session"`
-	framing.BrokerItem
 }
 
-// testBody is the JSON of a test delivery.
-type testBody struct {
-	Type       string `json:"type"`
-	DeliveryID string `json:"delivery_id"`
-	SentAt     string `json:"sent_at"`
-	Session    string `json:"session"`
+// newEnvelope returns the envelope of a delivery of the given type sent at now.
+func newEnvelope(kind, deliveryID, session string, now time.Time) envelope {
+	return envelope{Type: kind, DeliveryID: deliveryID, SentAt: now.UTC().Format(time.RFC3339), Session: session}
+}
+
+// body is the JSON of a message delivery: the envelope, then the members of
+// the embedded item (message, broker_check, text).
+type body struct {
+	envelope
+	framing.BrokerItem
 }
 
 // Build returns the body of one message delivery to session, encoded with
 // framing.JSON. The broker's check comes from the record's attestation.
 func Build(record trust.Surfaced, deliveryID, session string, now time.Time) ([]byte, error) {
 	return framing.JSON(body{
-		Type:       "message",
-		DeliveryID: deliveryID,
-		SentAt:     now.UTC().Format(time.RFC3339),
-		Session:    session,
+		envelope:   newEnvelope("message", deliveryID, session, now),
 		BrokerItem: framing.BrokerItemOf(record),
 	})
 }
@@ -139,12 +139,7 @@ func BuildTest(session string, now time.Time) (raw []byte, deliveryID string, er
 		return nil, "", fmt.Errorf("webhook: delivery id: %w", err)
 	}
 	deliveryID = "test_" + hex.EncodeToString(id[:])
-	raw, err = framing.JSON(testBody{
-		Type:       "test",
-		DeliveryID: deliveryID,
-		SentAt:     now.UTC().Format(time.RFC3339),
-		Session:    session,
-	})
+	raw, err = framing.JSON(newEnvelope("test", deliveryID, session, now))
 	return raw, deliveryID, err
 }
 
@@ -203,7 +198,7 @@ func NewSignature(format, header, prefix, encoding string) (Signature, error) {
 	if sig.Header == "" {
 		sig.Header = DefaultHeader
 	} else if err := ValidateHeaderName(sig.Header); err != nil {
-		return sig, errors.New("header: " + strings.TrimPrefix(err.Error(), "header "))
+		return sig, errors.New("header: " + err.Error())
 	}
 	if sig.Prefix == "" {
 		sig.Prefix = DefaultPrefix
@@ -226,21 +221,35 @@ func NewSignature(format, header, prefix, encoding string) (Signature, error) {
 	return sig, nil
 }
 
+// Signer signs the deliveries of one webhook: its Signature and the HMAC key
+// of its secret. Signature.Signer is the only way to make one, so a delivery
+// is never signed with a secret that was not parsed.
+type Signer struct {
+	sig Signature
+	key []byte
+}
+
+// Signer returns the signer of a webhook with this secret, keyed with what
+// ParseSecret makes of it. Its error is the one of ParseSecret, which never
+// repeats the secret.
+func (sig Signature) Signer(secret []byte) (Signer, error) {
+	key, err := ParseSecret(sig.Format, secret)
+	if err != nil {
+		return Signer{}, err
+	}
+	return Signer{sig: sig, key: key}, nil
+}
+
 // Sign returns the signature headers of a delivery body. For FormatStandard
 // they are webhook-id (id), webhook-timestamp (ts, unix seconds) and
 // webhook-signature "v1,<base64 HMAC-SHA256(key, id.ts.body)>"; header, prefix
 // and encoding are ignored. For any other format it is the one header, named
 // Header, holding Prefix and the HMAC-SHA256 of the body in the given
 // encoding (base64 or, by default, hex).
-func (sig Signature) Sign(secret, body []byte, id string, ts int64) http.Header {
-	key, err := ParseSecret(sig.Format, secret)
-	if err != nil {
-		// A stored secret passed ParseSecret when it was set; this is not
-		// reached.
-		key = secret
-	}
+func (s Signer) Sign(body []byte, id string, ts int64) http.Header {
+	sig := s.sig
 	h := http.Header{}
-	mac := hmac.New(sha256.New, key)
+	mac := hmac.New(sha256.New, s.key)
 	if sig.Format == FormatStandard {
 		stamp := strconv.FormatInt(ts, 10)
 		mac.Write([]byte(id + "." + stamp + "."))

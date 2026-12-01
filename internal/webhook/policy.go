@@ -139,23 +139,26 @@ func validHostName(h string) bool {
 
 // AllowURL reports whether u may be a webhook URL: scheme http or https, a
 // host, no userinfo, no fragment, and a host that a name pattern matches or a
-// literal address inside a CIDR. Its errors never quote the URL.
+// literal address inside a CIDR. A destination the list does not allow is
+// ErrDestinationNotAllowed; any other error states the rule the URL breaks
+// without naming the field, which the caller adds. Its errors never quote the
+// URL.
 func (p *Policy) AllowURL(u *url.URL) error {
 	if u == nil {
-		return errors.New("webhook url is missing")
+		return errors.New("is missing")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return errors.New("webhook url scheme must be http or https")
+		return errors.New("scheme must be http or https")
 	}
 	if u.User != nil {
-		return errors.New("webhook url must not carry userinfo")
+		return errors.New("must not carry userinfo")
 	}
 	if u.Fragment != "" || u.RawFragment != "" {
-		return errors.New("webhook url must not have a fragment")
+		return errors.New("must not have a fragment")
 	}
 	host := u.Hostname()
 	if host == "" {
-		return errors.New("webhook url has no host")
+		return errors.New("has no host")
 	}
 	if a, err := netip.ParseAddr(host); err == nil {
 		if a.Zone() == "" && p.inNets(a.Unmap()) {

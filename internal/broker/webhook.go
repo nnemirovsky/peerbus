@@ -203,7 +203,7 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 		if errors.Is(err, webhook.ErrDestinationNotAllowed) {
 			return spec, wire.DestinationNotAllowed("url: this broker does not allow that destination")
 		}
-		return spec, wire.BadRequest("url: " + strings.TrimPrefix(err.Error(), "webhook url "))
+		return spec, wire.BadRequest("url: " + err.Error())
 	}
 	return spec, nil
 }
@@ -361,8 +361,7 @@ func (s *Service) WebhookClear(caller Caller, req wire.SessionRequest) (wire.Emp
 type webhookTarget struct {
 	key    store.SessionKey
 	url    string
-	secret []byte
-	sig    webhook.Signature
+	signer webhook.Signer
 }
 
 // headers returns the request headers of one delivery body: the content type,
@@ -373,7 +372,7 @@ func (t webhookTarget) headers(body []byte, deliveryID string, now time.Time) ht
 	h.Set("User-Agent", "peerbus/"+version.Version)
 	h.Set(wire.HeaderDelivery, deliveryID)
 	h.Set(wire.HeaderSession, t.key.Peer())
-	for name, values := range t.sig.Sign(t.secret, body, deliveryID, now.Unix()) {
+	for name, values := range t.signer.Sign(body, deliveryID, now.Unix()) {
 		h[name] = values
 	}
 	return h
@@ -391,10 +390,15 @@ func (s *Service) openWebhook(row store.Webhook) (webhookTarget, error) {
 	if err != nil {
 		return webhookTarget{}, cannot
 	}
-	return webhookTarget{
-		key: row.Key(), url: string(rawURL), secret: secret,
-		sig: webhook.Signature{Format: row.Format, Header: row.Header, Prefix: row.Prefix, Encoding: row.Encoding},
-	}, nil
+	// A stored secret passed webhook.ParseSecret when it was set, so this
+	// fails only for a row this build cannot read; it is refused like one the
+	// key cannot open, and nothing is signed with the secret as it stands.
+	sig := webhook.Signature{Format: row.Format, Header: row.Header, Prefix: row.Prefix, Encoding: row.Encoding}
+	signer, err := sig.Signer(secret)
+	if err != nil {
+		return webhookTarget{}, wire.WebhooksDisabled("this broker cannot read the stored secret of the webhook: set the webhook again")
+	}
+	return webhookTarget{key: row.Key(), url: string(rawURL), signer: signer}, nil
 }
 
 // webhookTestPrepare is the part of webhook/test that runs under the hold of

@@ -101,7 +101,9 @@ before changing behaviour. Do not duplicate the protocol here.
   which the stdio server never enables.
 - `internal/webhook` — the delivery body (`Build`, `BuildTest`), the two
   signature formats (`github`, `standard`) as one `Signature` value checked by
-  `NewSignature`, the secret rules (`ParseSecret`), the destination policy
+  `NewSignature`, the secret rules (`ParseSecret`), the `Signer` a
+  `Signature` makes from a secret that parses (the only way to sign), the
+  destination policy
   (`PEERBUS_WEBHOOK_ALLOW`),
   the guarded dialer and HTTP client, the sealing of URL and secret
   (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). No network

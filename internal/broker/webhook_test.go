@@ -272,6 +272,20 @@ func TestWebhook_Validation(t *testing.T) {
 	if _, err := tb.store.GetWebhook(store.SessionKey{Login: "alice", Name: "laptop"}); err == nil {
 		t.Error("a refused request left a webhook")
 	}
+	// The broker names the field in front of the rule the webhook package
+	// states, so a message reads the same whatever the package's wording.
+	for _, tc := range []struct {
+		edit func(*wire.WebhookSetRequest)
+		want string
+	}{
+		{func(r *wire.WebhookSetRequest) { r.URL = "ftp://127.0.0.1/SECRETPATH" }, "url: scheme must be http or https"},
+		{func(r *wire.WebhookSetRequest) { r.URL = "http:///SECRETPATH" }, "url: has no host"},
+		{func(r *wire.WebhookSetRequest) { r.URL, r.Header = good, "content-TYPE" }, "header: is a name the delivery sets itself"},
+	} {
+		if got := errorOf(t, tb.setHook(t, token, "laptop", tc.edit), wire.CodeBadRequest).Message; got != tc.want {
+			t.Errorf("message = %q, want %q", got, tc.want)
+		}
+	}
 	// A prefix that is empty on purpose means the default; a good request
 	// with every option set works.
 	r := tb.setHook(t, token, "laptop", func(req *wire.WebhookSetRequest) {
