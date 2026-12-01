@@ -367,7 +367,7 @@ func TestCacheFailedMissRefreshIsFailedLookup(t *testing.T) {
 // that holds the key still binds; a failure that can change never is.
 func TestCacheFinalFailureStaysFinal(t *testing.T) {
 	held, other := newKey(t), newKey(t)
-	finalErr := fmt.Errorf("%w: github ssh_signing_keys of alice run over 10 pages", keys.ErrLookupFinal)
+	finalErr := fmt.Errorf("%w: github ssh_signing_keys of alice lists more than 100 keys", keys.ErrLookupFinal)
 
 	t.Run("no entry", func(t *testing.T) {
 		src, clock := newStub(), newClock()

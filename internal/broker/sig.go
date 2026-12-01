@@ -24,9 +24,10 @@ const defaultKeyLookupTimeout = 10 * time.Second
 // cached never meets the budget; a lookup past it is not made and the post
 // is "unverified". prepareSig runs before every other check of a send, so
 // this, not the send limit, is what bounds the requests one caller can make
-// the broker send to GitHub. The cache allows about one source request per
-// login per minute (MissRefresh, FailBackoff); the budget holds a caller well
-// below the 60 requests an hour of a broker without a token.
+// the broker send to GitHub. One lookup makes at most two requests (keys.GitHub
+// reads one page of each list), and the cache allows about one lookup per
+// login per minute (MissRefresh, FailBackoff); the budget holds a caller at 20
+// requests an hour, below the 60 of a broker without a token.
 const (
 	keyLookupBudget = 10
 	keyLookupWindow = time.Hour
@@ -100,7 +101,7 @@ func (s *Service) prepareSig(ctx context.Context, caller Caller, req wire.SendRe
 		return sigBinding{check: wire.SigCheckUnknownKey, keyFP: fp}, nil
 	case errors.Is(err, keys.ErrLookupFinal):
 		// No key can bind, now or on a retry: a lookup that failed for good
-		// (a key list over the page limit) is no outage to answer with
+		// (a key list longer than one page) is no outage to answer with
 		// keys_unavailable, which a sender retries. The operator hears why
 		// the post is stored unknown_key, once per request to the source
 		// (the answers of the backoff after it say the same thing again).

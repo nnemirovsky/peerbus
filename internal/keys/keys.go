@@ -43,7 +43,7 @@ var ErrNoSource = errors.New("keys: no key source for the login")
 
 // ErrLookupFinal marks a failed lookup that asking again does not change: the
 // source answered, and the answer is not a key list it will ever turn into
-// one (a list that runs over the page limit, a refusal that is no rate
+// one (a list longer than one page of 100 keys, a refusal that is no rate
 // limit). A receiver takes the signature as checked and not bound (attested,
 // final) rather than holding the message back for good; a failure that can
 // change (the network, a server error, a rate limit, a timeout, a backoff)

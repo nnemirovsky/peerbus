@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -195,69 +194,55 @@ func TestGitHubInvalidLoginIsEmptyWithoutARequest(t *testing.T) {
 	}
 }
 
-func TestGitHubPagination(t *testing.T) {
-	fake, gh := newFake(t)
-	var want []string
-	for range 5 {
-		k := newKey(t)
-		fake.AddSigningKey("alice", k)
-		want = append(want, fpSource(k, keys.SourceGitHubSigning))
+// TestGitHubReadsOnePageOfEachList: a list GitHub serves in more than one
+// page (more than 100 keys) fails the lookup for good after one request, and
+// is never followed, so a lookup costs at most two requests: the signing
+// list, and the authentication list when the signing list is empty.
+func TestGitHubReadsOnePageOfEachList(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		signing   int
+		auth      int
+		wantCalls int
+	}{
+		{"a long signing list", 3, 0, 1},
+		{"an empty signing list and a long authentication list", 0, 3, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, gh := newFake(t)
+			for range tt.signing {
+				fake.AddSigningKey("alice", newKey(t))
+			}
+			for range tt.auth {
+				fake.AddAuthKey("alice", newKey(t))
+			}
+			fake.SetKeyPageSize(2)
+			set, err := lookup(t, gh, "alice")
+			if !errors.Is(err, keys.ErrLookupFinal) || len(set.Keys) != 0 {
+				t.Fatalf("got %v, %v; want a final failure and no keys: asking again reads the same list", fingerprints(set), err)
+			}
+			if n := len(fake.Requests()); n != tt.wantCalls {
+				t.Fatalf("%d requests, want %d: a lookup reads one page of each list", n, tt.wantCalls)
+			}
+		})
 	}
-	fake.SetKeyPageSize(2)
-	set, err := lookup(t, gh, "alice")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := fingerprints(set); !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	if n := len(fake.Requests()); n != 3 {
-		t.Fatalf("%d requests, want 3 pages", n)
-	}
-}
-
-func TestGitHubFailureOnPage2GivesNoPartialSet(t *testing.T) {
-	fake, _ := newFake(t)
-	for range 3 {
-		fake.AddSigningKey("alice", newKey(t))
-	}
-	fake.SetKeyPageSize(2)
-	fake.AddSigningKey("alice", newKey(t))
-	// The first request is page 1; fail the second one.
-	var mu sync.Mutex
-	count := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		count++
-		n := count
-		mu.Unlock()
-		if n == 2 {
-			http.Error(w, "boom", http.StatusInternalServerError)
-			return
+	t.Run("a full page with no next page is the whole list", func(t *testing.T) {
+		fake, gh := newFake(t)
+		var want []string
+		for range 2 {
+			k := newKey(t)
+			fake.AddSigningKey("alice", k)
+			want = append(want, fpSource(k, keys.SourceGitHubSigning))
 		}
-		proxy(w, r, fake.URL())
-	}))
-	t.Cleanup(srv.Close)
-	set, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
-	if err == nil || len(set.Keys) != 0 {
-		t.Fatalf("got %v, %v; want an error and no keys", fingerprints(set), err)
-	}
-}
-
-// proxy forwards r to the fake at target and rewrites the Link header to the
-// address of the proxy, so that a follow-up request comes back through it.
-func proxy(w http.ResponseWriter, r *http.Request, target string) {
-	resp, err := http.Get(target + r.URL.RequestURI()) //nolint:noctx // a test double
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if link := resp.Header.Get("Link"); link != "" {
-		w.Header().Set("Link", strings.ReplaceAll(link, target, "http://"+r.Host))
-	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+		fake.SetKeyPageSize(2)
+		set, err := lookup(t, gh, "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fingerprints(set); !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
 }
 
 func TestGitHubRefusals(t *testing.T) {
@@ -319,6 +304,7 @@ func TestGitHubRefusals(t *testing.T) {
 	}
 }
 
+// TestGitHubPageCap: an endless list costs one request, not one per page.
 func TestGitHubPageCap(t *testing.T) {
 	var mu sync.Mutex
 	hits := 0
@@ -332,16 +318,13 @@ func TestGitHubPageCap(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	_, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
-	if err == nil {
-		t.Fatal("no error for an endless list")
-	}
 	if !errors.Is(err, keys.ErrLookupFinal) {
-		t.Fatalf("err = %v, want ErrLookupFinal: asking again reads the same pages", err)
+		t.Fatalf("err = %v, want ErrLookupFinal: asking again reads the same list", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hits != 10 {
-		t.Fatalf("%d requests, want exactly 10 pages", hits)
+	if hits != 1 {
+		t.Fatalf("%d requests, want exactly 1: a next page is never followed", hits)
 	}
 }
 

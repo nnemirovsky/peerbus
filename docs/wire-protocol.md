@@ -475,18 +475,19 @@ messages only must not drop it and must not acknowledge it: see
      a failure.
    - A reply that is not a JSON array of entries fails the lookup (not final),
      and so does a body of `null`, which is not an empty list.
-   - A `404` on the first page of the signing list is final and empty (the
-     login is not a GitHub account), with no request for the authentication
-     keys; a `404` on the first page of the authentication list is an empty
-     set. A `404` on a later page of either list fails the lookup (not final:
-     the list changed while it was read).
-   - Pages follow `Link: rel="next"` to the scheme and host of the API address
-     only, at most 10 pages. No redirect is followed; at most 1 MiB is read of
-     a reply. Any other answer, or an error, on any page of either list fails
-     the whole lookup: there is no partial set and no fallback to
+   - A `404` on the signing list is final and empty (the login is not a
+     GitHub account), with no request for the authentication keys; a `404` on
+     the authentication list is an empty set.
+   - Each list is read in one request of `per_page=100`. A reply with a
+     `Link: rel="next"` (a list of more than 100 keys) fails the lookup for
+     good and is not followed, so one lookup makes at most two requests, the
+     signing list and the authentication list. No redirect is followed; at
+     most 1 MiB is read of a reply. Any other answer, or an error, on either
+     list fails the whole lookup: there is no partial set and no fallback to
      authentication keys after a failure.
    - A failure is final (and the note says why) when asking again will not
-     change it: more than 10 pages, or a 4xx that is not one of these. A `429`,
+     change it: a list of more than 100 keys, or a 4xx that is not one of
+     these. A `429`,
      and a `403` with `X-RateLimit-Remaining: 0` or a `Retry-After` header, or
      whose body says "rate limit" (GitHub's secondary limit), are rate limits.
      `407`, `408` and `425` are about this side's network and timing. A

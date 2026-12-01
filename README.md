@@ -648,8 +648,10 @@ set.
   answers `keys_unavailable` to posts. The broker and the client both back off
   for a minute after a failed request (the client keeps the backoff in
   `keys-cache.json`, so a new `peerbus pull` inside the minute does not ask
-  either) and the broker allows 10 key lookups per login per hour that ask
-  GitHub, so an outage or a sender cannot use up the GitHub quota (60 requests
+  either), a lookup reads one page of each key list (at most two requests; a
+  sender with more than 100 keys in a list is `attested`, never checked) and
+  the broker allows 10 key lookups per login per hour that ask GitHub, so an
+  outage or a sender cannot use up the GitHub quota (60 requests
   an hour without a token; the broker warns at start when a GitHub broker has
   no `PEERBUS_GITHUB_ORG_TOKEN`). A stream receiver reads a held log again no
   sooner than a minute after the hold, and only once the stream got through

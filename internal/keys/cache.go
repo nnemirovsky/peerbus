@@ -97,8 +97,8 @@ type CacheConfig struct {
 // lookup (ErrKeyUnconfirmed), and so is a miss of the same key of the same
 // login inside MissRefresh after it, which does not ask again; a miss of
 // another key asks once the backoff of the login (below) is over. So a
-// sender that signs with keys nobody has costs at most one request per login
-// per MissRefresh while the source answers, and never makes a lookup fail;
+// sender that signs with keys nobody has costs at most one source lookup per
+// login per MissRefresh while the source answers, and never makes a lookup fail;
 // the price is that a key added to the source after the entry was fetched,
 // and used before the entry is MissRefresh old, is "not known".
 //
@@ -108,8 +108,8 @@ type CacheConfig struct {
 // ErrKeyUnconfirmed): a missing entry, an expired one that does not settle
 // the question (an expired entry up to StaleTTL old that does is served, as
 // when the source fails), and a miss of any key. So a source that fails costs
-// at most one request per login per FailBackoff, whatever the lookups ask
-// for. A lookup that would join a request in flight still joins it, and a
+// at most one source lookup per login per FailBackoff, whatever the lookups
+// ask for (a lookup of keys.GitHub makes at most two requests). A lookup that would join a request in flight still joins it, and a
 // successful answer ends the backoff. Fresh ignores the backoff. A request
 // whose error wraps ErrLookupFinal starts the backoff too, and every lookup
 // of the login the backoff answers then wraps that error as well, as does

@@ -323,7 +323,7 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   (`Receiver.FilterHeld`).
 - **A signed message is never lost.** No time or attempt bound drops a held
   record. Only a lookup failure that cannot change (`keys.ErrLookupFinal`: a key
-  list over the page limit, a 4xx that is not a rate limit, and a 401 or plain
+  list of more than one page (100 keys), a 4xx that is not a rate limit, and a 401 or plain
   403 only when no token was sent) makes it final `attested`; the broker maps
   the same failure to `unknown_key`, not `unverified`. A refused token
   (`keys.ErrTokenRefused`) is not final.

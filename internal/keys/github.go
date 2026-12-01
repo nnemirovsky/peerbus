@@ -23,9 +23,11 @@ const (
 	// defaultGitHubTimeout bounds one request of the client GitHub builds
 	// when it has none.
 	defaultGitHubTimeout = 15 * time.Second
-	// maxPages is how many pages of one key list a lookup follows.
-	maxPages = 10
-	// perPage is the page size a lookup asks for (GitHub's largest).
+	// perPage is the page size a lookup asks for (GitHub's largest). A
+	// lookup reads one page of each list: a list GitHub serves in more
+	// pages fails it for good, so one lookup costs at most two requests
+	// (the signing list and the authentication list), which is what the
+	// broker's lookup budget and the cache's backoffs count on.
 	perPage = 100
 	// maxReply bounds how much of one reply is read.
 	maxReply = 1 << 20
@@ -42,7 +44,10 @@ const (
 // the list GitHub sent, not the keys that parsed: a signing list whose every
 // entry is skipped is an empty Set, never a reason to take the authentication
 // keys. A 404 on the signing list means the login is not a GitHub account and
-// is an empty Set, with no second request. A 401, or a 403 that is no rate
+// is an empty Set, with no second request. Each list is read in one request
+// of up to 100 entries: a list with more (a Link to a next page) fails the
+// lookup for good (ErrLookupFinal) and is not followed, so a lookup makes at
+// most two requests whatever the account holds. A 401, or a 403 that is no rate
 // limit, fails for good without a token and wraps ErrTokenRefused (not
 // final) with one, because the lists are public and only the token can be
 // what GitHub refuses. Anything else, on any page of
@@ -103,53 +108,39 @@ type keyList struct {
 	keys []ssh.PublicKey
 	// listed counts every entry GitHub listed, the skipped ones included.
 	listed int
-	// found is false when the first page was a 404.
+	// found is false when the list was a 404.
 	found bool
 }
 
-// list reads every page of one key list of login. A 404 on the first page
-// is a list that was not found.
+// list reads one key list of login, in one request. A 404 is a list that
+// was not found. A list longer than one page fails for good: asking again
+// reads the same list, and following it would let an account with many keys
+// cost more requests than a lookup is counted as.
 func (g *GitHub) list(ctx context.Context, login, kind string) (keyList, error) {
-	base, err := url.Parse(g.APIURL)
-	if err != nil || base.Host == "" {
+	if base, err := url.Parse(g.APIURL); err != nil || base.Host == "" {
 		return keyList{}, fmt.Errorf("keys: github api url %q is not an address", g.APIURL)
 	}
-	next := fmt.Sprintf("%s/users/%s/%s?per_page=%d", strings.TrimRight(g.APIURL, "/"), url.PathEscape(login), kind, perPage)
-	out := keyList{found: true}
-	for page := 1; ; page++ {
-		if page > maxPages {
-			// The account holds more keys than a lookup reads: asking
-			// again reads the same pages.
-			return keyList{}, fmt.Errorf("%w: github %s of %s run over %d pages", ErrLookupFinal, kind, login, maxPages)
-		}
-		entries, link, found, err := g.page(ctx, next)
-		if err != nil {
-			return keyList{}, fmt.Errorf("keys: github %s of %s: %w", kind, login, err)
-		}
-		if !found {
-			if page == 1 {
-				return keyList{}, nil
-			}
-			return keyList{}, fmt.Errorf("keys: github %s of %s: page %d is gone", kind, login, page)
-		}
-		out.listed += len(entries)
-		for _, e := range entries {
-			key, _, _, _, perr := ssh.ParseAuthorizedKey([]byte(e.Key))
-			if perr != nil {
-				g.log().Warn("skipping a key github listed that does not parse", "login", login, "list", kind, "id", e.ID)
-				continue
-			}
-			out.keys = append(out.keys, key)
-		}
-		if link == "" {
-			return out, nil
-		}
-		target, err := base.Parse(link)
-		if err != nil || target.Scheme != base.Scheme || target.Host != base.Host {
-			return keyList{}, fmt.Errorf("keys: github %s of %s: next page %q is not on %s", kind, login, link, base.Host)
-		}
-		next = target.String()
+	target := fmt.Sprintf("%s/users/%s/%s?per_page=%d", strings.TrimRight(g.APIURL, "/"), url.PathEscape(login), kind, perPage)
+	entries, more, found, err := g.page(ctx, target)
+	if err != nil {
+		return keyList{}, fmt.Errorf("keys: github %s of %s: %w", kind, login, err)
 	}
+	if !found {
+		return keyList{}, nil
+	}
+	if more {
+		return keyList{}, fmt.Errorf("%w: github %s of %s lists more than %d keys", ErrLookupFinal, kind, login, perPage)
+	}
+	out := keyList{found: true, listed: len(entries)}
+	for _, e := range entries {
+		key, _, _, _, perr := ssh.ParseAuthorizedKey([]byte(e.Key))
+		if perr != nil {
+			g.log().Warn("skipping a key github listed that does not parse", "login", login, "list", kind, "id", e.ID)
+			continue
+		}
+		out.keys = append(out.keys, key)
+	}
+	return out, nil
 }
 
 // entry is one element of a key list.
@@ -158,11 +149,12 @@ type entry struct {
 	Key string `json:"key"`
 }
 
-// page fetches one page. found is false for a 404.
-func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next string, found bool, err error) {
+// page fetches one page. more says the list has a next page (a Link with
+// rel="next"); found is false for a 404.
+func (g *GitHub) page(ctx context.Context, target string) (entries []entry, more, found bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
-		return nil, "", false, err
+		return nil, false, false, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", gitHubAPIVersion)
@@ -171,58 +163,58 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 	}
 	resp, err := g.client().Do(req)
 	if err != nil {
-		return nil, "", false, errors.New(scrub(err))
+		return nil, false, false, errors.New(scrub(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return nil, "", false, nil
+		return nil, false, false, nil
 	case http.StatusTooManyRequests:
 		if note := rateLimitNote(resp); note != "" {
-			return nil, "", false, errors.New(note)
+			return nil, false, false, errors.New(note)
 		}
-		return nil, "", false, errors.New("rate limited by GitHub")
+		return nil, false, false, errors.New("rate limited by GitHub")
 	case http.StatusForbidden:
 		if note := rateLimitNote(resp); note != "" {
-			return nil, "", false, errors.New(note)
+			return nil, false, false, errors.New(note)
 		}
 		if secondaryRateLimit(resp) {
-			return nil, "", false, errors.New("rate limited by GitHub")
+			return nil, false, false, errors.New("rate limited by GitHub")
 		}
 		if g.Token != "" {
 			// The lists are public: a refusal of a request with a token is
 			// about the token, and fixing it changes the answer.
-			return nil, "", false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
+			return nil, false, false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
 		}
-		return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
+		return nil, false, false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
 	case http.StatusUnauthorized:
 		if g.Token != "" {
-			return nil, "", false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
+			return nil, false, false, fmt.Errorf("%w: answered %s", ErrTokenRefused, resp.Status)
 		}
-		return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
+		return nil, false, false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
 	default:
 		if refusedForGood(resp.StatusCode) {
-			return nil, "", false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
+			return nil, false, false, fmt.Errorf("%w: answered %s", ErrLookupFinal, resp.Status)
 		}
-		return nil, "", false, fmt.Errorf("answered %s", resp.Status)
+		return nil, false, false, fmt.Errorf("answered %s", resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
 	if err != nil {
-		return nil, "", false, errors.New(scrub(err))
+		return nil, false, false, errors.New(scrub(err))
 	}
 	if len(body) > maxReply {
-		return nil, "", false, fmt.Errorf("reply is larger than %d bytes", maxReply)
+		return nil, false, false, fmt.Errorf("reply is larger than %d bytes", maxReply)
 	}
 	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, "", false, fmt.Errorf("reply is not a key list: %w", err)
+		return nil, false, false, fmt.Errorf("reply is not a key list: %w", err)
 	}
 	// An empty array leaves entries an empty slice, a null leaves it nil: a
 	// null is not GitHub's answer that the list is empty.
 	if entries == nil {
-		return nil, "", false, errors.New("reply is null, not a key list")
+		return nil, false, false, errors.New("reply is null, not a key list")
 	}
-	return entries, nextLink(resp.Header.Values("Link")), true, nil
+	return entries, nextLink(resp.Header.Values("Link")) != "", true, nil
 }
 
 // rateLimitNote words a 403 or 429 that carries a rate-limit header as "rate

@@ -500,7 +500,7 @@ func TestScenarioHeldLogDoesNotStopAnotherLog(t *testing.T) {
 }
 
 // TestScenarioGitHubRefusesForGood: a GitHub that will never give a sender's
-// keys (a 4xx that is no rate limit, or a list past the page limit) makes the
+// keys (a 4xx that is no rate limit, or a list longer than one page) makes the
 // sender's messages final attested: shown with the note where anything is
 // accepted, dropped and acked, never held, where only signed is, so a later
 // message of another sender is not delayed.
@@ -510,9 +510,9 @@ func TestScenarioGitHubRefusesForGood(t *testing.T) {
 		prime func(f *fixture, px *ghProxy, alice *sshKey)
 	}{
 		{"4xx", func(_ *fixture, px *ghProxy, _ *sshKey) { px.fail(422, "/users/alice/") }},
-		{"more pages than the limit", func(f *fixture, _ *ghProxy, _ *sshKey) {
+		{"a list longer than one page", func(f *fixture, _ *ghProxy, _ *sshKey) {
 			f.b.GitHub().SetKeyPageSize(1)
-			for range 11 {
+			for range 2 {
 				f.b.GitHub().AddSigningKey("alice", newSSHKey(t).pub)
 			}
 		}},

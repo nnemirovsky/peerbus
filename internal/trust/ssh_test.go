@@ -236,7 +236,7 @@ func TestClassifySSH(t *testing.T) {
 		},
 		{
 			name: "lookup failed for good is final", msg: signed,
-			keys:     &fakeKeys{err: fmt.Errorf("%w: github ssh_signing_keys of alice run over 10 pages", keys.ErrLookupFinal)},
+			keys:     &fakeKeys{err: fmt.Errorf("%w: github ssh_signing_keys of alice lists more than 100 keys", keys.ErrLookupFinal)},
 			wantTier: TierAttested, wantNote: "asking again will not help", wantFP: true,
 		},
 		{
