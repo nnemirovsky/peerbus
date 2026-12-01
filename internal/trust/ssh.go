@@ -81,7 +81,7 @@ type SSHVerifier struct {
 func (SSHVerifier) Alg() string { return wire.AlgSSHSig }
 
 // Verify checks sig over payload. An error means the signature is invalid (a
-// malformed value or blob, a wrong namespace or hash, a failing signature).
+// value that is not canonical base64, a malformed blob, a wrong namespace or hash, a failing signature).
 // A signature that holds is signed when its key is one of the keys of the
 // login in from, and otherwise attested with a note: the key is unsupported
 // or not known for the login, there is no key source, or the lookup failed
@@ -89,6 +89,14 @@ func (SSHVerifier) Alg() string { return wire.AlgSSHSig }
 func (v SSHVerifier) Verify(ctx context.Context, payload []byte, sig wire.Sig, from string) (Binding, error) {
 	if sig.Alg != wire.AlgSSHSig {
 		return Binding{}, fmt.Errorf("%w: %s", ErrWrongAlg, wire.Echo(sig.Alg))
+	}
+	// The value must be the one canonical spelling of its blob (the broker
+	// refuses any other with bad_request): Go's decoder skips line breaks and
+	// ignores the pad bits, so without this check one blob would verify under
+	// many values, and a receiver built to the specification would call
+	// invalid what this one accepts.
+	if err := wire.ValidSigValue(sig.Alg, sig.Value); err != nil {
+		return Binding{}, fmt.Errorf("%w: sig value: %v", sshsig.ErrMalformed, err)
 	}
 	blob, err := base64.StdEncoding.DecodeString(sig.Value)
 	if err != nil {

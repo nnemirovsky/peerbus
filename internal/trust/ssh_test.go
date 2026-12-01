@@ -50,16 +50,27 @@ type fakeKeys struct {
 	calls int
 	login string
 	want  string
-	// block makes Keys wait for its context.
+	// block makes Keys wait for its context, or fail with errNotBounded when
+	// the context does not end within unboundedAfter, so a test of a lookup
+	// bound fails on its own deadline instead of hanging.
 	block bool
 }
+
+// unboundedAfter is how long a blocking fakeKeys waits for its context.
+const unboundedAfter = 5 * time.Second
+
+var errNotBounded = errors.New("the lookup was not bounded")
 
 func (f *fakeKeys) Keys(ctx context.Context, login, want string) (keys.Set, error) {
 	f.calls++
 	f.login, f.want = login, want
 	if f.block {
-		<-ctx.Done()
-		return keys.Set{}, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return keys.Set{}, ctx.Err()
+		case <-time.After(unboundedAfter):
+			return keys.Set{}, errNotBounded
+		}
 	}
 	return f.set, f.err
 }
@@ -228,7 +239,25 @@ func TestClassifySSH(t *testing.T) {
 				m.Sig.Value = "not base64 !!"
 				return m
 			},
-			wantTier: TierInvalid, wantNote: "not base64", wantNoCalls: true,
+			wantTier: TierInvalid, wantNote: "base64", wantNoCalls: true,
+		},
+		{
+			name: "a line break in the value", keys: &fakeKeys{set: setOf(keys.SourcePinned, alice1.PublicKey())},
+			msg: func(t *testing.T) wire.Message {
+				m := signed(t)
+				m.Sig.Value = m.Sig.Value[:20] + "\n" + m.Sig.Value[20:]
+				return m
+			},
+			wantTier: TierInvalid, wantNote: "canonical", wantNoCalls: true,
+		},
+		{
+			name: "a carriage return in the value", keys: &fakeKeys{set: setOf(keys.SourcePinned, alice1.PublicKey())},
+			msg: func(t *testing.T) wire.Message {
+				m := signed(t)
+				m.Sig.Value += "\r"
+				return m
+			},
+			wantTier: TierInvalid, wantNote: "canonical", wantNoCalls: true,
 		},
 		{
 			name: "truncated blob", keys: &fakeKeys{},
@@ -349,6 +378,9 @@ func TestSSHVerifierParentContextBoundsLookup(t *testing.T) {
 	got := ClassifyContext(ctx, msg, bob, SSHVerifier{Keys: &fakeKeys{block: true}, Timeout: time.Minute})
 	if got.Tier != TierAttested || !got.Unchecked {
 		t.Fatalf("tier %q unchecked %v, want attested and unchecked", got.Tier, got.Unchecked)
+	}
+	if strings.Contains(got.Note, errNotBounded.Error()) {
+		t.Errorf("note = %q: the parent context did not bound the lookup", got.Note)
 	}
 }
 
