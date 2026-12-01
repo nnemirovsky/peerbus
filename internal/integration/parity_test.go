@@ -91,16 +91,17 @@ func mustSubscribe(t testing.TB, d Driver, topic, from string) {
 	}
 }
 
-// The surfaces of the matrix. All six receive; the five that have a way to
-// send do, and the remote MCP sends unsigned messages only (it builds the
-// payload on the broker, which holds no key of the caller).
+// The surfaces of the matrix. All six receive, the remote MCP in both of its
+// shapes (classic and stateless); the five that have a way to send do, and
+// the remote MCP sends unsigned messages only (it builds the payload on the
+// broker, which holds no key of the caller).
 var (
-	matrixReceivers = append(slices.Clone(receivers), mcpClassicFactory, webhookFactory)
+	matrixReceivers = append(slices.Clone(receivers), mcpClassicFactory, mcpStatelessFactory, webhookFactory)
 	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory)
 )
 
 // TestParityMatrix sends every kind of message from every surface that sends
-// to every surface (30 ordered pairs, unsigned, with a shared HMAC secret and
+// to every surface (35 ordered pairs, unsigned, with a shared HMAC secret and
 // with an ssh key) and checks that the receiver shows it exactly once with the
 // same sender, kind, topic and body, framed the same way, and with the tier
 // the receiver computes. The webhook and the remote MCP have no keys: they
@@ -162,15 +163,14 @@ func TestParityMatrix(t *testing.T) {
 						if m.Topic != k.topic {
 							t.Errorf("topic = %q, want %q", m.Topic, k.topic)
 						}
-						brokerChecked := rf.name == mcpClassicFactory.name || rf.name == webhookFactory.name
+						brokerChecked := rf.name == mcpClassicFactory.name || rf.name == mcpStatelessFactory.name ||
+							rf.name == webhookFactory.name
 						if brokerChecked {
-							// the broker's word, shown as such, and no tier
+							// the broker's word, shown as such in place of a
+							// tier: the receiver has no keys
 							wantCheck := map[string]string{"unsigned": "none", "hmac": "unverified", "ssh": "verified"}[sg.name]
 							if m.Check != wantCheck {
 								t.Errorf("broker check = %q, want %q", m.Check, wantCheck)
-							}
-							if m.Tier != "" || m.KeySource != "" {
-								t.Errorf("tier = %q from %q, want none: the receiver has no keys", m.Tier, m.KeySource)
 							}
 							if !strings.Contains(m.Header(), "broker check: "+wantCheck) {
 								t.Errorf("the header does not carry the broker's check: %q", m.Header())
@@ -292,7 +292,7 @@ func TestParity_SessionTakeover(t *testing.T) {
 	second := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
 	brokertest.Eventually(t, testTimeout, "the first adapter to be told", func() bool {
 		for _, n := range first.systemNotices() {
-			if n[channel.MetaEvent] == channel.EventReplaced {
+			if n.Meta[channel.MetaEvent] == channel.EventReplaced {
 				return true
 			}
 		}

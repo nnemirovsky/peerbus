@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -18,6 +20,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -165,6 +168,21 @@ func (tb *testBroker) mailTo(t *testing.T, text string) string {
 	return tb.sendDirect(t, "bob", "desk", "alice/laptop", text).ID
 }
 
+// waitWorkersGone waits until no webhook worker of the broker runs.
+func waitWorkersGone(t *testing.T, tb *testBroker) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		tb.svc.hub.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(streamTimeout):
+		t.Fatal("a webhook worker is still running")
+	}
+}
+
 // sessionBorn returns the creation time of a session on the broker's clock, in
 // Unix nanoseconds, as the delivery id takes it.
 func (tb *testBroker) sessionBorn(t *testing.T, login, session string) int64 {
@@ -230,12 +248,12 @@ func TestWorker_BackoffDoublesToTheCeiling(t *testing.T) {
 func TestWithDeliveryBackoff(t *testing.T) {
 	var s Service
 	s.deliver = defaultDeliverTiming()
+	// a stand-in for the default, which zero and a negative pause leave alone
+	s.deliver.jitter = func(ceiling time.Duration) time.Duration { return ceiling + time.Nanosecond }
 	WithDeliveryBackoff(0)(&s)
 	WithDeliveryBackoff(-time.Second)(&s)
-	for range 20 {
-		if got := s.deliver.jitter(time.Minute); got < 0 || got > time.Minute {
-			t.Fatalf("jitter with no option = %v, want within the ceiling", got)
-		}
+	if got := s.deliver.jitter(time.Minute); got != time.Minute+time.Nanosecond {
+		t.Fatalf("jitter after a zero and a negative pause = %v, want the one before", got)
 	}
 	WithDeliveryBackoff(3 * time.Millisecond)(&s)
 	for _, ceiling := range []time.Duration{time.Second, 5 * time.Minute} {
@@ -685,6 +703,8 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 			if got := tb.hookRow(t, "alice", "laptop").DisabledReason; got != "token no longer works" {
 				t.Errorf("disabled reason = %q", got)
 			}
+			// The worker has returned, so nothing can post the message.
+			waitWorkersGone(t, tb)
 			tb.mailTo(t, "after the owner is gone")
 			if n := len(rcv.requests()); n != 0 {
 				t.Errorf("the receiver got %d requests after the owner's token stopped", n)
@@ -1013,4 +1033,170 @@ func TestDeliverer_NoWriteAfterTheContextEnded(t *testing.T) {
 	if got := tb.unread(t, key.Login, key.Name); len(got) != 1 {
 		t.Errorf("unread after the context ended = %v, want the record", got)
 	}
+}
+
+// TestDeliverer_TokenRevokedDuringThePost: the owner's token stops working
+// while a POST is in flight. The receiver answers 200, but the hold taken after
+// the POST fails: nothing is acked or recorded as delivered, and the webhook is
+// disabled with the token reason.
+func TestDeliverer_TokenRevokedDuringThePost(t *testing.T) {
+	var tb *testBroker
+	var token string
+	var once sync.Once
+	hooks := streamHooks{posting: func(store.SessionKey) {
+		once.Do(func() {
+			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+				t.Errorf("RevokeToken: %v", err)
+			}
+		})
+	}}
+	tb = hookBroker(t, withStreamHooks(hooks))
+	rcv := newReceiver(t)
+	var err error
+	token, _, err = tb.svc.IssueToken("alice", labelLogin)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+	id := tb.mailTo(t, "in flight while the token goes")
+	decodeReply[wire.WebhookReply](t, tb.setHook(t, token, "laptop", func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() }))
+	tb.runBackground(t)
+
+	waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
+	if n := len(rcv.requests()); n != 1 {
+		t.Fatalf("the receiver got %d requests, want the one in flight", n)
+	}
+	row := tb.hookRow(t, "alice", "laptop")
+	if row.DisabledReason != reasonTokenGone || !row.LastOK.IsZero() {
+		t.Errorf("webhook after the revoke = reason %q, last ok %v", row.DisabledReason, row.LastOK)
+	}
+	events := tb.auditEvents(t)
+	if got := eventsOf(events, auditAck); len(got) != 0 {
+		t.Errorf("ack events: %v", got)
+	}
+	for _, ev := range eventsOf(events, auditDeliver) {
+		if strings.Contains(ev, `"via":"webhook"`) {
+			t.Errorf("a webhook delivery was recorded: %s", ev)
+		}
+	}
+	if got := tb.unread(t, "alice", "laptop"); !slices.Equal(got, []string{id}) {
+		t.Errorf("unread after the revoke = %v, want the record", got)
+	}
+}
+
+// TestDeliverer_SignsWithTheStoredSettings: a webhook set with its own header,
+// prefix and encoding is signed with them on every POST, and the receiver's own
+// check (base64 HMAC-SHA256 of the body behind the prefix) passes.
+func TestDeliverer_SignsWithTheStoredSettings(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.runBackground(t)
+	id := tb.mailTo(t, "signed with the stored settings")
+	r := tb.setHook(t, tb.token(t, "alice"), "laptop", func(req *wire.WebhookSetRequest) {
+		req.URL, req.Header, req.Prefix, req.Encoding = rcv.hookURL(), "X-Hub-Signature-256", "v1=", "base64"
+	})
+	decodeReply[wire.WebhookReply](t, r)
+
+	got := rcv.waitRequests(t, 1)[0]
+	assertStoredSignature(t, got)
+	var body deliveredBody
+	if err := json.Unmarshal(got.body, &body); err != nil || body.Message.ID != id {
+		t.Fatalf("delivery %s: %v, want message %s", got.body, err, id)
+	}
+
+	// The test delivery uses them too.
+	before := len(rcv.requests())
+	decodeReply[wire.WebhookTestReply](t, tb.hookOp(t, wire.PathWebhookTest, tb.token(t, "alice"), "laptop"))
+	assertStoredSignature(t, rcv.requests()[before])
+}
+
+// assertStoredSignature checks a delivery signed with header
+// X-Hub-Signature-256, prefix "v1=" and base64, as the receiver checks it, and
+// that the default header is not sent.
+func assertStoredSignature(t *testing.T, got hookRequest) {
+	t.Helper()
+	mac := hmac.New(sha256.New, []byte(webhookSecret))
+	mac.Write(got.body)
+	want := "v1=" + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if sig := got.header.Get("X-Hub-Signature-256"); sig != want {
+		t.Errorf("X-Hub-Signature-256 = %q, want %q", sig, want)
+	}
+	if sig := got.header.Get("X-Peerbus-Signature"); sig != "" {
+		t.Errorf("the default header was sent too: %q", sig)
+	}
+}
+
+// TestWorker_Branches drives the steps of a worker without its loop, for the
+// branches a running delivery seldom reaches.
+func TestWorker_Branches(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	setup := func(t *testing.T) (*testBroker, *worker, string, Caller) {
+		t.Helper()
+		tb := hookBroker(t)
+		tb.mustSetHook(t, key.Login, key.Name, newReceiver(t).hookURL())
+		tb.mailTo(t, "waiting")
+		tb.svc.hub.mu.Lock()
+		sink := tb.svc.hub.webhooks[key]
+		tb.svc.hub.mu.Unlock()
+		id, owner := sink.generation()
+		return tb, &worker{s: tb.svc, sink: sink, key: key}, id, owner
+	}
+	disables := func(tb *testBroker) []string { return eventsOf(tb.auditEvents(t), auditWebhookDisable) }
+
+	t.Run("a hold failure that decides nothing backs off", func(t *testing.T) {
+		tb, w, id, _ := setup(t)
+		if out := w.lost(id, errors.New("the store is busy")); out != outBackoff {
+			t.Errorf("lost = %v, want a backoff", out)
+		}
+		if row := tb.hookRow(t, key.Login, key.Name); !row.Disabled.IsZero() || len(disables(tb)) != 0 {
+			t.Errorf("an undecided hold failure disabled the webhook: %+v", row)
+		}
+		if got := tb.svc.hub.sink(key); got != wire.SinkWebhook {
+			t.Errorf("sink = %q, want the webhook still", got)
+		}
+	})
+	t.Run("a row found disabled stops the worker", func(t *testing.T) {
+		tb, w, id, owner := setup(t)
+		if _, err := tb.store.DisableWebhook(id, "status 500", tb.clock.Now()); err != nil {
+			t.Fatalf("DisableWebhook: %v", err)
+		}
+		if p, out := w.prepare(context.Background(), id, owner); p != nil || out != outStop {
+			t.Errorf("prepare = %v, %v, want nothing and stop", p, out)
+		}
+		if got := tb.svc.hub.sink(key); got != "" {
+			t.Errorf("sink = %q, want none", got)
+		}
+	})
+	t.Run("a key that no longer opens the row stops the worker and writes nothing", func(t *testing.T) {
+		tb, w, id, owner := setup(t)
+		other, err := webhook.ParseKey(webhookKeyText(9))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tb.svc.webhooks.key = other
+		if p, out := w.prepare(context.Background(), id, owner); p != nil || out != outStop {
+			t.Errorf("prepare = %v, %v, want nothing and stop", p, out)
+		}
+		if row := tb.hookRow(t, key.Login, key.Name); !row.Disabled.IsZero() || row.Failures != 0 {
+			t.Errorf("the row was written: %+v", row)
+		}
+		if got := tb.svc.hub.sink(key); got != "" {
+			t.Errorf("sink = %q, want none", got)
+		}
+	})
+	t.Run("a late disable of a replaced generation changes nothing", func(t *testing.T) {
+		tb, _, id, _ := setup(t)
+		tb.mustSetHook(t, key.Login, key.Name, newReceiver(t).hookURL())
+		tb.svc.disableWebhook(key, id, "status 410", "")
+		if row := tb.hookRow(t, key.Login, key.Name); !row.Disabled.IsZero() || row.ID == id {
+			t.Errorf("the new generation was touched: %+v", row)
+		}
+		if got := disables(tb); len(got) != 0 {
+			t.Errorf("webhook_disable events = %v", got)
+		}
+		if got := tb.svc.hub.sink(key); got != wire.SinkWebhook {
+			t.Errorf("sink = %q, want the new webhook", got)
+		}
+	})
 }

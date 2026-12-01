@@ -522,8 +522,17 @@ func TestWebhook_StreamsAndInactiveRows(t *testing.T) {
 			if info.State != wire.WebhookStateInactive || info.InactiveReason != tc.reason {
 				t.Fatalf("webhook = %+v, want inactive for %s", info, tc.reason)
 			}
-			if tc.reason == wire.InactiveKey && info.URL != "" {
-				t.Errorf("url = %q, want none when the key cannot open it", info.URL)
+			if tc.reason == wire.InactiveKey {
+				if info.URL != "" {
+					t.Errorf("url = %q, want none when the key cannot open it", info.URL)
+				}
+				// a test needs the URL and the secret, which the key cannot
+				// open: the broker cannot run this webhook
+				r := next.hookOp(t, wire.PathWebhookTest, token, "laptop")
+				wantError(t, r, wire.CodeWebhooksDisabled)
+				if len(rcv.requests()) != 0 {
+					t.Error("a test the key could not open was posted")
+				}
 			}
 			now, err := next.store.GetWebhook(key)
 			if err != nil || !now.Disabled.IsZero() || now.ID != row.ID || now.Failures != 0 {

@@ -79,14 +79,15 @@ func TestPushScenarioSinkExclusivity(t *testing.T) {
 		cc := startCCDriver(t, f.b, driverConfig{login: "bob", session: "desk"})
 		f.b.WaitAttached("bob/desk", true)
 		rcvURL(t, f, newHookReceiver(t, webhook.FormatGitHub))
-		brokertest.Eventually(t, testTimeout, "the adapter to say it stopped", func() bool {
+		brokertest.Eventually(t, testTimeout, "the adapter to say it stopped for the webhook", func() bool {
 			for _, n := range cc.systemNotices() {
-				if n[channel.MetaEvent] == channel.EventStopped {
+				if n.Meta[channel.MetaEvent] == channel.EventStopped && strings.Contains(n.Content, "pushes to a webhook") {
 					return true
 				}
 			}
 			return false
 		})
+		// the sink is the webhook, so no stream of the adapter came back
 		waitSink(t, f, "bob/desk", wire.SinkWebhook)
 	})
 	t.Run("pull --follow", func(t *testing.T) {
@@ -97,8 +98,8 @@ func TestPushScenarioSinkExclusivity(t *testing.T) {
 		select {
 		case code := <-follow.done:
 			follow.done <- code // the cleanup of the driver waits for it too
-			if code == cli.ExitOK {
-				t.Fatalf("pull --follow ended with %d, want a failure that says why", code)
+			if code == cli.ExitOK || !strings.Contains(follow.stderr, "pushes to a webhook") {
+				t.Fatalf("pull --follow ended with %d (%q), want a failure that says the session pushes to a webhook", code, follow.stderr)
 			}
 		case <-time.After(testTimeout):
 			t.Fatal("pull --follow kept following a session that pushes to a webhook")
@@ -298,12 +299,12 @@ func TestPushScenarioWebhookStopsWhenTheTokenStops(t *testing.T) {
 			if err := alice.Direct("bob/desk", text("after")); err != nil {
 				t.Fatal(err)
 			}
-			if n := len(hook.rcv.log()); n != attempts {
-				t.Errorf("the receiver got %d requests after the token stopped, want none", n-attempts)
-			}
 			if n := f.b.Unread("bob", "desk"); n != 1 {
 				t.Errorf("unread = %d, want the message to wait in the log", n)
 			}
+			// A worker that went on would post the message at its next step,
+			// a few delivery backoffs at most: watch for a while.
+			quietFor(t, quietWindow, "the receiver after the token stopped", func() int { return len(hook.rcv.log()) - attempts })
 		})
 	}
 }
@@ -341,6 +342,10 @@ func TestPushScenarioWebhookTamperedBodyFailsTheSignature(t *testing.T) {
 				_ = resp.Body.Close()
 				return resp.StatusCode
 			}
+			// What follows checks the documented recipe (the receiver's own
+			// verification, as the guide gives it) against a delivery the
+			// broker signed: only the check of the original above depends on
+			// the broker.
 			tampered := bytes.Replace(orig.body, []byte("pay 10"), []byte("pay 99"), 1)
 			if bytes.Equal(tampered, orig.body) {
 				t.Fatal("the body does not hold the text to change")
@@ -527,3 +532,21 @@ var (
 	_ Driver = (*webhookDriver)(nil)
 	_ Driver = (*mcpDriver)(nil)
 )
+
+// quietWindow is how long quietFor watches. It is a bound on a negative
+// check, not a wait for a result: it is many delivery backoffs of the
+// fixtures (2 ms) long.
+const quietWindow = 200 * time.Millisecond
+
+// quietFor fails the test when count reports anything during the window.
+func quietFor(t *testing.T, window time.Duration, what string, count func() int) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		if n := count(); n != 0 {
+			t.Errorf("%s: %d requests, want none", what, n)
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}

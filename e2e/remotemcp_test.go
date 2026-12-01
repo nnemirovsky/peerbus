@@ -147,6 +147,17 @@ func (m *remoteMCP) tools() []string {
 // call calls a tool and returns its structured result.
 func (m *remoteMCP) call(name string, args map[string]any) json.RawMessage {
 	m.t.Helper()
+	structured, failure := m.try(name, args)
+	if failure != "" {
+		m.t.Fatalf("tool %s failed: %s", name, failure)
+	}
+	return structured
+}
+
+// try calls a tool and returns its structured result, or the text of the
+// in-band error it answered with.
+func (m *remoteMCP) try(name string, args map[string]any) (structured json.RawMessage, failure string) {
+	m.t.Helper()
 	var res struct {
 		Content []struct {
 			Text string `json:"text"`
@@ -158,13 +169,13 @@ func (m *remoteMCP) call(name string, args map[string]any) json.RawMessage {
 		m.t.Fatalf("decode the result of %s: %v", name, err)
 	}
 	if res.IsError {
-		text := ""
+		failure = "(no text)"
 		if len(res.Content) > 0 {
-			text = res.Content[0].Text
+			failure = res.Content[0].Text
 		}
-		m.t.Fatalf("tool %s failed: %s", name, text)
+		return nil, failure
 	}
-	return res.Structured
+	return res.Structured, ""
 }
 
 // drain calls bus_drain with an ack token and returns the message ids it
@@ -223,7 +234,14 @@ func TestRemoteMCP(t *testing.T) {
 
 			// a send from the remote session reaches a CLI session
 			remote.call("bus_send", map[string]any{"to": bob.login + "/desk", "body": sentText("from-the-remote-mcp")})
-			requireTexts(t, "the CLI session after a remote send", bob.pull(), "from-the-remote-mcp")
+			got := bob.pull()
+			requireTexts(t, "the CLI session after a remote send", got, "from-the-remote-mcp")
+			// the remote MCP sends unsigned: the receiver shows it attested
+			for _, m := range got {
+				if m.tier != "attested" {
+					t.Fatalf("a remote send was shown with tier %q, want attested", m.tier)
+				}
+			}
 
 			// a drain returns the messages again until its ack is passed
 			first := sentID(t, alice.must("send", "--to", "bob/remote", "drain-one").stdout)
@@ -253,7 +271,24 @@ func TestRemoteMCP(t *testing.T) {
 			if got := rcv.waitSeen(t, "message", 1); got[0].messageID != third {
 				t.Fatalf("the webhook got message %s, want %s", got[0].messageID, third)
 			}
+			var shownHook struct {
+				Webhook wire.WebhookInfo `json:"webhook"`
+			}
+			if err := json.Unmarshal(remote.call("bus_webhook_show", map[string]any{}), &shownHook); err != nil ||
+				shownHook.Webhook.State != wire.WebhookStateActive {
+				t.Fatalf("bus_webhook_show = %+v, %v, want an active webhook", shownHook, err)
+			}
 			remote.call("bus_webhook_clear", map[string]any{})
+
+			// with the webhook gone the session has none, and a drain brings
+			// the next message again
+			if _, failure := remote.try("bus_webhook_show", map[string]any{}); !strings.Contains(failure, wire.CodeUnknownWebhook) {
+				t.Fatalf("bus_webhook_show after the clear answered %q, want %s", failure, wire.CodeUnknownWebhook)
+			}
+			fourth := sentID(t, alice.must("send", "--to", "bob/remote", "after-the-clear").stdout)
+			if ids, _ := remote.drain(""); fmt.Sprint(ids) != fmt.Sprint([]string{fourth}) {
+				t.Fatalf("drain after the clear = %v, want [%s]", ids, fourth)
+			}
 		})
 	}
 }

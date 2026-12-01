@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -254,6 +256,34 @@ func TestValidateHeaderName(t *testing.T) {
 		}
 		if name != "" && strings.Contains(err.Error(), name) {
 			t.Errorf("error %q repeats the value %q", err, name)
+		}
+	}
+}
+
+// TestSpecificationPrintsTheExamples: the github example and the Standard
+// Webhooks vector that docs/wire-protocol.md section 16.3 prints are what Sign
+// produces, so the document and the implementation cannot drift apart.
+func TestSpecificationPrintsTheExamples(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "wire-protocol.md"))
+	if err != nil {
+		t.Fatalf("read the protocol description: %v", err)
+	}
+	text := string(doc)
+	body := `{"type":"test","delivery_id":"test_0123456789abcdef0123456789abcdef","sent_at":"2026-12-01T10:00:00Z","session":"alice/laptop"}`
+	gh := Sign(FormatGitHub, []byte("example-webhook-secret"), DefaultHeader, DefaultPrefix, DefaultEncoding, []byte(body), "", 0)
+	std := Sign(FormatStandard, []byte("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"), "", "", "", []byte(`{"test": 2432232314}`),
+		"msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330)
+	for what, want := range map[string]string{
+		"the github body":        body,
+		"the github header":      DefaultHeader + ": " + gh.Get(DefaultHeader),
+		"the standard secret":    "`whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw`",
+		"the standard id":        "`msg_p5jXN8AQM9LWM0D4loKWxJek`",
+		"the standard timestamp": "`1614265330`",
+		"the standard body":      "`{\"test\": 2432232314}`",
+		"the standard signature": "`" + std.Get(HeaderWebhookSignature) + "`",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("docs/wire-protocol.md does not print %s: %s", what, want)
 		}
 	}
 }

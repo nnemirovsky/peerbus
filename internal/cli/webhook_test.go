@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -237,5 +241,86 @@ func TestWebhookStateWords(t *testing.T) {
 		if got := webhookState(tt.info); !strings.Contains(got, tt.want) {
 			t.Errorf("webhookState(%+v) = %q, want %q", tt.info, got, tt.want)
 		}
+	}
+}
+
+// TestPrintWebhook: the human form of a disabled and of an inactive webhook
+// says what happened and what to do.
+func TestPrintWebhook(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name string
+		info wire.WebhookInfo
+		want []string
+	}{
+		{"disabled with a time and a reason", wire.WebhookInfo{
+			URL: "https://hooks.example/a/…", Format: "github", State: wire.WebhookStateDisabled,
+			DisabledAt: &at, DisabledReason: "status 410", LastError: "status 410",
+		}, []string{"state:    disabled", "last error: status 410", "disabled: 2026-12-01T10:00:00Z (status 410); run `peerbus webhook set` again to enable it"}},
+		{
+			"disabled at an unknown time",
+			wire.WebhookInfo{Format: "github", State: wire.WebhookStateDisabled},
+			[]string{"disabled: at an unknown time; run `peerbus webhook set` again"},
+		},
+		{
+			"inactive",
+			wire.WebhookInfo{Format: "standard", State: wire.WebhookStateInactive, InactiveReason: wire.InactiveKey},
+			[]string{"state:    inactive (this broker's key cannot open the stored webhook)"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			(&app{env: Env{Stdout: &out}}).printWebhook(tt.info)
+			for _, want := range tt.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output lacks %q:\n%s", want, out.String())
+				}
+			}
+			if tt.info.State != wire.WebhookStateDisabled && strings.Contains(out.String(), "disabled:") {
+				t.Errorf("a webhook that is not disabled says it is:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// TestWebhookClearFails: a clear the broker refuses exits 1 and says so.
+func TestWebhookClearFails(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithWebhooks())
+	env := user(t, b, "alice")
+	env.set(EnvSession, "ghost")
+	r := runCLI(t, env, "webhook", "clear").wantCode(t, 1)
+	if !strings.Contains(r.stderr, "cannot clear the webhook") {
+		t.Errorf("stderr = %s", r.stderr)
+	}
+}
+
+// TestStatusWebhookReadError: a webhook the broker cannot show for another
+// reason than "none" is an error of the session part.
+func TestStatusWebhookReadError(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithWebhooks())
+	target, err := url.Parse(b.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == wire.PathWebhookShow {
+			w.Header().Set("Content-Type", wire.ContentTypeJSON)
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(wire.ErrorReply{Error: wire.Internal("internal error")})
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	env := newCLIEnv(t)
+	env.stdin = b.Token("alice")
+	runCLI(t, env, "login", "--url", srv.URL).wantCode(t, 0)
+	ensureSession(t, b, "laptop")
+	env.set(EnvSession, "laptop")
+	rep := statusJSON(t, env)
+	if !strings.HasPrefix(rep.Session.Error, "cannot read the webhook: ") {
+		t.Errorf("session = %+v, want the webhook error", rep.Session)
 	}
 }

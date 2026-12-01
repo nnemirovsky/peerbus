@@ -181,6 +181,24 @@ func TestMCP_Auth(t *testing.T) {
 	})
 }
 
+// TestMCP_BodyTooLarge: a body above the send body limit is refused with the
+// API error too_large (413) before anything in it runs.
+func TestMCP_BodyTooLarge(t *testing.T) {
+	tb := newTestBroker(t)
+	big := strings.Repeat("x", int(wire.BodyLimit(tb.svc.cfg.MaxMessageBytes))+1)
+	call := rpcRequest(1, "tools/call", map[string]any{
+		"name": "bus_send", "arguments": map[string]any{"to": "bob/desk", "body": big},
+	})
+	r := tb.mcpSend(t, mcpHeaders(tb.token(t, "alice"), "laptop", nil), call)
+	wantError(t, r, wire.CodeTooLarge)
+	if r.status != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", r.status)
+	}
+	if got := tb.posts(t); len(got) != 0 {
+		t.Errorf("a refused body sent %v", got)
+	}
+}
+
 func TestMCP_Methods(t *testing.T) {
 	tb := newTestBroker(t)
 	for _, method := range []string{http.MethodGet, http.MethodDelete, http.MethodPut} {
