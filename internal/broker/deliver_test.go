@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -389,6 +390,14 @@ func TestPull_ByteBudget(t *testing.T) {
 // that asks for a large reply and does not read it is cut off and the broker
 // lets go of the reply.
 func TestPull_StalledClient(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// The test needs a write that stalls when the client stops reading.
+		// Windows takes the whole 32 MiB reply into the buffers of a loopback
+		// connection without the client reading a byte, so the write ends in
+		// time and there is nothing to cut off. The deadline itself is the
+		// same code on every platform.
+		t.Skip("a loopback connection on windows buffers the whole reply, so the write never stalls")
+	}
 	const (
 		records = 128
 		size    = 256 << 10
