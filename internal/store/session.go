@@ -248,13 +248,16 @@ func deleteSessionsOf(tx *sql.Tx, login string) ([]SessionKey, error) {
 }
 
 // deleteSession removes the session of key, its subscriptions with the
-// replays that are under way, its inbox log and the messages in that inbox.
+// replays that are under way, its webhook, its placement counts, its inbox log
+// and the messages in that inbox.
 // The inbox leaves the seq it had reached behind (retireLog). Deleting a
 // session that does not exist changes nothing.
 func deleteSession(tx *sql.Tx, key SessionKey) error {
 	for _, stmt := range []string{
 		`DELETE FROM subscriptions WHERE login = ? AND session = ?`,
 		`DELETE FROM replays WHERE login = ? AND session = ?`,
+		`DELETE FROM placements WHERE login = ? AND session = ?`,
+		`DELETE FROM webhooks WHERE login = ? AND session = ?`,
 	} {
 		if _, err := tx.Exec(stmt, key.Login, key.Name); err != nil {
 			return err

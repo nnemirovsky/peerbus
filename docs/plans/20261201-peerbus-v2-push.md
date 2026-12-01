@@ -210,12 +210,12 @@ Commit: `feat(store): store webhooks and count cursor rewinds`
 - Create: `internal/store/webhook.go`, `internal/store/webhook_test.go`, `internal/webhook/seal.go`, `internal/webhook/seal_test.go`
 - Modify tests: `internal/store/subscription_test.go`, `internal/store/session_test.go`
 
-- [ ] `internal/webhook`: `Key` from base64 (exactly 32 bytes), `Seal(plain, aad)`, `Open(sealed, aad)` with AES-256-GCM and random nonces
-- [ ] store: the `webhooks` table per "Webhook record and API"; `PutWebhook` (the row with the broker's new id and token hash), `GetWebhook(key)`, `GetWebhookByID(id)`, `DeleteWebhook(key)`, `ListWebhooks`, `RecordWebhookResult(id, ok, class, now)` (failures, first_failure, last_ok, last_error), `DisableWebhook(id, reason, now)`; writes by id change nothing for an unknown id
-- [ ] store: the `placements` table, written in `placeCursor` per the rules; `Rewinds(key)`; rows deleted in `deleteSession` and `retireLog`
-- [ ] `deleteSession` deletes the session's webhook (covers delete, hand-over and expiry)
-- [ ] tests: seal/open round trip, wrong key, wrong AAD, tampered blob; store CRUD, results and disable by id (a stale id changes nothing), cascade on session delete, hand-over and expiry, both tables created on an existing v2 database; rewinds: first subscription 0, `from start` again 1, unsubscribe then subscribe with backlog 2, a placement at the head unchanged, an existing cursor without a row placed below the head 1, inbox and broadcast 0, rows gone with the session and the log
-- [ ] run `go test -race -count=1 ./internal/store/... ./internal/webhook/...` - must pass before task 2
+- [x] `internal/webhook`: `Key` from base64 (exactly 32 bytes), `Seal(plain, aad)`, `Open(sealed, aad)` with AES-256-GCM and random nonces
+- [x] store: the `webhooks` table per "Webhook record and API"; `PutWebhook` (the row with the broker's new id and token hash), `GetWebhook(key)`, `GetWebhookByID(id)`, `DeleteWebhook(key)`, `ListWebhooks`, `RecordWebhookResult(id, ok, class, now)` (failures, first_failure, last_ok, last_error), `DisableWebhook(id, reason, now)`; writes by id change nothing for an unknown id
+- [x] store: the `placements` table, written in `placeCursor` per the rules; `Rewinds(key)`; rows deleted in `deleteSession` and `retireLog`
+- [x] `deleteSession` deletes the session's webhook (covers delete, hand-over and expiry)
+- [x] tests: seal/open round trip, wrong key, wrong AAD, tampered blob; store CRUD, results and disable by id (a stale id changes nothing), cascade on session delete, hand-over and expiry, both tables created on an existing v2 database; rewinds: first subscription 0, `from start` again 1, unsubscribe then subscribe with backlog 2, a placement at the head unchanged, an existing cursor without a row placed below the head 1, inbox and broadcast 0, rows gone with the session and the log
+- [x] run `go test -race -count=1 ./internal/store/... ./internal/webhook/...` - must pass before task 2
 
 ### Task 2: Destination policy, guarded client and classified errors
 

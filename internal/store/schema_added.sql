@@ -36,3 +36,41 @@ CREATE TABLE IF NOT EXISTS replays (
     handed  INTEGER NOT NULL,
     PRIMARY KEY (login, session, log_id)
 );
+
+-- The one webhook of a session: where the broker pushes the session's
+-- messages. id is random and new on every set, so a late result for a webhook
+-- that was replaced or handed over lands on no row. url_enc and secret_enc
+-- are sealed by the broker's key; the store never sees them in the clear.
+-- disabled is when the webhook was disabled, 0 while it is not.
+CREATE TABLE IF NOT EXISTS webhooks (
+    login           TEXT NOT NULL,
+    session         TEXT NOT NULL,
+    id              TEXT NOT NULL UNIQUE,
+    token_hash      TEXT NOT NULL,
+    url_enc         BLOB NOT NULL,
+    secret_enc      BLOB NOT NULL,
+    format          TEXT NOT NULL,
+    header          TEXT NOT NULL DEFAULT '',
+    prefix          TEXT NOT NULL DEFAULT '',
+    encoding        TEXT NOT NULL DEFAULT '',
+    created         INTEGER NOT NULL,
+    updated         INTEGER NOT NULL,
+    failures        INTEGER NOT NULL DEFAULT 0,
+    first_failure   INTEGER NOT NULL DEFAULT 0,
+    last_ok         INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    disabled        INTEGER NOT NULL DEFAULT 0,
+    disabled_reason TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (login, session)
+);
+
+-- How often the cursor of a session on a log was placed again below the head
+-- (a rewind, or a new subscription after an unsubscribe). The first cursor of
+-- a session on a log is no rewind. No row reads as 0.
+CREATE TABLE IF NOT EXISTS placements (
+    login    TEXT NOT NULL,
+    session  TEXT NOT NULL,
+    log_id   INTEGER NOT NULL,
+    rewinds  INTEGER NOT NULL,
+    PRIMARY KEY (login, session, log_id)
+);

@@ -109,8 +109,12 @@ func insertLog(tx *sql.Tx, ref wire.LogRef, by string, now int64) (Log, error) {
 
 // retireLog remembers the head of a log that is being removed, for a log
 // that is created under its name later (see insertLog). A log that never
-// held a message has nothing to remember.
+// held a message has nothing to remember. The placement counts of the log go
+// with it.
 func retireLog(tx *sql.Tx, l Log) error {
+	if _, err := tx.Exec(`DELETE FROM placements WHERE log_id = ?`, l.ID); err != nil {
+		return err
+	}
 	if l.Head == 0 {
 		return nil
 	}

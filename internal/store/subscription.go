@@ -178,6 +178,9 @@ func placeCursor(tx *sql.Tx, key SessionKey, l Log, from From, now int64) (int64
 	if err != nil {
 		return 0, err
 	}
+	if err := notePlacement(tx, key, l, cursor, subscribed); err != nil {
+		return 0, err
+	}
 	return cursor, startReplay(tx, key, l, cursor)
 }
 
