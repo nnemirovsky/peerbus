@@ -39,10 +39,7 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 // withFastBackoff makes the workers wait two milliseconds wherever they would
 // back off.
 func withFastBackoff() brokerOption {
-	return withOption(func(s *Service) {
-		s.deliver.jitter = func(ceiling time.Duration) time.Duration { return ceiling }
-		s.deliver.after = func(time.Duration) <-chan time.Time { return time.After(2 * time.Millisecond) }
-	})
+	return withOption(WithDeliveryBackoff(2 * time.Millisecond))
 }
 
 // withPostTimeout shortens the time one POST may take.
@@ -1158,7 +1155,7 @@ func TestWorker_Branches(t *testing.T) {
 	})
 	t.Run("a row found disabled stops the worker", func(t *testing.T) {
 		tb, w, id, owner := setup(t)
-		if _, err := tb.store.DisableWebhook(id, "status 500", tb.clock.Now()); err != nil {
+		if _, err := tb.store.DisableWebhook(id, "status 500"); err != nil {
 			t.Fatalf("DisableWebhook: %v", err)
 		}
 		if p, out := w.prepare(context.Background(), id, owner); p != nil || out != outStop {

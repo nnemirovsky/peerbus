@@ -86,11 +86,13 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			_, err := s.ListWebhooks()
 			return err
 		},
-		"RecordWebhookResult": func() error {
-			return s.RecordWebhookResult("w1", false, "timeout", testEpoch)
+		"RecordWebhookSuccess": func() error { return s.RecordWebhookSuccess("w1") },
+		"RecordWebhookFailure": func() error {
+			_, _, err := s.RecordWebhookFailure("w1", "timeout")
+			return err
 		},
 		"DisableWebhook": func() error {
-			_, err := s.DisableWebhook("w1", "timeout", testEpoch)
+			_, err := s.DisableWebhook("w1", "timeout")
 			return err
 		},
 		"Rewinds": func() error {

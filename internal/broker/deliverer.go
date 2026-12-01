@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/bits"
 	"math/rand/v2"
 	"net/http"
 	"time"
@@ -114,10 +115,15 @@ func (s *Service) runDeliverer(ctx context.Context, sink *webhookSink) {
 	}
 }
 
+// backoffDoublings is how often the backoff doubles from webhookBackoffBase
+// before it reaches webhookBackoffMax: from that many failures on the ceiling
+// is the most, and a larger shift could overflow.
+var backoffDoublings = bits.Len64(uint64(webhookBackoffMax / webhookBackoffBase))
+
 // backoff returns the pause after the w.fails-th failure in a row.
 func (w *worker) backoff() time.Duration {
 	ceiling := webhookBackoffMax
-	if shift := w.fails - 1; shift < 20 {
+	if shift := w.fails - 1; shift < backoffDoublings {
 		ceiling = min(webhookBackoffBase<<shift, webhookBackoffMax)
 	}
 	return w.s.deliver.jitter(ceiling)
@@ -281,15 +287,9 @@ func (w *worker) prepare(ctx context.Context, id string, owner Caller) (*posting
 	}
 	defer release()
 
-	row, err := s.store.GetWebhookByID(id)
-	switch {
-	case errors.Is(err, store.ErrUnknownWebhook):
-		return nil, w.leave(id)
-	case err != nil:
-		s.log.Warn("webhook not read", "session", w.key.Peer(), "err", err)
-		return nil, outBackoff
-	case !row.Disabled.IsZero():
-		return nil, w.leave(id)
+	row, out, ok := w.liveRow(id)
+	if !ok {
+		return nil, out
 	}
 	target, err := s.openWebhook(row)
 	if err != nil {
@@ -316,6 +316,23 @@ func (w *worker) prepare(ctx context.Context, id string, owner Caller) (*posting
 	}
 	next.target, next.id, next.owner = target, id, owner
 	return next, outProgress
+}
+
+// liveRow reads the webhook row of the generation id, for a caller that holds
+// the owner's hold. ok is false when there is no row to serve, with what to do
+// instead: a row that is gone or disabled leaves, and a failed read backs off.
+func (w *worker) liveRow(id string) (row store.Webhook, out outcome, ok bool) {
+	row, err := w.s.store.GetWebhookByID(id)
+	switch {
+	case errors.Is(err, store.ErrUnknownWebhook):
+		return store.Webhook{}, w.leave(id), false
+	case err != nil:
+		w.s.log.Warn("webhook not read", "session", w.key.Peer(), "err", err)
+		return store.Webhook{}, outBackoff, false
+	case !row.Disabled.IsZero():
+		return store.Webhook{}, w.leave(id), false
+	}
+	return row, outProgress, true
 }
 
 // nextRecord returns the record to deliver next, handed to the session. It
@@ -391,7 +408,9 @@ func (s *Service) ackRow(key store.SessionKey, row store.MessageRow) error {
 // over) means nothing is acked and nothing recorded, and the record comes
 // again to whatever sink the session has next. On a 2xx the delivery and the
 // success are recorded and then the record is acked. Otherwise the failure is
-// counted, and the webhook is disabled on a 410 or by the disable rule.
+// counted, and the webhook is disabled on a 410 or by the disable rule, which
+// is applied to the failure run the store returns; a failure that could not be
+// recorded backs off.
 func (w *worker) settle(ctx context.Context, p *posting, status int, postErr error) outcome {
 	s := w.s
 	release, out := w.holdOwner(ctx, p.id, p.owner)
@@ -400,17 +419,9 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 	}
 	defer release()
 
-	row, err := s.store.GetWebhookByID(p.id)
-	switch {
-	case errors.Is(err, store.ErrUnknownWebhook):
-		return w.leave(p.id)
-	case err != nil:
-		s.log.Warn("webhook not read", "session", w.key.Peer(), "err", err)
-		return outBackoff
-	case !row.Disabled.IsZero():
-		return w.leave(p.id)
+	if _, out, ok := w.liveRow(p.id); !ok {
+		return out
 	}
-	now := s.now()
 	class := webhook.ErrorClass(postErr, status)
 	if class == "" {
 		// The delivery and its result are recorded before the ack, as a
@@ -419,7 +430,7 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 		// and the webhook's success. An ack that fails leaves the record for
 		// the next POST, which is a delivery of its own.
 		s.delivered(p.row.ID, w.key.Peer(), viaWebhook)
-		if err := s.store.RecordWebhookResult(p.id, true, "", now); err != nil {
+		if err := s.store.RecordWebhookSuccess(p.id); err != nil {
 			s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
 		}
 		if err := s.ackRow(w.key, p.row); err != nil {
@@ -431,14 +442,15 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 		return outProgress
 	}
 
-	failures, first := row.Failures+1, row.FirstFailure
-	if row.Failures == 0 {
-		first = now
-	}
-	if err := s.store.RecordWebhookResult(p.id, false, class, now); err != nil {
+	failures, first, err := s.store.RecordWebhookFailure(p.id, class)
+	switch {
+	case errors.Is(err, store.ErrUnknownWebhook):
+		return w.leave(p.id)
+	case err != nil:
 		s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
+		return outBackoff
 	}
-	if status == http.StatusGone || (failures >= webhookDisableFailures && now.Sub(first) >= webhookDisableSpan) {
+	if status == http.StatusGone || (failures >= webhookDisableFailures && s.now().Sub(first) >= webhookDisableSpan) {
 		s.disableWebhook(w.key, p.id, class, p.target.url)
 		return w.leave(p.id)
 	}
@@ -452,7 +464,7 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 // redacted, when it is known.
 func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) {
 	defer s.hub.clearWebhook(key, id)
-	disabled, err := s.store.DisableWebhook(id, reason, s.now())
+	disabled, err := s.store.DisableWebhook(id, reason)
 	if err != nil {
 		s.log.Warn("webhook not disabled", "session", key.Peer(), "err", err)
 	}

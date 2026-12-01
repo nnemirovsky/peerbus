@@ -570,7 +570,7 @@ func TestWebhook_DisabledDoesNotBlockStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetWebhook: %v", err)
 	}
-	if ok, err := tb.store.DisableWebhook(row.ID, "status 410", tb.clock.Now()); err != nil || !ok {
+	if ok, err := tb.store.DisableWebhook(row.ID, "status 410"); err != nil || !ok {
 		t.Fatalf("DisableWebhook: %v, %v", ok, err)
 	}
 	tb.svc.hub.clearWebhook(key, row.ID)
@@ -588,8 +588,8 @@ func TestWebhook_FailingState(t *testing.T) {
 	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
 	key := store.SessionKey{Login: "alice", Name: "laptop"}
 	row, _ := tb.store.GetWebhook(key)
-	if err := tb.store.RecordWebhookResult(row.ID, false, "status 500", tb.clock.Now()); err != nil {
-		t.Fatalf("RecordWebhookResult: %v", err)
+	if _, _, err := tb.store.RecordWebhookFailure(row.ID, "status 500"); err != nil {
+		t.Fatalf("RecordWebhookFailure: %v", err)
 	}
 	info := decodeReply[wire.WebhookReply](t, tb.hookOp(t, wire.PathWebhookShow, tb.token(t, "alice"), "laptop")).Webhook
 	if info.State != wire.WebhookStateFailing || info.Failures != 1 || info.LastError != "status 500" {

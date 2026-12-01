@@ -60,11 +60,21 @@ func webhooksOff() *wire.Error {
 		EnvWebhookAllow + " and " + EnvWebhookKey)
 }
 
+// sealField names a value of a webhook row that is sealed.
+type sealField string
+
+// The sealed values of a webhook row. A value sealed under one of them opens
+// only under the same one, so the names are fixed once stored.
+const (
+	sealURL    sealField = "url"
+	sealSecret sealField = "secret"
+)
+
 // sealAAD is the additional data a webhook value is sealed under: the id of
 // the row, the session it belongs to and which value it is, so a blob cannot
 // be moved to another row or field.
-func sealAAD(id string, key store.SessionKey, field string) []byte {
-	return []byte(id + "|" + key.Peer() + "|" + field)
+func sealAAD(id string, key store.SessionKey, field sealField) []byte {
+	return []byte(id + "|" + key.Peer() + "|" + string(field))
 }
 
 // inspectWebhook decides whether this broker can run the stored webhook now.
@@ -74,7 +84,7 @@ func sealAAD(id string, key store.SessionKey, field string) []byte {
 func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	w := &s.webhooks
 	if w.key != nil {
-		if b, err := w.key.Open(row.URLEnc, sealAAD(row.ID, row.Key(), "url")); err == nil {
+		if b, err := w.key.Open(row.URLEnc, sealAAD(row.ID, row.Key(), sealURL)); err == nil {
 			rawURL = string(b)
 		} else if w.on {
 			return "", wire.InactiveKey
@@ -255,11 +265,11 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	if err != nil {
 		return wire.WebhookReply{}, err
 	}
-	urlEnc, err := s.webhooks.key.Seal([]byte(req.URL), sealAAD(id, key, "url"))
+	urlEnc, err := s.webhooks.key.Seal([]byte(req.URL), sealAAD(id, key, sealURL))
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	secretEnc, err := s.webhooks.key.Seal(spec.secret, sealAAD(id, key, "secret"))
+	secretEnc, err := s.webhooks.key.Seal(spec.secret, sealAAD(id, key, sealSecret))
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
@@ -267,7 +277,7 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 		Login: key.Login, Session: key.Name, ID: id, TokenHash: caller.TokenHash,
 		URLEnc: urlEnc, SecretEnc: secretEnc,
 		Format: spec.sig.Format, Header: spec.sig.Header, Prefix: spec.sig.Prefix, Encoding: spec.sig.Encoding,
-	}, Caller{Login: caller.Login, TokenHash: caller.TokenHash})
+	}, caller)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.WebhookReply{}, unknownSession(key.Name)
 	}
@@ -382,11 +392,11 @@ func (t webhookTarget) headers(body []byte, deliveryID string, now time.Time) ht
 // the answer of the API: "webhooks_disabled" when the key cannot open the row.
 func (s *Service) openWebhook(row store.Webhook) (webhookTarget, error) {
 	cannot := wire.WebhooksDisabled("this broker cannot open the webhook (its key changed): set the webhook again")
-	rawURL, err := s.webhooks.key.Open(row.URLEnc, sealAAD(row.ID, row.Key(), "url"))
+	rawURL, err := s.webhooks.key.Open(row.URLEnc, sealAAD(row.ID, row.Key(), sealURL))
 	if err != nil {
 		return webhookTarget{}, cannot
 	}
-	secret, err := s.webhooks.key.Open(row.SecretEnc, sealAAD(row.ID, row.Key(), "secret"))
+	secret, err := s.webhooks.key.Open(row.SecretEnc, sealAAD(row.ID, row.Key(), sealSecret))
 	if err != nil {
 		return webhookTarget{}, cannot
 	}

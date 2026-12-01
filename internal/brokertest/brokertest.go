@@ -49,6 +49,9 @@ const (
 	// loginTimeout bounds the device-flow login Token runs for a login of
 	// the fake GitHub.
 	loginTimeout = 30 * time.Second
+	// requestTimeout bounds one API call a helper of the test broker makes
+	// as a login (SetWebhook, ClearWebhook).
+	requestTimeout = 30 * time.Second
 )
 
 // options is what the options of New fill in.

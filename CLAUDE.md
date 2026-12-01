@@ -72,7 +72,9 @@ before changing behaviour. Do not duplicate the protocol here.
   independent), the HTTP layer, auth, sessions, topics, send, pull/ack, the
   push hub (streams and webhook sinks), the rate limiter, the sweeper, config
   from `PEERBUS_*`. Webhooks: `webhook.go` (the API and the sink rules),
-  `deliverer.go` (one worker per webhook sink). Remote MCP: `mcp.go` (the HTTP
+  `webhooksink.go` (the hub's webhook sinks, their workers' lifecycle and the
+  per-session change lock), `deliverer.go` (one worker per webhook sink).
+  Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side
   classification (`surfaced`, `surfaceOf`) of both, whose items are

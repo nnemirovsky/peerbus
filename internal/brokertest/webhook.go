@@ -50,14 +50,14 @@ func (b *Broker) webhookCall(path, login string, request any) wire.WebhookInfo {
 	if err != nil {
 		b.t.Fatalf("brokertest: encode the request of %s: %v", path, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.URL()+path, bytes.NewReader(raw))
 	if err != nil {
 		b.t.Fatalf("brokertest: build the request of %s: %v", path, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+b.Token(login))
+	req.Header.Set("Content-Type", wire.ContentTypeJSON)
+	req.Header.Set("Authorization", wire.AuthScheme+" "+b.Token(login))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		b.t.Fatalf("brokertest: POST %s: %v", path, err)

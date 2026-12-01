@@ -8,7 +8,6 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
-	"github.com/nnemirovsky/peerbus/internal/webhook"
 )
 
 // membershipChecker is the part of an identity provider that can ask again
@@ -161,7 +160,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 func (s *Service) RunBackground(ctx context.Context) {
 	s.hub.run(ctx)
 	defer func() {
-		if !s.hub.stop(webhook.PostTimeout + time.Second) {
+		if !s.hub.stop(s.deliver.postTimeout + time.Second) {
 			s.log.Warn("webhook workers did not stop in time")
 		}
 	}()

@@ -168,45 +168,57 @@ func (s *Store) ListWebhooks() ([]Webhook, error) {
 	return out, nil
 }
 
-// RecordWebhookResult records the outcome of one delivery on the webhook with
-// the given generation id: a success clears the failure run and the last
-// error and stamps the time, a failure counts it, starts the run when it is
-// the first and keeps class as the last error. For a row that is gone
-// (replaced, deleted, handed over) nothing changes.
-func (s *Store) RecordWebhookResult(id string, ok bool, class string, now time.Time) error {
+// RecordWebhookSuccess records a delivery the webhook with the given
+// generation id accepted: it clears the failure run and the last error and
+// stamps the time. For a row that is gone (replaced, deleted, handed over)
+// nothing changes.
+func (s *Store) RecordWebhookSuccess(id string) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	var err error
-	if ok {
-		_, err = s.db.Exec(`
-			UPDATE webhooks SET failures = 0, first_failure = 0, last_error = '', last_ok = ?
-			WHERE id = ?`, toNanos(now), id)
-	} else {
-		_, err = s.db.Exec(`
-			UPDATE webhooks SET
-				first_failure = CASE WHEN failures = 0 THEN ? ELSE first_failure END,
-				failures = failures + 1, last_error = ?
-			WHERE id = ?`, toNanos(now), class, id)
-	}
+	_, err := s.db.Exec(`
+		UPDATE webhooks SET failures = 0, first_failure = 0, last_error = '', last_ok = ?
+		WHERE id = ?`, toNanos(s.now()), id)
 	if err != nil {
-		return fmt.Errorf("record webhook result: %w", err)
+		return fmt.Errorf("record webhook success: %w", err)
 	}
 	return nil
 }
 
+// RecordWebhookFailure counts a failed delivery on the webhook with the given
+// generation id, starts the failure run when it is the first and keeps class
+// as the last error. It returns the run as it stands afterwards: the failures
+// in a row and when the run began. A row that is gone is ErrUnknownWebhook
+// and nothing changes.
+func (s *Store) RecordWebhookFailure(id, class string) (failures int, first time.Time, err error) {
+	if err := s.ready(); err != nil {
+		return 0, time.Time{}, err
+	}
+	var firstNanos int64
+	err = s.db.QueryRow(`
+		UPDATE webhooks SET
+			first_failure = CASE WHEN failures = 0 THEN ? ELSE first_failure END,
+			failures = failures + 1, last_error = ?
+		WHERE id = ?
+		RETURNING failures, first_failure`, toNanos(s.now()), class, id).Scan(&failures, &firstNanos)
+	if err != nil {
+		return 0, time.Time{}, webhookErr("record a failure of", id, err)
+	}
+	return failures, fromNanos(firstNanos), nil
+}
+
 // DisableWebhook marks the webhook with the given generation id disabled, with
-// a reason, at now. It reports whether this call disabled it: a row that is
-// gone is left alone, so a late disable of a replaced webhook cannot touch its
+// a reason, now. It reports whether this call disabled it: a row that is gone
+// is left alone, so a late disable of a replaced webhook cannot touch its
 // successor, and a row that is disabled already keeps its first time and
 // reason, and is reported as false.
-func (s *Store) DisableWebhook(id, reason string, now time.Time) (bool, error) {
+func (s *Store) DisableWebhook(id, reason string) (bool, error) {
 	if err := s.ready(); err != nil {
 		return false, err
 	}
 	n, err := execCount(s.db, `
 		UPDATE webhooks SET disabled = ?, disabled_reason = ? WHERE id = ? AND disabled = 0`,
-		toNanos(now), reason, id)
+		toNanos(s.now()), reason, id)
 	if err != nil {
 		return false, fmt.Errorf("disable webhook: %w", err)
 	}

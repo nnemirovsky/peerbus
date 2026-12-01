@@ -134,84 +134,6 @@ func newStream(key store.SessionKey) *stream {
 	return &stream{pushState: newPushState(), key: key, done: make(chan struct{})}
 }
 
-// webhookSink is the hub's side of an active webhook: the push sink of a
-// session that has one instead of a stream. The deliverer that works it
-// follows the id and the owner, which a new set of the webhook replaces.
-type webhookSink struct {
-	pushState
-	key store.SessionKey
-
-	// genMu guards id, owner and cancel.
-	genMu sync.Mutex
-	// id is the generation of the webhook row the sink serves, and owner the
-	// caller whose token set it.
-	id    string
-	owner Caller
-	// cancel ends the delivery that is in flight, when there is one.
-	cancel context.CancelFunc
-
-	// changed holds at most one pending note that a new set replaced the id
-	// and owner, so the worker ends a wait it is in.
-	changed chan struct{}
-	// done is closed when the hub drops the sink.
-	done chan struct{}
-	// started is set, under hub.mu, once a worker serves the sink.
-	started bool
-}
-
-func newWebhookSink(key store.SessionKey, id string, owner Caller) *webhookSink {
-	return &webhookSink{
-		pushState: newPushState(), key: key, id: id, owner: owner,
-		changed: make(chan struct{}, 1), done: make(chan struct{}),
-	}
-}
-
-// generation returns the id and the owner the sink serves now.
-func (w *webhookSink) generation() (string, Caller) {
-	w.genMu.Lock()
-	defer w.genMu.Unlock()
-	return w.id, w.owner
-}
-
-// beginAttempt returns the generation the sink serves and a context that ends
-// when the sink's delivery is cancelled (a new set, the sink being dropped) or
-// when parent ends. The caller ends the attempt with the returned function.
-func (w *webhookSink) beginAttempt(parent context.Context) (ctx context.Context, id string, owner Caller, end func()) {
-	ctx, cancel := context.WithCancel(parent)
-	w.genMu.Lock()
-	w.cancel = cancel
-	id, owner = w.id, w.owner
-	w.genMu.Unlock()
-	return ctx, id, owner, func() {
-		w.genMu.Lock()
-		w.cancel = nil
-		w.genMu.Unlock()
-		cancel()
-	}
-}
-
-// superseded reports whether the sink no longer serves the generation id: the
-// hub dropped it or a new set replaced the webhook.
-func (w *webhookSink) superseded(id string) bool {
-	select {
-	case <-w.done:
-		return true
-	default:
-	}
-	current, _ := w.generation()
-	return current != id
-}
-
-// cancelPost ends the delivery in flight, if any.
-func (w *webhookSink) cancelPost() {
-	w.genMu.Lock()
-	cancel := w.cancel
-	w.genMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
 // hub holds the push sinks of the attached sessions: event streams and
 // active webhooks. A session has at most one sink, of one kind: a second
 // stream for a session replaces the first, a webhook ends the stream, and a
@@ -247,7 +169,7 @@ type hub struct {
 	placement [placementLocks]sync.Mutex
 	// changes orders the webhook sets and clears of a session; see
 	// holdWebhookChange.
-	changes [placementLocks]sync.Mutex
+	changes [webhookChangeLocks]sync.Mutex
 }
 
 func newHub(st *store.Store, log *slog.Logger) *hub {
@@ -278,138 +200,6 @@ func (h *hub) attach(key store.SessionKey) (*stream, error) {
 	st := newStream(key)
 	h.streams[key] = st
 	return st, nil
-}
-
-// errWebhookActive is the error of a stream that cannot attach to the session
-// of key because it pushes to a webhook, and the closing event of a stream
-// that a new webhook ended. Both are fatal for a follower. The message is
-// framing.WebhookActive in the broker's words, which name no command.
-func errWebhookActive(key store.SessionKey) *wire.Error {
-	return wire.WebhookActive("session " + key.Peer() + " pushes to a webhook, so the broker does not deliver its messages " +
-		"to a stream; clearing the webhook brings delivery back, and pull still works")
-}
-
-// setWebhook makes the webhook with the given generation id the push sink of
-// the session, owned by the caller whose token set it. An attached stream is
-// ended with the error "webhook_active". A sink the session has already takes
-// the new id and owner and its delivery in flight is cancelled, so there is
-// never a second sink. The store write of the webhook comes first, under the
-// same hold of its caller.
-func (h *hub) setWebhook(key store.SessionKey, id string, owner Caller) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return
-	}
-	if st := h.streams[key]; st != nil {
-		h.end(st, ending{event: wire.EventError, err: errWebhookActive(key)})
-	}
-	sink := h.webhooks[key]
-	if sink == nil {
-		sink = newWebhookSink(key, id, owner)
-		h.webhooks[key] = sink
-		h.startWorker(sink)
-		return
-	}
-	sink.genMu.Lock()
-	sink.id, sink.owner = id, owner
-	sink.genMu.Unlock()
-	sink.cancelPost()
-	select {
-	case sink.changed <- struct{}{}:
-	default:
-	}
-	sink.wakeUp()
-}
-
-// startWorker starts the worker of a sink, when the background work runs and
-// the sink has none. The caller holds h.mu.
-func (h *hub) startWorker(sink *webhookSink) {
-	if h.runCtx == nil || h.stopped || sink.started {
-		return
-	}
-	sink.started = true
-	ctx, spawn := h.runCtx, h.spawn
-	h.workers.Add(1)
-	go func() {
-		defer h.workers.Done()
-		spawn(ctx, sink)
-	}()
-}
-
-// run lets the webhook workers start: h.spawn runs one per sink in ctx, for
-// the sinks that are there and for every later one.
-func (h *hub) run(ctx context.Context) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.runCtx = ctx
-	for _, sink := range h.webhooks {
-		h.startWorker(sink)
-	}
-}
-
-// stop starts no more workers and waits for the running ones, at most for
-// bound. It reports whether they all returned.
-func (h *hub) stop(bound time.Duration) bool {
-	h.mu.Lock()
-	h.stopped = true
-	h.mu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		h.workers.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(bound)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		return false
-	}
-}
-
-// clearWebhook removes the webhook sink of the session when it serves the
-// given generation id; an empty id matches any. The delivery in flight is
-// cancelled. A sink of another generation stays.
-func (h *hub) clearWebhook(key store.SessionKey, id string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.dropWebhook(key, id)
-}
-
-// retire is clearWebhook for the worker of sink, which found no row for the
-// generation id: it removes the sink when it still serves id, and reports
-// whether the worker is to stop because the sink is gone, removed now or
-// before. A sink that a new set gave another generation stays, and its worker
-// goes on with that one. The generation is compared and the sink removed
-// under h.mu, so no set can come between the two.
-func (h *hub) retire(sink *webhookSink, id string) (stop bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.webhooks[sink.key] != sink {
-		return true
-	}
-	return h.dropWebhook(sink.key, id)
-}
-
-// dropWebhook is clearWebhook for a caller that holds h.mu. It reports whether
-// it removed the sink.
-func (h *hub) dropWebhook(key store.SessionKey, id string) bool {
-	sink := h.webhooks[key]
-	if sink == nil {
-		return false
-	}
-	sink.genMu.Lock()
-	same := id == "" || sink.id == id
-	sink.genMu.Unlock()
-	if !same {
-		return false
-	}
-	delete(h.webhooks, key)
-	close(sink.done)
-	sink.cancelPost()
-	return true
 }
 
 // detach takes a stream out of the hub when its handler returns. A stream
@@ -511,36 +301,17 @@ func (h *hub) notify(ref wire.LogRef, logID int64) {
 // and the placements of its cursors. A fixed set of locks serves every
 // session, so nothing has to be cleaned up when a session goes.
 func (h *hub) placementLock(key store.SessionKey) *sync.Mutex {
-	return &h.placement[lockIndex(key)]
+	return &h.placement[lockHash(key)%placementLocks]
 }
 
-// lockIndex returns the index of the session in a fixed set of locks.
-func lockIndex(key store.SessionKey) uint32 {
+// lockHash returns the hash that picks the lock of a session in a fixed set of
+// locks, modulo the size of the set.
+func lockHash(key store.SessionKey) uint32 {
 	sum := fnv.New32a()
 	_, _ = sum.Write([]byte(key.Login))
 	_, _ = sum.Write([]byte{'/'})
 	_, _ = sum.Write([]byte(key.Name))
-	return sum.Sum32() % placementLocks
-}
-
-// holdWebhookChange takes the webhook change lock of the session until the
-// returned function is called. A webhook set or clear holds it from before
-// its store write until the hub has the result (setWebhook, clearWebhook), so
-// the changes of one session reach the store and the hub in the same order
-// and the sink always serves the generation the last change stored. Without
-// it a set that ran between the store write and the hub update of another
-// set or clear would be undone in the hub and not in the store. The lock is
-// taken under the caller's hold and before h.mu. waits, when not nil, runs
-// before the caller waits for a lock that is taken.
-func (h *hub) holdWebhookChange(key store.SessionKey, waits func(store.SessionKey)) (release func()) {
-	m := &h.changes[lockIndex(key)]
-	if !m.TryLock() {
-		if waits != nil {
-			waits(key)
-		}
-		m.Lock()
-	}
-	return m.Unlock
+	return sum.Sum32()
 }
 
 // holdPlacement takes the placement lock of the session until the returned

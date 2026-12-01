@@ -67,10 +67,10 @@ func TestPutAndGetWebhook(t *testing.T) {
 
 	// A second put replaces the row, keeps Created and clears the run.
 	clock.Advance(time.Hour)
-	if err := s.RecordWebhookResult("w1", false, "timeout", clock.Now()); err != nil {
+	if _, _, err := s.RecordWebhookFailure("w1", "timeout"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DisableWebhook("w1", "timeout", clock.Now()); err != nil {
+	if _, err := s.DisableWebhook("w1", "timeout"); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Hour)
@@ -148,45 +148,56 @@ func TestListAndDeleteWebhooks(t *testing.T) {
 	}
 }
 
-func TestRecordWebhookResult(t *testing.T) {
+func TestRecordWebhookResults(t *testing.T) {
 	s, clock := openClocked(t)
 	mustSession(t, s, "alice", "laptop")
 	mustPutWebhook(t, s, testWebhook("alice", "laptop", "w1"))
 
 	t0 := clock.Now()
-	record := func(id string, ok bool, class string, at time.Time) {
+	fail := func(id, class string, wantFailures int, wantFirst time.Time) {
 		t.Helper()
-		if err := s.RecordWebhookResult(id, ok, class, at); err != nil {
-			t.Fatalf("RecordWebhookResult: %v", err)
+		failures, first, err := s.RecordWebhookFailure(id, class)
+		if err != nil || failures != wantFailures || !first.Equal(wantFirst) {
+			t.Fatalf("RecordWebhookFailure = %d, %v, %v; want %d, %v", failures, first, err, wantFailures, wantFirst)
+		}
+	}
+	succeed := func(id string) {
+		t.Helper()
+		if err := s.RecordWebhookSuccess(id); err != nil {
+			t.Fatalf("RecordWebhookSuccess: %v", err)
 		}
 	}
 
-	// The first failure starts the run, later ones keep its start.
-	record("w1", false, "status 500", t0.Add(time.Minute))
-	record("w1", false, "timeout", t0.Add(2*time.Minute))
+	// The first failure starts the run, later ones keep its start; the run
+	// returned is the one stored.
+	clock.Advance(time.Minute)
+	fail("w1", "status 500", 1, t0.Add(time.Minute))
+	clock.Advance(time.Minute)
+	fail("w1", "timeout", 2, t0.Add(time.Minute))
 	w := mustGetWebhook(t, s, "alice", "laptop")
 	if w.Failures != 2 || !w.FirstFailure.Equal(t0.Add(time.Minute)) || w.LastError != "timeout" || !w.LastOK.IsZero() {
 		t.Errorf("after two failures: %+v", w)
 	}
 
 	// A success clears the run.
-	record("w1", true, "", t0.Add(3*time.Minute))
+	clock.Advance(time.Minute)
+	succeed("w1")
 	w = mustGetWebhook(t, s, "alice", "laptop")
 	if w.Failures != 0 || !w.FirstFailure.IsZero() || w.LastError != "" || !w.LastOK.Equal(t0.Add(3*time.Minute)) {
 		t.Errorf("after a success: %+v", w)
 	}
 
 	// A new run starts its own first failure.
-	record("w1", false, "status 502", t0.Add(4*time.Minute))
-	w = mustGetWebhook(t, s, "alice", "laptop")
-	if w.Failures != 1 || !w.FirstFailure.Equal(t0.Add(4*time.Minute)) {
-		t.Errorf("a new run: %+v", w)
-	}
+	clock.Advance(time.Minute)
+	fail("w1", "status 502", 1, t0.Add(4*time.Minute))
 
-	// A stale id changes nothing.
+	// A stale id changes nothing; a failure of one says it is gone.
 	before := mustGetWebhook(t, s, "alice", "laptop")
-	record("stale", false, "timeout", t0.Add(5*time.Minute))
-	record("stale", true, "", t0.Add(5*time.Minute))
+	clock.Advance(time.Minute)
+	if _, _, err := s.RecordWebhookFailure("stale", "timeout"); !errors.Is(err, ErrUnknownWebhook) {
+		t.Errorf("RecordWebhookFailure of a stale id: err = %v, want ErrUnknownWebhook", err)
+	}
+	succeed("stale")
 	if after := mustGetWebhook(t, s, "alice", "laptop"); !reflect.DeepEqual(after, before) {
 		t.Errorf("a stale id changed the row: %+v -> %+v", before, after)
 	}
@@ -197,20 +208,22 @@ func TestDisableWebhook(t *testing.T) {
 	mustSession(t, s, "alice", "laptop")
 	mustPutWebhook(t, s, testWebhook("alice", "laptop", "w1"))
 
-	if ok, err := s.DisableWebhook("stale", "timeout", clock.Now()); err != nil || ok {
+	if ok, err := s.DisableWebhook("stale", "timeout"); err != nil || ok {
 		t.Fatalf("DisableWebhook of a stale id = %v, %v; want false, nil", ok, err)
 	}
 	if w := mustGetWebhook(t, s, "alice", "laptop"); !w.Disabled.IsZero() {
 		t.Fatalf("a stale id disabled the webhook: %+v", w)
 	}
 
-	at := clock.Now().Add(time.Minute)
-	if ok, err := s.DisableWebhook("w1", "status 410", at); err != nil || !ok {
+	clock.Advance(time.Minute)
+	at := clock.Now()
+	if ok, err := s.DisableWebhook("w1", "status 410"); err != nil || !ok {
 		t.Fatalf("DisableWebhook = %v, %v; want true, nil", ok, err)
 	}
 	// A second disable changes nothing, says so and keeps the first time and
 	// reason.
-	if ok, err := s.DisableWebhook("w1", "timeout", at.Add(time.Hour)); err != nil || ok {
+	clock.Advance(time.Hour)
+	if ok, err := s.DisableWebhook("w1", "timeout"); err != nil || ok {
 		t.Fatalf("second DisableWebhook = %v, %v; want false, nil", ok, err)
 	}
 	w := mustGetWebhook(t, s, "alice", "laptop")
@@ -220,7 +233,7 @@ func TestDisableWebhook(t *testing.T) {
 
 	// Setting it again enables it with a new id; a late disable of the old id lands nowhere.
 	mustPutWebhook(t, s, testWebhook("alice", "laptop", "w2"))
-	if ok, _ := s.DisableWebhook("w1", "late", at); ok {
+	if ok, _ := s.DisableWebhook("w1", "late"); ok {
 		t.Error("a late disable of the replaced id reported a row")
 	}
 	if w := mustGetWebhook(t, s, "alice", "laptop"); !w.Disabled.IsZero() {
