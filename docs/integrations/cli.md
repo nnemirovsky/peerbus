@@ -366,6 +366,32 @@ the tier rules does not apply to it. Every other rule does:
 Control characters never reach the terminal from a body: see "What an agent
 sees" in the README.
 
+## Webhooks
+
+```
+peerbus webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] [--encoding hex|base64]
+peerbus webhook show [--json]
+peerbus webhook clear
+peerbus webhook test
+```
+
+These work on the session of the directory binding or `PEERBUS_SESSION`. `set`
+always reads the secret from stdin, one line, with the trailing newline
+removed; an empty secret is an error and the secret is never an argument:
+
+```
+$ printf '%s' "$SECRET" | peerbus webhook set https://hooks.example/peerbus
+```
+
+`show` prints the state of the webhook (`active`, `failing`, `disabled` or
+`inactive`), the shortened URL, the failures and the last error, never the
+secret. `test` sends one `test` delivery and prints the status the receiver
+answered or the classified error. `status` reports the sink of the session:
+the stream, the webhook and its state, or none. While a webhook is active,
+`pull --follow` and the `cc` adapter stop with `webhook_active`; `pull` still
+works. The broker must run webhooks (`PEERBUS_WEBHOOK_ALLOW`), or the commands
+answer `webhooks_disabled`. See [`webhooks.md`](webhooks.md).
+
 ## Operator commands
 
 These run on the broker host against the database file. They use `--db`

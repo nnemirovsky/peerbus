@@ -29,7 +29,7 @@ before changing behaviour. Do not duplicate the protocol here.
   `audit verify`, `adapter --adapter=cc|generic`, and every client command
   (`login`, `logout`, `status`, `hmac`, `key init|show|fetch|pin|unpin|pins`,
   `session`, `peers`, `topic`, `subscribe`, `unsubscribe`, `send`,
-  `message get`, `verify`, `pull`), which dispatch to
+  `message get`, `verify`, `pull`, `webhook set|show|clear|test`), which dispatch to
   `internal/cli`. `--version` works before subcommand parsing.
 - `internal/wire` — protocol types: names and their validators, the payload
   (`BuildPayload`, `ParsePayload`), the message record, request and reply
@@ -66,7 +66,12 @@ before changing behaviour. Do not duplicate the protocol here.
   (`hash = blake3(prev_hash || canonical_event)`).
 - `internal/broker` — `Service` (one method per operation, transport
   independent), the HTTP layer, auth, sessions, topics, send, pull/ack, the
-  stream hub, the rate limiter, the sweeper, config from `PEERBUS_*`.
+  push hub (streams and webhook sinks), the rate limiter, the sweeper, config
+  from `PEERBUS_*`. Webhooks: `webhook.go` (the API and the sink rules),
+  `deliverer.go` (one worker per webhook sink). Remote MCP: `mcp.go` (the HTTP
+  handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
+  the ack token of the stateless drain); `surface.go` holds the broker-side
+  classification and the `broker_check` and framed `text` of both.
 - `internal/brokertest` — a real broker inside a test, with a controllable
   clock, probes of a session's state and the one polling wait
   (`Eventually`).
@@ -75,8 +80,21 @@ before changing behaviour. Do not duplicate the protocol here.
   of every retry loop) and `BrokerLogin` (the login a client works as).
 - `internal/cli` — the client commands, config files and the config lock;
   `cli.Dial`, the start-up every client process shares.
-- `internal/mcp` — stdio MCP server and the `bus_*` tools; one table
-  (`tools`) holds the listing and the handler of each.
+- `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and
+  the handler of each) and two users of it: `mcp.Core`, the transport-
+  independent JSON-RPC dispatch (`Handle`, `HandleHTTP`; options
+  `WithVersions`, `WithCoreInstructions`, `WithStateless`,
+  `WithResponsesIgnored`, `WithBatchLimits`), and the stdio `Server`, which
+  keeps its read loop, call queue, cancellation and `Undelivered` bookkeeping
+  and calls the core. Tools are offered by optional interfaces of the bus:
+  `Drainer` (stdio `bus_drain`), `AckDrainer` (stateless `bus_drain`),
+  `MessageGetter`, `Webhooks`. `stateless.go` is the 2026-07-28 revision,
+  which the stdio server never enables.
+- `internal/webhook` — the delivery body and `delivery_id`, the two signature
+  formats (`github`, `standard`), the destination policy (`PEERBUS_WEBHOOK_ALLOW`),
+  the guarded dialer and HTTP client, the sealing of URL and secret
+  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). No network
+  call of its own besides the client it builds.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
   the adapter's own notices.
@@ -87,12 +105,15 @@ before changing behaviour. Do not duplicate the protocol here.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
 Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
-`trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `store`,
-`identity`, `audit`, `wire`, `sshsig`, `keys` ← `broker`; `framing` ← `mcp`;
+`trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
+`trust`, `wire` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`,
+`keys`, `mcp`, `framing`, `trust`, `webhook` ← `broker`; `framing`, `wire`,
+`version` ← `mcp`;
 `mcp`, `framing` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
 `broker` ← `cmd/peerbus`. `sshsig` imports no package of this module.
-`broker` never imports `client`. `mcptest` is imported by tests only.
+`broker` never imports `client`. `mcp` never imports `broker`, so the broker
+can serve it. `mcptest` is imported by tests only.
 
 ## Build / test / run
 
@@ -141,7 +162,11 @@ Broker env (`internal/broker/config.go`): `PEERBUS_LISTEN` (default
 (262144), `PEERBUS_STATIC_KEYS` (`login=<type> <base64> [comment];...`,
 static provider only, every login must be in `PEERBUS_STATIC_TOKENS`) and
 `PEERBUS_REQUIRE_SIGNED` (`1`/`true`/`on` or `0`/`false`/`off`; anything else
-is fatal). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
+is fatal), `PEERBUS_WEBHOOK_ALLOW` (webhook destinations: exact names,
+`*.domain` patterns, CIDRs; empty = webhooks off), `PEERBUS_WEBHOOK_KEY` (32
+bytes, base64; required with the allowlist, fatal otherwise), `PEERBUS_MCP`
+(`1` default; `0` turns the remote MCP off) and `PEERBUS_MCP_ALLOWED_ORIGINS`
+(the `Origin` values `/mcp` accepts; empty refuses any). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
 `PEERBUS_GITHUB_ORG_TOKEN` (`serve` warns when it is unset; a 401, or a 403
 that is no rate limit, of a lookup with the token is a refused token, not
 final, logged at Warn like a final lookup failure). Both providers or neither,
@@ -385,6 +410,46 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   new entry point of the API (another transport, a new handler) authenticates
   and works under one hold, and holds nothing while it reads a request or
   writes a reply.
+
+- **One push sink per session, held by the hub.** A session has an attached
+  stream or an active webhook, never both (`hub.streams`, `hub.webhooks`, both
+  under `h.mu`). `setWebhook` ends an attached stream with `webhook_active`;
+  `attach` refuses with it. `set` and `clear` are serialized per session
+  (`hub.holdWebhookChange`) from the store write until the hub update, and a
+  `clear` drops only the generation it deleted. A worker leaves a generation
+  through `hub.retire` under `h.mu`, never "check the id, then clear".
+- **The deliverer is bound to the webhook row's `id` and the owner's token.**
+  Per record: under `s.hold(owner)` it re-reads the row by id, touches the
+  session, reads the page, classifies, `handing`s the record and decrypts;
+  the POST runs outside any hold; under a fresh hold it re-checks the id and
+  acks only on a 2xx (all fences of `Ack`), then records the result by id.
+  Every write after `set` names the id and changes nothing when that row is
+  gone. A token that no longer works disables the webhook; an answer that
+  decides nothing never does. A worker writes nothing after its context ended.
+- **No network call under `Service.hold`.** No webhook POST, no GitHub call:
+  `webhook/test` and `bus_webhook_test` load under the hold (`webhookTestPrepare`)
+  and POST after it (`webhookTestPost`, `afterHold`); the remote MCP takes a
+  hold per tool call and never one that spans a request, a body read or a reply
+  write.
+- **The broker runs rule 1 on its own surfaces.** A webhook delivery and the
+  remote MCP are receiver surfaces, so the broker classifies
+  (`trust.Classify`, no verifiers) before a record leaves: an invalid one is
+  acked, logged and never POSTed or returned. What goes out carries
+  `broker_check` and framed `text`, labelled as the broker's word.
+- **`delivery_id` changes only with a rewind.** It is derived from session,
+  log, seq and `placements.rewinds` (`placeCursor` counts every placement below
+  the head), so a retry and a restart repeat it and a rewind gives a new one.
+- **The remote drain is stateless.** `bus_drain {ack?, limit?}` acks the token
+  (all fences of `Ack`) and pulls one page under one hold; the token is the
+  cumulative `(log, seq)` of the returned page, bound to the session, with no
+  MAC (it can do nothing `POST /v2/ack` cannot). Without `ack` the page comes
+  again. A request in the stateless 2026-07-28 shape is answered in that shape;
+  the stdio server never enables it and its `tools/list` is pinned by a golden.
+- **Webhook URLs and secrets never leave the process.** They are sealed at rest
+  (AAD names id, session and field), shown shortened, and errors, logs and
+  replies carry only the classified class (`webhook.ErrorClass`). The
+  destination check runs on the address being dialed, with no proxy and no
+  redirect.
 
 ## Patterns and pitfalls
 
