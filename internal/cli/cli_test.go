@@ -139,7 +139,7 @@ func TestSenderAndReceiverHelpers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Self != "alice/laptop" || len(r.Verifiers) != map[bool]int{true: 1, false: 0}[tt.secret != ""] {
+			if r.Self != "alice/laptop" || len(r.Verifiers) != map[bool]int{true: 2, false: 1}[tt.secret != ""] {
 				t.Fatalf("receiver = %+v", r)
 			}
 			// Self is alice/laptop: classify the record as a receiver would.
@@ -385,14 +385,14 @@ func TestDial(t *testing.T) {
 	if d.Client == nil || d.Client.BaseURL != "http://broker.example" || d.Client.Token != "t" || d.Session != "work" {
 		t.Fatalf("Dial = %+v", d)
 	}
-	if d.Signer != nil || len(d.Verifiers) != 0 {
-		t.Fatalf("without a secret there is a signer or a verifier: %+v", d)
+	if d.Signer != nil || len(d.Verifiers) != 1 || d.Verifiers[0].Alg() != wire.AlgSSHSig {
+		t.Fatalf("without a secret there is a signer or a verifier other than the SSH one: %+v", d)
 	}
 	d, err = Dial(Flags{}, with(map[string]string{EnvURL: "http://broker.example", EnvToken: "t", EnvHMACSecret: secret32}), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Signer == nil || len(d.Verifiers) != 1 {
-		t.Fatalf("with a secret: signer %v, %d verifiers; want both", d.Signer, len(d.Verifiers))
+	if d.Signer == nil || len(d.Verifiers) != 2 {
+		t.Fatalf("with a secret: signer %v, %d verifiers; want the HMAC and the SSH verifier", d.Signer, len(d.Verifiers))
 	}
 }

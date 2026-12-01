@@ -1,0 +1,286 @@
+package cli
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"github.com/nnemirovsky/peerbus/internal/keys"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
+)
+
+// keyEnv is a receiver alice with a config directory whose credentials record
+// the given provider for the broker b, and a fake GitHub that serves the key
+// lookups.
+type keyEnv struct {
+	t   *testing.T
+	b   *brokertest.Broker
+	gh  *githubfake.Server
+	env *cliEnv
+}
+
+func newKeyEnv(t *testing.T, provider string) *keyEnv {
+	t.Helper()
+	k := &keyEnv{t: t, b: brokertest.New(t), gh: githubfake.New(t), env: newCLIEnv(t)}
+	k.gh.AddUser("bob", 2)
+	k.env.set(EnvGitHubAPIURL, k.gh.URL())
+	k.env.set(EnvSession, "laptop")
+	creds := Credentials{URL: k.b.URL(), Token: k.b.Token("alice"), Login: "alice", Provider: provider}
+	if err := SaveCredentials(k.env.configDir(), creds); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.New(k.b.URL(), k.b.Token("alice")).SessionEnsure(context.Background(), wire.SessionEnsureRequest{Session: "laptop"}); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func (k *keyEnv) dial() Dialed {
+	k.t.Helper()
+	d, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	return d
+}
+
+// bobSends sends a direct message from bob, signed by signer, to alice and
+// returns it as the broker stored it.
+func (k *keyEnv) bobSends(signer trust.Signer, text string) wire.Message {
+	k.t.Helper()
+	ctx := context.Background()
+	bob := client.New(k.b.URL(), k.b.Token("bob"))
+	if _, err := bob.SessionEnsure(ctx, wire.SessionEnsureRequest{Session: "desk"}); err != nil {
+		k.t.Fatal(err)
+	}
+	s := &client.Sender{Client: bob, Session: "desk", Peer: "bob/desk", Signer: signer}
+	reply, err := s.Send(ctx, wire.KindDirect, "alice/laptop", []byte(`"`+text+`"`))
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	rec, err := bob.MessageGet(ctx, wire.MessageGetRequest{ID: reply.ID})
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	return rec
+}
+
+func (k *keyEnv) githubRequests() int { return len(k.gh.Requests()) }
+
+func TestDialVerifiesBySenderKeys(t *testing.T) {
+	t.Run("a GitHub signing key is signed", func(t *testing.T) {
+		k := newKeyEnv(t, "github")
+		signer, pub := newTestSSHSigner(t)
+		k.gh.AddSigningKey("bob", pub)
+		res := trust.ClassifyContext(context.Background(), k.bobSends(signer, "hi"), "alice/laptop", k.dial().Verifiers...)
+		if res.Tier != trust.TierSigned || res.KeySource != string(keys.SourceGitHubSigning) || res.KeyFP != signer.Fingerprint() {
+			t.Fatalf("result = %+v, want signed by a GitHub signing key", res)
+		}
+	})
+	t.Run("a key GitHub does not list is attested", func(t *testing.T) {
+		k := newKeyEnv(t, "github")
+		signer, _ := newTestSSHSigner(t)
+		_, listed := newTestSSHSigner(t)
+		k.gh.AddSigningKey("bob", listed)
+		res := trust.ClassifyContext(context.Background(), k.bobSends(signer, "hi"), "alice/laptop", k.dial().Verifiers...)
+		if res.Tier != trust.TierAttested || res.Unchecked || !strings.Contains(res.Note, "not known for bob") {
+			t.Fatalf("result = %+v, want attested, final, key not known", res)
+		}
+	})
+	t.Run("keys that cannot be fetched are unchecked", func(t *testing.T) {
+		k := newKeyEnv(t, "github")
+		signer, pub := newTestSSHSigner(t)
+		k.gh.AddSigningKey("bob", pub)
+		rec := k.bobSends(signer, "hi")
+		k.gh.FailNext(http.StatusServiceUnavailable)
+		res := trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...)
+		if res.Tier != trust.TierAttested || !res.Unchecked {
+			t.Fatalf("result = %+v, want attested and unchecked", res)
+		}
+	})
+	t.Run("a pin binds without asking GitHub", func(t *testing.T) {
+		k := newKeyEnv(t, "github")
+		signer, pub := newTestSSHSigner(t)
+		err := UpdatePins(context.Background(), k.env.configDir(), func(p *keys.Pins) (bool, error) {
+			_, err := p.Add(brokerKey(k.b.URL()), "bob", string(ssh.MarshalAuthorizedKey(pub)))
+			return true, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := trust.ClassifyContext(context.Background(), k.bobSends(signer, "hi"), "alice/laptop", k.dial().Verifiers...)
+		if res.Tier != trust.TierSigned || res.KeySource != string(keys.SourcePinned) || k.githubRequests() != 0 {
+			t.Fatalf("result = %+v, %d GitHub requests; want signed by a pin and none", res, k.githubRequests())
+		}
+	})
+}
+
+// TestDialNeverAsksGitHubWithoutTheRecord: only a provider recorded at login
+// turns GitHub lookups on; a recorded static provider, no provider and an
+// address that is only set in the environment never do.
+func TestDialNeverAsksGitHubWithoutTheRecord(t *testing.T) {
+	for _, provider := range []string{"static", ""} {
+		t.Run("provider "+provider, func(t *testing.T) {
+			k := newKeyEnv(t, provider)
+			signer, pub := newTestSSHSigner(t)
+			k.gh.AddSigningKey("bob", pub)
+			res := trust.ClassifyContext(context.Background(), k.bobSends(signer, "hi"), "alice/laptop", k.dial().Verifiers...)
+			if res.Tier != trust.TierAttested || !strings.Contains(res.Note, "no key source") || k.githubRequests() != 0 {
+				t.Fatalf("result = %+v, %d GitHub requests; want attested with no key source and none", res, k.githubRequests())
+			}
+		})
+	}
+}
+
+// TestDialTakesTheGitHubAddressFromTheClientOnly: the GitHub API address is
+// the client's own. A broker whose info names a key server of its own, and
+// whose provider is not the recorded one, changes neither.
+func TestDialTakesTheGitHubAddressFromTheClientOnly(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	other := githubfake.New(t)
+	other.AddUser("bob", 2)
+	signer, pub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", pub)
+	other.AddSigningKey("bob", pub)
+	rec := k.bobSends(signer, "hi")
+	d := k.dial()
+	if d.GitHubAPIURL != k.gh.URL() {
+		t.Fatalf("GitHub API URL = %q, want the client's %q", d.GitHubAPIURL, k.gh.URL())
+	}
+	if res := trust.ClassifyContext(context.Background(), rec, "alice/laptop", d.Verifiers...); res.Tier != trust.TierSigned {
+		t.Fatalf("result = %+v", res)
+	}
+	if n := len(other.Requests()); n != 0 {
+		t.Fatalf("a server the client did not name was asked %d times", n)
+	}
+	k.env.set(EnvGitHubAPIURL, "")
+	if got := k.dial().GitHubAPIURL; got != keys.DefaultGitHubAPIURL {
+		t.Fatalf("default GitHub API URL = %q", got)
+	}
+}
+
+// TestDialSavesTheKeyCache: a lookup that reached GitHub is saved, so the
+// next process answers from the file, and a corrupt file does not stop Dial.
+func TestDialSavesTheKeyCache(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	signer, pub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", pub)
+	rec := k.bobSends(signer, "hi")
+	if res := trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...); res.Tier != trust.TierSigned {
+		t.Fatalf("first process: %+v", res)
+	}
+	asked := k.githubRequests()
+	if asked == 0 {
+		t.Fatal("the first lookup did not reach GitHub")
+	}
+	path := filepath.Join(k.env.configDir(), keyCacheFile)
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("key cache: %v, %v; want a 0600 file", info, err)
+		}
+	}
+	if res := trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...); res.Tier != trust.TierSigned {
+		t.Fatalf("second process: %+v", res)
+	}
+	if n := k.githubRequests(); n != asked {
+		t.Fatalf("the second process asked GitHub (%d requests, was %d), want the saved answer", n, asked)
+	}
+
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := trust.ClassifyContext(context.Background(), rec, "alice/laptop", k.dial().Verifiers...); res.Tier != trust.TierSigned {
+		t.Fatalf("with a corrupt cache: %+v", res)
+	}
+	if n := k.githubRequests(); n == asked {
+		t.Fatal("a corrupt cache was used")
+	}
+}
+
+func TestDialCorruptPinsStopTheStart(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	if err := os.WriteFile(filepath.Join(k.env.configDir(), pinsFile), []byte("[1]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+	a := &app{env: Env{Stderr: &strings.Builder{}}}
+	if _, ok := err.(*ConfigError); !ok || a.report(err) != ExitUsage {
+		t.Fatalf("Dial = %v, want a *ConfigError", err)
+	}
+}
+
+func TestDialSigningKey(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "id")
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k.env.set("SSH_AUTH_SOCK", "")
+
+	t.Run("an SSH key wins over an HMAC secret", func(t *testing.T) {
+		k.env.set(EnvSSHKey, keyPath)
+		k.env.set(EnvHMACSecret, secret32)
+		d := k.dial()
+		sig, err := d.Signer.Sign([]byte(`"x"`))
+		if err != nil || sig.Alg != wire.AlgSSHSig || d.SSHFingerprint == "" || d.SSHSource.Kind != client.SourceFile {
+			t.Fatalf("sig = %+v, err %v, dialed %+v", sig, err, d)
+		}
+		k.env.set(EnvHMACSecret, "")
+	})
+	t.Run("an unusable key is a usage error", func(t *testing.T) {
+		k.env.set(EnvSSHKey, filepath.Join(t.TempDir(), "missing"))
+		_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
+		a := &app{env: Env{Stderr: &strings.Builder{}}}
+		if err == nil || a.report(err) != ExitUsage {
+			t.Fatalf("Dial = %v, want a usage error", err)
+		}
+	})
+}
+
+// TestPullAcceptSignedStopsAtAnUncheckedRecord: PEERBUS_ACCEPT=signed holds
+// back a record whose keys could not be fetched: nothing is acked, the command
+// exits 1, and the record comes through once GitHub answers.
+func TestPullAcceptSignedStopsAtAnUncheckedRecord(t *testing.T) {
+	k := newKeyEnv(t, "github")
+	signer, pub := newTestSSHSigner(t)
+	k.gh.AddSigningKey("bob", pub)
+	k.bobSends(signer, "held")
+	k.env.set(EnvAccept, "signed")
+
+	k.gh.FailNext(http.StatusServiceUnavailable)
+	r := runCLI(t, k.env, "pull").wantCode(t, ExitFailed)
+	if strings.Contains(r.stdout, "held") || !strings.Contains(r.stderr, "stays unread") {
+		t.Fatalf("run = %+v, want nothing printed and a note that the message stays unread", r)
+	}
+	if left := unreadIDs(t, k.b, "alice", "laptop"); len(left) != 1 {
+		t.Fatalf("unread = %d, want 1: an unchecked record is never acked", len(left))
+	}
+
+	r = runCLI(t, k.env, "pull").wantCode(t, ExitOK)
+	if !strings.Contains(r.stdout, "| held") || !strings.Contains(r.stdout, "signed") {
+		t.Fatalf("after the recovery: %+v", r)
+	}
+	if left := unreadIDs(t, k.b, "alice", "laptop"); len(left) != 0 {
+		t.Fatalf("unread = %v, want none", left)
+	}
+}

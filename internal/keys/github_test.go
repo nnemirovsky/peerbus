@@ -419,3 +419,40 @@ func TestGitHubContextCancel(t *testing.T) {
 		t.Fatalf("err = %v, want a failed lookup", err)
 	}
 }
+
+func TestGitHubRateLimitIsNamed(t *testing.T) {
+	reset := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name    string
+		status  int
+		headers map[string]string
+		want    string
+	}{
+		{
+			"403 with a reset time", http.StatusForbidden,
+			map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": fmt.Sprint(reset.Unix())},
+			"rate limited by GitHub until 03:04:05 UTC",
+		},
+		{
+			"429 with retry-after", http.StatusTooManyRequests,
+			map[string]string{"Retry-After": "42"},
+			"retry in 42 seconds",
+		},
+		{"403 without a rate-limit header", http.StatusForbidden, nil, "answered 403"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for k, v := range tt.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+			_, err := lookup(t, &keys.GitHub{APIURL: srv.URL}, "alice")
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.want)
+			}
+		})
+	}
+}

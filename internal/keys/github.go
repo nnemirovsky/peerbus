@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -172,6 +173,11 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 	case http.StatusOK:
 	case http.StatusNotFound:
 		return nil, "", false, nil
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		if note := rateLimitNote(resp); note != "" {
+			return nil, "", false, errors.New(note)
+		}
+		return nil, "", false, fmt.Errorf("answered %s", resp.Status)
 	default:
 		return nil, "", false, fmt.Errorf("answered %s", resp.Status)
 	}
@@ -191,6 +197,23 @@ func (g *GitHub) page(ctx context.Context, target string) (entries []entry, next
 		return nil, "", false, errors.New("reply is null, not a key list")
 	}
 	return entries, nextLink(resp.Header.Values("Link")), true, nil
+}
+
+// rateLimitNote words a 403 or 429 that carries a rate-limit header as "rate
+// limited", with the time the limit resets when GitHub said it. It returns ""
+// for any other answer.
+func rateLimitNote(resp *http.Response) string {
+	retry := resp.Header.Get("Retry-After")
+	if resp.Header.Get("X-RateLimit-Remaining") != "0" && retry == "" {
+		return ""
+	}
+	if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil && reset > 0 {
+		return "rate limited by GitHub until " + time.Unix(reset, 0).UTC().Format("15:04:05 UTC")
+	}
+	if secs, err := strconv.Atoi(retry); err == nil && secs > 0 {
+		return fmt.Sprintf("rate limited by GitHub, retry in %d seconds", secs)
+	}
+	return "rate limited by GitHub"
 }
 
 // scrub renders a transport error without the request URL, which the error

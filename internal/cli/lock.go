@@ -2,14 +2,18 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/keys"
 )
 
 // The files of the config directory are changed by read-modify-write:
@@ -204,6 +208,91 @@ func UpdateBindings(ctx context.Context, dir string, fn func(Bindings) (changed 
 		}
 		return SaveBindings(dir, b)
 	})
+}
+
+// The files of the pins and of the key cache.
+const (
+	pinsFile     = "pins.json"
+	keyCacheFile = "keys-cache.json"
+)
+
+// LoadPins reads pins.json from dir. A missing file is no pins; a file that
+// is not valid is a *ConfigError naming it.
+func LoadPins(dir string) (*keys.Pins, error) {
+	path := filepath.Join(dir, pinsFile)
+	var raw json.RawMessage
+	if err := readJSON(path, &raw); err != nil {
+		return nil, err
+	}
+	p, err := keys.ParsePins(raw)
+	if err != nil {
+		return nil, configErrorf(err, "%s is not valid: delete it or fix it", path)
+	}
+	return p, nil
+}
+
+// UpdatePins changes pins.json the way UpdateCredentials changes its file.
+// fn reports whether it changed anything; the file is written (0600) only
+// then.
+func UpdatePins(ctx context.Context, dir string, fn func(*keys.Pins) (changed bool, err error)) error {
+	return configLock.do(ctx, dir, func() error {
+		p, err := LoadPins(dir)
+		if err != nil {
+			return err
+		}
+		changed, err := fn(p)
+		if err != nil || !changed {
+			return err
+		}
+		data, err := p.Marshal()
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", pinsFile, err)
+		}
+		return writeJSON(dir, pinsFile, json.RawMessage(data))
+	})
+}
+
+// LoadKeyCache reads keys-cache.json from dir. A missing file is an empty
+// cache. A file that cannot be used is ignored with a warning: the cache only
+// saves requests, so it is never worth stopping a command for, and the next
+// save replaces it.
+func LoadKeyCache(dir string) keys.Snapshot {
+	snap := keys.Snapshot{}
+	if err := readJSON(filepath.Join(dir, keyCacheFile), &snap); err != nil || snap == nil {
+		if err != nil {
+			slog.Warn("ignoring the key cache", "err", err)
+		}
+		return keys.Snapshot{}
+	}
+	return snap
+}
+
+// UpdateKeyCache changes keys-cache.json: under the lock of the config
+// directory it loads the file (an unusable one counts as empty, with a
+// warning), runs fn on it and saves the result (0600). Two processes that
+// save at the same moment keep each other's entries when fn merges into what
+// it is given (MergeKeyCache).
+func UpdateKeyCache(ctx context.Context, dir string, fn func(keys.Snapshot)) error {
+	return configLock.do(ctx, dir, func() error {
+		snap := LoadKeyCache(dir)
+		fn(snap)
+		return writeJSON(dir, keyCacheFile, snap)
+	})
+}
+
+// MergeKeyCache adds the entries of from to into. For an entry both hold, the
+// one fetched later wins.
+func MergeKeyCache(into, from keys.Snapshot) {
+	for id, logins := range from {
+		if into[id] == nil {
+			into[id] = make(map[string]keys.EntrySnapshot, len(logins))
+		}
+		for login, e := range logins {
+			if old, ok := into[id][login]; !ok || e.Fetched.After(old.Fetched) {
+				into[id][login] = e
+			}
+		}
+	}
 }
 
 // updateFailure words a failed update of a config file: a *ConfigError (a
