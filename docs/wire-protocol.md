@@ -52,10 +52,13 @@ the deployment (a TLS reverse proxy or a private network); see
   the client was still sending the body is `unauthorized`, and nothing of the
   operation happens.
 - A reply is never cached (`Cache-Control: no-store`).
-- A request body is limited to `6 * max_message_bytes + 65536` bytes (the
-  default is 1638400), because a payload carried as a JSON string can grow six
-  times when escaped. The body of the two `auth/device` calls is limited to
-  4096 bytes. Over the limit is `too_large`.
+- A request body is limited to `6 * max_message_bytes + 65536 + 133000` bytes
+  (the default is 1771400): a payload carried as a JSON string can grow six
+  times when escaped, and 133000 bytes hold the acks of the largest page (500
+  entries of the longest log kind, name and seq), which do not grow with the
+  payload limit, so a page the broker returned can always be acked. The body
+  of the two `auth/device` calls is limited to 4096 bytes. Over the limit is
+  `too_large`.
 - The check order is: path, method, content type, token, body size, body
   syntax, then the operation. A request to an unknown path is `not_found`
   whatever else is wrong with it.
@@ -1223,7 +1226,7 @@ Fixed (constants in the broker):
 | `webhook/set`, `webhook/test` | 10 each per login per hour |
 | one webhook POST | 10 s, of which at most 4 KiB of the answer is read |
 | webhook disable rule | 20 consecutive failures spanning at least 1 hour, or one `410` |
-| remote MCP request | the body limit of a `send`; a batch of at most 32 members and 4 MiB of replies |
+| remote MCP request | `6 * max_message_bytes + 65536 + 177491` bytes (a `send` body and the largest `ack` token); a batch of at most 32 members and 4 MiB of replies |
 
 A client that builds its own HTTP transport keeps its idle timeout under 2
 minutes, so that it closes an idle connection before the broker does.
@@ -1594,9 +1597,12 @@ the path is `not_found`).
   `notifications/cancelled`) or JSON-RPC responses gets `202 Accepted` with no
   body; a response is never answered. `ping` is answered.
 - **Refusals before JSON-RPC.** The method (`405`), the `Origin` (`403`), the
-  token (`401`, `403`) and the body limit (`413` `too_large`; the limit is the
-  one of a `send` body, section 13) are checked before the body is parsed, and
-  are answered with the API error object of section 7, not a JSON-RPC error.
+  token (`401`, `403`) and the body limit (`413` `too_large`; the limit is
+  `6 * max_message_bytes + 65536 + 177491` bytes: room for a `bus_send` of
+  the largest payload and for the largest `ack` token a drain returns, so the token of the previous
+  drain is never refused for its size) are checked before the body is parsed,
+  and are answered with the API error object of section 7, not a JSON-RPC
+  error.
 - **Batches.** A batch has at most 32 members: a larger one is refused whole,
   before any member runs, with one `-32600` error whose `id` is `null`. The
   members run in order while the encoded replies stay below 4 MiB; the
@@ -1671,7 +1677,8 @@ the path is `not_found`).
   framed text of section 16.2; a record that fails rule 1 is left out and
   acknowledged with the page. `ack` is an opaque token (base64url of compact
   JSON, bound to the session's peer name `<login>/<session>`) for the
-  cumulative `(log, seq)` of the returned page; pass it to the next drain. A
+  cumulative `(log, seq)` of the returned page, at most 177491 bytes (the
+  token of 500 logs of the longest name); pass it to the next drain. A
   drain without `ack` returns the same page again: at-least-once. A token that
   does not decode, or that was returned to another session (of the same login,
   or of the same name of another login), is an in-band tool error and

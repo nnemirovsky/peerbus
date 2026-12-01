@@ -181,11 +181,11 @@ func TestMCP_Auth(t *testing.T) {
 	})
 }
 
-// TestMCP_BodyTooLarge: a body above the send body limit is refused with the
-// API error too_large (413) before anything in it runs.
+// TestMCP_BodyTooLarge: a body above the limit of /mcp is refused with the API
+// error too_large (413) before anything in it runs.
 func TestMCP_BodyTooLarge(t *testing.T) {
 	tb := newTestBroker(t)
-	big := strings.Repeat("x", int(wire.BodyLimit(tb.svc.cfg.MaxMessageBytes))+1)
+	big := strings.Repeat("x", mcpBodyLimit(tb.svc.cfg.MaxMessageBytes)+1)
 	call := rpcRequest(1, "tools/call", map[string]any{
 		"name": "bus_send", "arguments": map[string]any{"to": "bob/desk", "body": big},
 	})

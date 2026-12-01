@@ -239,20 +239,14 @@ func (b *mcpBus) WebhookTest(ctx context.Context) (wire.WebhookTestReply, error)
 	return reply, b.shown(err)
 }
 
-// ackEntryMaxBytes is the most one entry of an ack token takes in its JSON:
-// the longest log kind, the longest log name (a topic: a direct log is named
-// by a peer name, which is shorter), the longest seq and the comma. No
-// character a name may hold is escaped by encoding/json.
-const ackEntryMaxBytes = len(`{"log":{"kind":"broadcast","name":""},"seq":-9223372036854775808},`) + wire.MaxTopicLen
-
 // ackTokenMaxJSON is the most the JSON of an ack token takes: the frame, the
 // longest peer name, and one entry per log of the largest page.
-const ackTokenMaxJSON = len(`{"s":"","a":[]}`) + wire.MaxLoginLen + 1 + wire.MaxSessionLen +
-	wire.MaxPullLimit*ackEntryMaxBytes
+const ackTokenMaxJSON = len(`{"s":"","a":[]}`) + wire.MaxLoginLen + 1 + wire.MaxSessionLen + wire.MaxAcksJSON
 
 // maxAckTokenBytes is the most a drain takes of an ack token: the base64url
 // (without padding) of the largest token a page can produce, so a token this
-// server returned is never refused for its size.
+// server returned is never refused for its size. The body limit of /mcp
+// (mcpBodyLimit) has room for it.
 const maxAckTokenBytes = (ackTokenMaxJSON*4 + 2) / 3
 
 // ackToken is what the ack token of a stateless drain says: the session it is

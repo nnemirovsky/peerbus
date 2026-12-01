@@ -32,6 +32,15 @@ const (
 	remoteBatchReplyBytes = 4 << 20
 )
 
+// mcpBodyLimit returns the limit on the body of POST /mcp for a broker whose
+// payload limit is maxMessage bytes: the body of a send of the largest payload
+// (wire.BodyLimit), so a bus_send fits, plus the largest ack token a drain
+// returns (maxAckTokenBytes), so the ack of the previous bus_drain is never
+// refused for its size. The token does not grow with the payload limit: a
+// small one would otherwise leave too little room for the ack of a page of
+// many long topic names, and every later drain would be refused.
+func mcpBodyLimit(maxMessage int) int { return wire.BodyLimit(maxMessage) + maxAckTokenBytes }
+
 // newMCPCore builds the protocol core of the remote endpoint.
 func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
@@ -73,7 +82,7 @@ func sessionOf(r *http.Request) string {
 // header, which also covers GET and DELETE: there is no server-initiated
 // stream and no session to end), the Origin rule ("forbidden"), the bearer
 // token ("unauthorized" with WWW-Authenticate, "forbidden"; checked before the
-// body is read) and the body limit ("too_large"), each answered with the API
+// body is read) and the body limit (mcpBodyLimit, "too_large"), each answered with the API
 // error object. The protocol version header (400 with a JSON-RPC error) is
 // the core's to check (mcp.Core.HandleHTTP).
 //
@@ -95,7 +104,7 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, r, err)
 		return
 	}
-	body, err := a.readBody(w, r, wire.BodyLimit(a.s.cfg.MaxMessageBytes))
+	body, err := a.readBody(w, r, mcpBodyLimit(a.s.cfg.MaxMessageBytes))
 	if err != nil {
 		a.writeError(w, r, err)
 		return

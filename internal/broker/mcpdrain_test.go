@@ -69,6 +69,47 @@ func (tb *testBroker) sendFromBob(t *testing.T, n int) []string {
 	return ids
 }
 
+// longTopicsMaxMessage is the payload limit of longTopicsFixture: small, so the
+// send body limit leaves little room beyond a payload.
+const longTopicsMaxMessage = 1024
+
+// longTopicsFixture is a broker with a payload limit of longTopicsMaxMessage
+// where alice/laptop reads wire.MaxPullLimit topics of the longest name, each
+// with one message from bob waiting: the page whose acks take the most room.
+func longTopicsFixture(t *testing.T) *testBroker {
+	t.Helper()
+	tb := twoPeers(t, withConfig(func(c *Config) { c.MaxMessageBytes = longTopicsMaxMessage }))
+	for i := range wire.MaxPullLimit {
+		topic := fmt.Sprintf("%03d", i) + strings.Repeat("t", wire.MaxTopicLen-3)
+		tb.mustSubscribe(t, "alice", "laptop", topic, "")
+		tb.sendText(t, "bob", "desk", topic, "m")
+	}
+	return tb
+}
+
+// TestMCPDrain_AckOfTheLargestPage: the ack token of the largest page is
+// taken by the next drain on a broker whose payload limit is small: the body
+// limit of /mcp has room for the largest token, which does not grow with the
+// payload limit.
+func TestMCPDrain_AckOfTheLargestPage(t *testing.T) {
+	tb := longTopicsFixture(t)
+	first := tb.drain(t, "", wire.MaxPullLimit)
+	if first.out.isError || len(first.ids) != wire.MaxPullLimit || first.more || first.ack == "" {
+		t.Fatalf("first drain = %d records, more %v, ack %d bytes, error %v",
+			len(first.ids), first.more, len(first.ack), first.out.isError)
+	}
+	if limit := wire.BodyLimit(longTopicsMaxMessage); len(first.ack) <= limit {
+		t.Fatalf("the ack token is %d bytes, within the send body limit %d: the fixture shows nothing", len(first.ack), limit)
+	}
+	second := tb.drain(t, first.ack, 0)
+	if second.out.isError || len(second.ids) != 0 {
+		t.Fatalf("drain with the ack = %d records, error %v (%s)", len(second.ids), second.out.isError, second.out.text)
+	}
+	if left := tb.unread(t, "alice", "laptop"); len(left) != 0 {
+		t.Errorf("%d records unread after the ack", len(left))
+	}
+}
+
 func TestMCPDrain_AckAdvances(t *testing.T) {
 	tb, ids := drainFixture(t, 5)
 

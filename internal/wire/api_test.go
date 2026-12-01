@@ -2,8 +2,30 @@ package wire
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 )
+
+// TestMaxAcksJSON: the acks of the largest page (MaxPullLimit logs of the
+// longest kind and name, at the longest seq) take exactly MaxAcksJSON in JSON,
+// counting the comma after each entry.
+func TestMaxAcksJSON(t *testing.T) {
+	acks := make([]AckEntry, MaxPullLimit)
+	for i := range acks {
+		name := fmt.Sprintf("%03d", i) + strings.Repeat("t", MaxTopicLen-3)
+		acks[i] = AckEntry{Log: LogRef{Kind: KindBroadcast, Name: name}, Seq: math.MinInt64}
+	}
+	raw, err := json.Marshal(acks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The list without its brackets, and the comma the last entry lacks.
+	if got := len(raw) - len("[]") + 1; got != MaxAcksJSON {
+		t.Errorf("the acks of the largest page take %d bytes, MaxAcksJSON is %d", got, MaxAcksJSON)
+	}
+}
 
 func TestBodyLimit(t *testing.T) {
 	if DefaultMaxMessageBytes != 262144 {

@@ -83,6 +83,18 @@ func BodyLimit(maxMessage int) int { return 6*maxMessage + 65536 }
 // more gets this many, and More in the reply says that some are left.
 const MaxPullLimit = 500
 
+// MaxAckEntryJSON is the most one AckEntry takes in JSON, with the comma that
+// follows it in a list: the longest log kind, the longest log name (a topic:
+// a direct log is named by a peer name, which is shorter), the longest seq.
+// No character a name may hold is escaped by encoding/json.
+const MaxAckEntryJSON = len(`{"log":{"kind":"broadcast","name":""},"seq":-9223372036854775808},`) + MaxTopicLen
+
+// MaxAcksJSON is the most the acks of one page take in JSON: one entry per
+// record of the largest page. An ack request (or the ack token of a remote
+// drain) that acks a page the broker returned is at most this much plus its
+// frame, whatever the payload limit.
+const MaxAcksJSON = MaxPullLimit * MaxAckEntryJSON
+
 // MinWebhookSecretBytes and MaxWebhookSecretBytes bound the secret of a
 // webhook/set request, in bytes. The HMAC key of a whsec_ secret (its base64
 // part, decoded) must be at least MinWebhookSecretBytes too.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -135,6 +136,35 @@ func TestHTTP_ContentType(t *testing.T) {
 	}
 }
 
+// TestHTTP_AckOfTheLargestPage: the ack of the largest page (one record from
+// each of wire.MaxPullLimit topics of the longest name) is read on a broker
+// whose payload limit is small: the acks do not grow with that limit, and a
+// page the broker returned can always be acked.
+func TestHTTP_AckOfTheLargestPage(t *testing.T) {
+	tb := longTopicsFixture(t)
+	page := tb.mustPull(t, "alice", wire.PullRequest{Session: "laptop", Limit: wire.MaxPullLimit})
+	if len(page.Messages) != wire.MaxPullLimit || page.More {
+		t.Fatalf("pull = %d records, more %v; want the whole fixture in one page", len(page.Messages), page.More)
+	}
+	acks := make([]wire.AckEntry, 0, len(page.Messages))
+	for _, m := range page.Messages {
+		acks = append(acks, wire.AckEntry{Log: m.Log, Seq: m.Seq})
+	}
+	body, err := json.Marshal(wire.AckRequest{Session: "laptop", Acks: acks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limit := wire.BodyLimit(longTopicsMaxMessage); len(body) <= limit {
+		t.Fatalf("the ack body is %d bytes, within the send body limit %d: the fixture shows nothing", len(body), limit)
+	}
+	if got := decodeReply[wire.AckReply](t, tb.ackEntries(t, "alice", "laptop", acks...)); got.Acked != wire.MaxPullLimit {
+		t.Errorf("acked = %d, want %d", got.Acked, wire.MaxPullLimit)
+	}
+	if left := tb.unread(t, "alice", "laptop"); len(left) != 0 {
+		t.Errorf("%d records unread after the ack", len(left))
+	}
+}
+
 // TestHTTP_BodyLimit: an operation that takes a token reads a body as large
 // as a message needs, and one that takes none reads a few KiB, because that
 // body is read for anybody who reaches the broker.
@@ -158,7 +188,7 @@ func TestHTTP_BodyLimit(t *testing.T) {
 		// reached is the error of the operation itself: the body was read.
 		reached string
 	}{
-		{"with a token", wire.PathMessageGet, authHeader(token), "id", wire.BodyLimit(maxMessage), wire.CodeInvalidName},
+		{"with a token", wire.PathMessageGet, authHeader(token), "id", apiBodyLimit(maxMessage), wire.CodeInvalidName},
 		{"device poll", wire.PathDevicePoll, jsonHeader(), "handle", openBodyLimit, wire.CodeUnknownHandle},
 	}
 	for _, tt := range tests {
@@ -173,8 +203,8 @@ func TestHTTP_BodyLimit(t *testing.T) {
 			}
 		})
 	}
-	if limit := wire.BodyLimit(maxMessage); limit != 71680 || openBodyLimit != 4096 {
-		t.Errorf("the limits are %d and %d bytes, want 71680 and 4096", limit, openBodyLimit)
+	if limit := apiBodyLimit(maxMessage); limit != 204680 || openBodyLimit != 4096 {
+		t.Errorf("the limits are %d and %d bytes, want 204680 and 4096", limit, openBodyLimit)
 	}
 
 	// Starting a login takes no input at all, so its body is as small.

@@ -201,8 +201,8 @@ func (a *api) info(w http.ResponseWriter, r *http.Request) {
 // the body strictly into a Req ("bad_request"), calls op and writes the Resp
 // as JSON, or the error op returned.
 //
-// The body of an authenticated operation may be as large as a message needs
-// (wire.BodyLimit). An operation without authentication gets the zero Caller
+// The body of an authenticated operation may be as large as a message or the
+// acks of a page need (apiBodyLimit). An operation without authentication gets the zero Caller
 // and a body of at most openBodyLimit bytes. Either way the body has to
 // arrive in time: see readBody.
 //
@@ -289,6 +289,13 @@ func (a *api) serveWebhookTest(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, http.StatusOK, reply)
 }
 
+// apiBodyLimit returns the limit on the body of an operation that takes a
+// token, for a broker whose payload limit is maxMessage bytes: the body of a
+// send of the largest payload (wire.BodyLimit), plus the acks of the largest
+// page (wire.MaxAcksJSON), which do not grow with the payload limit. An ack of
+// a page the broker returned is never refused for its size.
+func apiBodyLimit(maxMessage int) int { return wire.BodyLimit(maxMessage) + wire.MaxAcksJSON }
+
 // readRequest does what every POST operation does before its work: it
 // enforces the method and the content type, with authenticated checks the
 // bearer token, and decodes the body into a Req. When it fails it has written
@@ -311,7 +318,7 @@ func readRequest[Req any](a *api, w http.ResponseWriter, r *http.Request, authen
 	}
 	limit := openBodyLimit
 	if authenticated {
-		limit = wire.BodyLimit(a.s.cfg.MaxMessageBytes)
+		limit = apiBodyLimit(a.s.cfg.MaxMessageBytes)
 	}
 	if err := a.decodeBody(w, r, limit, &req); err != nil {
 		a.writeError(w, r, err)
