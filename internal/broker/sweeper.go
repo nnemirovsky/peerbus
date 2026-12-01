@@ -52,9 +52,9 @@ func (s *Service) Sweep(now time.Time) error {
 	if err != nil {
 		errs = append(errs, fmt.Errorf("sweep: %w", err))
 	}
-	for _, key := range sessions {
-		s.auditEvent(sessionDeleteEvent{Session: key.Peer(), Reason: reasonExpired})
-		s.hub.closeSession(key, unknownSession(key.Name))
+	for _, d := range sessions {
+		s.auditEvent(sessionDeleteEvent{Session: d.Peer(), Reason: reasonExpired})
+		s.closeSession(d, unknownSession(d.Name))
 	}
 
 	tokens, err := s.store.PruneTokens(now)

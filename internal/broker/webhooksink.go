@@ -196,7 +196,7 @@ func (h *hub) stop(bound time.Duration) bool {
 }
 
 // clearWebhook removes the webhook sink of the session when it serves the
-// given generation id; an empty id matches any. The delivery in flight is
+// given generation id; an empty id matches any (used by shutdown alone). The delivery in flight is
 // cancelled. A sink of another generation stays.
 func (h *hub) clearWebhook(key store.SessionKey, id string) {
 	h.mu.Lock()
@@ -244,7 +244,8 @@ func (h *hub) dropWebhook(key store.SessionKey, id string) bool {
 // set or clear would be undone in the hub and not in the store. The worker
 // holds it from its check of the row after a POST until the result is
 // recorded and the record acked (worker.settle), so no set or clear comes
-// between the check and the ack. The lock order is: the caller's hold, then
+// between the check and the ack. A session delete holds it while it tells the
+// hub (Service.closeSession). The lock order is: the caller's hold, then
 // this lock, then h.mu; nobody holds it across a POST. waits, when not nil,
 // runs before the caller waits for a lock that is taken.
 func (h *hub) holdWebhookChange(key store.SessionKey, waits func(store.SessionKey)) (release func()) {

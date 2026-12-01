@@ -435,7 +435,11 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   under `h.mu`). `setWebhook` ends an attached stream with `webhook_active`;
   `attach` refuses with it. `set` and `clear` are serialized per session
   (`hub.holdWebhookChange`) from the store write until the hub update, and a
-  `clear` drops only the generation it deleted. A worker leaves a generation
+  `clear` drops only the generation it deleted. So does every path that
+  deletes a session (a delete, the sweeper, a hand-over): the store returns
+  the webhook id it deleted with the session (`store.DeletedSession`), and
+  `Service.closeSession` tells the hub under the change lock, so a set for a
+  new session of the same name keeps its sink. A worker leaves a generation
   through `hub.retire` under `h.mu`, never "check the id, then clear".
 - **The deliverer is bound to the webhook row's `id` and the owner's token.**
   Per record: under `s.hold(owner)` it re-reads the row by id, touches the

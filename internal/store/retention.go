@@ -75,30 +75,31 @@ func (s *Store) PruneTopics(inactiveSince time.Time) ([]string, error) {
 
 // PruneSessions deletes the sessions that were last seen before
 // inactiveSince, each with the effect of DeleteSession: its subscriptions and
-// cursors, its inbox log and the messages in that inbox go with it. It
-// returns the keys of the deleted sessions ordered by login and name.
-func (s *Store) PruneSessions(inactiveSince time.Time) ([]SessionKey, error) {
+// cursors, its webhook, its inbox log and the messages in that inbox go with
+// it. It returns the deleted sessions ordered by login and name.
+func (s *Store) PruneSessions(inactiveSince time.Time) ([]DeletedSession, error) {
 	if err := s.ready(); err != nil {
 		return nil, err
 	}
-	var keys []SessionKey
+	var deleted []DeletedSession
 	err := withTx(s.db, func(tx *sql.Tx) error {
-		var err error
-		keys, err = queryAll(tx, scanSessionKey, `
+		keys, err := queryAll(tx, scanSessionKey, `
 			SELECT login, name FROM sessions WHERE last_seen < ?
 			ORDER BY login ASC, name ASC`, toNanos(inactiveSince))
 		if err != nil {
 			return err
 		}
 		for _, key := range keys {
-			if err := deleteSession(tx, key); err != nil {
+			webhook, err := deleteSession(tx, key)
+			if err != nil {
 				return fmt.Errorf("delete %q: %w", key.Peer(), err)
 			}
+			deleted = append(deleted, DeletedSession{SessionKey: key, Webhook: webhook})
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("prune sessions: %w", err)
 	}
-	return keys, nil
+	return deleted, nil
 }

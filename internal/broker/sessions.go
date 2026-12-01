@@ -133,7 +133,7 @@ func (s *Service) SessionDelete(caller Caller, req wire.SessionRequest) (wire.Em
 		return wire.Empty{}, invalidName(err)
 	}
 	key := store.SessionKey{Login: caller.Login, Name: req.Session}
-	err := s.store.DeleteSession(key)
+	webhook, err := s.store.DeleteSession(key)
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.Empty{}, unknownSession(req.Session)
 	}
@@ -142,6 +142,30 @@ func (s *Service) SessionDelete(caller Caller, req wire.SessionRequest) (wire.Em
 	}
 	s.auditEvent(sessionDeleteEvent{Session: key.Peer(), Reason: reasonRequested})
 	s.log.Info("session deleted", "session", key.Peer(), "reason", reasonRequested)
-	s.hub.closeSession(key, unknownSession(key.Name))
+	s.closeSession(store.DeletedSession{SessionKey: key, Webhook: webhook}, unknownSession(key.Name))
 	return wire.Empty{}, nil
+}
+
+// closeSession tells the hub that the store deleted the session d: a stream
+// that follows it ends with the error why, and the sink of the webhook
+// generation deleted with it goes. Every path that deletes a session (a
+// delete, the sweeper, a hand-over) tells the hub through here.
+//
+// The store delete and the hub update are not one step, and a webhook set for
+// a new session of the same name can come between them (a session ensure and
+// a set, or a remote MCP call whose with ensures the session first). Two
+// rules keep the sink of that set. Only the generation the store deleted is
+// removed, so a set made after the delete keeps its own. And the hub update
+// is a change of the session's webhook, under its change lock
+// (hub.holdWebhookChange), so a set that wrote its row before the delete has
+// told the hub before the sink is looked at, and its sink, of the deleted
+// generation, goes with the row. The caller holds no change lock, and a
+// caller with a hold took it first: the lock order is the hold, the change
+// lock, h.mu.
+func (s *Service) closeSession(d store.DeletedSession, why *wire.Error) {
+	if hook := s.hooks.sessionDeleted; hook != nil {
+		hook(d.SessionKey)
+	}
+	defer s.hub.holdWebhookChange(d.SessionKey, s.hooks.webhookWaits)()
+	s.hub.closeSession(d.SessionKey, d.Webhook, why)
 }

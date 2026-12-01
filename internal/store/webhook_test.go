@@ -265,16 +265,28 @@ func TestWebhookGoesWithItsSession(t *testing.T) {
 		}
 	}
 
+	// Each way of deleting reports the generation of the webhook it deleted.
+	aliceDeleted := []DeletedSession{
+		{SessionKey: SessionKey{"alice", "desk"}, Webhook: "w-alice/desk"},
+		{SessionKey: SessionKey{"alice", "laptop"}, Webhook: "w-alice/laptop"},
+	}
 	t.Run("delete", func(t *testing.T) {
 		s, _ := setup(t)
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
-			t.Fatal(err)
+		id, err := s.DeleteSession(SessionKey{"alice", "laptop"})
+		if err != nil || id != "w-alice/laptop" {
+			t.Fatalf("DeleteSession = %q, %v; want w-alice/laptop", id, err)
 		}
 		only(t, s, "alice/desk", "bob/desk")
+		mustSession(t, s, "alice", "laptop")
+		if id, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil || id != "" {
+			t.Fatalf("DeleteSession of a session without a webhook = %q, %v; want no id", id, err)
+		}
 	})
 	t.Run("hand-over", func(t *testing.T) {
 		s, _ := setup(t)
-		deleteSessionsOfLogin(t, s, "alice")
+		if got := deleteSessionsOfLogin(t, s, "alice"); !slices.Equal(got, aliceDeleted) {
+			t.Fatalf("deleteSessionsOf = %v, want %v", got, aliceDeleted)
+		}
 		only(t, s, "bob/desk")
 	})
 	t.Run("expiry", func(t *testing.T) {
@@ -283,9 +295,9 @@ func TestWebhookGoesWithItsSession(t *testing.T) {
 		if err := s.TouchSession(SessionKey{"bob", "desk"}); err != nil {
 			t.Fatal(err)
 		}
-		pruned := mustPruneSessions(t, s, clock.Now().Add(-time.Minute))
-		if !slices.Equal(pruned, []string{"alice/desk", "alice/laptop"}) {
-			t.Fatalf("pruned = %v", pruned)
+		pruned, err := s.PruneSessions(clock.Now().Add(-time.Minute))
+		if err != nil || !slices.Equal(pruned, aliceDeleted) {
+			t.Fatalf("PruneSessions = %v, %v; want %v", pruned, err, aliceDeleted)
 		}
 		only(t, s, "bob/desk")
 	})

@@ -109,7 +109,7 @@ type Handover struct {
 	// Tokens is the number of token rows deleted.
 	Tokens int
 	// Sessions are the deleted sessions, ordered by name.
-	Sessions []SessionKey
+	Sessions []DeletedSession
 }
 
 // handOver clears the way for a holder of login with the given provider and

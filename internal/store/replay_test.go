@@ -71,7 +71,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 			t.Fatalf("unread = %v, want both messages", ids)
 		}
 
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		mustSession(t, s, "alice", "laptop")
@@ -96,7 +96,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 		}
 
 		// And once more: the head a name has reached is kept every time.
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("second DeleteSession: %v", err)
 		}
 		mustSession(t, s, "alice", "laptop")
@@ -176,7 +176,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 		if got := mustPruneTopics(t, s, clock.Now()); !slices.Equal(got, []string{"empty"}) {
 			t.Fatalf("PruneTopics = %v, want empty", got)
 		}
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		if n := countRows(t, s, "retired_logs"); n != 0 {
@@ -351,7 +351,7 @@ func TestStaleAck(t *testing.T) {
 			t.Fatalf("replays holds %d row(s) after the unsubscribe, want none", n)
 		}
 		mustSubscribe(t, s, "alice", "laptop", "notes", From{})
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		if n := countRows(t, s, "replays"); n != 0 {
@@ -499,7 +499,7 @@ func TestOpenAddsTables(t *testing.T) {
 	if ids, _ := mustUnread(t, s, "alice", "laptop", 10, nil); !slices.Equal(ids, []string{"notes-1", "notes-2"}) {
 		t.Fatalf("unread = %v, want the two messages", ids)
 	}
-	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+	if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 }

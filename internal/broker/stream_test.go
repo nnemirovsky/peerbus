@@ -714,7 +714,7 @@ func TestStream_ClosedOnKeepAlive(t *testing.T) {
 		{
 			name: "the session is deleted in the store",
 			after: func(t *testing.T, tb *testBroker, _ string) {
-				if err := tb.store.DeleteSession(store.SessionKey{Login: "alice", Name: "laptop"}); err != nil {
+				if _, err := tb.store.DeleteSession(store.SessionKey{Login: "alice", Name: "laptop"}); err != nil {
 					t.Fatalf("DeleteSession: %v", err)
 				}
 			},
@@ -1367,10 +1367,10 @@ func TestHub_AttachDetach(t *testing.T) {
 	}
 
 	// Ending a session that has no stream is a no-op.
-	h.closeSession(laptop, wire.UnknownSession("gone"))
+	h.closeSession(laptop, "", wire.UnknownSession("gone"))
 	third, _ := h.attach(laptop)
 	other, _ := h.attach(desk)
-	h.closeSession(laptop, wire.UnknownSession("gone"))
+	h.closeSession(laptop, "", wire.UnknownSession("gone"))
 	select {
 	case <-third.done:
 		if third.end.event != wire.EventError || third.end.err.Code != wire.CodeUnknownSession {

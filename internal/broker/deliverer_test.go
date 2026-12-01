@@ -685,6 +685,149 @@ func TestDeliverer_SetBetweenTheCheckAndTheAck(t *testing.T) {
 	}
 }
 
+// deleteAs deletes a session the way the API does, under the caller's hold. It
+// does not use t, so a hook or a goroutine of a test can call it.
+func (tb *testBroker) deleteAs(caller Caller, session string) error {
+	release, err := tb.svc.hold(caller)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = tb.svc.SessionDelete(caller, wire.SessionRequest{Session: session})
+	return err
+}
+
+// TestWebhook_SetForANewSessionOutlivesTheDelete: a session ensure and a
+// webhook set for a new session of the same name, between the store delete of
+// the old session and the hub update, keep their sink. The hub removes only
+// the generation the store deleted, so the new webhook is not left active
+// with nothing delivering to it.
+func TestWebhook_SetForANewSessionOutlivesTheDelete(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	tests := []struct {
+		name   string
+		remove func(t *testing.T, tb *testBroker, alice Caller)
+	}{
+		{"delete", func(t *testing.T, tb *testBroker, alice Caller) {
+			if err := tb.deleteAs(alice, key.Name); err != nil {
+				t.Fatalf("SessionDelete: %v", err)
+			}
+		}},
+		{"expiry", func(t *testing.T, tb *testBroker, _ Caller) {
+			tb.clock.Advance(2 * time.Hour)
+			tb.sweep(t)
+			tb.ensureSession(t, "bob", "desk")
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var tb *testBroker
+			var alice Caller
+			var fresh *receiver
+			var armed atomic.Bool
+			var once sync.Once
+			hooks := streamHooks{
+				sessionDeleted: func(k store.SessionKey) {
+					if k != key || !armed.Load() {
+						return
+					}
+					once.Do(func() {
+						if _, err := tb.svc.SessionEnsure(alice, wire.SessionEnsureRequest{Session: key.Name}); err != nil {
+							t.Errorf("SessionEnsure: %v", err)
+							return
+						}
+						req := wire.WebhookSetRequest{Session: key.Name, URL: fresh.hookURL(), Secret: webhookSecret}
+						if _, err := tb.svc.WebhookSet(alice, req); err != nil {
+							t.Errorf("WebhookSet: %v", err)
+						}
+					})
+				},
+			}
+			tb = hookBroker(t, withStreamHooks(hooks), withConfig(func(c *Config) { c.SessionTTL = time.Hour }))
+			alice = Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+			old := newReceiver(t)
+			fresh = newReceiver(t)
+			tb.mustSetHook(t, key.Login, key.Name, old.hookURL())
+
+			armed.Store(true)
+			tc.remove(t, tb, alice)
+			if !tb.hookRow(t, key.Login, key.Name).Disabled.IsZero() {
+				t.Fatal("the new webhook is disabled")
+			}
+			if got := tb.svc.hub.sink(key); got != wire.SinkWebhook {
+				t.Fatalf("sink of the new session = %q, want %q: the delete removed the new webhook's sink", got, wire.SinkWebhook)
+			}
+			tb.runBackground(t)
+			id := tb.mailTo(t, "for the new session")
+			if got := hookIDs(t, fresh.waitRequests(t, 1)); !slices.Equal(got, []string{id}) {
+				t.Errorf("the new webhook got %v, want %s", got, id)
+			}
+			if got := old.requests(); len(got) != 0 {
+				t.Errorf("the deleted webhook got %d requests", len(got))
+			}
+		})
+	}
+}
+
+// TestWebhook_DeleteWaitsForASetInFlight: a set that stored its row before a
+// session delete and has not told the hub yet finishes before the delete
+// tells the hub, so the sink of the generation the delete removed goes with
+// its row instead of staying behind with no row and no session.
+func TestWebhook_DeleteWaitsForASetInFlight(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	var tb *testBroker
+	var alice Caller
+	var armed atomic.Bool
+	var once sync.Once
+	waits := make(chan struct{}, 1)
+	deleted := make(chan error, 1)
+	hooks := streamHooks{
+		webhookWaits: func(store.SessionKey) {
+			select {
+			case waits <- struct{}{}:
+			default:
+			}
+		},
+		webhookStored: func(k store.SessionKey) {
+			if k != key || !armed.Load() {
+				return
+			}
+			once.Do(func() {
+				go func() { deleted <- tb.deleteAs(alice, key.Name) }()
+				// The set goes on once the delete waits for the change lock,
+				// or once it went through without waiting.
+				select {
+				case <-waits:
+				case err := <-deleted:
+					deleted <- err
+				case <-time.After(streamTimeout):
+					t.Error("the delete neither waited nor returned")
+				}
+			})
+		},
+	}
+	tb = hookBroker(t, withStreamHooks(hooks))
+	alice = Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+	rcv := newReceiver(t)
+
+	armed.Store(true)
+	tb.mustSetHook(t, key.Login, key.Name, rcv.hookURL())
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("SessionDelete: %v", err)
+		}
+	case <-time.After(streamTimeout):
+		t.Fatal("the delete did not return")
+	}
+	if _, err := tb.store.GetWebhook(key); !errors.Is(err, store.ErrUnknownWebhook) {
+		t.Fatalf("GetWebhook after the delete = %v, want ErrUnknownWebhook", err)
+	}
+	if got := tb.svc.hub.sink(key); got != "" {
+		t.Fatalf("sink after the delete = %q, want none: the sink of the deleted webhook stayed", got)
+	}
+}
+
 // rawDB opens the database of a test broker a second time, for a test that
 // makes the store fail in a way no API reaches.
 func rawDB(t *testing.T, tb *testBroker) *sql.DB {

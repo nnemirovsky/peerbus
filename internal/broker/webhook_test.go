@@ -476,7 +476,14 @@ func TestHub_WebhookSink(t *testing.T) {
 	default:
 		t.Error("the sink was not woken")
 	}
-	h.closeSession(key, wire.UnknownSession("gone"))
+	// A session deleted with another generation, or with none, leaves the
+	// sink: it belongs to a set made after the delete.
+	h.closeSession(key, "id-3", wire.UnknownSession("gone"))
+	h.closeSession(key, "", wire.UnknownSession("gone"))
+	if !h.attached(key) {
+		t.Fatal("closeSession of another generation removed the sink")
+	}
+	h.closeSession(key, "id-4", wire.UnknownSession("gone"))
 	if h.attached(key) || !h.idle() {
 		t.Error("closeSession left the webhook sink")
 	}

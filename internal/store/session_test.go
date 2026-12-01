@@ -332,7 +332,7 @@ func TestDeleteSession(t *testing.T) {
 	mustAppend(t, s, "direct-0002", "bob/desk", inboxRef("alice/desk"))
 	mustAppend(t, s, "topic-0001", "alice/laptop", topicRef("notes"))
 
-	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+	if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 
@@ -370,7 +370,7 @@ func TestDeleteSession(t *testing.T) {
 		t.Fatalf("unread of the other login = %v, want topic-0001", ids)
 	}
 
-	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); !errors.Is(err, ErrUnknownSession) {
+	if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); !errors.Is(err, ErrUnknownSession) {
 		t.Fatalf("second DeleteSession: got %v, want ErrUnknownSession", err)
 	}
 	if _, err := s.Append(MessageRow{
@@ -395,18 +395,18 @@ func TestDeleteSession(t *testing.T) {
 
 // deleteSessionsOfLogin runs deleteSessionsOf in a transaction of its own,
 // the way a hand-over runs it inside its transaction.
-func deleteSessionsOfLogin(t *testing.T, s *Store, login string) []SessionKey {
+func deleteSessionsOfLogin(t *testing.T, s *Store, login string) []DeletedSession {
 	t.Helper()
-	var keys []SessionKey
+	var deleted []DeletedSession
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		keys, err = deleteSessionsOf(tx, login)
+		deleted, err = deleteSessionsOf(tx, login)
 		return err
 	})
 	if err != nil {
 		t.Fatalf("deleteSessionsOf(%q): %v", login, err)
 	}
-	return keys
+	return deleted
 }
 
 // TestDeleteSessionsOf: what a hand-over does to the sessions of a login.
@@ -420,7 +420,7 @@ func TestDeleteSessionsOf(t *testing.T) {
 	mustAppend(t, s, "direct-0002", "alice/desk", inboxRef("bob/desk"))
 
 	deleted := deleteSessionsOfLogin(t, s, "alice")
-	want := []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}
+	want := []DeletedSession{{SessionKey: SessionKey{Login: "alice", Name: "desk"}}, {SessionKey: SessionKey{Login: "alice", Name: "laptop"}}}
 	if !slices.Equal(deleted, want) {
 		t.Fatalf("deleteSessionsOf = %v, want %v", deleted, want)
 	}

@@ -161,7 +161,8 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return s.TouchSession(SessionKey{"alice", "laptop"})
 		},
 		"DeleteSession": func() error {
-			return s.DeleteSession(SessionKey{"alice", "laptop"})
+			_, err := s.DeleteSession(SessionKey{"alice", "laptop"})
+			return err
 		},
 		"EnsureTopic": func() error {
 			_, _, err := s.EnsureTopic("notes", "alice/laptop")

@@ -1055,7 +1055,7 @@ func TestRewinds(t *testing.T) {
 		subscribe(t, s, From{})
 		subscribe(t, s, From{Mode: FromStart})
 		mustSubscribe(t, s, "bob", "desk", "notes", From{})
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := s.Rewinds(SessionKey{"alice", "laptop"})
@@ -1095,7 +1095,7 @@ func TestRewinds(t *testing.T) {
 		if n := rewindsOf(t, s, "alice", "laptop", inboxRef("alice/laptop")); n != 1 {
 			t.Fatalf("rewinds of the inbox = %d, want 1", n)
 		}
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatal(err)
 		}
 		if n := countRows(t, s, "placements"); n != 0 {

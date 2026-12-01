@@ -66,6 +66,9 @@ type streamHooks struct {
 	// after a POST and holds the session's webhook change lock, before it
 	// records the result (worker.settle).
 	settling func(store.SessionKey)
+	// sessionDeleted runs when the store has deleted a session and the hub
+	// has not been told yet (Service.closeSession).
+	sessionDeleted func(store.SessionKey)
 }
 
 // ending is why the hub ended a stream: the event the stream closes with.
@@ -351,14 +354,18 @@ func (h *hub) subscriptionChanged(key store.SessionKey, logID, cursor int64) {
 }
 
 // closeSession ends the stream of the session, if it has one, with an error
-// event that carries why, and removes its webhook sink.
-func (h *hub) closeSession(key store.SessionKey, why *wire.Error) {
+// event that carries why, and removes its webhook sink when it serves the
+// generation webhook, the one the store deleted with the session. An empty
+// webhook (the session had none) removes no sink. See Service.closeSession.
+func (h *hub) closeSession(key store.SessionKey, webhook string, why *wire.Error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if st := h.streams[key]; st != nil {
 		h.end(st, ending{event: wire.EventError, err: why})
 	}
-	h.dropWebhook(key, "")
+	if webhook != "" {
+		h.dropWebhook(key, webhook)
+	}
 }
 
 // shutdown ends every stream without a closing event, removes every webhook

@@ -203,7 +203,7 @@ func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Tok
 		// The former holder's sessions are gone and so are its tokens: a
 		// stream that still follows one of them ends here.
 		for _, session := range handover.Sessions {
-			s.hub.closeSession(session, wire.Unauthorized(
+			s.closeSession(session, wire.Unauthorized(
 				"this login belongs to another holder now: log in again"))
 		}
 	}
