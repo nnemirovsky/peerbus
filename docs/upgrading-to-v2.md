@@ -159,7 +159,12 @@ For every machine that runs a client or an adapter:
    `{self, peers}` where each peer has `name`, `attached` and `last_seen_at`.
    `bus_drain` returns `{messages, more}` and acknowledges a batch only when
    the host drains again, so the batch of the last drain before a restart is
-   returned once more. In a Claude channel the sender's `source` label is the
+   returned once more. A `cc` adapter (Claude Code) pushes only in a session
+   that loaded it as a channel: it turns push on when the Claude Code process
+   above it carries `--dangerously-load-development-channels server:peerbus`,
+   or when `PEERBUS_PUSH=1` is set on the launch (never in the `env` block of
+   `.mcp.json`); in any other session it serves `bus_drain` like the generic
+   adapter. In a Claude channel the sender's `source` label is the
    attribute `msg_source`; a rule that looked at `source` to tell peer
    messages apart has to look at `from` and `tier` instead, which are the
    only fields the broker stands behind.

@@ -73,7 +73,9 @@ flowchart TB
 - **Adapters** (`peerbus adapter --adapter=<mode>`). Stdio MCP servers that
   the agent runtime starts and stops:
   - `cc` is the Claude Code `claude/channel` server. A message creates a turn
-    in an idle session (push). It needs a human-attended terminal.
+    in an idle session (push). It needs a human-attended terminal, and it
+    pushes only in a session that loaded it as a channel; in any other
+    session it works like `generic`, with `bus_drain`.
   - `generic` is a plain stdio MCP server with no push. The host calls
     `bus_drain` on its own schedule.
 
@@ -212,28 +214,52 @@ name are not picked up, and the adapter removes the session when it ends. Pin
 the name with `"env": {"PEERBUS_SESSION": "laptop"}` or `peerbus session use`
 to keep one session across launches.
 
-The adapter does not push anything before Claude Code has sent
-`notifications/initialized`. It serves MCP at once and connects to the broker
-next to it, trying again for as long as the broker cannot be reached, so a
-broker that is restarting when Claude Code starts does not leave the session
-without the bus. The manual check is
-[`docs/manual-e2e-claude-channel.md`](docs/manual-e2e-claude-channel.md).
+**Push is on only in a session that loaded the server as a channel.** Claude
+Code drops a channel notification without telling the server when the session
+did not load it as one: a plain `claude`, `claude -p`, the Agent SDK, or
+channels switched off by policy. The adapter is started from `.mcp.json` in
+every one of those cases, so it decides once, at start, whether to push:
 
-> **Start every Claude Code session that loads this adapter with the channel
-> flag, or give it a session of its own.** Claude Code drops a channel
-> notification without telling the server when the session did not load the
-> server as a channel: a plain `claude` without
-> `--dangerously-load-development-channels server:peerbus`, `claude -p`, the
-> Agent SDK, or channels switched off by policy. Such a session still starts
-> the adapter from `.mcp.json`, and the adapter cannot see the difference: it
-> attaches, pushes into the void and acknowledges, so the messages are
-> consumed and nobody has seen them. With a pinned or directory-bound session
-> it also takes the stream away from the interactive session that was
-> following it, which stops receiving (it is told so with a notice). Until the
-> adapter can detect this, do not share a pinned session between a channel
-> session and any other run of `claude` in the same project: leave the session
-> unpinned, or keep the `peerbus` entry out of the `.mcp.json` that flag-less
-> runs load.
+| `PEERBUS_PUSH` | The adapter |
+| --- | --- |
+| `1`, `true`, `on` | pushes |
+| `0`, `false`, `off` | does not push |
+| unset or empty | pushes when a process above it (up to five levels, so a wrapper such as an env or secret launcher is fine) is Claude Code started with `--dangerously-load-development-channels` or `--channels` naming this server (`server:peerbus`, or `plugin:peerbus@<marketplace>`), and not in print mode (`-p`, `--print`); otherwise it does not push |
+| anything else | exits 2 |
+
+An explicit value always wins over detection. Detection reads the command
+lines of the processes above the adapter (`/proc` on Linux, `ps` on macOS and
+the other unixes) and stops at the first one that carries a channel flag. The
+name it looks for is `peerbus`; if you gave the server another key in
+`.mcp.json`, set `PEERBUS_SERVER_NAME` to it. The adapter logs one line to
+stderr at start that says which mode it chose and why.
+
+With push on, a message creates a turn in an idle session. The adapter does
+not push anything before Claude Code has sent `notifications/initialized`, and
+it attaches the session's stream only then. With push off, the adapter never
+attaches the stream, sends no notification and acks nothing by itself: it
+serves the same tools plus `bus_drain` with the semantics of the `generic`
+adapter (see below), and its instructions to the session say so. A flag-less
+`claude` in the same project therefore does not take the stream of the
+channel session, and the messages stay unread until somebody drains them.
+
+Detection cannot work for every launcher (a wrapper that hides the flag, a
+platform without detection). Then set `PEERBUS_PUSH=1` **on the launch**:
+
+```sh
+PEERBUS_PUSH=1 claude --dangerously-load-development-channels server:peerbus
+```
+
+**Never put `PEERBUS_PUSH` in the `env` block of `.mcp.json`.** Every session
+of the project would then start the adapter with push on, including the ones
+that did not load it as a channel, and that is the defect this setting exists
+to avoid.
+
+The adapter serves MCP at once and connects to the broker next to it, trying
+again for as long as the broker cannot be reached, so a broker that is
+restarting when Claude Code starts does not leave the session without the bus.
+The manual check is
+[`docs/manual-e2e-claude-channel.md`](docs/manual-e2e-claude-channel.md).
 
 **Any other agent** uses the `generic` adapter. It requires a session:
 
@@ -264,7 +290,7 @@ MCP tools (underscore names):
 | `bus_unsubscribe` | `topic` | both | stop receiving a topic |
 | `bus_topics` | `prefix?` | both | list topics |
 | `bus_peers` | none | both | `{self, peers}`: the other sessions that are attached or were seen in the last 24 hours, each with `attached` and `last_seen_at` |
-| `bus_drain` | none | generic only | `{messages, more}`: messages since the last drain |
+| `bus_drain` | none | generic, and cc with push off | `{messages, more}`: messages since the last drain |
 
 `bus_drain` returns each message with its tier and its framed text, and
 acknowledges them on the next drain and at no other time. A host that
@@ -425,10 +451,17 @@ arrive in a later release.
   records unless the request asks for another number, 500 at most, and ends
   at 1 MiB whatever the number. Only the `more` member of a `pull` reply says
   whether everything was returned; a short page does not.
-- **The `cc` adapter cannot tell whether Claude Code shows what it pushes.** A
-  session that loaded the adapter without the channel flag drops every push
-  silently, and the adapter acknowledges the messages all the same. See the
-  warning under [Wire an adapter](#3-wire-an-adapter).
+- **The `cc` adapter can only guess whether Claude Code shows what it
+  pushes.** It pushes only when `PEERBUS_PUSH` says so or when it sees the
+  channel flag for its server on the Claude Code process above it. Three
+  things remain. Forcing `PEERBUS_PUSH=1` on a session that did not load the
+  server as a channel re-creates the old defect: Claude Code drops the pushes
+  and the adapter acknowledges the messages all the same. Detection is not
+  available on Windows, so there push is on only with `PEERBUS_PUSH=1`. A
+  channel that organisation policy disables cannot be detected: the flag is
+  there, the adapter pushes, and Claude Code still drops the events. Set
+  `PEERBUS_PUSH=0` in such an environment. See
+  [Wire an adapter](#3-wire-an-adapter).
 - **The `generic` adapter can deliver a batch twice.** It acknowledges a batch
   only when the host drains again. The batch of the last drain before the
   adapter ends is returned again by the next start. A host that must not act
@@ -496,6 +529,8 @@ not `PEERBUS_DB`.
 | `PEERBUS_TOKEN` | token; beats the stored one. There is no token flag |
 | `PEERBUS_HMAC_SECRET` | shared signing secret, at least 32 bytes |
 | `PEERBUS_SESSION` | session name; beats the directory binding |
+| `PEERBUS_PUSH` | `cc` adapter only: `1`/`true`/`on` or `0`/`false`/`off` decides whether it pushes; unset detects the channel flag. Set it on the launch, never in `.mcp.json` |
+| `PEERBUS_SERVER_NAME` | `cc` adapter only: the key of the server in `.mcp.json`, which the channel flag names; default `peerbus` |
 
 `credentials.json` and `sessions.json` live in the config directory, mode 0600
 in a 0700 directory. `PEERBUS_NAME` (v1) makes `peerbus adapter` exit with an

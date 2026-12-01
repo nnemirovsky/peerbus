@@ -313,9 +313,15 @@ the broker, and this command runs in a second process.
 
 `peerbus adapter --adapter=cc|generic` is a stdio MCP server. It reads the
 same configuration as the commands above (stored login, `PEERBUS_URL`,
-`PEERBUS_TOKEN`, `PEERBUS_SESSION`, `PEERBUS_HMAC_SECRET`). It exits 2 for a
+`PEERBUS_TOKEN`, `PEERBUS_SESSION`, `PEERBUS_HMAC_SECRET`). The `cc` adapter
+also reads `PEERBUS_PUSH` (`1`/`true`/`on` push, `0`/`false`/`off` no push,
+unset: push when the Claude Code process above it carries the channel flag
+for its server) and `PEERBUS_SERVER_NAME` (the key of the server in
+`.mcp.json`, default `peerbus`); with push off it serves `bus_drain`. It exits
+2 for a
 missing `--adapter`, an unknown mode, no broker address, no token, an HMAC
-secret shorter than 32 bytes, `PEERBUS_NAME` set (v1; only the adapter
+secret shorter than 32 bytes, a `PEERBUS_PUSH` that is none of the values
+above, `PEERBUS_NAME` set (v1; only the adapter
 refuses it, the other commands do not read it), and, for `generic`, no
 session. It does not need the broker to be up when it starts: it serves MCP
 at once and keeps trying to connect. It exits 1 when the broker refuses it

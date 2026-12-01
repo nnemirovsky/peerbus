@@ -7,17 +7,16 @@
 > and the wire schema with `internal/channel/channel_test.go`. Run this
 > checklist before a release that touches the cc adapter.
 
-> **Known hazard: a session without the channel flag consumes messages
-> unseen.** Claude Code drops a channel notification silently when the session
-> did not load the server as a channel (a plain `claude` without the flag of
-> step 3, `claude -p`, the Agent SDK, channels switched off by policy). Such a
-> session still starts the adapter from `.mcp.json`. The adapter cannot tell:
-> it attaches the stream, pushes into the void and acknowledges, so the
-> backlog and every live message are consumed and never shown. With a pinned
-> or directory-bound session it also takes the stream over from the
-> interactive session that was following it, which stops receiving. While you
-> run this checklist, start no other `claude` in the project directory, and
-> see step 12 for a check of the hazard itself.
+> **Push is opt-in.** Claude Code drops a channel notification silently when
+> the session did not load the server as a channel (a plain `claude` without
+> the flag of step 3, `claude -p`, the Agent SDK, channels switched off by
+> policy). The adapter is started from `.mcp.json` in all of those cases, so
+> it pushes only when `PEERBUS_PUSH` is `1`, `true` or `on`, or when
+> `PEERBUS_PUSH` is unset and a process above it is Claude Code started with
+> the channel flag for this server (`PEERBUS_SERVER_NAME`, default `peerbus`).
+> Otherwise it attaches nothing, acks nothing and serves `bus_drain`. Steps 3
+> to 11 run with push on; steps 12 and 12b check both modes of a session in
+> the same project.
 
 ## Prerequisites
 
@@ -83,6 +82,12 @@ claude --dangerously-load-development-channels server:peerbus
       name. The tools `bus_send`, `bus_broadcast`, `bus_publish`,
       `bus_subscribe`, `bus_unsubscribe`, `bus_topics` and `bus_peers` are
       available, and `bus_drain` is not.
+- [ ] Its stderr (Claude Code's MCP log) has one line that says
+      `push is on for this session` and `channel flag found on pid N`. With a
+      launcher that hides the flag from the process list, launch with
+      `PEERBUS_PUSH=1 claude --dangerously-load-development-channels server:peerbus`
+      and see `PEERBUS_PUSH=1` there instead. `PEERBUS_PUSH` belongs on the
+      launch, never in the `env` block of `.mcp.json`.
 
 ## 4. Subscribe, then let the session go idle
 
@@ -196,17 +201,33 @@ In the woken session ask Claude to call `bus_send` to `bob/sender` with body
       another connection took over the session, stops receiving messages, and
       its tools keep working.
 
-## 12. The hazard: a session without the channel flag
+## 12. A session without the channel flag does not take the stream
 
-This step shows the known hazard at the top of this page; it does not pass or
-fail a build. Pin the session name, start the channel session as in step 3 and
-let it go idle. In a second terminal, in the same project directory, run a
-plain `claude` (no channel flag), then send a message from the sender.
+Pin the session name (`PEERBUS_SESSION` or `peerbus session use`), start the
+channel session as in step 3 and let it go idle. In a second terminal, in the
+same project directory, run a plain `claude` (no channel flag, no
+`PEERBUS_PUSH`), then send a message from the sender.
 
-- [ ] Record what happens. Expected today: the channel session shows the
-      takeover notice and receives nothing more; the flag-less session shows
-      no `<channel>` block; `peerbus status` for the session reports nothing
-      unread, so the message was acknowledged without anybody seeing it.
+- [ ] The channel session shows no takeover notice and still receives
+      messages: the flag-less session did not attach.
+- [ ] Its stderr line says `push is off for this session` and
+      `no channel flag found`. The flag-less session lists `bus_drain` among
+      its tools.
+- [ ] In the flag-less session ask Claude to call `bus_drain` twice. The first
+      call returns the message, in the same framed text as a push. The second
+      returns nothing, because the message was returned once, and acks the
+      batch (`peerbus status` reports nothing unread).
+- [ ] `claude -p "call bus_peers"` in the same directory leaves the stream of
+      the channel session alone as well.
+
+## 12b. Push off beats the flag
+
+Quit the flag-less session. Start the channel session of step 3 with
+`PEERBUS_PUSH=0`.
+
+- [ ] The stderr line says `PEERBUS_PUSH=0`, no `connected as` notice is
+      shown, no message wakes the session, and `bus_drain` returns what was
+      sent.
 
 ## 13. The end of delivery is announced
 
@@ -222,13 +243,16 @@ plain `claude` (no channel flag), then send a message from the sender.
 
 ## Pass criteria
 
-- [ ] Channel loaded, no capability error, `connected as` notice shown.
+- [ ] Channel loaded, no capability error, `connected as ...; push is on`
+      notice shown.
 - [ ] Idle session woke on a direct message and on a topic post.
 - [ ] Header, tier, notice and `| ` prefixed body are shown correctly.
 - [ ] An invalid message never appeared.
 - [ ] A `</channel>` body stayed inside the tag.
 - [ ] A backlog posted before the start arrived after it, once.
 - [ ] `bus_send` reached the sender.
+- [ ] A session without the channel flag took no stream and drained its
+      messages with `bus_drain` (steps 12 and 12b).
 - [ ] No orphaned adapter process after the session exits (the lifecycle is
       bound to stdio: kill Claude and confirm the adapter exits).
 - [ ] After a session with an auto-minted name exits, `peerbus peers --all`

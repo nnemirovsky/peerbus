@@ -68,8 +68,9 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
   the adapter's own notices.
-- `internal/adapter` — the cc and generic modes, the mode registry, and the
-  start-up both modes share (`connect.go`).
+- `internal/adapter` — the cc and generic modes, the mode registry, the
+  start-up both modes share (`connect.go`) and the push decision (`push.go`,
+  `procread_*.go`).
 - `internal/integration` — in-process cross-surface parity tests.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
@@ -129,10 +130,14 @@ config errors. The broker never reads `PEERBUS_HMAC_SECRET`; `serve` warns
 when it is set. `token` and `audit verify` read `--db`, not `PEERBUS_DB`.
 
 Client env: `PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
-`PEERBUS_HMAC_SECRET` (at least 32 bytes), `PEERBUS_SESSION`. `PEERBUS_NAME`
-(v1) is an exit-2 error in an adapter; the CLI commands do not read it.
-Adapters fail fast (exit 2) on a missing broker address, token or (generic)
-session, a short HMAC secret, a missing or unknown `--adapter`. They do not
+`PEERBUS_HMAC_SECRET` (at least 32 bytes), `PEERBUS_SESSION`. The cc adapter
+also reads `PEERBUS_PUSH` (see the invariant on push; set it on the launch,
+never in the `env` block of `.mcp.json`) and `PEERBUS_SERVER_NAME` (the key of
+the server in `.mcp.json`, default `peerbus`, which the channel flag names).
+`PEERBUS_NAME` (v1) is an exit-2 error in an adapter; the CLI commands do not
+read it. Adapters fail fast (exit 2) on a missing broker address, token or
+(generic) session, a short HMAC secret, a missing or unknown `--adapter`, and
+(cc) a `PEERBUS_PUSH` that is none of `1`/`true`/`on`/`0`/`false`/`off`. They do not
 need the broker at start: a mode serves MCP at once and connects next to it,
 with retries, and exits 1 only on an answer that will not change (a refused
 token). There is no token flag: a token comes from `PEERBUS_TOKEN` or the
@@ -240,13 +245,21 @@ credentials file.
   the commands that send or receive.
   A stale stored login would drop every direct message as addressed to
   somebody else, and ack it.
-- **The cc adapter pushes nothing before `notifications/initialized`**, and
-  counts a push as consumed only when the write to stdout succeeded. That is
-  all it can know: a Claude Code session that did not load the server as a
-  channel drops the push silently and the message is acked all the same. This
-  is an open limit (README, "Known limits"); whether to attach only on an
-  explicit opt-in is undecided, so do not change when the adapter attaches or
-  acks without that decision.
+- **The cc adapter attaches and acks only when push is on.** Push is on only
+  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected channel
+  flag naming this server on an ancestor process that is not a `-p`/`--print`
+  run (`adapter.DecidePush`, decided once in `cmd/peerbus/adapter.go` and
+  passed as `Config.Push`). Claude Code drops a push silently when the session
+  did not load the server as a channel, and the adapter is started from
+  `.mcp.json` in every such session, so the default is off. Push on: nothing is
+  pushed before `notifications/initialized`, and a push counts as consumed
+  only when the write to stdout succeeded. Push off: no stream is attached, no
+  notification is sent (not even a notice), no `claude/channel` capability is
+  declared, nothing is acked by itself, and the adapter serves `bus_drain`
+  through the same `genericBus` as the generic mode, with `Receiver.Self` set
+  once connected. An explicit `PEERBUS_PUSH` always beats detection; a value
+  that is none of the above is exit 2. Do not change when the adapter attaches
+  or acks without keeping this rule.
 - **A stored token is sent only to the broker that issued it** (`cli.sameBroker`).
   `logout` revokes the stored token only and never touches `PEERBUS_TOKEN`.
 - **`credentials.json` and `sessions.json` change only through
@@ -308,6 +321,18 @@ credentials file.
   takes `notifications/cancelled`. `Serve` looks at its context in one place,
   next to the read, and returns without waiting for the read: closing
   `os.Stdin` does not interrupt a blocked read of a pipe.
+- **Push detection reads the process tree and must stay pure.** The matcher
+  (`detectPush`, `scanChannelFlags`) takes a `procReader` and is tested with a
+  fake; the readers are per OS (`procread_linux.go` reads `/proc`, parsing
+  `stat` after the last `)`; `procread_ps.go` runs `ps` for the other unixes;
+  windows has none, so push is off there unless forced). Any read error means
+  "not detected", never a failed start; the log line says why and never prints
+  a command line. A test never leaves the push mode to the process tree: the
+  in-process tests set `Config.Push`, `cmd/peerbus` tests and the `e2e` suite
+  set `PEERBUS_PUSH`, and the e2e detection cases run the adapter under
+  `e2e/testdata/chainhelper`, whose own argv carries the flag (a case that
+  expects no push uses a flag that names another server, which stops the walk
+  at that process).
 - **An adapter is not connected when `initialize` is answered.** The mode
   reaches the broker next to serving MCP. A test that needs the session to
   exist calls a tool first (`bus_peers` waits for the connection); the test

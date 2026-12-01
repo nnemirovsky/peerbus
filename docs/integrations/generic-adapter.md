@@ -232,9 +232,15 @@ an escalation policy for the consuming agent.
 ## The cc variant
 
 An interactive **Claude Code** session uses `peerbus adapter --adapter=cc`.
-That variant is the MCP `claude/channel` server: each message becomes a
-`notifications/claude/channel` push that creates a turn in an idle session, so
-there is no `bus_drain`. The tools are the same, minus `bus_drain`. Both
-variants share one broker, and peers of different variants talk to each other.
-For the launch flags and the manual check, see
+With push on, that variant is the MCP `claude/channel` server: each message
+becomes a `notifications/claude/channel` push that creates a turn in an idle
+session, so there is no `bus_drain`. The tools are the same, minus
+`bus_drain`. Push is on only when the session loaded the server as a channel:
+`PEERBUS_PUSH=1`, or the channel flag for the server (`peerbus`, or
+`PEERBUS_SERVER_NAME`) on the Claude Code process above the adapter. In any
+other session (a plain `claude`, `claude -p`, the Agent SDK) the adapter has
+push off: it attaches nothing, sends no notification, and serves `bus_drain`
+exactly as the generic adapter does. Both variants share one broker, and peers
+of different variants talk to each other. For the launch flags, the variables
+and the manual check, see the README ("Wire an adapter") and
 [`../manual-e2e-claude-channel.md`](../manual-e2e-claude-channel.md).

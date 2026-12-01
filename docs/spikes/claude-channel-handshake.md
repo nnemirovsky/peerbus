@@ -98,20 +98,23 @@ turn/correlation id is echoed.
 ### Timing
 
 Claude Code drops notifications that arrive before the client has sent
-`notifications/initialized`. The adapter attaches its event stream, and so
-pushes anything, only after it has seen that notification. A message counts
-as consumed, and is acknowledged on the broker, only when the write of its
-notification to stdout succeeded.
+`notifications/initialized`. With push on, the adapter attaches its event
+stream, and so pushes anything, only after it has seen that notification. A
+message counts as consumed, and is acknowledged on the broker, only when the
+write of its notification to stdout succeeded.
 
 **What that does not cover.** A successful write says the notification reached
 Claude Code's pipe, not that Claude Code showed it. A session that did not
 load the server as a channel (no `--dangerously-load-development-channels`
 flag, `claude -p`, the Agent SDK, channels disabled by policy) drops channel
-notifications without an error (CHANNELS_SCHEMA.md §3), and the adapter
-acknowledges them all the same. Nothing in the handshake tells the server
-which kind of session it is in. This is an open limit, described in the
-README under "Known limits". The 2026-11-27 re-check notes are in
-`CHANNELS_SCHEMA.md` section 7.
+notifications without an error (CHANNELS_SCHEMA.md §3), and nothing in the
+handshake tells the server which kind of session it is in. So push is opt-in:
+the adapter pushes only when `PEERBUS_PUSH` says so, or when it finds the
+channel flag for its server on the Claude Code process above it (README,
+"Wire an adapter"). Without push it declares no `claude/channel` capability,
+attaches nothing and serves `bus_drain`. What detection cannot cover is
+described in the README under "Known limits". The 2026-11-27 re-check notes
+are in `CHANNELS_SCHEMA.md` section 7.
 
 ## (b) Capture procedure (retained for history — NOT needed)
 

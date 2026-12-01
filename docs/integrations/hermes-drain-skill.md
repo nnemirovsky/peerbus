@@ -129,5 +129,5 @@ Tuning notes for whoever owns the Hermes prompt:
   text; it describes what that text should accomplish so the prompt owner can
   write it natively.
 - Not push. The generic adapter never wakes Hermes. The timer is Hermes's.
-  (Push-wake exists only for Claude Code via the `cc` adapter and is a
-  separate path — see [`generic-adapter.md`](./generic-adapter.md).)
+  (Push-wake exists only for Claude Code via the `cc` adapter, in a session
+  that loaded it as a channel, and is a separate path — see [`generic-adapter.md`](./generic-adapter.md).)
