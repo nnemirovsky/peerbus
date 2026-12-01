@@ -7,10 +7,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,6 +198,7 @@ func TestParseRefusals(t *testing.T) {
 
 	rsa1024 := rsaSigner(t, 1024)
 	rsa2048 := rsaSigner(t, 2048)
+	ec := ecdsaSigner(t, elliptic.P256())
 
 	caKey := ed25519Signer(t)
 	cert := &ssh.Certificate{
@@ -237,6 +240,26 @@ func TestParseRefusals(t *testing.T) {
 			signWith(t, rsa1024, "sha512", ssh.KeyAlgoRSASHA512)), ErrUnsupported, ErrRSASize},
 		{"ssh-rsa signature", assemble(rsa2048.PublicKey().Marshal(), Namespace, "", "sha512",
 			signWith(t, rsa2048, "sha512", ssh.KeyAlgoRSA)), ErrUnsupported, ErrSHA1},
+		{"ed25519 bytes after the signature", assemble(edPub, Namespace, "", "sha512",
+			withRest(t, edSig, []byte{1, 2, 3, 4, 5})), ErrInvalid, ErrMalformed},
+		{"rsa bytes after the signature", assemble(rsa2048.PublicKey().Marshal(), Namespace, "", "sha512",
+			withRest(t, signWith(t, rsa2048, "sha512", ssh.KeyAlgoRSASHA512), []byte{0})), ErrInvalid, ErrMalformed},
+		{"ecdsa bytes after the signature", assemble(ec.PublicKey().Marshal(), Namespace, "", "sha512",
+			withRest(t, signWith(t, ec, "sha512", ""), []byte("junk"))), ErrInvalid, ErrMalformed},
+		{
+			"fido without its fields", skBlob(t, skEd25519, flagPresence, func([]byte) []byte { return nil }),
+			ErrInvalid, ErrMalformed,
+		},
+		{
+			"fido bytes after its fields", skBlob(t, skEd25519, flagPresence, func(r []byte) []byte { return append(r, 0) }),
+			ErrInvalid, ErrMalformed,
+		},
+		{
+			"fido ecdsa bytes after its fields", skBlob(t, skECDSA, flagPresence, func(r []byte) []byte { return append(r, 9, 9) }),
+			ErrInvalid, ErrMalformed,
+		},
+		{"certificate with bytes after the signature", assemble(cert.Marshal(), Namespace, "", "sha512",
+			withRest(t, edSig, []byte{1})), ErrUnsupported, ErrCertificate},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -256,6 +279,118 @@ func TestParseRefusals(t *testing.T) {
 			}
 			if errors.Is(err, other) {
 				t.Errorf("error %v is in both classes", err)
+			}
+		})
+	}
+}
+
+// withRest returns a marshalled signature with rest appended inside the
+// signature string, after its blob.
+func withRest(t *testing.T, marshalled, rest []byte) []byte {
+	t.Helper()
+	sig := new(ssh.Signature)
+	if err := ssh.Unmarshal(marshalled, sig); err != nil {
+		t.Fatal(err)
+	}
+	sig.Rest = append(append([]byte(nil), sig.Rest...), rest...)
+	return ssh.Marshal(sig)
+}
+
+const (
+	skEd25519 = "ed25519"
+	skECDSA   = "ecdsa"
+
+	skApplication = "ssh:"
+	flagPresence  = 0x01
+)
+
+// skBlob builds the sshsig blob of payload under a FIDO key of kind (a
+// software stand-in for the authenticator: the key is generated here) with
+// the authenticator flags given. rest, when not nil, rewrites the flags and
+// counter that follow the signature blob, so a test can drop or extend them.
+func skBlob(t *testing.T, kind string, flags byte, rest func([]byte) []byte) []byte {
+	t.Helper()
+	data, err := signedData(hashSHA512, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := sha256.Sum256([]byte(skApplication))
+	msg := sha256.Sum256(data)
+	var counter [4]byte
+	binary.BigEndian.PutUint32(counter[:], 7)
+	signed := append(append(append(app[:], flags), counter[:]...), msg[:]...)
+
+	var pub, blob []byte
+	var format string
+	switch kind {
+	case skEd25519:
+		edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		format = ssh.KeyAlgoSKED25519
+		pub = ssh.Marshal(struct {
+			Name, Key, App string
+		}{format, string(edPub), skApplication})
+		blob = ed25519.Sign(edPriv, signed)
+	case skECDSA:
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		format = ssh.KeyAlgoSKECDSA256
+		point, err := priv.PublicKey.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub = ssh.Marshal(struct {
+			Name, Curve, Key, App string
+		}{format, "nistp256", string(point), skApplication})
+		digest := sha256.Sum256(signed)
+		r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		blob = ssh.Marshal(struct{ R, S *big.Int }{r, s})
+	default:
+		t.Fatalf("unknown fido kind %q", kind)
+	}
+	fields := ssh.Marshal(struct {
+		Flags   byte
+		Counter uint32
+	}{flags, 7})
+	if rest != nil {
+		fields = rest(fields)
+	}
+	sig := ssh.Marshal(&ssh.Signature{Format: format, Blob: blob, Rest: fields})
+	return assemble(pub, Namespace, "", hashSHA512, sig)
+}
+
+// FIDO keys verify only with the user-presence flag set, as OpenSSH requires
+// by default: a key made with -O no-touch-required signs without it, and such
+// a signature is invalid here (the docs say so).
+func TestFIDOUserPresence(t *testing.T) {
+	for _, kind := range []string{skEd25519, skECDSA} {
+		t.Run(kind+" presence set verifies", func(t *testing.T) {
+			sig, err := Parse(skBlob(t, kind, flagPresence, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sig.Verify(payload); err != nil {
+				t.Errorf("verify: %v", err)
+			}
+			if err := sig.Verify([]byte("another payload")); !errors.Is(err, ErrVerify) {
+				t.Errorf("another payload: error %v, want ErrVerify", err)
+			}
+		})
+		t.Run(kind+" presence clear is invalid", func(t *testing.T) {
+			sig, err := Parse(skBlob(t, kind, 0x04, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = sig.Verify(payload)
+			if !errors.Is(err, ErrVerify) || !errors.Is(err, ErrInvalid) {
+				t.Errorf("error %v, want ErrVerify", err)
 			}
 		})
 	}

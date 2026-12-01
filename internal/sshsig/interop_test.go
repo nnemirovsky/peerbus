@@ -2,7 +2,9 @@ package sshsig
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,5 +150,51 @@ func TestInteropPeerbusSignsKeygenVerifies(t *testing.T) {
 				t.Error("ssh-keygen verified a peerbus signature in the git namespace")
 			}
 		})
+	}
+}
+
+// ssh-keygen and peerbus agree on a blob with bytes appended inside its
+// signature string, after the signature: both refuse it, so a verifier built
+// on OpenSSH and peerbus give such a record the same tier.
+func TestInteropJunkAfterTheSignatureIsRefusedByBoth(t *testing.T) {
+	kg := sshKeygen(t)
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	run(t, nil, kg, "-q", "-t", "ed25519", "-N", "", "-f", key)
+	good := unarmor(t, run(t, payload, kg, "-Y", "sign", "-n", Namespace, "-f", key))
+	sig, err := Parse(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	junk := assemble(sig.Key.Marshal(), Namespace, "", sig.HashAlg,
+		withRest(t, ssh.Marshal(sig.signature), []byte{1, 2, 3, 4, 5}))
+	if _, err := Parse(junk); !errors.Is(err, ErrMalformed) {
+		t.Errorf("peerbus: error %v, want ErrMalformed", err)
+	}
+
+	pubText, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(dir, "allowed")
+	if err := os.WriteFile(allowed, append([]byte("alice "), pubText...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verify := func(blob []byte) error {
+		sigFile := filepath.Join(dir, "sig")
+		if err := os.WriteFile(sigFile, armor(blob), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, kg, "-Y", "verify", "-f", allowed, "-I", "alice", "-n", Namespace, "-s", sigFile)
+		cmd.Stdin = bytes.NewReader(payload)
+		return cmd.Run()
+	}
+	if err := verify(good); err != nil {
+		t.Fatalf("ssh-keygen refused the blob it made: %v", err)
+	}
+	if err := verify(junk); err == nil {
+		t.Error("ssh-keygen verified the blob with junk after the signature")
 	}
 }

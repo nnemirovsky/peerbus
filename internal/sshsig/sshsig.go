@@ -245,10 +245,15 @@ func (r *reader) string() ([]byte, error) {
 	return r.take(int(n))
 }
 
-// Parse reads a binary sshsig blob and checks everything but the math: magic,
-// version, the fields and their order, the namespace, the reserved field, the
-// hash name, the key type allow-list, the RSA size, certificates and ssh-rsa
-// (SHA-1) signatures. The error wraps ErrInvalid or ErrUnsupported.
+// Parse reads a binary sshsig blob and checks everything but the math. It
+// stops at the first refusal, in this order (docs/wire-protocol.md section
+// 4.2 states it, because the order decides the class of a blob with two
+// defects): magic, version, the fields and trailing bytes after them, the
+// namespace, the reserved field, the hash name (all ErrInvalid); the key type
+// name, a certificate or a type outside the allow-list (ErrUnsupported); the
+// public key (ErrInvalid); the RSA size (ErrUnsupported); the signature string
+// and bytes left after it (ErrInvalid); an ssh-rsa (SHA-1) signature
+// (ErrUnsupported). Verify does the math (ErrInvalid).
 func Parse(blob []byte) (Sig, error) {
 	r := &reader{b: blob}
 	m, err := r.take(len(magic))
@@ -313,10 +318,39 @@ func Parse(blob []byte) (Sig, error) {
 	if err := ssh.Unmarshal(sigBlob, sig); err != nil {
 		return Sig{}, fmt.Errorf("%w: signature: %v", ErrMalformed, err)
 	}
+	if err := checkRest(key.Type(), sig.Rest); err != nil {
+		return Sig{}, err
+	}
 	if sig.Format == ssh.KeyAlgoRSA && key.Type() == ssh.KeyAlgoRSA {
 		return Sig{}, ErrSHA1
 	}
 	return Sig{Key: key, HashAlg: string(hashName), signature: sig}, nil
+}
+
+// skFields are the fields a FIDO signature carries after its signature blob
+// (PROTOCOL.u2f): the flags and the counter of the authenticator.
+type skFields struct {
+	Flags   byte
+	Counter uint32
+}
+
+// checkRest refuses bytes after the signature blob inside the signature
+// string, as OpenSSH does ("unexpected bytes remain after decoding"). A FIDO
+// signature carries exactly its flags and counter there; any other carries
+// nothing. Without this one blob would have many spellings that verify, and a
+// verifier built on OpenSSH would call invalid what this package accepts.
+func checkRest(keyType string, rest []byte) error {
+	if keyType == ssh.KeyAlgoSKED25519 || keyType == ssh.KeyAlgoSKECDSA256 {
+		var f skFields
+		if err := ssh.Unmarshal(rest, &f); err != nil {
+			return fmt.Errorf("%w: fido signature fields: %v", ErrMalformed, err)
+		}
+		return nil
+	}
+	if len(rest) != 0 {
+		return fmt.Errorf("%w: bytes after the signature", ErrMalformed)
+	}
+	return nil
 }
 
 // Verify checks the signature over payload with the key the blob carries. A
