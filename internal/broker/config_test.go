@@ -425,7 +425,17 @@ func TestLoadConfig_StaticKeys(t *testing.T) {
 		{
 			name: "an entry that is not a key",
 			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: "alice=ssh-ed25519 nope"},
-			want: []string{EnvStaticKeys, "alice"},
+			want: []string{EnvStaticKeys, "entry 1"},
+		},
+		{
+			name: "the token list in the keys variable",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: configStaticTokens},
+			want: []string{EnvStaticKeys, "entry 1"},
+		},
+		{
+			name: "the token list with a padded token in the keys variable",
+			env:  map[string]string{EnvStaticTokens: configStaticTokens, EnvStaticKeys: configStaticTokens + "="},
+			want: []string{EnvStaticKeys, "entry 1"},
 		},
 		{
 			name: "an entry without a login",
@@ -450,8 +460,10 @@ func TestLoadConfig_StaticKeys(t *testing.T) {
 					t.Errorf("error %q does not hold %q", err, w)
 				}
 			}
-			if strings.Contains(err.Error(), "alice-static-token") {
-				t.Errorf("error repeats a token: %q", err)
+			for _, part := range []string{"alice-static", "bob-static", "alice:"} {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("error repeats a part of a token entry (%q): %q", part, err)
+				}
 			}
 		})
 	}

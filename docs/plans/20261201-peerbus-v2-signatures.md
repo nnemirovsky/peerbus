@@ -123,7 +123,7 @@ Rules 1 and 2 of plan 1 are unchanged (record consistency, direct-recipient chec
 ### Broker
 
 - Config:
-  - `PEERBUS_STATIC_KEYS` (static provider only; fatal on a GitHub broker): `login=<type> <base64> [comment];login=<type> <base64> [comment]`. Entries split on `;`, then on the first `=`; a comment may contain `=` but not `;`; no authorized_keys options; logins normalised; several keys per login allowed; each key validated at start; a login not in `PEERBUS_STATIC_TOKENS` is a fatal config error.
+  - `PEERBUS_STATIC_KEYS` (static provider only; fatal on a GitHub broker): `login=<type> <base64> [comment];login=<type> <base64> [comment]`. Entries split on `;`, then on the first `=`; a comment may contain `=` but not `;`; no authorized_keys options; logins normalised; several keys per login allowed; each key validated at start; a login not in `PEERBUS_STATIC_TOKENS` is a fatal config error. A parse error names the entry by its position only (as `ParseStaticTokens` does) and never repeats any part of it, because the token list put into this variable by mistake would otherwise leave a token in the log.
   - `PEERBUS_REQUIRE_SIGNED`: `1`/`true`/`on` or `0`/`false`/`off`/unset, case-insensitive; any other value is a fatal config error.
   - GitHub key lookups use `PEERBUS_GITHUB_API_URL` and, when set, `PEERBUS_GITHUB_ORG_TOKEN`. `serve` warns at start when a GitHub broker has no token (60 requests per hour, and a lookup can cost two).
 - The service holds one resolver: on a GitHub broker a `keys.Cache` (10 min TTL) over `keys.GitHub`, on a static broker `keys.Static`. `broker.WithKeyResolver(keys.Resolver)` overrides it; `cmd/peerbus/broker.go` builds it from the config and `brokertest` builds it against `githubfake` with its clock.

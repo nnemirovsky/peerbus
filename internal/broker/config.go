@@ -425,7 +425,8 @@ func (c Config) checkProvider() error {
 }
 
 // checkStaticKeys validates the static key list against the logins of the
-// static-token list. An error names an entry by its login, never a token.
+// static-token list. An error names an entry by its position, or by its login
+// once the login is known to be valid; it never repeats a token.
 func (c Config) checkStaticKeys(tokens map[string]string) error {
 	static, err := keys.ParseStatic(c.StaticKeys)
 	if err != nil {
