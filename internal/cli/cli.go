@@ -170,6 +170,12 @@ func commands() []command {
 			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
 			summary: "manage the session of this directory", run: (*app).session,
 		},
+		{
+			name: "key", usage: "key init|show|fetch|pin|unpin|pins",
+			detail: "key init [--file PATH] [--comment TEXT] | show | fetch LOGIN [--fresh] | " +
+				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
+			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
+		},
 		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",

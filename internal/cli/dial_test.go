@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -216,7 +217,8 @@ func TestDialCorruptPinsStopTheStart(t *testing.T) {
 	}
 	_, err := Dial(Flags{}, func(key string) string { return k.env.vars[key] }, k.env.cwd)
 	a := &app{env: Env{Stderr: &strings.Builder{}}}
-	if _, ok := err.(*ConfigError); !ok || a.report(err) != ExitUsage {
+	var ce *ConfigError
+	if !errors.As(err, &ce) || a.report(err) != ExitUsage {
 		t.Fatalf("Dial = %v, want a *ConfigError", err)
 	}
 }

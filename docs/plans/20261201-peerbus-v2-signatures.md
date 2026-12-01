@@ -357,9 +357,9 @@ Commit: `feat(cli): add key init, show, fetch, pin and unpin`
 - Create: `internal/cli/key.go`, `internal/cli/key_test.go`
 - Modify: `internal/cli/cli.go`
 
-- [ ] the commands as specified; `init` refuses to overwrite and writes 0600; `show` reports whether the key is published and where; `fetch` accepts `--fresh`; pins of the resolved broker through `cli.UpdatePins`
-- [ ] tests for each command's output and errors against `brokertest` and `githubfake` (0600 assertions skip on windows), pins set for one broker not shown for another
-- [ ] run `go test -race -count=1 ./internal/cli/...` - must pass before task 16
+- [x] the commands as specified; `init` refuses to overwrite and writes 0600; `show` reports whether the key is published and where; `fetch` accepts `--fresh`; pins of the resolved broker through `cli.UpdatePins`
+- [x] tests for each command's output and errors against `brokertest` and `githubfake` (0600 assertions skip on windows), pins set for one broker not shown for another
+- [x] run `go test -race -count=1 ./internal/cli/...` - must pass before task 16
 
 ### Task 16: `peerbus verify` and `status` (chunk C gate)
 
