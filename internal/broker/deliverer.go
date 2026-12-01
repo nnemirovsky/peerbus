@@ -1,0 +1,437 @@
+package broker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+const (
+	// webhookBackoffBase and webhookBackoffMax bound the pause after a failed
+	// delivery: it doubles from the first to the second, with full jitter.
+	webhookBackoffBase = time.Second
+	webhookBackoffMax  = 5 * time.Minute
+	// webhookDisableFailures and webhookDisableSpan are the disable rule: this
+	// many failures in a row, the run spanning at least this long.
+	webhookDisableFailures = 20
+	webhookDisableSpan     = time.Hour
+	// reasonTokenGone is the disable reason of a webhook whose owner's token
+	// no longer works.
+	reasonTokenGone = "token no longer works"
+)
+
+// deliverTiming is what a test replaces to drive the deliverer without real
+// time: how long a POST may take and how the worker waits and jitters.
+type deliverTiming struct {
+	// postTimeout bounds one POST.
+	postTimeout time.Duration
+	// after returns a channel that receives when d has passed.
+	after func(d time.Duration) <-chan time.Time
+	// jitter returns the wait for a backoff whose ceiling is ceiling.
+	jitter func(ceiling time.Duration) time.Duration
+}
+
+func defaultDeliverTiming() deliverTiming {
+	return deliverTiming{
+		postTimeout: webhook.PostTimeout,
+		after:       time.After,
+		jitter:      func(ceiling time.Duration) time.Duration { return rand.N(ceiling + 1) },
+	}
+}
+
+// deliveryID returns the id of the delivery of the record (log, seq) to a
+// session, for the rewind count n of that log: "d_" and the first 16 bytes, in
+// lower-case hex, of SHA-256 over session, log id, seq and n, each followed
+// by a NUL but the last. A retry and a restart repeat it; a rewind changes it.
+func deliveryID(session string, logID, seq, rewinds int64) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%d\x00%d", session, logID, seq, rewinds))
+	return "d_" + hex.EncodeToString(sum[:16])
+}
+
+// outcome is what one step of a worker leads to.
+type outcome int
+
+const (
+	// outProgress: a record was delivered or dropped; go on at once.
+	outProgress outcome = iota
+	// outRetry: nothing was decided (the generation changed); go on at once.
+	outRetry
+	// outIdle: there is nothing to deliver; wait for a wake-up.
+	outIdle
+	// outBackoff: the delivery failed; wait before the next try.
+	outBackoff
+	// outStop: the worker has no more to do.
+	outStop
+)
+
+// worker delivers the records of one session to its webhook, one POST at a
+// time, in the order a pull returns them.
+type worker struct {
+	s    *Service
+	sink *webhookSink
+	key  store.SessionKey
+	// page holds the records read and not delivered yet; the first is the one
+	// being delivered.
+	page []store.MessageRow
+	// fails counts the failed deliveries in a row, for the backoff.
+	fails int
+}
+
+// runDeliverer is the worker of a webhook sink. It returns when ctx ends, the
+// hub drops the sink, or the webhook is disabled or gone.
+func (s *Service) runDeliverer(ctx context.Context, sink *webhookSink) {
+	w := &worker{s: s, sink: sink, key: sink.key}
+	tick := time.NewTicker(s.cfg.keepAlive)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		switch w.step(ctx) {
+		case outStop:
+			return
+		case outProgress, outRetry:
+		case outIdle:
+			if !w.wait(ctx, tick.C, nil) {
+				return
+			}
+		case outBackoff:
+			w.fails++
+			if !w.wait(ctx, tick.C, s.deliver.after(w.backoff())) {
+				return
+			}
+		}
+	}
+}
+
+// backoff returns the pause after the w.fails-th failure in a row.
+func (w *worker) backoff() time.Duration {
+	ceiling := webhookBackoffMax
+	if shift := w.fails - 1; shift < 20 {
+		ceiling = min(webhookBackoffBase<<shift, webhookBackoffMax)
+	}
+	return w.s.deliver.jitter(ceiling)
+}
+
+// wait blocks until the worker should look again. A nil timer is an idle wait,
+// which a wake-up ends; with a timer (a backoff) a wake-up does not end it, so
+// a failing receiver is not hit by every new message. A new set of the
+// webhook ends either. The keep-alive tick is served inside the wait. It
+// reports false when the worker is to stop.
+func (w *worker) wait(ctx context.Context, tick <-chan time.Time, timer <-chan time.Time) bool {
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-w.sink.done:
+			return false
+		case <-w.sink.changed:
+			w.fails = 0
+			return true
+		case <-w.sink.wake:
+			if timer == nil {
+				return true
+			}
+		case <-timer:
+			return true
+		case <-tick:
+			if w.keepAlive() == outStop {
+				return false
+			}
+		}
+	}
+}
+
+// keepAlive does what is due once per keep-alive interval: it takes the owner's
+// hold, which checks the token and the policy, and records that the session is
+// in use, so a session that only has a webhook does not expire and a token that
+// stopped working is noticed within one interval.
+func (w *worker) keepAlive() outcome {
+	id, owner := w.sink.generation()
+	release, err := w.s.hold(owner)
+	if err != nil {
+		return w.lost(id, err)
+	}
+	defer release()
+	err = w.s.store.TouchSession(w.key)
+	switch {
+	case errors.Is(err, store.ErrUnknownSession):
+		return w.leave(id)
+	case err != nil:
+		w.s.log.Warn("webhook keep-alive failed", "session", w.key.Peer(), "err", err)
+	}
+	return outProgress
+}
+
+// leave is what a worker does when its generation id has no row to serve: it
+// stops, unless the sink serves another generation by now (a new set), which
+// it goes on with. A sink that still serves the id is cleared.
+func (w *worker) leave(id string) outcome {
+	select {
+	case <-w.sink.done:
+		return outStop
+	default:
+	}
+	if current, _ := w.sink.generation(); current != id {
+		return outRetry
+	}
+	w.s.hub.clearWebhook(w.key, id)
+	return outStop
+}
+
+// lost handles a failed hold of the owner. A token that was revoked or has
+// expired, or a login the policy no longer serves, disables the webhook; any
+// other failure decides nothing and the worker tries again after a backoff.
+func (w *worker) lost(id string, err error) outcome {
+	var apiErr *wire.Error
+	if errors.As(err, &apiErr) && (apiErr.Code == wire.CodeUnauthorized || apiErr.Code == wire.CodeForbidden) {
+		w.s.disableWebhook(w.key, id, reasonTokenGone, "")
+		return w.leave(id)
+	}
+	w.s.log.Warn("webhook owner not checked", "session", w.key.Peer(), "err", err)
+	return outBackoff
+}
+
+// posting is a delivery that is ready to go out: the record, how it is
+// classified, where it goes, and the generation it belongs to.
+type posting struct {
+	row        store.MessageRow
+	surfaced   trust.Surfaced
+	target     webhookTarget
+	deliveryID string
+	id         string
+	owner      Caller
+}
+
+// step delivers the next record, or finds out why it cannot.
+func (w *worker) step(ctx context.Context) outcome {
+	attempt, id, owner, end := w.sink.beginAttempt(ctx)
+	defer end()
+
+	if w.sink.superseded(id) {
+		return w.leave(id)
+	}
+	p, out := w.prepare(id, owner)
+	if p == nil {
+		return out
+	}
+	if hook := w.s.hooks.posting; hook != nil {
+		hook(w.key)
+	}
+
+	// The POST runs outside any hold.
+	now := w.s.now()
+	body, err := webhook.Build(p.surfaced, p.deliveryID, w.key.Peer(), now)
+	if err != nil {
+		w.s.log.Error("webhook body not built", "session", w.key.Peer(), "err", err)
+		return outBackoff
+	}
+	postCtx, cancel := context.WithTimeout(attempt, w.s.deliver.postTimeout)
+	status, postErr := w.s.webhooks.client.Post(postCtx, p.target.url, p.target.headers(body, p.deliveryID, now), body)
+	cancel()
+
+	// A worker writes nothing after its context ended, and nothing for a
+	// generation the sink has left.
+	if ctx.Err() != nil {
+		return outStop
+	}
+	if w.sink.superseded(id) {
+		return w.leave(id)
+	}
+	return w.settle(p, status, postErr)
+}
+
+// prepare runs the part of a delivery that needs the owner's hold: it checks the
+// webhook row, reads the next record, classifies it and hands it. It returns
+// the posting, or nil with what to do instead.
+func (w *worker) prepare(id string, owner Caller) (*posting, outcome) {
+	s := w.s
+	release, err := s.hold(owner)
+	if err != nil {
+		return nil, w.lost(id, err)
+	}
+	defer release()
+
+	row, err := s.store.GetWebhookByID(id)
+	switch {
+	case errors.Is(err, store.ErrUnknownWebhook):
+		return nil, w.leave(id)
+	case err != nil:
+		s.log.Warn("webhook not read", "session", w.key.Peer(), "err", err)
+		return nil, outBackoff
+	case !row.Disabled.IsZero():
+		return nil, w.leave(id)
+	}
+	target, err := s.openWebhook(row)
+	if err != nil {
+		// The key changed under a running worker: nothing is written, the
+		// webhook stays as it is and is inactive at the next start.
+		s.log.Warn("webhook inactive", "session", w.key.Peer(), "reason", wire.InactiveKey)
+		s.hub.clearWebhook(w.key, id)
+		return nil, outStop
+	}
+	switch err := s.store.TouchSession(w.key); {
+	case errors.Is(err, store.ErrUnknownSession):
+		return nil, w.leave(id)
+	case err != nil:
+		s.log.Warn("webhook session not touched", "session", w.key.Peer(), "err", err)
+		return nil, outBackoff
+	}
+
+	next, out, err := w.nextRecord()
+	if err != nil {
+		s.log.Warn("webhook records not read", "session", w.key.Peer(), "err", err)
+		return nil, outBackoff
+	}
+	if next == nil {
+		return nil, out
+	}
+	next.target, next.id, next.owner = target, id, owner
+	return next, outProgress
+}
+
+// nextRecord returns the record to deliver next, handed to the session. It
+// reads under the placement lock of the session, so a cursor is never placed
+// halfway through: the page, the rewind counts and the replays belong to one
+// placement. A record that fails rule 1 is handed, acked and logged here, and
+// nothing is returned for it.
+func (w *worker) nextRecord() (*posting, outcome, error) {
+	s := w.s
+	defer s.hub.holdPlacement(w.key)()
+	if len(w.sink.takeResets()) > 0 {
+		w.page = nil
+	}
+	if len(w.page) == 0 {
+		rows, _, err := s.store.Unread(w.key, streamPageSize, s.cfg.pageBytes, nil)
+		if err != nil {
+			return nil, outBackoff, err
+		}
+		w.page = rows
+	}
+	if len(w.page) == 0 {
+		return nil, outIdle, nil
+	}
+	row := w.page[0]
+	replaying, err := s.store.Replays(w.key)
+	if err != nil {
+		return nil, outBackoff, err
+	}
+	rewinds, err := s.store.Rewinds(w.key)
+	if err != nil {
+		return nil, outBackoff, err
+	}
+	surfaced := surfaceOf(row, w.key.Peer())
+	if err := s.handing(w.key, replaying, row); err != nil {
+		return nil, outBackoff, err
+	}
+	if surfaced.Tier == trust.TierInvalid {
+		s.log.Warn("invalid record not delivered to the webhook", "session", w.key.Peer(),
+			"id", row.ID, "reason", surfaced.Note)
+		if err := s.ackRow(w.key, row); err != nil {
+			return nil, outBackoff, err
+		}
+		w.page = w.page[1:]
+		return nil, outProgress, nil
+	}
+	return &posting{
+		row:        row,
+		surfaced:   surfaced,
+		deliveryID: deliveryID(w.key.Peer(), row.LogID, row.Seq, rewinds[row.LogID]),
+	}, outProgress, nil
+}
+
+// ackRow acks a record for the session as a consumer that was handed it would
+// (store.Ack, with all its fences) and records the ack in the audit log when
+// it was applied.
+func (s *Service) ackRow(key store.SessionKey, row store.MessageRow) error {
+	applied, err := s.store.Ack(key, row.Log, row.Seq)
+	if err != nil {
+		return fmt.Errorf("ack: %w", err)
+	}
+	if applied {
+		s.auditEvent(ackEvent{Session: key.Peer(), LogKind: string(row.Log.Kind), LogName: row.Log.Name, Seq: row.Seq})
+	}
+	return nil
+}
+
+// settle records the result of a POST. It takes the owner's hold again, and
+// reads the webhook row by id: a row that is gone (replaced, cleared, handed
+// over) means nothing is acked and nothing recorded, and the record comes
+// again to whatever sink the session has next. On a 2xx the record is acked.
+// Otherwise the failure is counted, and the webhook is disabled on a 410 or by
+// the disable rule.
+func (w *worker) settle(p *posting, status int, postErr error) outcome {
+	s := w.s
+	release, err := s.hold(p.owner)
+	if err != nil {
+		return w.lost(p.id, err)
+	}
+	defer release()
+
+	row, err := s.store.GetWebhookByID(p.id)
+	switch {
+	case errors.Is(err, store.ErrUnknownWebhook):
+		return w.leave(p.id)
+	case err != nil:
+		s.log.Warn("webhook not read", "session", w.key.Peer(), "err", err)
+		return outBackoff
+	case !row.Disabled.IsZero():
+		return w.leave(p.id)
+	}
+	now := s.now()
+	class := webhook.ErrorClass(postErr, status)
+	if class == "" {
+		if err := s.ackRow(w.key, p.row); err != nil {
+			s.log.Warn("webhook delivery not acked", "session", w.key.Peer(), "err", err)
+			return outBackoff
+		}
+		s.delivered(p.row.ID, w.key.Peer(), viaWebhook)
+		if _, err := s.store.RecordWebhookResult(p.id, true, "", now); err != nil {
+			s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
+		}
+		w.page = w.page[1:]
+		w.fails = 0
+		return outProgress
+	}
+
+	failures, first := row.Failures+1, row.FirstFailure
+	if row.Failures == 0 {
+		first = now
+	}
+	if _, err := s.store.RecordWebhookResult(p.id, false, class, now); err != nil {
+		s.log.Warn("webhook result not recorded", "session", w.key.Peer(), "err", err)
+	}
+	if status == http.StatusGone || (failures >= webhookDisableFailures && now.Sub(first) >= webhookDisableSpan) {
+		s.disableWebhook(w.key, p.id, class, p.target.url)
+		return w.leave(p.id)
+	}
+	return outBackoff
+}
+
+// disableWebhook disables the webhook of the given generation with a reason,
+// removes its sink and records the event. A generation that is gone is left
+// alone, so a late disable cannot touch the webhook that replaced it. rawURL
+// is shown in the log redacted, when it is known.
+func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) {
+	disabled, err := s.store.DisableWebhook(id, reason, s.now())
+	if err != nil {
+		s.log.Warn("webhook not disabled", "session", key.Peer(), "err", err)
+	}
+	s.hub.clearWebhook(key, id)
+	if !disabled {
+		return
+	}
+	s.auditEvent(webhookDisableEvent{Session: key.Peer(), Reason: reason})
+	if rawURL != "" {
+		s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
+		return
+	}
+	s.log.Warn("webhook disabled", "session", key.Peer(), "reason", reason)
+}

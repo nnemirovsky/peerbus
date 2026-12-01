@@ -46,6 +46,7 @@ func withLoopbackWebhooks() brokerOption {
 
 // hookRequest is what a receiver got.
 type hookRequest struct {
+	path   string
 	header http.Header
 	body   []byte
 }
@@ -56,6 +57,8 @@ type receiver struct {
 	mu     sync.Mutex
 	got    []hookRequest
 	status int
+	// queue holds statuses to answer first, one per request, before status.
+	queue []int
 	// entered is sent to when a request arrives, release is waited on when
 	// it is not nil.
 	entered chan struct{}
@@ -69,8 +72,11 @@ func newReceiver(t *testing.T) *receiver {
 	r.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
 		r.mu.Lock()
-		r.got = append(r.got, hookRequest{header: req.Header.Clone(), body: body})
+		r.got = append(r.got, hookRequest{path: req.URL.Path, header: req.Header.Clone(), body: body})
 		status, entered, release := r.status, r.entered, r.release
+		if len(r.queue) > 0 {
+			status, r.queue = r.queue[0], r.queue[1:]
+		}
 		r.mu.Unlock()
 		if entered != nil {
 			entered <- struct{}{}

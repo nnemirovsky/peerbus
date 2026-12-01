@@ -64,6 +64,8 @@ type Service struct {
 	// that seals URLs and secrets, the guarded HTTP client and the limits on
 	// setting and testing a webhook.
 	webhooks webhooks
+	// deliver is the timing of the webhook workers.
+	deliver deliverTiming
 	// holders orders the work of the callers against a login changing hands:
 	// see hold, which takes it shared, and admit, which takes it alone.
 	holders sync.RWMutex
@@ -204,6 +206,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		cfg:      cfg,
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
+		deliver:  defaultDeliverTiming(),
 	}
 	for _, opt := range opts {
 		opt(s)

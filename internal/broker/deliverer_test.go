@@ -1,0 +1,828 @@
+package broker
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/wire"
+)
+
+// waitUntil polls cond until it holds, and fails the test after streamTimeout.
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(streamTimeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// withFastBackoff makes the workers wait two milliseconds wherever they would
+// back off.
+func withFastBackoff() brokerOption {
+	return withOption(func(s *Service) {
+		s.deliver.jitter = func(ceiling time.Duration) time.Duration { return ceiling }
+		s.deliver.after = func(time.Duration) <-chan time.Time { return time.After(2 * time.Millisecond) }
+	})
+}
+
+// withPostTimeout shortens the time one POST may take.
+func withPostTimeout(d time.Duration) brokerOption {
+	return withOption(func(s *Service) { s.deliver.postTimeout = d })
+}
+
+// hookBroker is twoPeers with webhooks on for the loopback network, a short
+// keep-alive and a fast backoff. The workers run once the test calls
+// runBackground.
+func hookBroker(t *testing.T, opts ...brokerOption) *testBroker {
+	t.Helper()
+	fast := withFastBackoff()
+	all := append([]brokerOption{withLoopbackWebhooks(), withKeepAlive(shortKeepAlive), fast}, opts...)
+	return twoPeers(t, all...)
+}
+
+// waitRequests waits until the receiver got n requests, and returns them.
+func (r *receiver) waitRequests(t *testing.T, n int) []hookRequest {
+	t.Helper()
+	waitUntil(t, fmt.Sprintf("%d webhook requests", n), func() bool { return len(r.requests()) >= n })
+	return r.requests()
+}
+
+// blockRequests makes the receiver hold every request until the returned
+// function is called (and at the end of the test), and returns the channel
+// that gets a note per request that arrived.
+func (r *receiver) blockRequests(t *testing.T) (entered <-chan struct{}, unblock func()) {
+	t.Helper()
+	enter := make(chan struct{}, 1024)
+	release := make(chan struct{})
+	r.mu.Lock()
+	r.entered, r.release = enter, release
+	r.mu.Unlock()
+	var once sync.Once
+	unblock = func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	return enter, unblock
+}
+
+// deliveredBody is the body of a message delivery.
+type deliveredBody struct {
+	Type        string            `json:"type"`
+	DeliveryID  string            `json:"delivery_id"`
+	SentAt      string            `json:"sent_at"`
+	Session     string            `json:"session"`
+	Message     wire.Message      `json:"message"`
+	BrokerCheck map[string]string `json:"broker_check"`
+	Text        string            `json:"text"`
+}
+
+// decode decodes a delivery and checks its signature, which is the github
+// format with the default header.
+func (h hookRequest) decode(t *testing.T) deliveredBody {
+	t.Helper()
+	mac := hmac.New(sha256.New, []byte(webhookSecret))
+	mac.Write(h.body)
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if got := h.header.Get("X-Peerbus-Signature"); got != want {
+		t.Fatalf("signature = %q, want %q", got, want)
+	}
+	var b deliveredBody
+	if err := json.Unmarshal(h.body, &b); err != nil {
+		t.Fatalf("delivery body %s: %v", h.body, err)
+	}
+	if got := h.header.Get("X-Peerbus-Delivery"); got != b.DeliveryID {
+		t.Fatalf("X-Peerbus-Delivery = %q, the body says %q", got, b.DeliveryID)
+	}
+	return b
+}
+
+// hookIDs returns the message ids of the deliveries, in order.
+func hookIDs(t *testing.T, reqs []hookRequest) []string {
+	t.Helper()
+	ids := make([]string, 0, len(reqs))
+	for _, r := range reqs {
+		ids = append(ids, r.decode(t).Message.ID)
+	}
+	return ids
+}
+
+// hookRow reads the stored webhook of a session.
+func (tb *testBroker) hookRow(t *testing.T, login, session string) store.Webhook {
+	t.Helper()
+	row, err := tb.store.GetWebhook(store.SessionKey{Login: login, Name: session})
+	if err != nil {
+		t.Fatalf("GetWebhook(%s/%s): %v", login, session, err)
+	}
+	return row
+}
+
+// hookInfo shows the webhook of a static login's session through the API.
+func (tb *testBroker) hookInfo(t *testing.T, login, session string) wire.WebhookInfo {
+	t.Helper()
+	r := tb.hookOp(t, wire.PathWebhookShow, tb.token(t, login), session)
+	return decodeReply[wire.WebhookReply](t, r).Webhook
+}
+
+// assertNoURLLeak checks that no text a webhook failure leaves behind holds
+// the token of the URL, the secret or the body a receiver answered with.
+func (tb *testBroker) assertNoURLLeak(t *testing.T, login, session string) {
+	t.Helper()
+	row := tb.hookRow(t, login, session)
+	text := tb.log.String() + strings.Join(tb.auditEvents(t), "\n") + row.LastError + row.DisabledReason
+	assertNoSecret(t, "the log, the audit and the stored errors", text,
+		"TOKENINPATH", "TOKENINQUERY", webhookSecret, "response body that must stay")
+}
+
+// mailTo sends a direct message from bob/desk to alice/laptop and returns its
+// id.
+func (tb *testBroker) mailTo(t *testing.T, text string) string {
+	t.Helper()
+	return tb.sendDirect(t, "bob", "desk", "alice/laptop", text).ID
+}
+
+func TestDeliveryID_Vector(t *testing.T) {
+	// Pinned: a change to the derivation changes every id a receiver has seen.
+	if got, want := deliveryID("alice/laptop", 7, 3, 0), "d_3a84e8e23aa14d3612dbce5320390531"; got != want {
+		t.Errorf("deliveryID(n=0) = %s, want %s", got, want)
+	}
+	if got, want := deliveryID("alice/laptop", 7, 3, 2), "d_da7f26f1b2c0b139f304421aa2fbeedc"; got != want {
+		t.Errorf("deliveryID(n=2) = %s, want %s", got, want)
+	}
+	seen := map[string]bool{}
+	for _, id := range []string{
+		deliveryID("alice/laptop", 7, 3, 0), deliveryID("alice/desk", 7, 3, 0),
+		deliveryID("alice/laptop", 8, 3, 0), deliveryID("alice/laptop", 7, 4, 0),
+	} {
+		if seen[id] || strings.Contains(id, ".") {
+			t.Errorf("delivery id %q repeats or holds a dot", id)
+		}
+		seen[id] = true
+	}
+}
+
+func TestWorker_BackoffDoublesToTheCeiling(t *testing.T) {
+	tb := newTestBroker(t)
+	tb.svc.deliver.jitter = func(ceiling time.Duration) time.Duration { return ceiling }
+	w := &worker{s: tb.svc}
+	var got []time.Duration
+	for w.fails = 1; w.fails <= 12; w.fails++ {
+		got = append(got, w.backoff())
+	}
+	want := []time.Duration{
+		time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second,
+		32 * time.Second, 64 * time.Second, 128 * time.Second, 256 * time.Second,
+		5 * time.Minute, 5 * time.Minute, 5 * time.Minute,
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("backoff ceilings = %v, want %v", got, want)
+	}
+	w.fails = 500
+	if got := w.backoff(); got != 5*time.Minute {
+		t.Errorf("backoff after 500 failures = %v", got)
+	}
+	// With the real jitter the pause is anywhere in [0, ceiling].
+	prod := defaultDeliverTiming()
+	for range 200 {
+		if d := prod.jitter(time.Second); d < 0 || d > time.Second {
+			t.Fatalf("jitter(1s) = %v", d)
+		}
+	}
+}
+
+func TestDeliverer_InOrderAcrossLogs(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	tb.sendText(t, "bob", "desk", topicName, "topic one")
+	tb.mailTo(t, "direct one")
+	tb.sendBroadcast(t, "bob", "desk", "broadcast one")
+	tb.sendText(t, "bob", "desk", topicName, "topic two")
+	tb.mailTo(t, "direct two")
+	want := tb.unread(t, "alice", "laptop")
+	if len(want) != 5 {
+		t.Fatalf("unread = %v, want 5 records", want)
+	}
+
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	reqs := rcv.waitRequests(t, 5)
+	waitUntil(t, "every record acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	if got := hookIDs(t, rcv.requests()); !slices.Equal(got, want) {
+		t.Errorf("delivered ids = %v, want the order of a pull: %v", got, want)
+	}
+	for _, req := range reqs {
+		b := req.decode(t)
+		if b.Type != "message" || b.Session != "alice/laptop" || !strings.HasPrefix(b.DeliveryID, "d_") ||
+			b.BrokerCheck[framing.BrokerCheckSig] != wire.SigCheckNone || !strings.Contains(b.Text, "broker check: none") {
+			t.Errorf("delivery = %+v", b)
+		}
+		if req.path != "/api/hooks/TOKENINPATH/deliver" || req.header.Get("X-Peerbus-Session") != "alice/laptop" {
+			t.Errorf("request path %q, session header %q", req.path, req.header.Get("X-Peerbus-Session"))
+		}
+	}
+	info := tb.hookInfo(t, "alice", "laptop")
+	if info.State != wire.WebhookStateActive || info.LastOKAt == nil || info.Failures != 0 {
+		t.Errorf("webhook after delivery = %+v", info)
+	}
+	events := tb.auditEvents(t)
+	var viaHook int
+	for _, ev := range eventsOf(events, auditDeliver) {
+		if strings.Contains(ev, `"via":"webhook"`) && strings.Contains(ev, `"to":"alice/laptop"`) {
+			viaHook++
+		}
+	}
+	if viaHook != 5 || len(eventsOf(events, auditAck)) != 5 {
+		t.Errorf("audit: %d webhook deliveries and %d acks, want 5 and 5", viaHook, len(eventsOf(events, auditAck)))
+	}
+	if n := len(rcv.requests()); n != 5 {
+		t.Errorf("the receiver got %d requests, want 5", n)
+	}
+	tb.assertNoURLLeak(t, "alice", "laptop")
+}
+
+func TestDeliverer_LiveMessageWakesAnIdleWorker(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	id := tb.mailTo(t, "later")
+	reqs := rcv.waitRequests(t, 1)
+	if got := hookIDs(t, reqs); !slices.Equal(got, []string{id}) {
+		t.Errorf("delivered %v, want %s", got, id)
+	}
+}
+
+func TestDeliverer_SetBeforeRunBackgroundStartsWithIt(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	id := tb.mailTo(t, "waiting")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	tb.svc.hub.mu.Lock()
+	started := tb.svc.hub.webhooks[store.SessionKey{Login: "alice", Name: "laptop"}].started
+	tb.svc.hub.mu.Unlock()
+	if started {
+		t.Fatal("a worker started before the background work did")
+	}
+	tb.runBackground(t)
+	if got := hookIDs(t, rcv.waitRequests(t, 1)); !slices.Equal(got, []string{id}) {
+		t.Errorf("delivered %v, want %s", got, id)
+	}
+}
+
+func TestDeliverer_AckOnlyAfter2xxAndRetryKeepsTheDeliveryID(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	rcv.setStatus(http.StatusInternalServerError)
+	tb.runBackground(t)
+	id := tb.mailTo(t, "retried")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+
+	rcv.waitRequests(t, 2)
+	if got := tb.unread(t, "alice", "laptop"); !slices.Equal(got, []string{id}) {
+		t.Errorf("unread while the receiver fails = %v, want the record", got)
+	}
+	waitUntil(t, "the failure to be recorded", func() bool { return tb.hookInfo(t, "alice", "laptop").Failures >= 2 })
+	info := tb.hookInfo(t, "alice", "laptop")
+	if info.State != wire.WebhookStateFailing || info.LastError != "status 500" {
+		t.Errorf("webhook while failing = %+v", info)
+	}
+
+	rcv.setStatus(http.StatusOK)
+	waitUntil(t, "the record to be acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	reqs := rcv.requests()
+	first := reqs[0].decode(t).DeliveryID
+	for _, r := range reqs {
+		if got := r.decode(t).DeliveryID; got != first {
+			t.Fatalf("delivery id changed on a retry: %s then %s", first, got)
+		}
+	}
+	if got := tb.hookInfo(t, "alice", "laptop"); got.State != wire.WebhookStateActive || got.Failures != 0 || got.LastError != "" {
+		t.Errorf("webhook after recovery = %+v", got)
+	}
+	tb.assertNoURLLeak(t, "alice", "laptop")
+}
+
+func TestDeliverer_RestartResumesWithTheSameDeliveryID(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	rcv.setStatus(http.StatusInternalServerError)
+	stop := tb.runBackground(t)
+	tb.mailTo(t, "across a restart")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	first := rcv.waitRequests(t, 1)[0].decode(t).DeliveryID
+	stop()
+
+	fast := withFastBackoff()
+	again := newTestBroker(t, rebuiltFrom(tb), withLoopbackWebhooks(), withKeepAlive(shortKeepAlive), fast)
+	rcv.setStatus(http.StatusOK)
+	before := len(rcv.requests())
+	again.runBackground(t)
+	waitUntil(t, "the record to be acked after the restart", func() bool { return len(again.unread(t, "alice", "laptop")) == 0 })
+	reqs := rcv.requests()
+	if len(reqs) <= before {
+		t.Fatal("the restarted broker posted nothing")
+	}
+	if got := reqs[before].decode(t).DeliveryID; got != first {
+		t.Errorf("delivery id after the restart = %s, want %s", got, first)
+	}
+}
+
+func TestDeliverer_RewindDeliversUnderANewDeliveryID(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	ids := []string{
+		tb.sendText(t, "bob", "desk", topicName, "one").ID,
+		tb.sendText(t, "bob", "desk", topicName, "two").ID,
+	}
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	rcv.waitRequests(t, 2)
+	waitUntil(t, "both acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+
+	tb.mustSubscribe(t, "alice", "laptop", topicName, wire.FromStart)
+	reqs := rcv.waitRequests(t, 4)
+	first, second := reqs[:2], reqs[2:4]
+	if got := hookIDs(t, second); !slices.Equal(got, ids) {
+		t.Fatalf("redelivered %v, want %v", got, ids)
+	}
+	log, err := tb.store.GetLog(topicLog(topicName))
+	if err != nil {
+		t.Fatalf("GetLog: %v", err)
+	}
+	for i := range ids {
+		was, now := first[i].decode(t).DeliveryID, second[i].decode(t).DeliveryID
+		if was != deliveryID("alice/laptop", log.ID, int64(i+1), 0) {
+			t.Errorf("first delivery id of record %d = %s", i+1, was)
+		}
+		if now == was || now != deliveryID("alice/laptop", log.ID, int64(i+1), 1) {
+			t.Errorf("delivery id after the rewind of record %d = %s (was %s), want the one for n = 1", i+1, now, was)
+		}
+	}
+	waitUntil(t, "the replay acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+}
+
+func TestDeliverer_PostFailures(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, rcv *receiver) brokerOption
+		want  string
+	}{
+		{
+			name: "timeout",
+			setup: func(t *testing.T, rcv *receiver) brokerOption {
+				rcv.blockRequests(t)
+				return withPostTimeout(100 * time.Millisecond)
+			},
+			want: "timeout",
+		},
+		{
+			name: "redirect",
+			setup: func(_ *testing.T, rcv *receiver) brokerOption {
+				rcv.setStatus(http.StatusFound)
+				return withPostTimeout(time.Second)
+			},
+			want: "redirect not followed",
+		},
+		{
+			name: "status",
+			setup: func(_ *testing.T, rcv *receiver) brokerOption {
+				rcv.setStatus(http.StatusBadRequest)
+				return withPostTimeout(time.Second)
+			},
+			want: "status 400",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rcv := newReceiver(t)
+			tb := hookBroker(t, tt.setup(t, rcv))
+			tb.runBackground(t)
+			id := tb.mailTo(t, "refused")
+			tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+			waitUntil(t, "the failure class", func() bool { return tb.hookRow(t, "alice", "laptop").LastError == tt.want })
+			if got := tb.unread(t, "alice", "laptop"); !slices.Equal(got, []string{id}) {
+				t.Errorf("unread = %v, want the record to stay unacked", got)
+			}
+			for _, r := range rcv.requests() {
+				if r.path != "/api/hooks/TOKENINPATH/deliver" {
+					t.Errorf("a request went to %q: the redirect was followed", r.path)
+				}
+			}
+			tb.assertNoURLLeak(t, "alice", "laptop")
+		})
+	}
+}
+
+func TestDeliverer_GoneDisablesAndSetEnablesAgain(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	rcv.setStatus(http.StatusGone)
+	tb.runBackground(t)
+	id := tb.mailTo(t, "to a gone endpoint")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+	row := tb.hookRow(t, "alice", "laptop")
+	if row.DisabledReason != "status 410" {
+		t.Errorf("disabled reason = %q", row.DisabledReason)
+	}
+	if got := tb.hookInfo(t, "alice", "laptop"); got.State != wire.WebhookStateDisabled || got.DisabledReason != "status 410" {
+		t.Errorf("webhook = %+v", got)
+	}
+	waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
+	if n := len(rcv.requests()); n != 1 {
+		t.Errorf("the receiver got %d requests, want 1: a disabled webhook is not posted to", n)
+	}
+	if got := tb.unread(t, "alice", "laptop"); !slices.Equal(got, []string{id}) {
+		t.Errorf("unread = %v, want the record to stay for a pull", got)
+	}
+	disables := eventsOf(tb.auditEvents(t), auditWebhookDisable)
+	if want := []string{`{"event":"webhook_disable","session":"alice/laptop","reason":"status 410"}`}; !slices.Equal(disables, want) {
+		t.Errorf("webhook_disable events = %v, want %v", disables, want)
+	}
+
+	rcv.setStatus(http.StatusOK)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	waitUntil(t, "delivery after set", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	if got := tb.hookInfo(t, "alice", "laptop"); got.State != wire.WebhookStateActive {
+		t.Errorf("webhook after set = %+v", got)
+	}
+}
+
+func TestDeliverer_DisableRule(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	rcv.setStatus(http.StatusInternalServerError)
+	tb.runBackground(t)
+	tb.mailTo(t, "never accepted")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+
+	// Twenty failures in a row are not enough while the run spans no time.
+	waitUntil(t, "25 failures", func() bool { return tb.hookRow(t, "alice", "laptop").Failures >= 25 })
+	if row := tb.hookRow(t, "alice", "laptop"); !row.Disabled.IsZero() {
+		t.Fatalf("disabled after %d failures within one instant", row.Failures)
+	}
+	tb.clock.Advance(time.Hour)
+	waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+	row := tb.hookRow(t, "alice", "laptop")
+	if row.DisabledReason != "status 500" {
+		t.Errorf("disabled reason = %q, want the class of the failures", row.DisabledReason)
+	}
+
+	rcv.setStatus(http.StatusOK)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	waitUntil(t, "delivery after set", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	if got := tb.hookInfo(t, "alice", "laptop"); got.State != wire.WebhookStateActive || got.Failures != 0 {
+		t.Errorf("webhook after set = %+v", got)
+	}
+}
+
+func TestDeliverer_SetDuringAPostThatGets410(t *testing.T) {
+	tb := hookBroker(t)
+	old, fresh := newReceiver(t), newReceiver(t)
+	old.setStatus(http.StatusGone)
+	entered, unblock := old.blockRequests(t)
+	tb.runBackground(t)
+	id := tb.mailTo(t, "in flight")
+	tb.mustSetHook(t, "alice", "laptop", old.hookURL())
+	<-entered
+
+	tb.mustSetHook(t, "alice", "laptop", fresh.hookURL())
+	unblock()
+	if got := hookIDs(t, fresh.waitRequests(t, 1)); !slices.Equal(got, []string{id}) {
+		t.Errorf("the new webhook got %v, want %s", got, id)
+	}
+	waitUntil(t, "the record acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	row := tb.hookRow(t, "alice", "laptop")
+	if !row.Disabled.IsZero() || tb.hookInfo(t, "alice", "laptop").State != wire.WebhookStateActive {
+		t.Errorf("the late 410 of the replaced webhook disabled the new one: %+v", row)
+	}
+	if got := eventsOf(tb.auditEvents(t), auditWebhookDisable); len(got) != 0 {
+		t.Errorf("webhook_disable events = %v, want none", got)
+	}
+}
+
+func TestDeliverer_InvalidRecordIsAckedAndNotPosted(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	bad := tb.appendMessages(t, topicLog(topicName), "bob/desk", 2)
+	tb.runBackground(t)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	good := tb.sendText(t, "bob", "desk", topicName, "fine").ID
+
+	if got := hookIDs(t, rcv.waitRequests(t, 1)); !slices.Equal(got, []string{good}) {
+		t.Fatalf("delivered %v, want only %s", got, good)
+	}
+	waitUntil(t, "everything acked", func() bool { return len(tb.unread(t, "alice", "laptop")) == 0 })
+	if n := len(rcv.requests()); n != 1 {
+		t.Errorf("the receiver got %d requests, want 1", n)
+	}
+	for _, id := range bad {
+		if !strings.Contains(tb.log.String(), id) {
+			t.Errorf("the log does not mention the dropped record %s", id)
+		}
+	}
+	if viaHook := strings.Count(strings.Join(eventsOf(tb.auditEvents(t), auditDeliver), "\n"), `"via":"webhook"`); viaHook != 1 {
+		t.Errorf("%d webhook deliveries in the audit log, want 1", viaHook)
+	}
+}
+
+// TestDeliverer_OwnerGone: every way the token that set a webhook can stop
+// working disables it with the same reason, and nothing more is posted.
+func TestDeliverer_OwnerGone(t *testing.T) {
+	var denied bool
+	var deniedMu sync.Mutex
+	deny := stubProvider{name: identity.ProviderStatic, allowed: func(id identity.Identity) error {
+		deniedMu.Lock()
+		defer deniedMu.Unlock()
+		if denied && id.Login == "alice" {
+			return identity.ErrNotAllowed
+		}
+		return nil
+	}}
+	tests := []struct {
+		name  string
+		opts  []brokerOption
+		after func(t *testing.T, tb *testBroker, token string)
+	}{
+		{"the token is revoked", nil, func(t *testing.T, tb *testBroker, token string) {
+			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+				t.Fatalf("RevokeToken: %v", err)
+			}
+		}},
+		{"logout", nil, func(t *testing.T, tb *testBroker, token string) {
+			if r := tb.post(t, wire.PathLogout, token, wire.Empty{}); r.status != http.StatusOK {
+				t.Fatalf("logout = %d: %s", r.status, r.body)
+			}
+		}},
+		{"the membership is revoked", nil, func(t *testing.T, tb *testBroker, _ string) {
+			if _, err := tb.store.RevokeTokensOf(tb.identityOf(t, "alice")); err != nil {
+				t.Fatalf("RevokeTokensOf: %v", err)
+			}
+		}},
+		{
+			"the token expires",
+			[]brokerOption{withConfig(func(c *Config) { c.TokenTTL = time.Hour })},
+			func(_ *testing.T, tb *testBroker, _ string) { tb.clock.Advance(time.Hour + time.Second) },
+		},
+		{"the login is denied", []brokerOption{withProvider(deny)}, func(*testing.T, *testBroker, string) {
+			deniedMu.Lock()
+			defer deniedMu.Unlock()
+			denied = true
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deniedMu.Lock()
+			denied = false
+			deniedMu.Unlock()
+			rcv := newReceiver(t)
+			tb := hookBroker(t, tt.opts...)
+			tb.runBackground(t)
+			token, _, err := tb.svc.IssueToken("alice", labelLogin)
+			if err != nil {
+				t.Fatalf("IssueToken: %v", err)
+			}
+			r := tb.setHook(t, token, "laptop", func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() })
+			decodeReply[wire.WebhookReply](t, r)
+
+			tt.after(t, tb, token)
+			waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+			if got := tb.hookRow(t, "alice", "laptop").DisabledReason; got != "token no longer works" {
+				t.Errorf("disabled reason = %q", got)
+			}
+			tb.mailTo(t, "after the owner is gone")
+			if n := len(rcv.requests()); n != 0 {
+				t.Errorf("the receiver got %d requests after the owner's token stopped", n)
+			}
+			want := `{"event":"webhook_disable","session":"alice/laptop","reason":"token no longer works"}`
+			if got := eventsOf(tb.auditEvents(t), auditWebhookDisable); !slices.Equal(got, []string{want}) {
+				t.Errorf("webhook_disable events = %v", got)
+			}
+		})
+	}
+}
+
+func TestDeliverer_StaticLoginRemoved(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	tb.mailTo(t, "for a login that is gone")
+
+	fast := withFastBackoff()
+	again := newTestBroker(t, rebuiltFrom(tb), withStatic("bob"), withLoopbackWebhooks(), withKeepAlive(shortKeepAlive), fast)
+	again.runBackground(t)
+	waitUntil(t, "the webhook to be disabled", func() bool { return !again.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+	if got := again.hookRow(t, "alice", "laptop").DisabledReason; got != "token no longer works" {
+		t.Errorf("disabled reason = %q", got)
+	}
+	if n := len(rcv.requests()); n != 0 {
+		t.Errorf("the receiver got %d requests", n)
+	}
+}
+
+func TestDeliverer_WebhookOnlySessionOutlivesTheSessionTTL(t *testing.T) {
+	tb := hookBroker(t, withConfig(func(c *Config) { c.SessionTTL = time.Hour }))
+	rcv := newReceiver(t)
+	tb.ensureSession(t, "alice", "idle")
+	tb.runBackground(t)
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+
+	// The worker touches the session on its keep-alive, with the clock the
+	// store reads, so each step of the clock stays inside the lifetime.
+	for range 3 {
+		tb.clock.Advance(40 * time.Minute)
+		now := tb.clock.Now()
+		waitUntil(t, "the worker to touch its session", func() bool { return !tb.lastSeen(t, "alice", "laptop").Before(now) })
+		tb.sweep(t)
+	}
+	got := tb.sessionNames(t)
+	if !slices.Contains(got, "alice/laptop") {
+		t.Errorf("sessions = %v: the webhook's session expired", got)
+	}
+	if slices.Contains(got, "alice/idle") {
+		t.Errorf("sessions = %v: a session with no sink should have expired", got)
+	}
+}
+
+func TestDeliverer_HandOverBetweenReadAndPost(t *testing.T) {
+	reached := make(chan struct{}, 1)
+	proceed := make(chan struct{})
+	var once sync.Once
+	hooks := streamHooks{posting: func(store.SessionKey) {
+		reached <- struct{}{}
+		once.Do(func() { <-proceed })
+	}}
+	fast := withFastBackoff()
+	tb := newTestBroker(t, withGitHub(allowAlice), withLoopbackWebhooks(), withKeepAlive(shortKeepAlive), fast, withStreamHooks(hooks))
+	rcv := newReceiver(t)
+	tb.gh.AddUser("alice", 1001)
+	token := tb.login(t, "alice")
+	for _, session := range []string{"laptop", "desk"} {
+		decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, token, wire.SessionEnsureRequest{Session: session}))
+	}
+	stop := tb.runBackground(t)
+	r := tb.setHook(t, token, "laptop", func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() })
+	decodeReply[wire.WebhookReply](t, r)
+	decodeReply[wire.SendReply](t, tb.post(t, wire.PathSend, token, wire.SendRequest{Session: "desk", Message: &wire.SendMessage{
+		Kind: wire.KindDirect, To: "alice/laptop", Body: textBody("for the former holder"),
+	}}))
+	select {
+	case <-reached:
+	case <-time.After(streamTimeout):
+		t.Fatal("the worker never got to the POST")
+	}
+
+	newToken := tb.handOverAlice(t)
+	close(proceed)
+	stop()
+	if n := len(rcv.requests()); n != 0 {
+		t.Errorf("the receiver got %d requests after the hand-over, want none", n)
+	}
+	if _, err := tb.store.GetWebhook(store.SessionKey{Login: "alice", Name: "laptop"}); err == nil {
+		t.Error("the former holder's webhook survived the hand-over")
+	}
+	events := tb.auditEvents(t)
+	for _, kind := range []string{auditWebhookDisable, auditAck} {
+		if got := eventsOf(events, kind); len(got) != 0 {
+			t.Errorf("%s events after the hand-over: %v", kind, got)
+		}
+	}
+	for _, ev := range eventsOf(events, auditDeliver) {
+		if strings.Contains(ev, `"via":"webhook"`) {
+			t.Errorf("a webhook delivery was recorded: %s", ev)
+		}
+	}
+	decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, newToken, wire.SessionEnsureRequest{Session: "laptop"}))
+	if got := decodeReply[wire.PullReply](t, tb.post(t, wire.PathPull, newToken, wire.PullRequest{Session: "laptop"})); len(got.Messages) != 0 {
+		t.Errorf("the new holder's inbox = %+v", got)
+	}
+}
+
+func TestDeliverer_SlowReceiverDoesNotDelayAHandOver(t *testing.T) {
+	fast := withFastBackoff()
+	tb := newTestBroker(t, withGitHub(allowAlice), withLoopbackWebhooks(), withKeepAlive(shortKeepAlive), fast)
+	rcv := newReceiver(t)
+	entered, _ := rcv.blockRequests(t)
+	tb.gh.AddUser("alice", 1001)
+	token := tb.login(t, "alice")
+	for _, session := range []string{"laptop", "desk"} {
+		decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, token, wire.SessionEnsureRequest{Session: session}))
+	}
+	tb.runBackground(t)
+	r := tb.setHook(t, token, "laptop", func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() })
+	decodeReply[wire.WebhookReply](t, r)
+	decodeReply[wire.SendReply](t, tb.post(t, wire.PathSend, token, wire.SendRequest{Session: "desk", Message: &wire.SendMessage{
+		Kind: wire.KindDirect, To: "alice/laptop", Body: textBody("slow"),
+	}}))
+	select {
+	case <-entered:
+	case <-time.After(streamTimeout):
+		t.Fatal("the POST never arrived")
+	}
+
+	start := time.Now()
+	tb.handOverAlice(t)
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("the hand-over waited %v for a slow receiver", elapsed)
+	}
+}
+
+func TestDeliverer_RunBackgroundReturnsWithAPostInFlight(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	entered, _ := rcv.blockRequests(t)
+	stop := tb.runBackground(t)
+	tb.mailTo(t, "stuck")
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	select {
+	case <-entered:
+	case <-time.After(streamTimeout):
+		t.Fatal("the POST never arrived")
+	}
+	start := time.Now()
+	stop()
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("RunBackground took %v to return with a POST in flight", elapsed)
+	}
+	if row := tb.hookRow(t, "alice", "laptop"); row.Failures != 0 || row.LastError != "" {
+		t.Errorf("a worker wrote after its context ended: %+v", row)
+	}
+	if got := tb.unread(t, "alice", "laptop"); len(got) != 1 {
+		t.Errorf("unread = %v, want the record to stay", got)
+	}
+}
+
+func TestHub_StopBound(t *testing.T) {
+	h := newHub(nil, nil)
+	release := make(chan struct{})
+	h.workers.Add(1)
+	go func() {
+		defer h.workers.Done()
+		<-release
+	}()
+	if h.stop(20 * time.Millisecond) {
+		t.Error("stop reported success with a worker still running")
+	}
+	close(release)
+	if !h.stop(streamTimeout) {
+		t.Error("stop did not see the worker return")
+	}
+}
+
+// TestDeliverer_RewindDuringAPostDropsTheKeptPage: a rewind that arrives while
+// the first record of a page is in flight makes the worker read the log again
+// from the placed cursor, so no record of the replay is skipped.
+func TestDeliverer_RewindDuringAPostDropsTheKeptPage(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	entered, unblock := rcv.blockRequests(t)
+	tb.runBackground(t)
+	tb.mustSubscribe(t, "alice", "laptop", topicName, "")
+	ids := []string{
+		tb.sendText(t, "bob", "desk", topicName, "one").ID,
+		tb.sendText(t, "bob", "desk", topicName, "two").ID,
+		tb.sendText(t, "bob", "desk", topicName, "three").ID,
+	}
+	tb.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	<-entered
+
+	tb.mustSubscribe(t, "alice", "laptop", topicName, wire.FromStart)
+	unblock()
+	waitUntil(t, "the replay acked", func() bool {
+		return len(rcv.requests()) >= 4 && len(tb.unread(t, "alice", "laptop")) == 0
+	})
+	reqs := rcv.requests()
+	if len(reqs) != 4 {
+		t.Errorf("the receiver got %d deliveries, want 4: the first record, then the replay of all three", len(reqs))
+	}
+	tail := reqs[len(reqs)-3:]
+	if got := hookIDs(t, tail); !slices.Equal(got, ids) {
+		t.Fatalf("the last three deliveries are %v, want the whole replay %v", got, ids)
+	}
+	log, err := tb.store.GetLog(topicLog(topicName))
+	if err != nil {
+		t.Fatalf("GetLog: %v", err)
+	}
+	for i, req := range tail {
+		if got, want := req.decode(t).DeliveryID, deliveryID("alice/laptop", log.ID, int64(i+1), 1); got != want {
+			t.Errorf("delivery id of record %d = %s, want the one for n = 1", i+1, got)
+		}
+	}
+}

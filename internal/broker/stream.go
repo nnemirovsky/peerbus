@@ -50,6 +50,9 @@ type streamHooks struct {
 	// detached runs when the handler of a stream has left the hub and is
 	// about to return.
 	detached func(store.SessionKey)
+	// posting runs when a webhook worker has prepared a delivery, handed its
+	// record and released its hold, and is about to post it.
+	posting func(store.SessionKey)
 }
 
 // ending is why the hub ended a stream: the event the stream closes with.
@@ -137,6 +140,57 @@ type webhookSink struct {
 	owner Caller
 	// cancel ends the delivery that is in flight, when there is one.
 	cancel context.CancelFunc
+
+	// changed holds at most one pending note that a new set replaced the id
+	// and owner, so the worker ends a wait it is in.
+	changed chan struct{}
+	// done is closed when the hub drops the sink.
+	done chan struct{}
+	// started is set, under hub.mu, once a worker serves the sink.
+	started bool
+}
+
+func newWebhookSink(key store.SessionKey, id string, owner Caller) *webhookSink {
+	return &webhookSink{
+		pushState: newPushState(), key: key, id: id, owner: owner,
+		changed: make(chan struct{}, 1), done: make(chan struct{}),
+	}
+}
+
+// generation returns the id and the owner the sink serves now.
+func (w *webhookSink) generation() (string, Caller) {
+	w.genMu.Lock()
+	defer w.genMu.Unlock()
+	return w.id, w.owner
+}
+
+// beginAttempt returns the generation the sink serves and a context that ends
+// when the sink's delivery is cancelled (a new set, the sink being dropped) or
+// when parent ends. The caller ends the attempt with the returned function.
+func (w *webhookSink) beginAttempt(parent context.Context) (ctx context.Context, id string, owner Caller, end func()) {
+	ctx, cancel := context.WithCancel(parent)
+	w.genMu.Lock()
+	w.cancel = cancel
+	id, owner = w.id, w.owner
+	w.genMu.Unlock()
+	return ctx, id, owner, func() {
+		w.genMu.Lock()
+		w.cancel = nil
+		w.genMu.Unlock()
+		cancel()
+	}
+}
+
+// superseded reports whether the sink no longer serves the generation id: the
+// hub dropped it or a new set replaced the webhook.
+func (w *webhookSink) superseded(id string) bool {
+	select {
+	case <-w.done:
+		return true
+	default:
+	}
+	current, _ := w.generation()
+	return current != id
 }
 
 // cancelPost ends the delivery in flight, if any.
@@ -168,6 +222,15 @@ type hub struct {
 	webhooks map[store.SessionKey]*webhookSink
 	// closed is set by shutdown: the hub takes no stream or webhook any more.
 	closed bool
+	// runCtx and spawn are set by run, once the broker's background work
+	// started: the context the webhook workers live in and what each of them
+	// runs. A sink that arrives before gets its worker then.
+	runCtx context.Context
+	spawn  func(context.Context, *webhookSink)
+	// stopped is set by stop: no worker is started any more.
+	stopped bool
+	// workers counts the running webhook workers.
+	workers sync.WaitGroup
 
 	// placement orders the reads of a stream against the placement of a
 	// cursor; see placementLock.
@@ -228,14 +291,67 @@ func (h *hub) setWebhook(key store.SessionKey, id string, owner Caller) {
 	}
 	sink := h.webhooks[key]
 	if sink == nil {
-		h.webhooks[key] = &webhookSink{pushState: newPushState(), key: key, id: id, owner: owner}
+		sink = newWebhookSink(key, id, owner)
+		h.webhooks[key] = sink
+		h.startWorker(sink)
 		return
 	}
 	sink.genMu.Lock()
 	sink.id, sink.owner = id, owner
 	sink.genMu.Unlock()
 	sink.cancelPost()
+	select {
+	case sink.changed <- struct{}{}:
+	default:
+	}
 	sink.wakeUp()
+}
+
+// startWorker starts the worker of a sink, when the background work runs and
+// the sink has none. The caller holds h.mu.
+func (h *hub) startWorker(sink *webhookSink) {
+	if h.runCtx == nil || h.stopped || sink.started {
+		return
+	}
+	sink.started = true
+	ctx, spawn := h.runCtx, h.spawn
+	h.workers.Add(1)
+	go func() {
+		defer h.workers.Done()
+		spawn(ctx, sink)
+	}()
+}
+
+// run lets the webhook workers start: spawn runs one per sink in ctx, for the
+// sinks that are there and for every later one.
+func (h *hub) run(ctx context.Context, spawn func(context.Context, *webhookSink)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runCtx, h.spawn = ctx, spawn
+	for _, sink := range h.webhooks {
+		h.startWorker(sink)
+	}
+}
+
+// stop starts no more workers and waits for the running ones, at most for
+// bound. It reports whether they all returned.
+func (h *hub) stop(bound time.Duration) bool {
+	h.mu.Lock()
+	h.stopped = true
+	h.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		h.workers.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // clearWebhook removes the webhook sink of the session when it serves the
@@ -260,6 +376,7 @@ func (h *hub) dropWebhook(key store.SessionKey, id string) {
 		return
 	}
 	delete(h.webhooks, key)
+	close(sink.done)
 	sink.cancelPost()
 }
 

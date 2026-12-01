@@ -8,6 +8,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
 )
 
 // membershipChecker is the part of an identity provider that can ask again
@@ -151,10 +152,19 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 
 // RunBackground does the periodic work of a broker until ctx is done: a
 // retention sweep once per sweep interval and, with a provider that can ask
-// again, a membership re-check once per re-check interval. It blocks, so a
+// again, a membership re-check once per re-check interval. It also runs the
+// webhook workers of the sessions that have an active webhook (see
+// deliverer.go): they start with it and are cancelled and waited for, at most
+// for the time of a POST plus a second, when ctx is done. It blocks, so a
 // broker runs it in a goroutine of its own and waits for it before it closes
 // the store.
 func (s *Service) RunBackground(ctx context.Context) {
+	s.hub.run(ctx, s.runDeliverer)
+	defer func() {
+		if !s.hub.stop(webhook.PostTimeout + time.Second) {
+			s.log.Warn("webhook workers did not stop in time")
+		}
+	}()
 	sweep := time.NewTicker(s.cfg.sweepInterval)
 	defer sweep.Stop()
 	var recheck <-chan time.Time

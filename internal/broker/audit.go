@@ -32,6 +32,8 @@ const (
 	viaStream = "stream"
 	// viaPull: the session asked for its unread records.
 	viaPull = "pull"
+	// viaWebhook: the broker posted the record to the session's webhook.
+	viaWebhook = "webhook"
 )
 
 // The reasons of a token_revoke and of a session_delete event.
