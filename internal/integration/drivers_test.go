@@ -617,6 +617,7 @@ func adapterConfig(t testing.TB, b *brokertest.Broker, cfg driverConfig) adapter
 	t.Helper()
 	signer, verifiers := cfg.trust(t)
 	return adapter.Config{
+		Push:      true,
 		Client:    client.New(cfg.baseURL(b), b.Token(cfg.login)),
 		Session:   cfg.session,
 		Login:     cfg.login,

@@ -352,6 +352,13 @@ func newGeneric(cfg Config) (Mode, error) {
 		return nil, fmt.Errorf("adapter: the %s mode %w", ModeGeneric, ErrNoSession)
 	}
 	l := newLink()
+	return &genericMode{cfg: cfg, link: l, bus: newGenericBus(cfg, l)}, nil
+}
+
+// newGenericBus builds the bus with bus_drain for a validated configuration.
+// Its receiver does not know the peer name yet: the mode sets Receiver.Self
+// when it has reached the broker, before it lets the link up.
+func newGenericBus(cfg Config, l *link) *genericBus {
 	bus := &genericBus{
 		apiBus: newAPIBus(cfg, l),
 		rcv: &client.Receiver{
@@ -368,7 +375,7 @@ func newGeneric(cfg Config) (Mode, error) {
 	if bus.maxBytes <= 0 {
 		bus.maxBytes = defaultDrainBytes
 	}
-	return &genericMode{cfg: cfg, link: l, bus: bus}, nil
+	return bus
 }
 
 // Name returns "generic".

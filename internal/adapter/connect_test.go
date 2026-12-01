@@ -72,6 +72,7 @@ func TestConnect_BrokerDownAtStart(t *testing.T) {
 			b := brokertest.New(t)
 			proxy := newOutage(t, b)
 			cfg := cfgFor(t, b, "bob", "work")
+			cfg.Push = true
 			cfg.Client.BaseURL = proxy.srv.URL
 			cfg.Login = "" // nothing stored: the login is the broker's to tell
 			cfg.retryMin, cfg.retryMax = time.Millisecond, 5*time.Millisecond
@@ -111,6 +112,7 @@ func TestConnect_ToolSaysTheBrokerIsUnreachable(t *testing.T) {
 	b := brokertest.New(t)
 	proxy := newOutage(t, b)
 	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Push = true
 	cfg.Client.BaseURL = proxy.srv.URL
 	cfg.retryMin, cfg.retryMax = time.Millisecond, 5*time.Millisecond
 	cfg.connectWait = 20 * time.Millisecond
@@ -143,6 +145,7 @@ func TestConnect_RefusedForGoodEndsRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := brokertest.New(t)
 			cfg := cfgFor(t, b, "bob", "work")
+			cfg.Push = true
 			cfg.Client.Token = tc.token
 			stdin, hold := io.Pipe()
 			t.Cleanup(func() { _ = hold.Close() })
@@ -174,6 +177,7 @@ func TestConnect_WorksAsTheLoginTheBrokerNames(t *testing.T) {
 	b := brokertest.New(t)
 	var logs strings.Builder
 	cfg := cfgFor(t, b, "bob", "work")
+	cfg.Push = true
 	cfg.Login = "carol" // what the file says; the token is bob's
 	cfg.Logger = logTo(&logs)
 	h := startHost(t, newGeneric, cfg)

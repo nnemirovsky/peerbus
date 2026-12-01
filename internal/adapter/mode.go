@@ -59,6 +59,12 @@ type Config struct {
 	// os.Stdout.
 	Stdin  io.Reader
 	Stdout io.Writer
+	// Push is the push mode of the cc adapter, decided once by the caller
+	// (see DecidePush). On, the adapter attaches the stream of the session,
+	// pushes what arrives and acks it. Off, it attaches nothing, acks nothing
+	// and serves bus_drain like the generic adapter. The generic adapter
+	// ignores it.
+	Push bool
 	// Logger receives the adapter's diagnostics. It must not write to
 	// stdout, which is the MCP channel. Nil means none are written.
 	Logger *slog.Logger

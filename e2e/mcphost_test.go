@@ -40,7 +40,24 @@ type mcpHost struct {
 // startAdapter spawns `peerbus adapter --adapter=mode` for the user, bound to
 // the user's session through the working directory, and returns the host
 // that talks to it. The handshake is not done yet.
+//
+// A cc adapter is started with PEERBUS_PUSH=1: the suite's own process tree is
+// no Claude Code, and what the adapter would detect in it is not the test's to
+// decide. startAdapterAs starts one the other ways.
 func (u *user) startAdapter(mode string) *mcpHost {
+	u.t.Helper()
+	var env []string
+	if mode == "cc" {
+		env = []string{"PEERBUS_PUSH=1"}
+	}
+	return u.startAdapterAs(mode, env, nil)
+}
+
+// startAdapterAs is startAdapter with extra environment variables and, when
+// parent is not empty, a stand-in for Claude Code between the test and the
+// adapter: a process whose own command line is chainhelper plus parent, which
+// runs the adapter as its direct child.
+func (u *user) startAdapterAs(mode string, env, parent []string) *mcpHost {
 	u.t.Helper()
 	h := &mcpHost{t: u.t, name: "adapter " + mode + " (" + u.login + ")"}
 	// The host is there before the process is, so that the goroutine which
@@ -54,6 +71,11 @@ func (u *user) startAdapter(mode string) *mcpHost {
 		OnNote:  h.onNote,
 	})
 	s := u.spec("adapter", "--adapter="+mode)
+	s.env = append(s.env, env...)
+	if len(parent) > 0 {
+		s.args = append(append(append([]string(nil), parent...), "--exec", peerbusBin), s.args...)
+		s.bin = chainHelperBin
+	}
 	s.openStdin = true
 	s.onStdout = func(line string) { h.Line([]byte(line)) }
 	h.p = start(u.t, h.name, s)

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/adapter"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -25,6 +26,11 @@ func adapterEnv(t *testing.T, vars map[string]string, stdin io.Reader) (cli.Env,
 	t.Helper()
 	if _, ok := vars[cli.EnvConfigDir]; !ok {
 		vars[cli.EnvConfigDir] = t.TempDir()
+	}
+	// the push mode of a cc adapter is explicit, or the tests would depend on
+	// the processes above the test binary
+	if _, ok := vars[adapter.EnvPush]; !ok {
+		vars[adapter.EnvPush] = "1"
 	}
 	var out, errb bytes.Buffer
 	return cli.Env{
@@ -62,6 +68,8 @@ func TestAdapterFailFast(t *testing.T) {
 		{"cc: short secret", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": "short"}, "shorter than 32 bytes"},
 		{"cc: v1 name variable", []string{"--adapter=cc"}, map[string]string{"PEERBUS_NAME": "x", "PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t"}, "PEERBUS_SESSION"},
 		{"cc: invalid session name", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_SESSION": "Bad Name"}, "session name"},
+		{"cc: bad PEERBUS_PUSH", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "maybe"}, `PEERBUS_PUSH must be`},
+		{"cc: bad PEERBUS_SERVER_NAME", []string{"--adapter=cc"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_PUSH": "", "PEERBUS_SERVER_NAME": "a b"}, `PEERBUS_SERVER_NAME`},
 		{"secret of the right length is not an error by itself", []string{"--adapter=generic"}, map[string]string{"PEERBUS_URL": "http://broker.example", "PEERBUS_TOKEN": "t", "PEERBUS_HMAC_SECRET": long}, "needs a session"},
 	}
 	for _, tc := range tests {
@@ -355,5 +363,44 @@ func TestAdapterCCRunsWithoutASession(t *testing.T) {
 	}
 	if !regexp.MustCompile(`"self":"alice/[a-z]+-[a-z]+-[a-z0-9]{3}"`).MatchString(out.String()) {
 		t.Fatalf("stdout = %q, want bus_peers to name a minted session of alice", out.String())
+	}
+	if want := "push is on for this session"; !strings.Contains(errb.String(), want) || !strings.Contains(errb.String(), "PEERBUS_PUSH=1") {
+		t.Fatalf("stderr = %q, want one line that says %q and why", errb.String(), want)
+	}
+}
+
+// TestAdapterCCPushOff: with PEERBUS_PUSH=0 the cc adapter is a drain adapter.
+// It says so on stderr, does not declare the channel capability, lists
+// bus_drain and tells the session in its instructions that push is off.
+func TestAdapterCCPushOff(t *testing.T) {
+	b := brokertest.New(t)
+	vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), adapter.EnvPush: "0"}
+	inR, inW := io.Pipe()
+	env, out, errb := adapterEnv(t, vars, inR)
+
+	done := make(chan int, 1)
+	go func() { done <- adapterRun(context.Background(), []string{"--adapter=cc"}, env) }()
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
+	_ = inW.Close()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adapter did not end after stdin closed")
+	}
+	for _, want := range []string{"Push is off for this session", "bus_drain"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("stdout = %q, want it to contain %q", out.String(), want)
+		}
+	}
+	if strings.Contains(out.String(), "claude/channel") {
+		t.Errorf("stdout = %q, a drain adapter must not declare the channel capability", out.String())
+	}
+	if want := "push is off for this session"; !strings.Contains(errb.String(), want) || !strings.Contains(errb.String(), "PEERBUS_PUSH=0") {
+		t.Errorf("stderr = %q, want one line that says %q and why", errb.String(), want)
 	}
 }

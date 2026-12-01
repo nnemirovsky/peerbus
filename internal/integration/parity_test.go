@@ -162,7 +162,7 @@ var mintedName = regexp.MustCompile(`^[a-z]+-[a-z]+-[a-z0-9]{3}$`)
 func startUnnamedCC(t testing.TB, b *brokertest.Broker, login string) string {
 	t.Helper()
 	selves := make(chan string, 4)
-	cfg := adapter.Config{Client: client.New(b.URL(), b.Token(login)), Login: login}
+	cfg := adapter.Config{Client: client.New(b.URL(), b.Token(login)), Login: login, Push: true}
 	h := startMCPHost(t, adapter.ModeCC, cfg, func(method string, params json.RawMessage) {
 		var p channel.PushParams
 		if method == channel.PushMethod && json.Unmarshal(params, &p) == nil &&

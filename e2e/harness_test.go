@@ -132,6 +132,8 @@ func baseEnv() []string {
 
 // spec describes a process to start.
 type spec struct {
+	// bin is the program to run; empty means peerbus.
+	bin      string
 	args     []string
 	env      []string // added to baseEnv
 	dir      string
@@ -146,7 +148,11 @@ type spec struct {
 // when the test ends, whatever happens.
 func start(t testing.TB, name string, s spec) *proc {
 	t.Helper()
-	cmd := exec.Command(peerbusBin, s.args...)
+	bin := peerbusBin
+	if s.bin != "" {
+		bin = s.bin
+	}
+	cmd := exec.Command(bin, s.args...)
 	cmd.Env = append(baseEnv(), s.env...)
 	cmd.Dir = s.dir
 	p := &proc{

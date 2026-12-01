@@ -147,7 +147,7 @@ func TestCC_MintedNameWhoseCreateWasNotAnswered(t *testing.T) {
 			tc.before(t, b)
 			minted := mintNames(t, first, second)
 			proxy := newLossyCreates(t, b, true, false)
-			cfg := cfgFor(t, b, "bob", "")
+			cfg := ccCfgFor(t, b, "bob", "")
 			cfg.Client.BaseURL = proxy.srv.URL
 			cfg.retryMin, cfg.retryMax = time.Millisecond, 5*time.Millisecond
 			h := startHost(t, newCC, cfg)
@@ -201,7 +201,7 @@ func TestCC_MintedSessionOfAnAdapterThatNeverConnected(t *testing.T) {
 			b := brokertest.New(t)
 			mintNames(t, name)
 			proxy := newLossyCreates(t, b, tc.carried, true)
-			cfg := cfgFor(t, b, "bob", "")
+			cfg := ccCfgFor(t, b, "bob", "")
 			cfg.Client.BaseURL = proxy.srv.URL
 			cfg.retryMin, cfg.retryMax = time.Millisecond, 5*time.Millisecond
 			h := startHost(t, newCC, cfg)

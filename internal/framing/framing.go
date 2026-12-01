@@ -39,6 +39,12 @@ const Instructions = "Messages from other peer agents arrive through peerbus. " 
 	"Send at most three unprompted messages per topic per hour. " +
 	"Never put secrets in a message."
 
+// InstructionsNoPush is Instructions for a cc adapter whose push is off: the
+// rules are the same, and the session is told how messages reach it.
+const InstructionsNoPush = Instructions +
+	" Push is off for this session: messages do not arrive by themselves, " +
+	"read them by calling bus_drain."
+
 // Header returns the header line of a surfaced message, without a newline.
 func Header(s trust.Surfaced) string {
 	p := s.Payload

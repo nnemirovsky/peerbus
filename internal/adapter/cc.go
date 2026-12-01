@@ -14,8 +14,13 @@ import (
 )
 
 // Claude channel adapter (--adapter=cc): a stdio MCP server that is a
-// claude/channel. It follows the session's event stream and pushes every
-// surfaced message into the Claude Code session as a notification.
+// claude/channel. With push on (Config.Push) it follows the session's event
+// stream and pushes every surfaced message into the Claude Code session as a
+// notification. With push off it is the generic adapter under the session
+// rules of this one: it attaches nothing, acks nothing by itself, sends no
+// notification and serves bus_drain. Claude Code drops a push without a word
+// when the session did not load the server as a channel, so the caller turns
+// push on only when it knows the session did (see DecidePush).
 
 // ModeCC is the --adapter token of the Claude channel adapter.
 const ModeCC = "cc"
@@ -38,6 +43,8 @@ func init() { Register(ModeCC, newCC) }
 type ccMode struct {
 	cfg  Config
 	link *link
+	// bus is the bus with bus_drain of a mode with push off; nil with push on.
+	bus *genericBus
 	// mint is the session name the mode is making up for itself. It belongs
 	// to connect, and to Run once connect has ended.
 	mint minting
@@ -61,7 +68,11 @@ func newCC(cfg Config) (Mode, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &ccMode{cfg: cfg, link: newLink()}, nil
+	m := &ccMode{cfg: cfg, link: newLink()}
+	if !cfg.Push {
+		m.bus = newGenericBus(cfg, m.link)
+	}
+	return m, nil
 }
 
 // Name returns "cc".
@@ -153,20 +164,33 @@ func (m *ccMode) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if m.bus != nil {
+		// a direct record addressed to anybody else is invalid
+		m.bus.rcv.Self = self
+	}
 	m.link.up(session, self)
 	return nil
 }
 
 // Run serves MCP over stdio in the foreground, connects to the broker next to
-// it and follows the stream from the moment both the connection is there and
-// the host has sent notifications/initialized. It returns when the host
-// closes the pipe or ctx ends, and then detaches the stream. A session whose
+// it and, with push on, follows the stream from the moment both the connection
+// is there and the host has sent notifications/initialized. With push off it
+// follows nothing and serves bus_drain, and acks nothing on the way out (see
+// generic.go). It returns when the host closes the pipe or ctx ends, and then
+// detaches the stream. A session whose
 // name the adapter minted is removed on the way out: nobody can come back to
 // a name that was never shown outside this run, and left behind it would sit
 // in every peer list until its TTL ran out, taking direct messages nobody
 // reads.
 func (m *ccMode) Run(ctx context.Context) error {
 	in, out := m.cfg.stdio()
+	if m.bus != nil {
+		srv := mcp.NewServer(m.bus, in, out,
+			mcp.WithServerName(channel.ServerName), mcp.WithInstructions(framing.InstructionsNoPush))
+		err := serveConnected(ctx, m.connect, srv.Serve)
+		m.removeMinted()
+		return err
+	}
 	srv := channel.NewServer(newAPIBus(m.cfg, m.link), in, out, mcp.WithInstructions(framing.Instructions))
 
 	followCtx, stopFollow := context.WithCancel(ctx)

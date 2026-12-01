@@ -572,7 +572,7 @@ func TestAnnounceSelf(t *testing.T) {
 	if pf.Method != "notifications/claude/channel" {
 		t.Fatalf("method = %q, want notifications/claude/channel", pf.Method)
 	}
-	if want := "\U0001F4E1 connected as alice/cc-announce"; pf.Params.Content != want {
+	if want := "\U0001F4E1 connected as alice/cc-announce; push is on"; pf.Params.Content != want {
 		t.Fatalf("content = %q, want %q", pf.Params.Content, want)
 	}
 	if pf.Params.Meta["kind"] != "system" || pf.Params.Meta["self"] != "alice/cc-announce" {

@@ -26,7 +26,7 @@
 // caller acknowledges a message only when its push reached the host.
 //
 // After each (re)connect the cc adapter announces `connected as
-// <login>/<session>` (AnnounceSelf). When delivery ends it says so with one
+// <login>/<session>; push is on` (AnnounceSelf). When delivery ends it says so with one
 // notice: another connection took the session over (AnnounceReplaced), the
 // broker refuses the caller (AnnounceStopped), or the session was removed on
 // the broker and made again (AnnounceRecreated). All are gated by the caller
@@ -68,6 +68,9 @@ const (
 	MetaSelf  = "self"
 	MetaEvent = "event"
 )
+
+// ServerName is the name the cc adapter gives in the MCP handshake.
+const ServerName = "peerbus-cc-adapter"
 
 // KindSystem is the framing.MetaKind of a notice from the adapter itself, as
 // opposed to a message (whose kind is direct, topic or broadcast).
@@ -118,7 +121,7 @@ type pushOnly struct{ mcp.Bus }
 // example mcp.WithInstructions) are applied after the defaults.
 func NewServer(bus mcp.Bus, in io.Reader, w io.Writer, opts ...mcp.ServerOption) *Server {
 	all := append([]mcp.ServerOption{
-		mcp.WithServerName("peerbus-cc-adapter"),
+		mcp.WithServerName(ServerName),
 		// CHANNELS_SCHEMA.md §1: the experimental["claude/channel"] value is
 		// always {} (not claude/channel/permission, see the package doc).
 		mcp.WithChannelCapability(),
@@ -159,7 +162,7 @@ func (s *Server) notice(self, event, content string) error {
 // AnnounceSelf tells the session which peer name this adapter is connected
 // as.
 func (s *Server) AnnounceSelf(self string) error {
-	return s.notice(self, "", fmt.Sprintf("\U0001F4E1 connected as %s", self))
+	return s.notice(self, "", fmt.Sprintf("\U0001F4E1 connected as %s; push is on", self))
 }
 
 // AnnounceReplaced tells the session that another connection took over this

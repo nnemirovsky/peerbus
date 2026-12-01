@@ -1,0 +1,173 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/brokertest"
+)
+
+// The push mode of the cc adapter. A session that did not load the server as
+// a channel drops every push without a word, so the adapter pushes only when
+// PEERBUS_PUSH says so or when the process above it carries the channel flag
+// for this server (chainhelper plays that process). The suite's own process
+// tree is not trusted to be free of such a flag: a developer runs it from a
+// Claude Code session. A case that expects no push therefore puts a flagged
+// process of its own between the test and the adapter, one that names another
+// server: detection stops at the first process that carries a channel flag, so
+// nothing above it is looked at.
+
+// detects skips a test of detection where the adapter has none.
+func detects(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("the adapter reads its ancestors on linux and darwin only, not on %s", runtime.GOOS)
+	}
+}
+
+// attached reports whether a stream follows the user's session.
+func (u *user) attached() bool {
+	u.t.Helper()
+	var st struct {
+		Session struct {
+			Attached bool `json:"attached"`
+		} `json:"session"`
+	}
+	if err := json.Unmarshal([]byte(u.must("status", "--json").stdout), &st); err != nil {
+		u.t.Fatalf("decode status: %v", err)
+	}
+	return st.Session.Attached
+}
+
+// waitStderr waits until the adapter has written want to its stderr.
+func (h *mcpHost) waitStderr(want string) {
+	h.t.Helper()
+	brokertest.Eventually(h.t, waitTimeout, h.name+" to log "+want, func() bool {
+		return strings.Contains(h.p.stderr.String(), want)
+	})
+}
+
+// requireDrainAdapter checks what push off means for a session: nothing
+// attached, nothing pushed, a message that stays unread until it is drained
+// and a drain that acks nothing until the next one.
+func requireDrainAdapter(t *testing.T, alice, bob *user, h *mcpHost) {
+	t.Helper()
+	h.connect(bob)
+	alice.must("send", "--to", bob.peer(), "kept-for-the-drain")
+
+	if bob.attached() {
+		t.Fatalf("the session is attached with push off:\n%s", h.p.stderr.String())
+	}
+	requireTexts(t, "unread before any drain", bob.unread(), "kept-for-the-drain")
+	requireTexts(t, "the first drain", h.drain(), "kept-for-the-drain")
+	requireTexts(t, "unread after the first drain, which acks nothing", bob.unread(), "kept-for-the-drain")
+	if again := h.drain(); len(again) != 0 {
+		t.Fatalf("the second drain returned %s, want nothing: each message comes once", describe(again))
+	}
+	if left := bob.unread(); len(left) != 0 {
+		t.Fatalf("unread after the second drain = %s, want nothing: it acked the batch", describe(left))
+	}
+	h.Request("ping", nil)
+	if got, notices := h.rawPushes(), h.noticeCount(); len(got) != 0 || notices != 0 {
+		t.Fatalf("a drain adapter pushed %d messages and %d notices, want none", len(got), notices)
+	}
+	if bob.attached() {
+		t.Fatal("the session got attached")
+	}
+	h.stop()
+}
+
+// noticeCount is how many notices of its own the adapter pushed.
+func (h *mcpHost) noticeCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.notices)
+}
+
+// TestPushOffWithoutChannelFlag: with no PEERBUS_PUSH and no channel flag
+// that names this server (the process above is flagged for another one, so
+// that nothing further up is looked at), the cc adapter does not attach, a
+// message sent to the session stays unread, bus_drain returns it, and a second
+// bus_drain acks it.
+func TestPushOffWithoutChannelFlag(t *testing.T) {
+	detects(t)
+	b := startBroker(t, withStatic("alice", "bob"))
+	alice := staticUser(t, b, "alice", "sender")
+	bob := staticUser(t, b, "bob", "plain")
+	h := bob.startAdapterAs("cc", nil, []string{"--channels", "plugin:other@example-org"})
+	h.waitStderr("push is off for this session")
+	h.waitStderr("does not name the server")
+	requireDrainAdapter(t, alice, bob, h)
+}
+
+// TestPushEnvBeatsDetectedFlag: PEERBUS_PUSH=0 wins over a channel flag that
+// names this server.
+func TestPushEnvBeatsDetectedFlag(t *testing.T) {
+	detects(t)
+	b := startBroker(t, withStatic("alice", "bob"))
+	alice := staticUser(t, b, "alice", "sender")
+	bob := staticUser(t, b, "bob", "forced-off")
+	h := bob.startAdapterAs("cc", []string{"PEERBUS_PUSH=0"},
+		[]string{"--dangerously-load-development-channels", "server:peerbus"})
+	h.waitStderr("push is off for this session")
+	h.waitStderr("PEERBUS_PUSH=0")
+	requireDrainAdapter(t, alice, bob, h)
+}
+
+// TestPushDetectedFromChannelFlag: with no PEERBUS_PUSH the adapter finds the
+// channel flag in the command line of the process above it, also through a
+// wrapper and with the other spellings of the flag, and pushes.
+func TestPushDetectedFromChannelFlag(t *testing.T) {
+	detects(t)
+	tests := []struct {
+		name   string
+		env    []string
+		parent []string
+	}{
+		{"development flag, server entry", nil, []string{"--dangerously-load-development-channels", "server:peerbus"}},
+		{"channels flag, plugin entry, equals form", nil, []string{"--channels=plugin:peerbus@example-org"}},
+		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--channels", "server:other", "server:notes"}},
+		{"through a wrapper", nil, []string{"--channels", "server:peerbus", "--exec", chainHelperBin, "--wrapper"}},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := startBroker(t, withStatic("alice", "bob"))
+			alice := staticUser(t, b, "alice", "sender")
+			bob := staticUser(t, b, "bob", fmt.Sprintf("claude-%d", i))
+			h := bob.startAdapterAs("cc", tc.env, tc.parent)
+			h.connect(bob)
+			h.waitNotice()
+			h.waitStderr("push is on for this session")
+			h.waitStderr(fmt.Sprintf("channel flag found on pid %d", h.p.cmd.Process.Pid))
+			brokertest.Eventually(t, waitTimeout, "the session to be attached", bob.attached)
+
+			alice.must("send", "--to", bob.peer(), "pushed-to-you")
+			requireTexts(t, "the push", h.waitPushes(1), "pushed-to-you")
+			brokertest.Eventually(t, waitTimeout, "the push to be acked", func() bool { return len(bob.unread()) == 0 })
+			h.stop()
+		})
+	}
+}
+
+// TestPushOffForPrintMode: the same flag in a print-mode run (-p, --print) is
+// no channel session, so the adapter does not attach.
+func TestPushOffForPrintMode(t *testing.T) {
+	detects(t)
+	for i, print := range []string{"-p", "--print"} {
+		t.Run(print, func(t *testing.T) {
+			b := startBroker(t, withStatic("alice", "bob"))
+			alice := staticUser(t, b, "alice", "sender")
+			bob := staticUser(t, b, "bob", fmt.Sprintf("print-%d", i))
+			h := bob.startAdapterAs("cc", nil,
+				[]string{print, "--dangerously-load-development-channels", "server:peerbus"})
+			h.waitStderr("push is off for this session")
+			h.waitStderr("non-interactive")
+			requireDrainAdapter(t, alice, bob, h)
+		})
+	}
+}

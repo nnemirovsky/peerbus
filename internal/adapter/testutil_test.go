@@ -46,6 +46,15 @@ func cfgFor(t testing.TB, b *brokertest.Broker, login, session string) Config {
 	}
 }
 
+// ccCfgFor is cfgFor for a cc adapter with push on, the mode of every cc test
+// that is not about the mode.
+func ccCfgFor(t testing.TB, b *brokertest.Broker, login, session string) Config {
+	t.Helper()
+	cfg := cfgFor(t, b, login, session)
+	cfg.Push = true
+	return cfg
+}
+
 // withSecret adds the HMAC signer and verifier of testSecret to cfg.
 func withSecret(t testing.TB, cfg Config, secret string) Config {
 	t.Helper()

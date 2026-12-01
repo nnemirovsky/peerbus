@@ -32,7 +32,7 @@ func (p pushed) system() bool { return p.Meta[framing.MetaKind] == channel.KindS
 // handshake.
 func startCC(t testing.TB, b *brokertest.Broker, login, session string) *host {
 	t.Helper()
-	h := startHost(t, newCC, cfgFor(t, b, login, session))
+	h := startHost(t, newCC, ccCfgFor(t, b, login, session))
 	h.Handshake()
 	return h
 }
@@ -107,7 +107,7 @@ func inboxLog(peer string) wire.LogRef { return wire.LogRef{Kind: wire.KindDirec
 // experimental capability, the tools capability and the instructions.
 func TestCC_AdvertisesChannelCapability(t *testing.T) {
 	b := brokertest.New(t)
-	h := startHost(t, newCC, cfgFor(t, b, "bob", "work"))
+	h := startHost(t, newCC, ccCfgFor(t, b, "bob", "work"))
 	res := h.Initialize()
 	var out struct {
 		Capabilities struct {
@@ -147,7 +147,7 @@ func TestCC_BacklogWaitsForInitialized(t *testing.T) {
 	sendAs(t, b, "alice", "src", wire.KindDirect, "bob/work", map[string]any{"text": "direct one"}, nil)
 	sendAs(t, b, "alice", "src", wire.KindBroadcast, wire.BroadcastTo, map[string]any{"text": "broadcast one"}, nil)
 
-	h := startHost(t, newCC, cfgFor(t, b, "bob", "work"))
+	h := startHost(t, newCC, ccCfgFor(t, b, "bob", "work"))
 	// the round trip proves Run is serving and has not been told initialized
 	if res := h.Initialize(); res.Error != nil {
 		t.Fatal(res.Error.Message)
@@ -263,7 +263,7 @@ func TestCC_LiveMessages(t *testing.T) {
 // produces no notification; the next valid one does.
 func TestCC_InvalidMessageIsNotPushed(t *testing.T) {
 	b := brokertest.New(t)
-	h := startHost(t, newCC, withSecret(t, cfgFor(t, b, "bob", "work"), testSecret))
+	h := startHost(t, newCC, withSecret(t, ccCfgFor(t, b, "bob", "work"), testSecret))
 	h.Handshake()
 	h.nextSystem()
 	h.MustCall("bus_subscribe", map[string]any{"topic": "t1"})
@@ -306,7 +306,7 @@ func (f *failingWriter) Write(p []byte) (int, error) {
 func TestCC_FailedWriteLeavesMessageUnacked(t *testing.T) {
 	b := brokertest.New(t)
 	fw := &failingWriter{}
-	h := startHostWith(t, newCC, cfgFor(t, b, "bob", "work"), func(w io.Writer) io.Writer {
+	h := startHostWith(t, newCC, ccCfgFor(t, b, "bob", "work"), func(w io.Writer) io.Writer {
 		fw.w = w
 		return fw
 	})
@@ -440,7 +440,7 @@ func TestCC_NameRotation(t *testing.T) {
 		b := brokertest.New(t)
 		ensureSession(t, b, "bob", "taken-one-aaa")
 		calls := setNames("taken-one-aaa")
-		cfg := cfgFor(t, b, "bob", "")
+		cfg := ccCfgFor(t, b, "bob", "")
 		// a host that is still there: what ends Run is the failed start
 		stdin, hold := io.Pipe()
 		t.Cleanup(func() { _ = hold.Close() })
@@ -564,7 +564,7 @@ func TestNewCC_RejectsBadConfig(t *testing.T) {
 func TestCC_DropsDirectMessageForAnotherPeer(t *testing.T) {
 	b := brokertest.New(t)
 	proxy := newReplayProxy(t, b, "bob/work", "carol/desk")
-	cfg := cfgFor(t, b, "bob", "work")
+	cfg := ccCfgFor(t, b, "bob", "work")
 	cfg.Client.BaseURL = proxy.srv.URL
 	h := startHost(t, newCC, cfg)
 	h.Handshake()
@@ -589,7 +589,7 @@ func TestCC_DropsDirectMessageForAnotherPeer(t *testing.T) {
 func TestCC_LostAckIsNotPushedTwice(t *testing.T) {
 	b := brokertest.New(t)
 	proxy := newBrokenAcks(t, b)
-	cfg := cfgFor(t, b, "bob", "work")
+	cfg := ccCfgFor(t, b, "bob", "work")
 	cfg.Client.BaseURL = proxy.srv.URL
 	h := startHost(t, newCC, cfg)
 	h.Handshake()

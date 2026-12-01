@@ -74,6 +74,19 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 	if err != nil {
 		return usage("%v", err)
 	}
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+	var push adapter.PushDecision
+	if *mode == adapter.ModeCC {
+		// decided once, here: the mode never looks at the process tree
+		if push, err = adapter.DecidePush(getenv); err != nil {
+			return usage("%v", err)
+		}
+		state := "off"
+		if push.On {
+			state = "on"
+		}
+		logger.Info("push is "+state+" for this session", "because", push.Reason)
+	}
 	m, err := ctor(adapter.Config{
 		Client:    d.Client,
 		Session:   d.Session,
@@ -82,7 +95,8 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		Verifiers: d.Verifiers,
 		Stdin:     env.Stdin,
 		Stdout:    env.Stdout,
-		Logger:    slog.New(slog.NewTextHandler(stderr, nil)),
+		Push:      push.On,
+		Logger:    logger,
 	})
 	if errors.Is(err, adapter.ErrNoSession) {
 		// whichever mode says so: how a session is named is this binary's

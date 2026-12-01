@@ -25,7 +25,9 @@ import (
 const buildTimeout = 5 * time.Minute
 
 // peerbusBin is the binary every test runs; TestMain builds it once.
-var peerbusBin string
+// chainHelperBin is the stand-in for Claude Code (testdata/chainhelper) that a
+// test puts between itself and an adapter.
+var peerbusBin, chainHelperBin string
 
 func TestMain(m *testing.M) {
 	os.Exit(runMain(m))
@@ -61,6 +63,14 @@ func runMain(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "e2e: build ./cmd/peerbus: %v\n", err)
 		return 1
 	}
-	peerbusBin = bin
+	helper := filepath.Join(dir, "chainhelper")
+	build = exec.CommandContext(ctx, "go", "build", "-o", helper, "./e2e/testdata/chainhelper")
+	build.Dir = ".."
+	build.Stdout, build.Stderr = os.Stderr, os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "e2e: build ./e2e/testdata/chainhelper: %v\n", err)
+		return 1
+	}
+	peerbusBin, chainHelperBin = bin, helper
 	return m.Run()
 }
