@@ -25,19 +25,11 @@ const (
 // before it reaches the protocol.
 const jsonRPCInvalidRequest = -32600
 
-// remoteInstructions is the `instructions` of the remote MCP: the rules both
-// adapters send, and what is different here, where the broker is the receiver
-// and a message reaches the agent only by a drain or a webhook.
-const remoteInstructions = framing.Instructions +
-	" On this server the checks shown with a message are the broker's: it is the receiver here and cannot vouch for a signature the way a client that holds the keys can. " +
-	"For an independent check of a message run peerbus verify <id>. " +
-	"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
-
 // newMCPCore builds the protocol core of the remote endpoint.
 func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
-		mcp.WithCoreInstructions(remoteInstructions),
+		mcp.WithCoreInstructions(framing.RemoteInstructions),
 		mcp.WithStateless(),
 	)
 }

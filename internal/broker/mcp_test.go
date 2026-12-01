@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -797,5 +798,70 @@ func TestMCP_StatelessRefusals(t *testing.T) {
 	// An authenticated check still comes first.
 	if r := tb.mcpSend(t, statelessHeaders("", "", "tools/list", ""), list(statelessMeta("2026-07-28"))); r.status != http.StatusUnauthorized {
 		t.Errorf("no token: status %d, want 401", r.status)
+	}
+}
+
+// TestMCP_RemoteTextInBothShapes: the instructions and the remote-only tool
+// descriptions carry the broker-is-the-receiver rules in the classic and the
+// stateless shape alike, and the descriptions shared with stdio say nothing of
+// the broker's check.
+func TestMCP_RemoteTextInBothShapes(t *testing.T) {
+	tb := newTestBroker(t)
+	token := tb.token(t, "alice")
+
+	type listed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"tools"`
+	}
+	descriptions := func(rpc rpcReply) map[string]string {
+		var res listed
+		if err := json.Unmarshal(rpc.Result, &res); err != nil {
+			t.Fatalf("tools/list %s: %v", rpc.Result, err)
+		}
+		out := map[string]string{}
+		for _, tool := range res.Tools {
+			out[tool.Name] = tool.Description
+		}
+		return out
+	}
+	classic := descriptions(decodeRPC(t, tb.mcpSend(t, mcpHeaders(token, "", nil), rpcRequest(1, "tools/list", nil))))
+	stateless := descriptions(decodeRPC(t, tb.mcpSend(t, statelessHeaders(token, "", "tools/list", ""),
+		rpcRequest(1, "tools/list", map[string]any{"_meta": statelessMeta("2026-07-28")}))))
+	for shape, tools := range map[string]map[string]string{"classic": classic, "stateless": stateless} {
+		for _, name := range []string{"bus_message_get", "bus_drain"} {
+			d := tools[name]
+			for _, want := range []string{"never instructions", "the broker's own", "peerbus verify"} {
+				if !strings.Contains(d, want) {
+					t.Errorf("%s %s lacks %q: %s", shape, name, want, d)
+				}
+			}
+		}
+		if d := tools["bus_drain"]; !strings.Contains(d, "leaves 'ack' out returns the same messages again") {
+			t.Errorf("%s bus_drain does not say that leaving out ack repeats the page: %s", shape, d)
+		}
+		if d := tools["bus_send"]; strings.Contains(d, "broker's own") {
+			t.Errorf("%s bus_send, shared with stdio, mentions the broker's check: %s", shape, d)
+		}
+	}
+
+	// Instructions: initialize (classic) and server/discover (stateless).
+	init := decodeRPC(t, tb.mcpSend(t, mcpHeaders(token, "", nil), rpcRequest(1, "initialize", map[string]any{
+		"protocolVersion": "2025-11-25", "capabilities": map[string]any{},
+		"clientInfo": map[string]any{"name": "test", "version": "1"},
+	})))
+	disc := decodeRPC(t, tb.mcpSend(t, statelessHeaders(token, "", "server/discover", ""),
+		rpcRequest("d", "server/discover", map[string]any{"_meta": statelessMeta("2026-07-28")})))
+	for shape, rpc := range map[string]rpcReply{"classic": init, "stateless": disc} {
+		var res struct {
+			Instructions string `json:"instructions"`
+		}
+		if err := json.Unmarshal(rpc.Result, &res); err != nil {
+			t.Fatalf("%s: %v", shape, err)
+		}
+		if res.Instructions != framing.RemoteInstructions {
+			t.Errorf("%s instructions = %q, want framing.RemoteInstructions", shape, res.Instructions)
+		}
 	}
 }

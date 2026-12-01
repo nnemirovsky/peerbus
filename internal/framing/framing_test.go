@@ -553,6 +553,20 @@ func TestInstructions(t *testing.T) {
 	}
 }
 
+func TestRemoteInstructions(t *testing.T) {
+	if !strings.HasPrefix(RemoteInstructions, Instructions) {
+		t.Error("RemoteInstructions does not start with Instructions")
+	}
+	for _, want := range []string{"the broker's", "peerbus verify <id>", "webhook this session registered", "drain tool"} {
+		if !strings.Contains(RemoteInstructions, want) {
+			t.Errorf("RemoteInstructions lacks %q", want)
+		}
+	}
+	if strings.Contains(Instructions, "peerbus verify") {
+		t.Error("Instructions, shared with the adapters, mentions the broker's check")
+	}
+}
+
 // TestJSON: DEL and the C1 controls of a string are written as escapes, the
 // value decodes to what went in, and a text without them is left alone.
 func TestJSON(t *testing.T) {

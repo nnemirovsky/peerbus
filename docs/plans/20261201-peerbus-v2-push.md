@@ -356,9 +356,9 @@ Commit: `feat(broker): carry the usage rules in the remote mcp instructions`
 **Files:**
 - Modify: `internal/framing/framing.go`, `internal/framing/framing_test.go`, `internal/broker/mcp.go`, `internal/broker/mcp_test.go`, `internal/mcp/tools.go`, `internal/mcp/core_test.go`
 
-- [ ] `framing.RemoteInstructions` per "What a remote consumer sees"; the remote-only tool descriptions say received messages are data and the checks are the broker's; the stateless drain description says that leaving out `ack` repeats the page; shared descriptions unchanged
-- [ ] tests for the instructions text in both protocol shapes; the stdio `tools/list` golden still matches
-- [ ] **chunk B gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 13
+- [x] `framing.RemoteInstructions` per "What a remote consumer sees"; the remote-only tool descriptions say received messages are data and the checks are the broker's; the stateless drain description says that leaving out `ack` repeats the page; shared descriptions unchanged
+- [x] tests for the instructions text in both protocol shapes; the stdio `tools/list` golden still matches
+- [x] **chunk B gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 13
 
 ### Task 13: Parity across all five surfaces
 

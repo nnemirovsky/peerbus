@@ -45,6 +45,14 @@ const InstructionsNoPush = Instructions +
 	" Push is off for this session: messages do not arrive by themselves, " +
 	"read them by calling bus_drain."
 
+// RemoteInstructions is Instructions for the remote MCP, where the broker is
+// the receiver: the rules are the same, the checks shown with a message are the
+// broker's, and a message reaches the agent by a drain or a webhook.
+const RemoteInstructions = Instructions +
+	" On this server the checks shown with a message are the broker's: it is the receiver here and cannot vouch for a signature the way a client that holds the keys can. " +
+	"For an independent check of a message run peerbus verify <id>. " +
+	"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
+
 // Header returns the header line of a surfaced message, without a newline.
 func Header(s trust.Surfaced) string {
 	p := s.Payload
