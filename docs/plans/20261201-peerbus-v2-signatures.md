@@ -212,10 +212,10 @@ Commit: `feat(keys): cache key lookups per source with a refresh on a key miss`
 **Files:**
 - Create: `internal/keys/cache.go`, `internal/keys/cache_test.go`
 
-- [ ] `keys.Cache` keyed by `(source id, login)`: positive, negative and stale-on-error rules, an injected clock, coalesced concurrent lookups, safe for concurrent use
-- [ ] the miss refresh (once per login per minute; a failed refresh while the entry lacks `want` is a failed lookup); `Fresh()` never serves stale; `Snapshot`/`Load`
-- [ ] tests: hit, expiry, negative entry, stale on error, stale entry lacking `want` with the source down is a failed lookup, miss refresh finds a newly added key, a second miss inside the minute is a failed lookup and not "not known", the refresh after the minute decides, `Fresh` failing with a stale entry present, two API URLs with the same login kept apart, concurrent lookups make one request, snapshot round trip
-- [ ] run `go test -race -count=1 ./internal/keys/...` - must pass before task 5
+- [x] `keys.Cache` keyed by `(source id, login)`: positive, negative and stale-on-error rules, an injected clock, coalesced concurrent lookups, safe for concurrent use
+- [x] the miss refresh (once per login per minute; a failed refresh while the entry lacks `want` is a failed lookup); `Fresh()` never serves stale; `Snapshot`/`Load`
+- [x] tests: hit, expiry, negative entry, stale on error, stale entry lacking `want` with the source down is a failed lookup, miss refresh finds a newly added key, a second miss inside the minute is a failed lookup and not "not known", the refresh after the minute decides, `Fresh` failing with a stale entry present, two API URLs with the same login kept apart, concurrent lookups make one request, snapshot round trip
+- [x] run `go test -race -count=1 ./internal/keys/...` - must pass before task 5
 
 ### Task 5: Static keys, pins and the pins-first lookup
 

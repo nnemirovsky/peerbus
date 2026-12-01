@@ -1,0 +1,285 @@
+package keys
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nnemirovsky/peerbus/internal/wire"
+	"golang.org/x/crypto/ssh"
+)
+
+// The default lifetimes of a Cache. A client uses DefaultTTL, the broker a
+// shorter positive TTL.
+const (
+	// DefaultTTL is how long an answer with keys is served without asking
+	// the source again.
+	DefaultTTL = time.Hour
+	// DefaultNegativeTTL is how long an answer of "no keys" is served.
+	DefaultNegativeTTL = 10 * time.Minute
+	// DefaultStaleTTL is how long an entry may be served when the source
+	// fails.
+	DefaultStaleTTL = 24 * time.Hour
+	// DefaultMissRefresh is the shortest time between two refreshes of one
+	// login that a key miss asks for.
+	DefaultMissRefresh = time.Minute
+)
+
+// ErrKeyUnconfirmed reports that a lookup could not say whether a key
+// belongs to a login: the source could not be reached, or it was asked too
+// recently to ask again. It is not final, and it is never "not known".
+var ErrKeyUnconfirmed = errors.New("keys: the key could not be confirmed")
+
+// CacheConfig configures a Cache. Zero lifetimes take the defaults.
+type CacheConfig struct {
+	// Source is the resolver the cache wraps. Required.
+	Source Resolver
+	// ID names the source in the cache (the API URL of a GitHub resolver),
+	// so two sources never share an entry. Empty uses Source's ID method
+	// when it has one.
+	ID string
+	// TTL is how long an answer with keys is served.
+	TTL time.Duration
+	// NegativeTTL is how long an empty answer is served.
+	NegativeTTL time.Duration
+	// StaleTTL is how long an entry may be served when the source fails.
+	StaleTTL time.Duration
+	// MissRefresh is the shortest time between two key-miss refreshes of
+	// one login.
+	MissRefresh time.Duration
+	// Clock returns the current time. Nil uses time.Now.
+	Clock func() time.Time
+}
+
+// Cache is a Resolver that remembers the answers of another one.
+//
+// An answer with keys is served for TTL, an empty answer for NegativeTTL.
+// When the source fails, an entry up to StaleTTL old is served, but only if
+// it settles the question: an entry that lacks the wanted key is a failed
+// lookup, because a stale answer cannot say a key is not known. A wanted key
+// that is not in a current entry makes the cache ask the source again, at
+// most once per login per MissRefresh; a miss while that refresh is held back
+// is a failed lookup (ErrKeyUnconfirmed), and "not known" is only ever an
+// answer fetched by the lookup itself. Concurrent lookups of one login share
+// one request.
+//
+// A Cache is safe for concurrent use. It does no file I/O: Snapshot and Load
+// carry its entries to and from a store of the caller's.
+type Cache struct {
+	cfg CacheConfig
+	id  string
+
+	mu      sync.Mutex
+	entries map[string]*cacheEntry
+	refresh map[string]time.Time
+	flights map[string]*flight
+}
+
+type cacheEntry struct {
+	set     Set
+	fetched time.Time
+}
+
+type flight struct {
+	done chan struct{}
+	set  Set
+	err  error
+}
+
+// NewCache returns a Cache over cfg.Source.
+func NewCache(cfg CacheConfig) *Cache {
+	if cfg.TTL <= 0 {
+		cfg.TTL = DefaultTTL
+	}
+	if cfg.NegativeTTL <= 0 {
+		cfg.NegativeTTL = DefaultNegativeTTL
+	}
+	if cfg.StaleTTL <= 0 {
+		cfg.StaleTTL = DefaultStaleTTL
+	}
+	if cfg.MissRefresh <= 0 {
+		cfg.MissRefresh = DefaultMissRefresh
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = time.Now
+	}
+	id := cfg.ID
+	if id == "" {
+		if s, ok := cfg.Source.(interface{ ID() string }); ok {
+			id = s.ID()
+		}
+	}
+	return &Cache{
+		cfg:     cfg,
+		id:      id,
+		entries: make(map[string]*cacheEntry),
+		refresh: make(map[string]time.Time),
+		flights: make(map[string]*flight),
+	}
+}
+
+// Keys implements Resolver.
+func (c *Cache) Keys(ctx context.Context, login, want string) (Set, error) {
+	return c.lookup(ctx, wire.NormalizeLogin(login), want)
+}
+
+// Fresh returns a Resolver over the same entries that always asks the source
+// and never serves a stale entry: when the source fails, so does the lookup.
+// What it fetches is stored.
+func (c *Cache) Fresh() Resolver { return freshView{c} }
+
+type freshView struct{ c *Cache }
+
+func (f freshView) Keys(ctx context.Context, login, _ string) (Set, error) {
+	return f.c.fetch(ctx, wire.NormalizeLogin(login))
+}
+
+func (c *Cache) lookup(ctx context.Context, login, want string) (Set, error) {
+	now := c.cfg.Clock()
+	c.mu.Lock()
+	e := c.entries[login]
+	var cur Set
+	var age time.Duration
+	if e != nil {
+		cur = cloneSet(e.set)
+		age = now.Sub(e.fetched)
+	}
+	last, refreshed := c.refresh[login]
+	c.mu.Unlock()
+
+	if e == nil {
+		return c.fetch(ctx, login)
+	}
+	ttl := c.cfg.TTL
+	if len(cur.Keys) == 0 {
+		ttl = c.cfg.NegativeTTL
+	}
+	if age >= ttl {
+		set, err := c.fetch(ctx, login)
+		if err == nil || errors.Is(err, ErrNoSource) {
+			return set, err
+		}
+		if age < c.cfg.StaleTTL && answers(cur, want) {
+			return cur, nil
+		}
+		return Set{}, err
+	}
+	if answers(cur, want) {
+		return cur, nil
+	}
+	if refreshed && now.Sub(last) < c.cfg.MissRefresh {
+		return Set{}, fmt.Errorf("%w: refreshed %s ago", ErrKeyUnconfirmed, now.Sub(last).Round(time.Second))
+	}
+	c.mu.Lock()
+	c.refresh[login] = now
+	c.mu.Unlock()
+	set, err := c.fetch(ctx, login)
+	if err != nil && !errors.Is(err, ErrNoSource) {
+		return Set{}, fmt.Errorf("%w: %w", ErrKeyUnconfirmed, err)
+	}
+	return set, err
+}
+
+// answers reports whether cur settles a question about want: it is not
+// asking for one key, or the key is in the set.
+func answers(cur Set, want string) bool {
+	if want == "" {
+		return true
+	}
+	_, ok := cur.Source[want]
+	return ok
+}
+
+// fetch asks the source for login, sharing the request with any other
+// lookup of it in flight, and stores a successful answer.
+func (c *Cache) fetch(ctx context.Context, login string) (Set, error) {
+	c.mu.Lock()
+	if f, ok := c.flights[login]; ok {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return cloneSet(f.set), f.err
+		case <-ctx.Done():
+			return Set{}, ctx.Err()
+		}
+	}
+	f := &flight{done: make(chan struct{})}
+	c.flights[login] = f
+	c.mu.Unlock()
+
+	f.set, f.err = c.cfg.Source.Keys(ctx, login, "")
+	c.mu.Lock()
+	delete(c.flights, login)
+	if f.err == nil {
+		c.entries[login] = &cacheEntry{set: cloneSet(f.set), fetched: c.cfg.Clock()}
+	}
+	c.mu.Unlock()
+	close(f.done)
+	return cloneSet(f.set), f.err
+}
+
+func cloneSet(s Set) Set {
+	return Set{Keys: slices.Clone(s.Keys), Source: maps.Clone(s.Source)}
+}
+
+// Snapshot is the entries of a Cache as plain data, for a caller to persist.
+// It is keyed by source id, then by login.
+type Snapshot map[string]map[string]EntrySnapshot
+
+// EntrySnapshot is one cached answer. Keys holds authorized_keys lines and
+// Sources the source of each, in the same order.
+type EntrySnapshot struct {
+	Keys    []string  `json:"keys"`
+	Sources []Source  `json:"sources"`
+	Fetched time.Time `json:"fetched"`
+}
+
+// Snapshot returns the entries of the cache.
+func (c *Cache) Snapshot() Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	logins := make(map[string]EntrySnapshot, len(c.entries))
+	for login, e := range c.entries {
+		es := EntrySnapshot{Keys: []string{}, Sources: []Source{}, Fetched: e.fetched}
+		for _, k := range e.set.Keys {
+			es.Keys = append(es.Keys, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k))))
+			es.Sources = append(es.Sources, e.set.Source[ssh.FingerprintSHA256(k)])
+		}
+		logins[login] = es
+	}
+	return Snapshot{c.id: logins}
+}
+
+// Load adds the entries of snap that belong to this cache's source. An entry
+// the cache already holds is replaced only by a newer one; an entry that does
+// not parse is skipped.
+func (c *Cache) Load(snap Snapshot) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for login, es := range snap[c.id] {
+		if len(es.Keys) != len(es.Sources) {
+			continue
+		}
+		if old, ok := c.entries[login]; ok && !es.Fetched.After(old.fetched) {
+			continue
+		}
+		var set Set
+		ok := true
+		for i, line := range es.Keys {
+			k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+			if err != nil {
+				ok = false
+				break
+			}
+			set.Add(k, es.Sources[i])
+		}
+		if ok {
+			c.entries[login] = &cacheEntry{set: set, fetched: es.Fetched}
+		}
+	}
+}
