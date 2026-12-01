@@ -381,9 +381,9 @@ Commit: `test(e2e): push to a webhook and use the remote mcp with real binaries`
 - Create: `e2e/webhook_test.go`, `e2e/remotemcp_test.go`
 - Modify: `e2e/harness_test.go`
 
-- [ ] a broker with `PEERBUS_WEBHOOK_ALLOW=127.0.0.0/8` and a key; `peerbus webhook set` from the CLI with the secret on stdin; a receiver that verifies the signature; CLI send → webhook POST; `webhook test`; a receiver answering 500 then 200; `pull --follow` on that session stops with the webhook notice
-- [ ] the remote MCP over HTTP in both protocol shapes: tools, drain with ack tokens, `bus_webhook_set` from the remote MCP
-- [ ] run `make e2e` three times - must pass before task 15
+- [x] a broker with `PEERBUS_WEBHOOK_ALLOW=127.0.0.0/8` and a key; `peerbus webhook set` from the CLI with the secret on stdin; a receiver that verifies the signature; CLI send → webhook POST; `webhook test`; a receiver answering 500 then 200; `pull --follow` on that session stops with the webhook notice
+- [x] the remote MCP over HTTP in both protocol shapes: tools, drain with ack tokens, `bus_webhook_set` from the remote MCP
+- [x] run `make e2e` three times - must pass before task 15
 
 ### Task 15: Documentation
 
