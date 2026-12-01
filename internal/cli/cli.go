@@ -196,6 +196,12 @@ func commands() []command {
 			usage:   "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
 			summary: "send a message", run: (*app).send,
 		},
+		{
+			name: "webhook", usage: "webhook set|show|clear|test",
+			detail: "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] " +
+				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
+			summary: "push the session's messages to a webhook", run: (*app).webhook,
+		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{
 			name: "verify", usage: "verify ID [--json]",

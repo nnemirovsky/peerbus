@@ -291,9 +291,9 @@ Commit: `feat(cli): add webhook set, show, clear and test`
 - Create: `internal/cli/webhook.go`, `internal/cli/webhook_test.go`
 - Modify: `internal/cli/cli.go`, `internal/cli/status.go`, `internal/client/client.go` and their tests
 
-- [ ] client methods for the four operations; the four commands; the secret always from stdin; `status` shows the sink
-- [ ] tests for each command, refusals, `--json`, an empty stdin refused, that the secret is never printed
-- [ ] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 8
+- [x] client methods for the four operations; the four commands; the secret always from stdin; `status` shows the sink
+- [x] tests for each command, refusals, `--json`, an empty stdin refused, that the secret is never printed
+- [x] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 8
 
 ### Task 8: Split the MCP core from the stdio transport
 

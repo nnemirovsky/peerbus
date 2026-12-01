@@ -398,6 +398,29 @@ func (c *Client) Subscriptions(ctx context.Context, req wire.SessionRequest) (wi
 	return call[wire.SubscriptionsReply](ctx, c, wire.PathSubscriptions, req)
 }
 
+// WebhookSet registers the webhook of a session of the caller, replacing any
+// it has.
+func (c *Client) WebhookSet(ctx context.Context, req wire.WebhookSetRequest) (wire.WebhookReply, error) {
+	return call[wire.WebhookReply](ctx, c, wire.PathWebhookSet, req)
+}
+
+// WebhookShow returns the webhook of a session of the caller, without its
+// secret.
+func (c *Client) WebhookShow(ctx context.Context, req wire.SessionRequest) (wire.WebhookReply, error) {
+	return call[wire.WebhookReply](ctx, c, wire.PathWebhookShow, req)
+}
+
+// WebhookClear removes the webhook of a session of the caller.
+func (c *Client) WebhookClear(ctx context.Context, req wire.SessionRequest) error {
+	return c.post(ctx, wire.PathWebhookClear, req, nil, true)
+}
+
+// WebhookTest asks the broker to POST one test delivery to the webhook of a
+// session of the caller.
+func (c *Client) WebhookTest(ctx context.Context, req wire.SessionRequest) (wire.WebhookTestReply, error) {
+	return call[wire.WebhookTestReply](ctx, c, wire.PathWebhookTest, req)
+}
+
 // Send posts a message.
 func (c *Client) Send(ctx context.Context, req wire.SendRequest) (wire.SendReply, error) {
 	return call[wire.SendReply](ctx, c, wire.PathSend, req)

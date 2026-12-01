@@ -56,7 +56,13 @@ type statusSession struct {
 	BoundDir string `json:"bound_dir,omitempty"`
 	Exists   bool   `json:"exists"`
 	Attached bool   `json:"attached"`
-	Error    string `json:"error,omitempty"`
+	// Sink is what pushes the session's messages: "stream", "webhook" or
+	// empty for none.
+	Sink string `json:"sink"`
+	// Webhook is the session's webhook, when it has one the broker could
+	// show.
+	Webhook *wire.WebhookInfo `json:"webhook,omitempty"`
+	Error   string            `json:"error,omitempty"`
 }
 
 type statusSigning struct {
@@ -190,13 +196,14 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	}
 	for _, p := range list.Sessions {
 		if p.Name == s.Peer {
-			s.Exists, s.Attached = true, p.Attached
+			s.Exists, s.Attached, s.Sink = true, p.Attached, p.Sink
 		}
 	}
 	if !s.Exists {
 		s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, r.Session)
 		return
 	}
+	a.statusWebhook(ctx, s, c, r.Session)
 	subs, err := c.Subscriptions(ctx, wire.SessionRequest{Session: r.Session})
 	var we *wire.Error
 	switch {
@@ -206,6 +213,20 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 		s.Error = err.Error()
 	default:
 		rep.Subscriptions = append(rep.Subscriptions, subs.Subscriptions...)
+	}
+}
+
+// statusWebhook adds the webhook of the session to the session part. A
+// session without one is no problem; a webhook the broker cannot show is
+// reported as an error of the part.
+func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) {
+	reply, err := c.WebhookShow(ctx, wire.SessionRequest{Session: session})
+	switch {
+	case err == nil:
+		s.Webhook = &reply.Webhook
+	case wire.IsCode(err, wire.CodeUnknownWebhook):
+	default:
+		s.Error = "cannot read the webhook: " + err.Error()
 	}
 }
 
@@ -286,10 +307,16 @@ func (a *app) printStatus(rep statusReport) {
 		p("session:  %s (%s): %s\n", s.Name, s.From, s.Error)
 	default:
 		sink := "no stream attached"
-		if s.Attached {
+		switch {
+		case s.Sink == wire.SinkWebhook:
+			sink = "pushes to a webhook"
+		case s.Attached:
 			sink = "a stream is attached"
 		}
 		p("session:  %s (%s), %s\n", s.Peer, s.From, sink)
+		if s.Webhook != nil {
+			p("webhook:  %s, %s\n", s.Webhook.URL, webhookState(*s.Webhook))
+		}
 	}
 	if len(rep.Subscriptions) > 0 {
 		p("subscriptions:\n")
