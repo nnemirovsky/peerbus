@@ -92,6 +92,9 @@ func (f resolverFunc) Keys(ctx context.Context, login, want string) (keys.Set, e
 	return f(ctx, login, want)
 }
 
+// WouldFetch says every lookup asks the source.
+func (resolverFunc) WouldFetch(string, string) bool { return true }
+
 // setOf is a key set with one key from one source.
 func setOf(src keys.Source, ks ...ssh.PublicKey) keys.Set {
 	var set keys.Set

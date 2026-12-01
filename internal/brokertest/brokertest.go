@@ -239,7 +239,7 @@ func (b *Broker) start() {
 	// on the test's clock, so a broker of a test never reaches the real
 	// GitHub. A static broker takes the default of the service, which reads
 	// the configured keys.
-	var resolver keys.Resolver
+	var resolver keys.Prober
 	if b.opts.policy != nil {
 		resolver = keys.NewCache(keys.CacheConfig{
 			Source: &keys.GitHub{APIURL: b.gh.URL(), Token: b.opts.config.GitHubOrgToken, Logger: logger},

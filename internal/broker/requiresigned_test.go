@@ -28,6 +28,9 @@ func (s *switchableKeys) Keys(context.Context, string, string) (keys.Set, error)
 	return s.set, nil
 }
 
+// WouldFetch says every lookup asks the source.
+func (*switchableKeys) WouldFetch(string, string) bool { return true }
+
 // requireSignedBroker is a broker with the switch on, in which alice's key is
 // the one that verifies.
 func requireSignedBroker(t *testing.T, alice ssh.Signer, opts ...brokerOption) *testBroker {

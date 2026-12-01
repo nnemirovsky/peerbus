@@ -134,10 +134,9 @@ func (s *Service) logLookupFailure(msg, login string, err error) {
 
 // lookupAllowed reports whether a lookup of the key fp for login may go to
 // the resolver, and charges the lookup budget of login when the lookup would
-// ask the key source. A resolver that cannot tell (it is no keys.Prober) is
-// charged for every lookup.
+// ask the key source.
 func (s *Service) lookupAllowed(login, fp string) bool {
-	if p, ok := s.keys.(keys.Prober); ok && !p.WouldFetch(login, fp) {
+	if !s.keys.WouldFetch(login, fp) {
 		return true
 	}
 	ok, _ := s.keyLookups.allow(limitKey{peer: login})

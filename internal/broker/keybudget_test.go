@@ -37,6 +37,9 @@ func (c *countingKeys) Keys(_ context.Context, login, _ string) (keys.Set, error
 	return c.sets[login], nil
 }
 
+// WouldFetch says every lookup asks the source: each one is charged.
+func (*countingKeys) WouldFetch(string, string) bool { return true }
+
 func (c *countingKeys) count(login string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -62,7 +65,8 @@ func TestSend_KeyLookupBudget(t *testing.T) {
 	src := newCountingKeys()
 	src.sets["alice"] = setOf(keys.SourceGitHubSigning, alice.PublicKey())
 	src.sets["bob"] = setOf(keys.SourceGitHubSigning, bob.PublicKey())
-	// A resolver that is no keys.Prober is charged for every lookup.
+	// A resolver whose every lookup would ask the source is charged for
+	// every lookup.
 	tb := twoPeers(t, withOption(WithKeyResolver(src)))
 
 	for i := range keyLookupBudget {

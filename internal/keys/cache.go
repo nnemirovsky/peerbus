@@ -49,8 +49,9 @@ var ErrKeyUnconfirmed = errors.New("keys: the key could not be confirmed")
 var ErrSourceBackoff = errors.New("keys: the source failed moments ago and is not asked again yet")
 
 // Prober is a Resolver that can tell, without asking anyone, whether a
-// lookup would make a request to its source. The broker charges a caller's
-// lookup budget only for a lookup that would.
+// lookup would make a request to its source. The broker holds one (a Cache
+// or a Static) and charges a caller's lookup budget only for a lookup that
+// would.
 type Prober interface {
 	Resolver
 	// WouldFetch reports whether Keys(ctx, login, want) would start a

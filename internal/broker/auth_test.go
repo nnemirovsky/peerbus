@@ -1094,9 +1094,9 @@ func TestKeyResolver(t *testing.T) {
 		}
 	})
 	t.Run("an injected resolver wins", func(t *testing.T) {
-		tb := newTestBroker(t, withOption(WithKeyResolver(keys.Lookup{})))
-		if _, ok := tb.svc.KeyResolver().(keys.Lookup); !ok {
-			t.Errorf("resolver = %T, want keys.Lookup", tb.svc.KeyResolver())
+		tb := newTestBroker(t, withOption(WithKeyResolver(newCountingKeys())))
+		if _, ok := tb.svc.KeyResolver().(*countingKeys); !ok {
+			t.Errorf("resolver = %T, want the injected one", tb.svc.KeyResolver())
 		}
 	})
 }
