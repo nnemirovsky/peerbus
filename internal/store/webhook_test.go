@@ -104,8 +104,8 @@ func TestWebhookRefusals(t *testing.T) {
 	if _, err := s.GetWebhookByID("nope"); !errors.Is(err, ErrUnknownWebhook) {
 		t.Errorf("GetWebhookByID: err = %v, want ErrUnknownWebhook", err)
 	}
-	if ok, err := s.DeleteWebhook(SessionKey{"alice", "laptop"}); err != nil || ok {
-		t.Errorf("DeleteWebhook of none = %v, %v; want false, nil", ok, err)
+	if id, err := s.DeleteWebhook(SessionKey{"alice", "laptop"}); err != nil || id != "" {
+		t.Errorf("DeleteWebhook of none = %q, %v; want \"\", nil", id, err)
 	}
 	// A second row may not reuse an id.
 	mustSession(t, s, "alice", "laptop")
@@ -137,8 +137,8 @@ func TestListAndDeleteWebhooks(t *testing.T) {
 		t.Errorf("ListWebhooks order = %v, want %v", peers, want)
 	}
 
-	if ok, err := s.DeleteWebhook(SessionKey{"alice", "laptop"}); err != nil || !ok {
-		t.Fatalf("DeleteWebhook = %v, %v; want true, nil", ok, err)
+	if id, err := s.DeleteWebhook(SessionKey{"alice", "laptop"}); err != nil || id != "w-alice/laptop" {
+		t.Fatalf("DeleteWebhook = %q, %v; want the deleted id w-alice/laptop", id, err)
 	}
 	if _, err := s.GetWebhook(SessionKey{"alice", "laptop"}); !errors.Is(err, ErrUnknownWebhook) {
 		t.Errorf("after delete: err = %v, want ErrUnknownWebhook", err)

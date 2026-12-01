@@ -138,17 +138,22 @@ func webhookErr(op, what string, err error) error {
 	}
 }
 
-// DeleteWebhook removes the webhook of the session of key. It reports whether
-// there was one.
-func (s *Store) DeleteWebhook(key SessionKey) (bool, error) {
+// DeleteWebhook removes the webhook of the session of key. It returns the
+// generation id of the row it removed, or "" when there was none.
+func (s *Store) DeleteWebhook(key SessionKey) (string, error) {
 	if err := s.ready(); err != nil {
-		return false, err
+		return "", err
 	}
-	n, err := execCount(s.db, `DELETE FROM webhooks WHERE login = ? AND session = ?`, key.Login, key.Name)
-	if err != nil {
-		return false, fmt.Errorf("delete webhook of %q: %w", key.Peer(), err)
+	var id string
+	err := s.db.QueryRow(`DELETE FROM webhooks WHERE login = ? AND session = ? RETURNING id`,
+		key.Login, key.Name).Scan(&id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("delete webhook of %q: %w", key.Peer(), err)
 	}
-	return n > 0, nil
+	return id, nil
 }
 
 // ListWebhooks returns every webhook ordered by login and session.

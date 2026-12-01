@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -824,5 +825,66 @@ func TestDeliverer_RewindDuringAPostDropsTheKeptPage(t *testing.T) {
 		if got, want := req.decode(t).DeliveryID, deliveryID("alice/laptop", log.ID, int64(i+1), 1); got != want {
 			t.Errorf("delivery id of record %d = %s, want the one for n = 1", i+1, got)
 		}
+	}
+}
+
+// TestDeliverer_SetWhileTheWorkerLeaves: a set replaces the webhook while the
+// worker, which found no row for the old generation (the new row is stored,
+// the hub not told yet), is on its way out. The worker goes on with the new
+// generation instead of leaving a sink that nobody serves.
+func TestDeliverer_SetWhileTheWorkerLeaves(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	var tb *testBroker
+	var armed, stored, left atomic.Bool
+	leaving := make(chan struct{})
+	setDone := make(chan struct{})
+	hooks := streamHooks{
+		webhookStored: func(store.SessionKey) {
+			if !armed.Load() || !stored.CompareAndSwap(false, true) {
+				return
+			}
+			// The new row is in the store: wake the worker, and let the set
+			// tell the hub once the worker is about to leave.
+			tb.svc.hub.wake(key)
+			select {
+			case <-leaving:
+			case <-time.After(streamTimeout):
+				t.Error("the worker did not leave the old generation")
+			}
+		},
+		leaving: func(store.SessionKey) {
+			if !armed.Load() || !left.CompareAndSwap(false, true) {
+				return
+			}
+			close(leaving)
+			select {
+			case <-setDone:
+			case <-time.After(streamTimeout):
+				t.Error("the set did not return")
+			}
+		},
+	}
+	tb = hookBroker(t, withStreamHooks(hooks))
+	old, fresh := newReceiver(t), newReceiver(t)
+	tb.runBackground(t)
+	tb.mustSetHook(t, key.Login, key.Name, old.hookURL())
+
+	armed.Store(true)
+	caller := Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+	req := wire.WebhookSetRequest{Session: key.Name, URL: fresh.hookURL(), Secret: webhookSecret}
+	if _, err := tb.svc.WebhookSet(caller, req); err != nil {
+		t.Fatalf("WebhookSet: %v", err)
+	}
+	close(setDone)
+	if !left.Load() {
+		t.Fatal("the worker never left the old generation")
+	}
+
+	id := tb.mailTo(t, "after the set")
+	if got := hookIDs(t, fresh.waitRequests(t, 1)); !slices.Equal(got, []string{id}) {
+		t.Errorf("the new webhook got %v, want %s", got, id)
+	}
+	if n := len(old.requests()); n != 0 {
+		t.Errorf("the replaced webhook got %d requests", n)
 	}
 }

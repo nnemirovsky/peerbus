@@ -53,6 +53,15 @@ type streamHooks struct {
 	// posting runs when a webhook worker has prepared a delivery, handed its
 	// record and released its hold, and is about to post it.
 	posting func(store.SessionKey)
+	// webhookWaits runs when a webhook set or clear finds the change lock of
+	// its session taken (hub.holdWebhookChange) and is about to wait for it.
+	webhookWaits func(store.SessionKey)
+	// webhookStored runs when a webhook set or clear has written the store
+	// and has not told the hub yet.
+	webhookStored func(store.SessionKey)
+	// leaving runs when a webhook worker found no row for its generation and
+	// is about to retire it (worker.leave).
+	leaving func(store.SessionKey)
 }
 
 // ending is why the hub ended a stream: the event the stream closes with.
@@ -235,6 +244,9 @@ type hub struct {
 	// placement orders the reads of a stream against the placement of a
 	// cursor; see placementLock.
 	placement [placementLocks]sync.Mutex
+	// changes orders the webhook sets and clears of a session; see
+	// holdWebhookChange.
+	changes [placementLocks]sync.Mutex
 }
 
 func newHub(st *store.Store, log *slog.Logger) *hub {
@@ -363,21 +375,38 @@ func (h *hub) clearWebhook(key store.SessionKey, id string) {
 	h.dropWebhook(key, id)
 }
 
-// dropWebhook is clearWebhook for a caller that holds h.mu.
-func (h *hub) dropWebhook(key store.SessionKey, id string) {
+// retire is clearWebhook for the worker of sink, which found no row for the
+// generation id: it removes the sink when it still serves id, and reports
+// whether the worker is to stop because the sink is gone, removed now or
+// before. A sink that a new set gave another generation stays, and its worker
+// goes on with that one. The generation is compared and the sink removed
+// under h.mu, so no set can come between the two.
+func (h *hub) retire(sink *webhookSink, id string) (stop bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.webhooks[sink.key] != sink {
+		return true
+	}
+	return h.dropWebhook(sink.key, id)
+}
+
+// dropWebhook is clearWebhook for a caller that holds h.mu. It reports whether
+// it removed the sink.
+func (h *hub) dropWebhook(key store.SessionKey, id string) bool {
 	sink := h.webhooks[key]
 	if sink == nil {
-		return
+		return false
 	}
 	sink.genMu.Lock()
 	same := id == "" || sink.id == id
 	sink.genMu.Unlock()
 	if !same {
-		return
+		return false
 	}
 	delete(h.webhooks, key)
 	close(sink.done)
 	sink.cancelPost()
+	return true
 }
 
 // detach takes a stream out of the hub when its handler returns. A stream
@@ -484,11 +513,36 @@ func (h *hub) notify(ref wire.LogRef, logID int64) {
 // and the placements of its cursors. A fixed set of locks serves every
 // session, so nothing has to be cleaned up when a session goes.
 func (h *hub) placementLock(key store.SessionKey) *sync.Mutex {
+	return &h.placement[lockIndex(key)]
+}
+
+// lockIndex returns the index of the session in a fixed set of locks.
+func lockIndex(key store.SessionKey) uint32 {
 	sum := fnv.New32a()
 	_, _ = sum.Write([]byte(key.Login))
 	_, _ = sum.Write([]byte{'/'})
 	_, _ = sum.Write([]byte(key.Name))
-	return &h.placement[sum.Sum32()%placementLocks]
+	return sum.Sum32() % placementLocks
+}
+
+// holdWebhookChange takes the webhook change lock of the session until the
+// returned function is called. A webhook set or clear holds it from before
+// its store write until the hub has the result (setWebhook, clearWebhook), so
+// the changes of one session reach the store and the hub in the same order
+// and the sink always serves the generation the last change stored. Without
+// it a set that ran between the store write and the hub update of another
+// set or clear would be undone in the hub and not in the store. The lock is
+// taken under the caller's hold and before h.mu. waits, when not nil, runs
+// before the caller waits for a lock that is taken.
+func (h *hub) holdWebhookChange(key store.SessionKey, waits func(store.SessionKey)) (release func()) {
+	m := &h.changes[lockIndex(key)]
+	if !m.TryLock() {
+		if waits != nil {
+			waits(key)
+		}
+		m.Lock()
+	}
+	return m.Unlock
 }
 
 // holdPlacement takes the placement lock of the session until the returned

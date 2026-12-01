@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -834,4 +835,127 @@ func TestNewService_WebhookConfigErrors(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	svc.Shutdown()
+}
+
+// interleaveChanges returns stream hooks that, once armed, run second on a
+// goroutine of its own when a webhook change has written the store and not
+// told the hub yet, and let that first change go on once second has returned
+// or waits for the change lock of the session. A broker that orders the
+// changes of a session makes second wait for the first; one that does not
+// runs it to the end in the middle of the first. The returned wait blocks
+// until second has returned.
+func interleaveChanges(t *testing.T, second func()) (hooks streamHooks, arm func(), wait func()) {
+	t.Helper()
+	var armed, fired atomic.Bool
+	waiting := make(chan struct{}, 1)
+	done := make(chan struct{})
+	hooks = streamHooks{
+		webhookWaits: func(store.SessionKey) {
+			if fired.Load() {
+				select {
+				case waiting <- struct{}{}:
+				default:
+				}
+			}
+		},
+		webhookStored: func(store.SessionKey) {
+			if !armed.Load() || !fired.CompareAndSwap(false, true) {
+				return
+			}
+			go func() {
+				defer close(done)
+				second()
+			}()
+			select {
+			case <-waiting:
+			case <-done:
+			case <-time.After(streamTimeout):
+				t.Error("the second webhook change neither ran nor waited")
+			}
+		},
+	}
+	wait = func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(streamTimeout):
+			t.Fatal("the second webhook change did not return")
+		}
+	}
+	return hooks, func() { armed.Store(true) }, wait
+}
+
+// sinkGeneration returns the generation id the session's webhook sink
+// serves, or "" when it has none.
+func (tb *testBroker) sinkGeneration(key store.SessionKey) string {
+	tb.svc.hub.mu.Lock()
+	sink := tb.svc.hub.webhooks[key]
+	tb.svc.hub.mu.Unlock()
+	if sink == nil {
+		return ""
+	}
+	id, _ := sink.generation()
+	return id
+}
+
+// TestWebhook_ChangesOfASessionAreOrdered: a set that comes in the middle of a
+// clear or of another set of the same session, between its store write and
+// its hub update, leaves the sink serving the row the store holds at the end.
+func TestWebhook_ChangesOfASessionAreOrdered(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	for _, first := range []string{"clear", "set"} {
+		t.Run(first+" then set", func(t *testing.T) {
+			rcv := newReceiver(t)
+			var tb *testBroker
+			var caller Caller
+			set := func() {
+				req := wire.WebhookSetRequest{Session: key.Name, URL: rcv.hookURL(), Secret: webhookSecret}
+				if _, err := tb.svc.WebhookSet(caller, req); err != nil {
+					t.Errorf("WebhookSet: %v", err)
+				}
+			}
+			hooks, arm, wait := interleaveChanges(t, set)
+			tb = newTestBroker(t, withLoopbackWebhooks(), withStreamHooks(hooks))
+			tb.ensureSession(t, key.Login, key.Name)
+			caller = Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+			tb.mustSetHook(t, key.Login, key.Name, rcv.hookURL())
+
+			arm()
+			switch first {
+			case "clear":
+				if _, err := tb.svc.WebhookClear(caller, wire.SessionRequest{Session: key.Name}); err != nil {
+					t.Fatalf("WebhookClear: %v", err)
+				}
+			case "set":
+				set()
+			}
+			wait()
+
+			row := tb.hookRow(t, key.Login, key.Name)
+			if got := tb.sinkGeneration(key); got != row.ID {
+				t.Errorf("the sink serves generation %q, the store holds %q", got, row.ID)
+			}
+		})
+	}
+}
+
+// TestHub_Retire: a worker that leaves a generation removes its sink only
+// while the sink serves that generation, and stops only when the sink is gone.
+func TestHub_Retire(t *testing.T) {
+	h := newHub(nil, nil)
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	owner := Caller{Login: "alice", TokenHash: "h"}
+	h.setWebhook(key, "id-1", owner)
+	sink := h.webhooks[key]
+	h.setWebhook(key, "id-2", owner)
+	if h.retire(sink, "id-1") || h.webhooks[key] != sink {
+		t.Fatal("retiring a replaced generation stopped the worker or removed the sink")
+	}
+	if !h.retire(sink, "id-2") || h.attached(key) {
+		t.Fatal("retiring the current generation kept the sink or the worker")
+	}
+	h.setWebhook(key, "id-3", owner)
+	if !h.retire(sink, "id-3") || h.webhooks[key] == nil {
+		t.Fatal("a worker of a removed sink went on, or touched the sink that replaced it")
+	}
 }

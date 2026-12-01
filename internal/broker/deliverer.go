@@ -172,18 +172,18 @@ func (w *worker) keepAlive() outcome {
 
 // leave is what a worker does when its generation id has no row to serve: it
 // stops, unless the sink serves another generation by now (a new set), which
-// it goes on with. A sink that still serves the id is cleared.
+// it goes on with. A sink that still serves the id is cleared. Whether the
+// sink still serves the id is decided by the hub when it removes the sink
+// (hub.retire), never before: a set that lands between a look and the removal
+// would leave a sink that no worker serves.
 func (w *worker) leave(id string) outcome {
-	select {
-	case <-w.sink.done:
+	if hook := w.s.hooks.leaving; hook != nil {
+		hook(w.key)
+	}
+	if w.s.hub.retire(w.sink, id) {
 		return outStop
-	default:
 	}
-	if current, _ := w.sink.generation(); current != id {
-		return outRetry
-	}
-	w.s.hub.clearWebhook(w.key, id)
-	return outStop
+	return outRetry
 }
 
 // lost handles a failed hold of the owner. A token that was revoked or has
@@ -274,8 +274,7 @@ func (w *worker) prepare(id string, owner Caller) (*posting, outcome) {
 		// The key changed under a running worker: nothing is written, the
 		// webhook stays as it is and is inactive at the next start.
 		s.log.Warn("webhook inactive", "session", w.key.Peer(), "reason", wire.InactiveKey)
-		s.hub.clearWebhook(w.key, id)
-		return nil, outStop
+		return nil, w.leave(id)
 	}
 	switch err := s.store.TouchSession(w.key); {
 	case errors.Is(err, store.ErrUnknownSession):

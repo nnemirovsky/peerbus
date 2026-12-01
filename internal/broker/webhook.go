@@ -313,23 +313,60 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	row, err := s.store.PutWebhook(store.Webhook{
+	row, err := s.putWebhook(key, store.Webhook{
 		Login: key.Login, Session: key.Name, ID: id, TokenHash: caller.TokenHash,
 		URLEnc: urlEnc, SecretEnc: secretEnc,
 		Format: spec.format, Header: spec.header, Prefix: spec.prefix, Encoding: spec.encoding,
-	})
+	}, Caller{Login: caller.Login, TokenHash: caller.TokenHash})
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.WebhookReply{}, unknownSession(key.Name)
 	}
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	// The row is in the store; now the sink. Both happen under the hold of
-	// the caller, so a hand-over cannot come between them.
-	s.hub.setWebhook(key, row.ID, Caller{Login: caller.Login, TokenHash: caller.TokenHash})
 	s.auditEvent(webhookSetEvent{Session: key.Peer(), Host: strings.ToLower(spec.url.Hostname()), Format: spec.format})
 	s.log.Info("webhook set", "session", key.Peer(), "format", spec.format, "url", redactURL(req.URL))
 	return wire.WebhookReply{Webhook: webhookInfo(row, req.URL, "")}, nil
+}
+
+// changeWebhook takes the webhook change lock of the session
+// (hub.holdWebhookChange) until the returned function is called.
+func (s *Service) changeWebhook(key store.SessionKey) (release func()) {
+	return s.hub.holdWebhookChange(key, s.hooks.webhookWaits)
+}
+
+// putWebhook stores row as the webhook of the session and makes it the push
+// sink, owned by owner, as one change of the session's webhook: no other set
+// or clear of the session comes between the store write and the hub update.
+// Both happen under the hold of the caller, so a hand-over cannot come
+// between them either.
+func (s *Service) putWebhook(key store.SessionKey, row store.Webhook, owner Caller) (store.Webhook, error) {
+	defer s.changeWebhook(key)()
+	stored, err := s.store.PutWebhook(row)
+	if err != nil {
+		return store.Webhook{}, err
+	}
+	if hook := s.hooks.webhookStored; hook != nil {
+		hook(key)
+	}
+	s.hub.setWebhook(key, stored.ID, owner)
+	return stored, nil
+}
+
+// deleteWebhook removes the webhook of the session and the sink of the
+// generation it removed, as one change of the session's webhook. It reports
+// whether there was a webhook.
+func (s *Service) deleteWebhook(key store.SessionKey) (bool, error) {
+	defer s.changeWebhook(key)()
+	id, err := s.store.DeleteWebhook(key)
+	if err != nil || id == "" {
+		return false, err
+	}
+	if hook := s.hooks.webhookStored; hook != nil {
+		hook(key)
+	}
+	s.hub.clearWebhook(key, id)
+	return true, nil
 }
 
 // WebhookShow returns the webhook of the caller's session, with its state. The
@@ -363,11 +400,10 @@ func (s *Service) WebhookClear(caller Caller, req wire.SessionRequest) (wire.Emp
 	if err != nil {
 		return wire.Empty{}, err
 	}
-	deleted, err := s.store.DeleteWebhook(key)
+	deleted, err := s.deleteWebhook(key)
 	if err != nil {
 		return wire.Empty{}, fmt.Errorf("webhook clear: %w", err)
 	}
-	s.hub.clearWebhook(key, "")
 	if deleted {
 		s.auditEvent(webhookClearEvent{Session: key.Peer()})
 		s.log.Info("webhook cleared", "session", key.Peer())
