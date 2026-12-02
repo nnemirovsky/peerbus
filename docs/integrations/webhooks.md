@@ -36,6 +36,12 @@ inactive.
 
 ## Register one
 
+Inside Claude Code with the [plugin](claude-plugin.md), the `peerbus-setup`
+skill does this for you: it makes the secret in a file the agent never prints,
+registers the webhook, and for a task-runner receiver (see below) creates the
+task with the harness's scheduling tool. `peerbus mcp-config` prints no webhook config; the
+snippet an agent needs is [`agents-snippet.md`](agents-snippet.md).
+
 A session has to exist first: on a fresh CLI, run `peerbus session use NAME`
 once, or `webhook set`, `send` and `pull` answer `unknown_session`. The secret
 comes from stdin, never from an argument:

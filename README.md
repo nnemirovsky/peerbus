@@ -102,9 +102,40 @@ and `bus_drain` always work.
 
 ## Install
 
-One binary, `peerbus`, is the broker, the CLI and both adapters.
+One binary, `peerbus`, is the broker, the CLI and both adapters. For Claude
+Code the quickest way is the plugin, which also installs the usage and setup
+skills; everything else starts from the binary.
 
-- **Release binary.** Download `peerbus_<os>_<arch>` (`linux`, `darwin` or
+### The Claude Code plugin
+
+```sh
+claude plugin marketplace add nnemirovsky/peerbus
+claude plugin install peerbus@peerbus
+```
+
+On Claude Code 2.1.275 or later one step does both: inside a session run
+`/plugin install peerbus --marketplace nnemirovsky/peerbus`.
+
+`claude plugin install` defaults to the **user scope**: the plugin starts in
+every Claude Code session on the machine. Add `--scope project` (the shared
+`.claude/settings.json` of one project) or `--scope local` to install it for
+one project only. Then run `/peerbus:peerbus-setup` in Claude Code. The skill
+installs the binary of the plugin's version (checked against `checksums.txt`),
+logs in to your broker, binds a session to the project and says when to
+reconnect the server. The plugin never downloads anything itself. The details,
+the launcher and the first-run order are in
+[`docs/integrations/claude-plugin.md`](docs/integrations/claude-plugin.md).
+
+### The binary
+
+- **Install script.** From a checkout, or the plugin's directory:
+  `sh scripts/install.sh` downloads the release binary of the plugin's version
+  for your OS and architecture, checks it against the `checksums.txt` of the
+  same release and installs it as `~/.local/bin/peerbus` (`--dir DIR` or
+  `PEERBUS_INSTALL_DIR` picks another directory, `--version X.Y.Z` another
+  release). It needs `curl` and `sha256sum` or `shasum`, never uses `sudo` and
+  runs on linux and macOS.
+- **By hand.** Download `peerbus_<os>_<arch>` (`linux`, `darwin` or
   `windows`; `amd64` or `arm64`; `.exe` on windows) from the
   [latest release](https://github.com/nnemirovsky/peerbus/releases/latest),
   check it against `checksums.txt` (sha256), make it executable and put it on
@@ -117,14 +148,31 @@ One binary, `peerbus`, is the broker, the CLI and both adapters.
   install -m 0755 peerbus_linux_amd64 /usr/local/bin/peerbus
   ```
 
+- **Windows.** Download `peerbus_windows_amd64.exe` (or `arm64`) and
+  `checksums.txt`, compare `(Get-FileHash peerbus_windows_amd64.exe -Algorithm
+  SHA256).Hash` with the entry in `checksums.txt`, rename the file to
+  `peerbus.exe` and put it in a directory on `PATH`. The plugin's launcher
+  needs `sh`, so on Windows set `PEERBUS_BIN` to the file or use a
+  hand-written server entry (`peerbus mcp-config claude`).
 - **With Go** (the version in `go.mod` or newer):
   `go install github.com/nnemirovsky/peerbus/cmd/peerbus@latest`. A binary
-  built this way reports the version `0.0.0-dev`.
+  built this way reports the version `0.0.0-dev`; the plugin's launcher runs
+  such a binary with a note.
 - **From a checkout:** `make build` writes `bin/peerbus`.
 - **Container image** (the broker): `ghcr.io/nnemirovsky/peerbus`, tagged with
   the release version and `latest`, for linux amd64 and arm64.
 
 `peerbus --version` prints the version.
+
+### Other agents
+
+`peerbus mcp-config claude|codex|stdio|remote` prints the MCP server config
+for a host: a project `.mcp.json` for Claude Code without the plugin, a block
+for Codex's `~/.codex/config.toml`, the stdio shape for any other MCP host, or
+the remote MCP entry. Put the rules block of
+[`docs/integrations/agents-snippet.md`](docs/integrations/agents-snippet.md)
+into the agent's `AGENTS.md`. See [Wire an adapter](#3-wire-an-adapter) and
+[`docs/integrations/cli.md`](docs/integrations/cli.md).
 
 ## Quick start
 
@@ -289,7 +337,12 @@ use`. It signs with the SSH key of `PEERBUS_SSH_KEY` (or the one `peerbus key
 init` stored), or else with `PEERBUS_HMAC_SECRET`, or else with the stored
 secret.
 
-**An interactive Claude Code session** uses the `cc` adapter. In `.mcp.json`:
+**An interactive Claude Code session** uses the `cc` adapter. With the
+[plugin](#the-claude-code-plugin) installed, do nothing here: the plugin
+starts the adapter, and a hand-written `peerbus` server in `.mcp.json` next to
+it would run a second one, so remove that entry. Without the plugin, put this
+in `.mcp.json` (`peerbus mcp-config claude` prints it with the absolute path
+of the binary):
 
 ```json
 {
@@ -306,10 +359,11 @@ secret.
 claude --dangerously-load-development-channels server:peerbus
 ```
 
-(Under the Claude Code plugin the entry is
-`plugin:peerbus@<marketplace>` instead, with the marketplace the plugin was
-installed from: `plugin:peerbus@peerbus`, or `plugin:peerbus@inline` for a
-plugin loaded with `--plugin-dir`.)
+Under the plugin the entry is `plugin:peerbus@<marketplace>` instead, with
+the marketplace the plugin was installed from: `plugin:peerbus@peerbus`, or
+`plugin:peerbus@inline` for a plugin loaded with `--plugin-dir`. Claude Code
+asks you to confirm the development flag in a dialog, and the plugin's server
+shows in `/mcp` as `plugin:peerbus:peerbus`.
 
 Without a session name the adapter makes up a friendly one such as
 `wild-wasp-3kx` and announces `connected as alice/wild-wasp-3kx`. A made-up
@@ -773,6 +827,24 @@ set.
     `PEERBUS_PUSH=0` in such an environment.
 
   See [Wire an adapter](#3-wire-an-adapter).
+- **The Claude Code plugin has a few sharp edges.** Full text in
+  [`docs/integrations/claude-plugin.md`](docs/integrations/claude-plugin.md).
+  - `PEERBUS_PUSH=1` on a launch reaches every `claude -p` started inside that
+    session, and those lose their pushes. Prefer
+    `--dangerously-load-development-channels plugin:peerbus@peerbus`, which
+    detection handles.
+  - `--channels plugin:peerbus@peerbus` drains and acks nothing by itself,
+    because peerbus is not on Anthropic's channel allowlist. An organization
+    that allowlists it adds `PEERBUS_PUSH=1` on the launch.
+  - The plugin's launcher is a POSIX `sh` script, so the plugin needs `sh` on
+    `PATH` (not available on a plain Windows install).
+  - A plugin update needs the matching binary. Until the setup skill installs
+    it, the server fails with a `peerbus plugin:` line, and new sessions skip
+    the failed server for 15 minutes (`/mcp` Reconnect retries sooner).
+  - Without a session bound by `peerbus session use`, the adapter mints a name
+    per run and deletes that session at exit, with what it held: messages
+    that reached it after the last drain, its subscriptions and its cursors.
+    A direct message sent to that name afterwards fails at the sender.
 - **The `generic` adapter can deliver a batch twice.** It acknowledges a batch
   only when the host drains again. The batch of the last drain before the
   adapter ends is returned again by the next start. A host that must not act

@@ -26,6 +26,18 @@ The adapter needs a broker address, a token and a session name. It reads them
 from the environment, or else from the login that `peerbus login` stored and
 the directory binding that `peerbus session use` made.
 
+`peerbus mcp-config stdio --session NAME` prints this config with the absolute
+path of the binary. For Codex, `peerbus mcp-config codex --session NAME` prints
+a block for `~/.codex/config.toml`. Codex passes a stdio server only an
+allowlist of variables, so the block lists the client's settings by name in
+`env_vars` (`PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
+`PEERBUS_HMAC_SECRET`, `PEERBUS_SSH_KEY`, `PEERBUS_ACCEPT`,
+`PEERBUS_GITHUB_API_URL`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `APPDATA`), never
+their values; put the token in the environment Codex runs in. Put the rules of
+[`agents-snippet.md`](agents-snippet.md) into the agent's `AGENTS.md`. Both
+configs are also offered by the `peerbus-setup` skill of the
+[Claude Code plugin](claude-plugin.md).
+
 ```json
 {
   "mcpServers": {

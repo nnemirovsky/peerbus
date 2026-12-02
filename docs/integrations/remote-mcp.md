@@ -16,6 +16,13 @@ claude mcp add --transport http peerbus https://broker.example/mcp \
   --header "X-Peerbus-Session: laptop"
 ```
 
+`peerbus mcp-config remote --session laptop` prints the same entry as an
+`.mcp.json` block, with the address of the broker you are logged in to and the
+token as a `${PEERBUS_TOKEN}` reference that Claude Code expands from its
+environment; it needs a resolved broker address and prints no token. The
+`peerbus-setup` skill of the [Claude Code plugin](claude-plugin.md) runs it for
+you.
+
 The session can instead be a query parameter of the address,
 `https://broker.example/mcp?session=laptop`. Any MCP client that speaks
 streamable HTTP works the same way: a bearer token and a session name on every

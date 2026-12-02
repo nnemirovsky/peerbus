@@ -1,0 +1,193 @@
+# The Claude Code plugin
+
+The repository is also a Claude Code plugin marketplace. The plugin starts the
+`cc` adapter as an MCP server (`plugin:peerbus:peerbus`) and ships two skills:
+`peerbus` (send and receive) and `peerbus-setup` (install, log in, sessions,
+keys, modes). It adds no code of its own: the server is `peerbus adapter
+--adapter=cc`, started through a small launcher that checks the binary.
+
+## Install and scope
+
+```sh
+claude plugin marketplace add nnemirovsky/peerbus
+claude plugin install peerbus@peerbus
+```
+
+On Claude Code 2.1.275 or later, `/plugin install peerbus --marketplace
+nnemirovsky/peerbus` does both in one step.
+
+`claude plugin install` defaults to the **user scope**: the plugin's adapter
+starts in every Claude Code session on the machine, in every project. A
+session in a directory without a bound session mints one on the broker, and it
+shows in other users' `peers` until it exits. While you are not logged in,
+every session shows the server as failed. Install for one project with
+`--scope project` (the shared `.claude/settings.json`) or `--scope local`.
+
+A hand-written `peerbus` server in a project `.mcp.json` next to the plugin
+starts a second `cc` adapter, on the same session when the directory is bound,
+and two drains of one session compete. When you move to the plugin, remove that
+entry. (`peerbus mcp-config claude` says so on stderr.) By the entry-kind rule
+below at most one of the two pushes.
+
+Then run `/peerbus:peerbus-setup`. It asks Claude to follow the first-run order
+below.
+
+## The launcher
+
+`.claude-plugin/mcp.json` starts `sh ${CLAUDE_PLUGIN_ROOT}/scripts/peerbus
+adapter --adapter=cc`. The launcher is POSIX `sh`; it needs nothing else. It
+never downloads anything and writes nothing to stdout, which is the adapter's
+MCP channel. It does this, in order:
+
+1. Reads the plugin version from `.claude-plugin/plugin.json` and exports it
+   as `PEERBUS_PLUGIN_VERSION` (an inherited value never counts).
+2. Derives the plugin id `<plugin>@<marketplace>` and exports it as
+   `PEERBUS_PLUGIN_ID`: from the cache path of an installed plugin
+   (`.../plugins/cache/<marketplace>/<plugin>/<version>/`) or, for a plugin
+   loaded with `--plugin-dir`, `peerbus@inline`. When it cannot tell, the
+   variable is unset, which keeps push off.
+3. Finds the binary: `PEERBUS_BIN` (when set it is the only candidate), then
+   `$PEERBUS_INSTALL_DIR/peerbus`, `~/.local/bin/peerbus` and `peerbus` on
+   `PATH`. The install directories come before `PATH`, so a stale binary on
+   `PATH` never shadows the one the install script just put in place.
+4. Runs `<binary> --version`, which must print `peerbus <plugin version>`, and
+   starts the adapter with `exec`.
+
+| Situation | stderr line (starts with `peerbus plugin: `) | Exit |
+| --- | --- | --- |
+| no version line in `plugin.json` | `cannot tell the plugin version: ... has no version line` | 1 |
+| `PEERBUS_BIN` is not an executable file | `PEERBUS_BIN=<path> is not an executable file: fix it or unset it, or run /peerbus:peerbus-setup` | 1 |
+| no binary found | `the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install <version>` | 1 |
+| `--version` fails or prints something else | `<path> does not report a peerbus version: run /peerbus:peerbus-setup to install <version>` | 1 |
+| binary version equals the plugin version | nothing | the adapter's |
+| binary is `0.0.0-dev` (`go install`, `make build`) | `note: <path> is a development build (0.0.0-dev); the plugin is <version>`, then it starts | the adapter's |
+| any other version | `<path> is peerbus <other>, the plugin needs <version>: run /peerbus:peerbus-setup to install <version>` | 1 |
+
+## Push under the plugin
+
+peerbus is not on Anthropic's channel allowlist, so the documented way to get
+push is the development flag, interactive only:
+
+```sh
+claude --dangerously-load-development-channels plugin:peerbus@peerbus
+```
+
+Claude Code asks you to confirm the flag in a dialog (Exit quits). The adapter
+decides once, at start, whether to push (see
+[Wire an adapter](../../README.md#3-wire-an-adapter) for the whole rule). Under
+the plugin the entry has to be `plugin:<id>` **exactly**, the id being the
+installed copy's `<plugin>@<marketplace>`:
+
+| Launch | Push |
+| --- | --- |
+| `--dangerously-load-development-channels plugin:peerbus@peerbus` | on |
+| the same with another marketplace (a typo, a fork, a second copy) | off: Claude Code registers that channel for another plugin |
+| `--plugin-dir <checkout> --dangerously-load-development-channels plugin:peerbus@inline` | on |
+| `--dangerously-load-development-channels server:peerbus` | off for the plugin's adapter (that entry names a `.mcp.json` server) |
+| `--channels plugin:peerbus@peerbus` | off: it drains and acks nothing by itself. An organization that allowlists `peerbus@peerbus` adds `PEERBUS_PUSH=1` on the launch |
+| `PEERBUS_PUSH=1 claude ...` | on, and inherited by every `claude -p` started inside, which then loses its pushes |
+| plain `claude`, `claude -p`, the Agent SDK | off: `bus_drain` |
+
+The launcher derives the id as above. With no id (Claude Code ran it from a
+path that names no marketplace) the adapter drains, and its start log says
+`PEERBUS_PLUGIN_ID is unset`. Set `PEERBUS_PUSH` on the launch, never in a
+config file.
+
+## Sessions
+
+- **Stable session.** `peerbus session use NAME` in the project binds its git
+  top level. The adapter resolves the binding at start and never deletes that
+  session, so messages, subscriptions and cursors outlive restarts.
+- **Minted fallback.** Without a binding the adapter mints a name per run and
+  deletes the session when it exits. What reached it after the last drain (or
+  was not yet pushed), its subscriptions and its cursors go with it, and a
+  direct message sent to that name afterwards fails at the sender with
+  `unknown_recipient`. If the delete is lost, the session stays up to its TTL.
+- The usage skill takes the session part of `self` from `bus_peers` and runs
+  every CLI command as `PEERBUS_SESSION=<session> sh "$CLAUDE_PLUGIN_ROOT/..."`,
+  so a `cd` in the Bash tool cannot point a command at another session.
+- A change of login, binding or keys takes effect at the adapter's next start:
+  `/mcp`, Reconnect `plugin:peerbus:peerbus`, or restart Claude Code. A change
+  of the environment Claude Code started with (`PEERBUS_PUSH`,
+  `PEERBUS_SSH_KEY`, `PEERBUS_ACCEPT`) needs a relaunch.
+
+## When the server cannot start
+
+Two failures look the same to Claude Code: the launcher exits 1 with one
+`peerbus plugin: ...` line (table above), or the adapter exits 2 with one
+`peerbus: adapter: ...` line (no broker address, no token, a bad setting).
+Claude Code then:
+
+- shows `plugin:peerbus:peerbus` as `failed` in `/mcp` (Reconnect retries) and
+  offers no `bus_*` tools; `claude -p` runs without them;
+- skips the server in new sessions for 15 minutes (`recent failure cached`);
+  `/mcp` Reconnect retries sooner;
+- keeps the stderr line in the debug log (`claude --debug`).
+
+So the order of a first run matters: no binary, then no login. The usage skill
+does not depend on the tools: it runs `status --json` through the launcher,
+which prints the launcher's line or `mode` `setup-needed`, and loads the setup
+skill.
+
+## First-run order
+
+1. `claude plugin marketplace add ...`, `claude plugin install ...` (above).
+2. `/peerbus:peerbus-setup`: install the binary (`scripts/install.sh`: the
+   binary of the plugin's version, checked against `checksums.txt` of the same
+   release, into `~/.local/bin`).
+3. Log in (`login --url URL --token-stdin`, or the GitHub device flow with
+   `--start` and `--finish`).
+4. Bind a session (`session use NAME`).
+5. Optional: signing keys (`key init`, `key pin`).
+6. One `/mcp` Reconnect of `plugin:peerbus:peerbus`, or a restart. The server
+   stays failed until step 3 is done.
+7. Optional: a mode (push with the development flag, webhook, remote MCP,
+   another agent).
+
+## The skills
+
+| Skill | When | `allowed-tools` |
+| --- | --- | --- |
+| `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands: `status`, `peers`, `topic list`, `message get`, `verify`, each with the `PEERBUS_SESSION=` prefix (`status` also without it). Sends, subscriptions and pulls prompt for approval |
+| `peerbus-setup` | install, login, sessions, keys, modes, webhooks | none: every command prompts |
+
+Both skills run the launcher through `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"`
+and never a bare `peerbus`, so a stale binary on `PATH` is not used and the
+version check is not skipped. The rules block of the usage skill and
+[`agents-snippet.md`](agents-snippet.md) are rendered from `internal/framing`;
+never edit them by hand (`go generate ./...`).
+
+## Updating
+
+```sh
+claude plugin marketplace update peerbus
+claude plugin update peerbus@peerbus
+```
+
+then `/peerbus:peerbus-setup`: the new plugin version needs the matching
+binary. Until it is installed the server fails with the launcher's line, and
+new sessions skip it for 15 minutes.
+
+## Local development
+
+```sh
+make build                       # writes bin/peerbus
+claude --plugin-dir /path/to/checkout
+```
+
+A checkout has the version of its `plugin.json` and a `bin/peerbus` of
+`0.0.0-dev`. Put `bin/peerbus` in use with `PEERBUS_BIN=/path/to/checkout/bin/peerbus`;
+the launcher runs it with the development note. Claude Code also adds a plugin's
+`bin/` directory to the Bash tool's `PATH`, so the gitignored `bin/` of the
+checkout works as the plugin's `bin/` under `--plugin-dir`. For push, a plugin
+loaded this way has the id `peerbus@inline`:
+
+```sh
+claude --plugin-dir /path/to/checkout \
+  --dangerously-load-development-channels plugin:peerbus@inline
+```
+
+Changing `internal/framing` needs `go generate ./...` (or `make generate`);
+`TestRenderedFilesAreCurrent` fails otherwise. Releases are described in
+[CONTRIBUTING.md](../../CONTRIBUTING.md): the tag, `plugin.json` and the
+marketplace `ref` are one version, checked when the tag is pushed.

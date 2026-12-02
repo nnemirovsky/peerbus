@@ -101,6 +101,32 @@ claude --dangerously-load-development-channels server:peerbus
       and see `PEERBUS_PUSH=1` there instead. `PEERBUS_PUSH` belongs on the
       launch, never in the `env` block of `.mcp.json`.
 
+### 3b. The same under the plugin
+
+Repeat sections 3 to 13 with the plugin in place of the `.mcp.json` entry
+(remove the entry first: two servers would both run). Install the plugin from
+the marketplace (`claude plugin marketplace add nnemirovsky/peerbus`, `claude
+plugin install peerbus@peerbus`) or load a checkout with `claude --plugin-dir
+CHECKOUT`, make sure the binary matches (`/peerbus:peerbus-setup`, or `make
+build` and `PEERBUS_BIN`), and launch with the plugin entry:
+
+```sh
+claude --dangerously-load-development-channels plugin:peerbus@peerbus
+# a checkout loaded with --plugin-dir:
+claude --plugin-dir CHECKOUT --dangerously-load-development-channels plugin:peerbus@inline
+```
+
+- [ ] The server is `plugin:peerbus:peerbus` in `/mcp`, and the adapter's log
+      line says `push is on for this session` with `plugin_id=peerbus@peerbus`
+      (`peerbus@inline` under `--plugin-dir`).
+- [ ] Control: `claude --channels plugin:peerbus@peerbus` (peerbus is not on
+      the allowlist) starts the server without registering a channel, and the
+      adapter drains: `bus_drain` exists and nothing is acked by itself.
+- [ ] Control: `--dangerously-load-development-channels server:peerbus` leaves
+      the plugin's adapter draining (that entry names a `.mcp.json` server),
+      and an entry with another marketplace (`plugin:peerbus@example-org`)
+      does too.
+
 ## 4. Subscribe, then let the session go idle
 
 Ask the session to subscribe to the topic (it calls `bus_subscribe` with
