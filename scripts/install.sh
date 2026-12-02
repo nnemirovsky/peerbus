@@ -24,12 +24,12 @@ need() {
 	[ "$1" -ge 2 ] || usage "$2 needs a value"
 }
 
-V=
+version=
 dir=${PEERBUS_INSTALL_DIR:-}
 base=https://github.com/nnemirovsky/peerbus/releases/download
 while [ $# -gt 0 ]; do
 	case $1 in
-	--version) need $# "$1" && V=$2 ;;
+	--version) need $# "$1" && version=$2 ;;
 	--dir) need $# "$1" && dir=$2 ;;
 	--base-url) need $# "$1" && base=$2 ;;
 	*) usage "unknown argument: $1 (usage: install.sh [--version X.Y.Z] [--dir DIR] [--base-url URL])" ;;
@@ -53,24 +53,50 @@ is_abs() {
 	return 1
 }
 
+# manifest_version prints the version that the version line of the
+# plugin.json at $1 holds, and nothing when it has no such line
+manifest_version() {
+	sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$1" 2>/dev/null | sed -n 1p
+}
+
+# installed prints the first peerbus binary of the plugin's install
+# directories, PEERBUS_INSTALL_DIR and then ~/.local/bin, and fails when
+# neither holds one
+installed() {
+	for installed_dir in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
+		[ -n "$installed_dir" ] || continue
+		for installed_exe in peerbus peerbus.exe; do
+			if [ -f "$installed_dir/$installed_exe" ] && [ -x "$installed_dir/$installed_exe" ]; then
+				printf '%s\n' "$installed_dir/$installed_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
 # the plugin's launcher refuses a relative PEERBUS_INSTALL_DIR, so it is
 # refused here too, whether or not --dir is given
 [ -z "${PEERBUS_INSTALL_DIR:-}" ] || is_abs "$PEERBUS_INSTALL_DIR" ||
 	usage "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it"
 
 # 1. the version: the plugin's own unless given, and nothing but three numbers
-if [ -z "$V" ]; then
+if [ -z "$version" ]; then
 	root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || usage "cannot find the plugin root"
-	V=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$root/.claude-plugin/plugin.json" 2>/dev/null | sed -n 1p) || V=
+	version=$(manifest_version "$root/.claude-plugin/plugin.json") || version=
 fi
-case $V in
+# three numbers: two dots, nothing but digits between them, no part empty
+shaped=
+case $version in
+*.*.*) shaped=1 ;;
+esac
+case $version in
 "" | 0.0.0-dev)
 	usage "a development checkout has no release: build with \`make build\` and set PEERBUS_BIN to the absolute path of bin/peerbus"
 	;;
-*[!0-9.]* | .* | *. | *..* | *.*.*.*) usage "version must look like 1.2.3, got: $V" ;;
-*.*.*) ;;
-*) usage "version must look like 1.2.3, got: $V" ;;
+*[!0-9.]* | .* | *. | *..* | *.*.*.*) shaped= ;;
 esac
+[ -n "$shaped" ] || usage "version must look like 1.2.3, got: $version"
 
 # 2. the base URL: https, or http only for the loopback
 base=${base%/}
@@ -140,32 +166,34 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # 6. the expected sum
-fetch "$base/v$V/checksums.txt" "$tmp/checksums.txt" || die "release v$V has no checksums.txt (not published yet?)"
+fetch "$base/v$version/checksums.txt" "$tmp/checksums.txt" || die "release v$version has no checksums.txt (not published yet?)"
 entries=$(awk -v a="$asset" '$2 == a { print $1 }' "$tmp/checksums.txt")
-[ -n "$entries" ] || die "checksums.txt of v$V has no entry for $asset"
-[ "$(printf '%s\n' "$entries" | wc -l | tr -d ' ')" = 1 ] || die "checksums.txt of v$V has more than one entry for $asset"
+[ -n "$entries" ] || die "checksums.txt of v$version has no entry for $asset"
+[ "$(printf '%s\n' "$entries" | wc -l | tr -d ' ')" = 1 ] || die "checksums.txt of v$version has more than one entry for $asset"
 want=$(printf '%s' "$entries" | tr 'A-F' 'a-f')
 
 # 7. the download, checked before it runs
-fetch "$base/v$V/$asset" "$tmp/$asset" || die "cannot download $asset of v$V"
+fetch "$base/v$version/$asset" "$tmp/$asset" || die "cannot download $asset of v$version"
 # shellcheck disable=SC2086
 got=$($sumcmd "$tmp/$asset" | awk '{ print $1 }' | tr 'A-F' 'a-f')
 [ "$got" = "$want" ] || die "checksum mismatch for $asset: refusing to install"
 
 # 8. it must be the version asked for
 chmod 0755 "$tmp/$asset"
-reported=$("$tmp/$asset" --version 2>/dev/null) || reported=
-[ "$reported" = "peerbus $V" ] || die "the downloaded binary does not report peerbus $V: refusing to install"
+# the probe gets no stdin, as the launcher's: a binary that read it would
+# wait on a terminal or an open pipe
+reported=$("$tmp/$asset" --version </dev/null 2>/dev/null) || reported=
+[ "$reported" = "peerbus $version" ] || die "the downloaded binary does not report peerbus $version: refusing to install"
 
 # 9. same directory, so the replacement is atomic
 mv -f "$tmp/$asset" "$dir/peerbus" || die "cannot install into $dir"
-printf 'installed peerbus %s to %s/peerbus\n' "$V" "$dir"
+printf 'installed peerbus %s to %s/peerbus\n' "$version" "$dir"
 
 # 10. which binary the plugin's launcher runs: PEERBUS_BIN, else the first of
 # its install directories that holds one (this environment's, which should be
 # the one Claude Code is launched from), else PATH
 target=$dir/peerbus
-first=$(command -v peerbus 2>/dev/null || true)
+first=$(command -v peerbus 2>/dev/null) || first=
 [ -z "$first" ] || first=$(abs "$first")
 plugin=
 if [ -n "${PEERBUS_BIN:-}" ]; then
@@ -177,15 +205,9 @@ if [ -n "${PEERBUS_BIN:-}" ]; then
 		printf 'PEERBUS_BIN=%s is not an absolute path, which the plugin refuses: set PEERBUS_BIN=%s or unset it where Claude Code is launched\n' "$PEERBUS_BIN" "$target"
 	fi
 else
-	for d in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
-		[ -n "$d" ] || continue
-		for exe in peerbus peerbus.exe; do
-			if [ -f "$d/$exe" ] && [ -x "$d/$exe" ]; then
-				plugin=$(abs "$d/$exe")
-				break 2
-			fi
-		done
-	done
+	if found=$(installed); then
+		plugin=$(abs "$found")
+	fi
 	if [ -z "$plugin" ] && [ "$first" != "$target" ]; then
 		printf 'the plugin does not look in %s: set PEERBUS_INSTALL_DIR=%s (or PEERBUS_BIN=%s) where Claude Code is launched\n' "$dir" "$dir" "$target"
 	elif [ -n "$plugin" ] && [ "$plugin" != "$target" ]; then

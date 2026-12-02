@@ -705,34 +705,54 @@ func TestLauncherRootForms(t *testing.T) {
 	}
 }
 
-// isAbs extracts the is_abs function of the script at path.
-func isAbs(t *testing.T, path string) string {
+// shellFunc extracts the function called name, with the comment right above
+// it, from the script at path.
+func shellFunc(t *testing.T, path, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(b)
-	start := strings.Index(s, "\nis_abs() {\n")
+	start := strings.Index(s, "\n"+name+"() {\n")
 	if start < 0 {
-		t.Fatalf("%s has no is_abs function", path)
+		t.Fatalf("%s has no %s function", path, name)
 	}
 	end := strings.Index(s[start:], "\n}\n")
 	if end < 0 {
-		t.Fatalf("%s: is_abs has no end", path)
+		t.Fatalf("%s: %s has no end", path, name)
 	}
-	return s[start+1 : start+end+3]
+	// the comment lines above it
+	from := start
+	for from > 0 {
+		prev := strings.LastIndex(s[:from], "\n")
+		if !strings.HasPrefix(s[prev+1:from], "#") {
+			break
+		}
+		from = prev
+	}
+	return s[from+1 : start+end+3]
+}
+
+// TestScriptsShareFunctions: install.sh carries hand copies of the launcher's
+// path check, version line reader and install directory search, so that its
+// notes say what the launcher does; each copy must be the launcher's text, or
+// a change to the launcher would leave the notes stale without a word.
+func TestScriptsShareFunctions(t *testing.T) {
+	for _, name := range []string{"is_abs", "manifest_version", "installed"} {
+		fn := shellFunc(t, filepath.Join(repoRoot, "scripts", "peerbus"), name)
+		if other := shellFunc(t, filepath.Join(repoRoot, "scripts", "install.sh"), name); other != fn {
+			t.Errorf("install.sh has another %s:\n%s\nthe launcher's:\n%s", name, other, fn)
+		}
+	}
 }
 
 // TestIsAbs runs the path check of the launcher alone, on every OS with an
 // sh, under a stand-in uname: a drive-letter or UNC path counts as absolute
 // only under the sh of Git for Windows, MSYS2 or Cygwin, which takes it as
-// written. install.sh carries the same function.
+// written. install.sh carries the same function (TestScriptsShareFunctions).
 func TestIsAbs(t *testing.T) {
-	fn := isAbs(t, filepath.Join(repoRoot, "scripts", "peerbus"))
-	if other := isAbs(t, filepath.Join(repoRoot, "scripts", "install.sh")); other != fn {
-		t.Fatalf("install.sh has another is_abs:\n%s\nthe launcher's:\n%s", other, fn)
-	}
+	fn := shellFunc(t, filepath.Join(repoRoot, "scripts", "peerbus"), "is_abs")
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("sh is not on PATH")

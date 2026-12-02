@@ -74,7 +74,8 @@ type installEnv struct {
 	home   string
 	bin    string // the only PATH entry: a fake uname and links to the tools
 	path   string
-	cwd    string // the working directory of the run; the test's when empty
+	cwd    string   // the working directory of the run; the test's when empty
+	stdin  *os.File // the stdin of the run; none when nil
 	script string
 }
 
@@ -129,6 +130,9 @@ func (e *installEnv) run(script string, extraEnv []string, args ...string) run {
 	}
 	cmd := exec.Command(sh, append([]string{script}, args...)...)
 	cmd.Dir = e.cwd
+	if e.stdin != nil {
+		cmd.Stdin = e.stdin
+	}
 	cmd.Env = []string{"PATH=" + e.path}
 	if e.home != "" {
 		cmd.Env = append(cmd.Env, "HOME="+e.home)
@@ -226,6 +230,33 @@ func TestInstallPicksTheAsset(t *testing.T) {
 			}
 			noScratch(t, e.dir)
 		})
+	}
+}
+
+// TestInstallProbeGetsNoStdin: the downloaded binary's --version runs with no
+// stdin, as the launcher's probe does, so a binary that reads its stdin
+// cannot hang the install on a terminal or a pipe that stays open.
+func TestInstallProbeGetsNoStdin(t *testing.T) {
+	e := newInstallEnv(t, "Linux", "x86_64")
+	body := "#!/bin/sh\nwhile read -r _; do :; done\nprintf 'peerbus 1.2.3\\n'\n"
+	rel := newRelease(t, map[string]string{
+		"/v1.2.3/checksums.txt":       sum(body) + "  peerbus_linux_amd64\n",
+		"/v1.2.3/peerbus_linux_amd64": body,
+	})
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the write end stays open for the whole run: a probe that read stdin
+	// would wait for it until the run's timeout
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	e.stdin = r
+	res := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+	if res.code != 0 {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+	if got, ok := installed(t, e.dir); !ok || got != body {
+		t.Errorf("installed binary = %q, %v", got, ok)
 	}
 }
 

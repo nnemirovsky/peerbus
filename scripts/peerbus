@@ -13,10 +13,16 @@ die() {
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || die "cannot find the plugin root"
 manifest=$root/.claude-plugin/plugin.json
 
+# manifest_version prints the version that the version line of the
+# plugin.json at $1 holds, and nothing when it has no such line
+manifest_version() {
+	sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$1" 2>/dev/null | sed -n 1p
+}
+
 # 1. the plugin version, always read from plugin.json, never from the environment
-V=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$manifest" 2>/dev/null | sed -n 1p) || V=
-[ -n "$V" ] || die "cannot tell the plugin version: $manifest has no version line"
-PEERBUS_PLUGIN_VERSION=$V
+plugin_version=$(manifest_version "$manifest") || plugin_version=
+[ -n "$plugin_version" ] || die "cannot tell the plugin version: $manifest has no version line"
+PEERBUS_PLUGIN_VERSION=$plugin_version
 export PEERBUS_PLUGIN_VERSION
 
 # 1b. the plugin id <plugin>@<marketplace> that a channel entry names; only
@@ -85,6 +91,22 @@ is_abs() {
 	return 1
 }
 
+# installed prints the first peerbus binary of the plugin's install
+# directories, PEERBUS_INSTALL_DIR and then ~/.local/bin, and fails when
+# neither holds one
+installed() {
+	for installed_dir in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
+		[ -n "$installed_dir" ] || continue
+		for installed_exe in peerbus peerbus.exe; do
+			if [ -f "$installed_dir/$installed_exe" ] && [ -x "$installed_dir/$installed_exe" ]; then
+				printf '%s\n' "$installed_dir/$installed_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
 # 2. the binary, the first candidate that exists; a relative PEERBUS_BIN or
 # PEERBUS_INSTALL_DIR is refused, like a relative PATH result, because it
 # would name a file of whatever directory the launcher is started in
@@ -98,15 +120,7 @@ if [ -n "${PEERBUS_BIN:-}" ]; then
 else
 	[ -z "${PEERBUS_INSTALL_DIR:-}" ] || is_abs "$PEERBUS_INSTALL_DIR" ||
 		die "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it, or run /peerbus:peerbus-setup"
-	for dir in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
-		[ -n "$dir" ] || continue
-		for exe in peerbus peerbus.exe; do
-			if [ -f "$dir/$exe" ] && [ -x "$dir/$exe" ]; then
-				bin=$dir/$exe
-				break 2
-			fi
-		done
-	done
+	bin=$(installed) || bin=
 	if [ -z "$bin" ]; then
 		found=$(command -v peerbus 2>/dev/null) || found=
 		case $found in
@@ -117,27 +131,27 @@ else
 		# shellcheck disable=SC2088 # the words of the message, not a path to expand
 		where="~/.local/bin and PATH"
 		[ -z "${PEERBUS_INSTALL_DIR:-}" ] || where="$PEERBUS_INSTALL_DIR, $where"
-		die "the peerbus binary is not installed (looked in $where): run /peerbus:peerbus-setup to install $V"
+		die "the peerbus binary is not installed (looked in $where): run /peerbus:peerbus-setup to install $plugin_version"
 	fi
 fi
 
 # 3. its version must be exactly "peerbus <v>"; the probe gets no stdin,
 # which is the MCP stream the binary execed below reads
 out=$("$bin" --version </dev/null 2>/dev/null) || out=
-B=
+binary_version=
 case $out in
-"peerbus "*) B=${out#peerbus } ;;
+"peerbus "*) binary_version=${out#peerbus } ;;
 esac
-case $B in
-"" | *[[:space:]]*) die "$bin does not report a peerbus version: run /peerbus:peerbus-setup to install $V" ;;
+case $binary_version in
+"" | *[[:space:]]*) die "$bin does not report a peerbus version: run /peerbus:peerbus-setup to install $plugin_version" ;;
 esac
 
 # 4. act
-if [ "$B" = "$V" ]; then
+if [ "$binary_version" = "$plugin_version" ]; then
 	exec "$bin" "$@"
 fi
-if [ "$B" = "0.0.0-dev" ]; then
-	printf 'peerbus plugin: note: %s is a development build (0.0.0-dev); the plugin is %s\n' "$bin" "$V" >&2
+if [ "$binary_version" = "0.0.0-dev" ]; then
+	printf 'peerbus plugin: note: %s is a development build (0.0.0-dev); the plugin is %s\n' "$bin" "$plugin_version" >&2
 	exec "$bin" "$@"
 fi
-die "$bin is peerbus $B, the plugin needs $V: run /peerbus:peerbus-setup to install $V"
+die "$bin is peerbus $binary_version, the plugin needs $plugin_version: run /peerbus:peerbus-setup to install $plugin_version"
