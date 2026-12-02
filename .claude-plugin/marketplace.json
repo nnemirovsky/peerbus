@@ -1,0 +1,18 @@
+{
+  "name": "peerbus",
+  "description": "The peerbus plugin: a durable message bus for agents",
+  "owner": {
+    "name": "nnemirovsky"
+  },
+  "plugins": [
+    {
+      "name": "peerbus",
+      "source": {
+        "source": "github",
+        "repo": "nnemirovsky/peerbus",
+        "ref": "v0.4.0"
+      },
+      "description": "Durable message bus for agents: the peerbus MCP server (channel push or drain) and skills to send, receive, sign and set it up"
+    }
+  ]
+}

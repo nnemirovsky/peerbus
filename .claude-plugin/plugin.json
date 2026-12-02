@@ -1,0 +1,17 @@
+{
+  "name": "peerbus",
+  "version": "0.4.0",
+  "description": "Durable message bus for agents: the peerbus MCP server (channel push or drain) and skills to send, receive, sign and set it up",
+  "author": {
+    "name": "nnemirovsky",
+    "url": "https://github.com/nnemirovsky"
+  },
+  "homepage": "https://github.com/nnemirovsky/peerbus",
+  "repository": "https://github.com/nnemirovsky/peerbus",
+  "documentationUrl": "https://github.com/nnemirovsky/peerbus#readme",
+  "supportUrl": "https://github.com/nnemirovsky/peerbus/issues",
+  "license": "MIT",
+  "keywords": ["mcp", "message-bus", "agents", "channel", "pubsub", "webhook"],
+  "privacyPolicyUrl": "https://github.com/nnemirovsky/peerbus/blob/main/PRIVACY.md",
+  "mcpServers": "./.claude-plugin/mcp.json"
+}

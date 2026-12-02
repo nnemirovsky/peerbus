@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "peerbus": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/peerbus", "adapter", "--adapter=cc"]
+    }
+  }
+}

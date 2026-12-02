@@ -559,10 +559,10 @@ Commit: `feat(plugin): add the plugin and marketplace manifests and the release 
 - Create: `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.claude-plugin/mcp.json`, `internal/claudeplugin/manifest.go`, `internal/claudeplugin/manifest_test.go`, `internal/claudeplugin/gen/main.go`, `internal/claudeplugin/gen/main_test.go`
 - Modify: `.gitattributes`
 
-- [ ] the manifests per "Manifests" (the marketplace entry's `github` source with `ref` `v0.4.0`, the static `mcp.json`); `ReadManifests`; `CheckTag` without the rendered-files part (Task 10 adds it); `gen` with `run` and `-check-tag`
-- [ ] `.gitattributes` LF rules per "File layout"
-- [ ] tests: `TestManifestsAgree` (also: exactly one line matches the launcher's `name` pattern and yields the JSON `name`); `TestMCPConfig` (server key `peerbus`, `command` `sh`, `args` exact, no `env` block, no `PEERBUS_PUSH` anywhere); `CheckTag` with the right tag, a wrong tag, a tag without `v`, a marketplace `ref` that differs, a `./` source; `run` exit codes for `-check-tag` right and wrong and a bad flag
-- [ ] run `go test -race -count=1 ./internal/claudeplugin/...` - must pass before task 8
+- [x] the manifests per "Manifests" (the marketplace entry's `github` source with `ref` `v0.4.0`, the static `mcp.json`); `ReadManifests`; `CheckTag` without the rendered-files part (Task 10 adds it); `gen` with `run` and `-check-tag`
+- [x] `.gitattributes` LF rules per "File layout"
+- [x] tests: `TestManifestsAgree` (also: exactly one line matches the launcher's `name` pattern and yields the JSON `name`); `TestMCPConfig` (server key `peerbus`, `command` `sh`, `args` exact, no `env` block, no `PEERBUS_PUSH` anywhere); `CheckTag` with the right tag, a wrong tag, a tag without `v`, a marketplace `ref` that differs, a `./` source; `run` exit codes for `-check-tag` right and wrong and a bad flag
+- [x] run `go test -race -count=1 ./internal/claudeplugin/...` - must pass before task 8
 
 ### Task 8: The launcher
 
