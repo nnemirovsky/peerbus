@@ -417,6 +417,6 @@ func (m *genericMode) connect(ctx context.Context) error {
 // process. Nothing is acked on the way out: see the comment at the top.
 func (m *genericMode) Run(ctx context.Context) error {
 	in, out := m.cfg.stdio()
-	srv := mcp.NewServer(m.bus, in, out, mcp.WithInstructions(framing.Instructions))
+	srv := mcp.NewServer(m.bus, in, out, mcp.WithInstructions(framing.Instructions()))
 	return serveConnected(ctx, m.connect, srv.Serve)
 }

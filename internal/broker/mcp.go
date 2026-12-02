@@ -45,7 +45,7 @@ func mcpBodyLimit(maxMessage int) int { return wire.BodyLimit(maxMessage) + maxA
 func newMCPCore() *mcp.Core {
 	return mcp.NewCore(
 		mcp.WithVersions(remoteVersions, remoteFallback),
-		mcp.WithInstructions(framing.RemoteInstructions),
+		mcp.WithInstructions(framing.RemoteInstructions()),
 		mcp.WithRemote(remoteBatchMembers, remoteBatchReplyBytes),
 	)
 }

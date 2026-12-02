@@ -186,12 +186,12 @@ func (m *ccMode) Run(ctx context.Context) error {
 	in, out := m.cfg.stdio()
 	if m.bus != nil {
 		srv := mcp.NewServer(m.bus, in, out,
-			mcp.WithServerName(channel.ServerName), mcp.WithInstructions(framing.InstructionsNoPush))
+			mcp.WithServerName(channel.ServerName), mcp.WithInstructions(framing.InstructionsNoPush()))
 		err := serveConnected(ctx, m.connect, srv.Serve)
 		m.removeMinted()
 		return err
 	}
-	srv := channel.NewServer(newAPIBus(m.cfg, m.link), in, out, mcp.WithInstructions(framing.Instructions))
+	srv := channel.NewServer(newAPIBus(m.cfg, m.link), in, out, mcp.WithInstructions(framing.Instructions()))
 
 	followCtx, stopFollow := context.WithCancel(ctx)
 	defer stopFollow()

@@ -475,10 +475,10 @@ Commit: `refactor(framing): keep the usage rules as a list`
 **Files:**
 - Modify: `internal/framing/framing.go`, `internal/framing/framing_test.go`, `internal/adapter/cc.go`, `internal/adapter/generic.go`, `internal/adapter/cc_off_test.go`, `internal/broker/mcp.go`, `internal/broker/mcp_test.go`, `internal/channel/channel_test.go`, `internal/version/version.go`, `internal/version/version_test.go`
 
-- [ ] `framing.Preamble`, `framing.Rules()` (a copy) and the functions `Instructions()`, `InstructionsNoPush()`, `RemoteInstructions()` per "Canonical instructions and the generator"; every caller switched, its text unchanged
-- [ ] `version.Dev`, `version.IsDev`, `version.EnvPluginVersion`; `Version` defaults to `Dev`
-- [ ] tests: `Instructions()` equals today's literal byte for byte (the literal kept in the test); `InstructionsNoPush()` and `RemoteInstructions()` keep their suffixes; changing the slice `Rules()` returned changes nothing; every rule is one sentence ending in `.` with no newline (the skill renders one bullet each); `IsDev` table
-- [ ] run `go test -race -count=1 ./internal/framing/... ./internal/version/... ./internal/adapter/... ./internal/channel/... ./internal/mcp/... ./internal/broker/...` - must pass before task 2
+- [x] `framing.Preamble`, `framing.Rules()` (a copy) and the functions `Instructions()`, `InstructionsNoPush()`, `RemoteInstructions()` per "Canonical instructions and the generator"; every caller switched, its text unchanged
+- [x] `version.Dev`, `version.IsDev`, `version.EnvPluginVersion`; `Version` defaults to `Dev`
+- [x] tests: `Instructions()` equals today's literal byte for byte (the literal kept in the test); `InstructionsNoPush()` and `RemoteInstructions()` keep their suffixes; changing the slice `Rules()` returned changes nothing; every rule is one sentence ending in `.` with no newline (the skill renders one bullet each); `IsDev` table
+- [x] run `go test -race -count=1 ./internal/framing/... ./internal/version/... ./internal/adapter/... ./internal/channel/... ./internal/mcp/... ./internal/broker/...` - must pass before task 2
 
 ### Task 2: Push only for the development flag, and only for the entry kind of the launch
 
