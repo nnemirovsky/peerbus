@@ -187,6 +187,33 @@ func checkInvocations(path, text string, cmds []cli.Command, bareOK bool) []stri
 	return problems
 }
 
+// checkBoundedPulls reports every pull of text that acks without a --limit.
+// pull acks everything it prints and an agent reads it from a tool result
+// that is cut short when it is long, so an unbounded acking pull could ack
+// messages the agent never saw. --follow (a watcher) and --no-ack are left
+// alone.
+func checkBoundedPulls(path, text string) []string {
+	var problems []string
+	for _, inv := range invocations(text) {
+		var cmd string
+		flags := map[string]bool{}
+		for _, raw := range inv.words {
+			w := strings.Trim(raw, "[]")
+			switch {
+			case strings.HasPrefix(w, "--"):
+				flags[strings.TrimPrefix(strings.SplitN(w, "=", 2)[0], "--")] = true
+			case w == "" || isPlaceholder(w):
+			case cmd == "":
+				cmd = w
+			}
+		}
+		if cmd == "pull" && !flags["follow"] && !flags["no-ack"] && !flags["limit"] {
+			problems = append(problems, fmt.Sprintf("%s:%d: a pull that acks needs --limit, so the agent sees all it acks", path, inv.line))
+		}
+	}
+	return problems
+}
+
 // checkTools reports every bus_ tool name of text that is not in names.
 func checkTools(path, text string, names []string) []string {
 	var problems []string
@@ -393,6 +420,31 @@ func TestInvocationChecks(t *testing.T) {
 	}
 }
 
+// TestBoundedPullCheck: a pull that acks must carry --limit; a follow and a
+// pull without ack need none.
+func TestBoundedPullCheck(t *testing.T) {
+	tests := []struct {
+		name, text string
+		want       bool // a problem
+	}{
+		{"unbounded pull in a fenced block", "```sh\nPEERBUS_SESSION=<session> " + launcherForm + " pull --json\n```", true},
+		{"unbounded bare pull in prose", "run `peerbus pull` now", true},
+		{"bounded pull", "```sh\n" + launcherForm + " pull --json --limit 20\n```", false},
+		{"bounded with =", "`peerbus pull --limit=5`", false},
+		{"follow", "`peerbus pull --follow --json`", false},
+		{"no ack", "`peerbus pull --no-ack`", false},
+		{"another command", "`peerbus peers --json`", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkBoundedPulls("f.md", tc.text)
+			if (len(got) > 0) != tc.want {
+				t.Errorf("problems = %v, want a problem: %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestToolVariableAndFileChecks: an unknown tool, variable or file fails, and
 // a known one passes.
 func TestToolVariableAndFileChecks(t *testing.T) {
@@ -475,6 +527,7 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 		text := readFile(t, p)
 		isSkill := p != snippet
 		problems = append(problems, checkInvocations(p, text, cmds, !isSkill)...)
+		problems = append(problems, checkBoundedPulls(p, text)...)
 		problems = append(problems, checkTools(p, text, names)...)
 		problems = append(problems, checkVariables(p, text, known)...)
 		problems = append(problems, checkFiles(p, text, root)...)

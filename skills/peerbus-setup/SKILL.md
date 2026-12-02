@@ -78,13 +78,20 @@ The secret has one source, a file the agent never prints. One Bash call makes it
 umask 077; d=$(mktemp -d); head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/secret"; echo "$d/secret"
 ```
 
-Shell variables do not survive between Bash calls, so later calls name the printed path:
+Shell variables do not survive between Bash calls, so later calls name the printed path. The default github format signs with the header `X-Peerbus-Signature: sha256=<hex>`:
 
 ```sh
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> < <secret-path>
+```
+
+`--header NAME`, `--prefix TEXT` and `--encoding hex|base64` match a receiver that expects another github-style header. A Standard Webhooks receiver needs `--format standard` and a secret of the form `whsec_<base64>` (the broker refuses any other for that format), so make the file with this call instead and give the receiver that exact string:
+
+```sh
+umask 077; d=$(mktemp -d); printf 'whsec_%s' "$(head -c 32 /dev/urandom | base64)" > "$d/secret"; echo "$d/secret"
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> --format standard < <secret-path>
 ```
 
-`--format github|standard`, `--header NAME`, `--prefix TEXT` and `--encoding hex|base64` match the receiver. The user copies the secret from the file into the receiver, in their own terminal or editor, and says so. Then one call removes the directory by its path, and:
+The user copies the secret from the file into the receiver, in their own terminal or editor, and says so. Then one call removes the directory by its path, and:
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook test
@@ -96,14 +103,14 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook clear
 
 ## 8. A task-runner webhook
 
-When the receiver is a scheduled task in the agent harness, make the secret file of section 7 first, without `webhook set`. Create the task with the harness's scheduling tool:
+When the receiver is a scheduled task in the agent harness, make the hex secret file of section 7 first, without `webhook set`. Create the task with the harness's scheduling tool:
 
 - signature: header `X-Peerbus-Signature`, prefix `sha256=`, encoding `hex`, with the secret the user copies from the file into the harness's secret request;
 - filter: `body.type` equals `message`;
 - dedupe replay key: `{{body.delivery_id}}`;
 - prompt: carry the delivery into the run with `{{body.delivery_id}}`, `{{body.message.attestation.from}}` and `{{body.text}}` between markers, because the run sees only its prompt.
 
-Then run `webhook set` with the task's URL, reading the secret from the same file, and remove the directory.
+The task expects the default github format, so run `webhook set` with the task's URL and no `--format`, reading the secret from the same file, and remove the directory.
 
 ## 9. Remote MCP
 

@@ -30,7 +30,7 @@ Leave out the `PEERBUS_SESSION=<session>` prefix when the session is not known y
 - `cc-push`: messages arrive by themselves as channel events. If a `bus_drain` tool exists, this adapter drains and something else holds the stream; messages go there.
 - `cc-drain`: call `bus_drain` at the start of a task and before finishing. With no `bus_drain` tool the adapter was started for push and its stream ended: ask the user to reconnect `/mcp`.
 - `follow`: another process follows the session; read its output.
-- `pull`: run `pull` (below) when you need messages.
+- `pull`: when you need messages, run the bounded `pull --json --limit 20` (below) and run it again while it prints 20 messages. `pull` acks everything it prints, and a long tool result is cut short, so an unbounded pull could ack messages you never saw.
 
 ## The session
 
@@ -62,7 +62,7 @@ PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" subscribe <
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" unsubscribe <topic>
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" topic list
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" pull --json
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" pull --json --limit 20
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" message get <id>
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" verify <id>
 ```
