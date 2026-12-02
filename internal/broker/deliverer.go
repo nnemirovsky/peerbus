@@ -483,7 +483,7 @@ func (w *worker) settle(ctx context.Context, p *posting, status int, postErr err
 // and the sink must stay: its row is still active, and a worker that left it
 // would leave a webhook that nothing delivers to and nothing starts again
 // before a restart. The caller backs off and the next step comes to the
-// disable again. rawURL is shown in the log redacted, when it is known.
+// disable again. rawURL is named in the log through logURL, when it is known.
 func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string) error {
 	disabled, err := s.store.DisableWebhook(id, reason)
 	if err != nil {
@@ -492,7 +492,7 @@ func (s *Service) disableWebhook(key store.SessionKey, id, reason, rawURL string
 	}
 	if disabled {
 		s.auditEvent(webhookDisableEvent{Session: key.Peer(), Reason: reason})
-		s.log.Warn("webhook disabled", "session", key.Peer(), "url", redactURL(rawURL), "reason", reason)
+		s.log.Warn("webhook disabled", "session", key.Peer(), "url", logURL(rawURL), "reason", reason)
 	}
 	return nil
 }

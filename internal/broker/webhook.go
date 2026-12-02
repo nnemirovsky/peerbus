@@ -124,10 +124,11 @@ func (s *Service) loadWebhooks() error {
 	return nil
 }
 
-// redactURL shortens a webhook URL for display: the query becomes "?…" and a
-// path of more than two segments is cut after the second, followed by "/…".
-// A receiver's token often sits in the path or the query. A value that is no
-// URL gives "".
+// redactURL shortens a webhook URL for its owner (show and the replies of
+// set): the query becomes "?…" and a path of more than two segments is cut
+// after the second, followed by "/…". A receiver's token often sits in the
+// path or the query. A log names the URL through logURL, which keeps no part
+// of the path. A value that is no URL gives "".
 func redactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -138,6 +139,26 @@ func redactURL(raw string) string {
 		path = "/" + strings.Join(segments[:2], "/") + "/…"
 	}
 	out := u.Scheme + "://" + u.Host + path
+	if u.RawQuery != "" || u.ForceQuery {
+		out += "?…"
+	}
+	return out
+}
+
+// logURL names a webhook URL in a log line: the scheme and the host, then
+// "/…" when the URL has a path and "?…" when it has a query. No part of the
+// path or the query reaches a log, because a receiver's token can sit in any
+// path segment; the owner sees more of it in show (redactURL). A value that
+// is no URL gives "".
+func logURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	out := u.Scheme + "://" + u.Host
+	if path := u.EscapedPath(); path != "" && path != "/" {
+		out += "/…"
+	}
 	if u.RawQuery != "" || u.ForceQuery {
 		out += "?…"
 	}
@@ -285,7 +306,7 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
 	s.auditEvent(webhookSetEvent{Session: key.Peer(), Host: strings.ToLower(spec.url.Hostname()), Format: spec.sig.Format})
-	s.log.Info("webhook set", "session", key.Peer(), "format", spec.sig.Format, "url", redactURL(req.URL))
+	s.log.Info("webhook set", "session", key.Peer(), "format", spec.sig.Format, "url", logURL(req.URL))
 	return wire.WebhookReply{Webhook: webhookInfo(row, req.URL, "")}, nil
 }
 

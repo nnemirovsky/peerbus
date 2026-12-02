@@ -1437,7 +1437,10 @@ the logs carry only one of `status <code>`, `timeout`, `dns lookup failed`,
 `connection refused`, `connection failed`, `tls handshake failed`, `redirect
 not followed`, `destination not allowed` and `token no longer works`. The
 URL, the secret and the receiver's answer body appear in no error, log or
-reply.
+reply. The owner's `show` and `set` reply carry the URL shortened (`url`
+above); a log line names it by its scheme and host alone, with `/…` for a
+path and `?…` for a query, so no path segment reaches a log, and the audit
+row of a set records the host only.
 
 ### 16.2 The delivery
 

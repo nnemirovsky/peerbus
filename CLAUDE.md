@@ -479,8 +479,10 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   again. A request in the stateless 2026-07-28 shape is answered in that shape;
   the stdio server never enables it and its `tools/list` is pinned by a golden.
 - **Webhook URLs and secrets never leave the process.** They are sealed at rest
-  (AAD names id, session and field), shown shortened, and errors, logs and
-  replies carry only the classified class (`webhook.ErrorClass`). The
+  (AAD names id, session and field), shown shortened to their owner
+  (`redactURL`), named in a log by scheme and host alone (`logURL`, no path
+  segment), and errors, logs and replies carry only the classified class
+  (`webhook.ErrorClass`). The
   destination check runs on the address being dialed, with no proxy and no
   redirect.
 

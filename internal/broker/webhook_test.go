@@ -789,6 +789,57 @@ func TestRedactURL(t *testing.T) {
 	}
 }
 
+func TestLogURL(t *testing.T) {
+	cases := map[string]string{
+		"https://hooks.example/":                   "https://hooks.example",
+		"https://hooks.example":                    "https://hooks.example",
+		"https://hooks.example/a":                  "https://hooks.example/…",
+		"https://hooks.example/a/b/c":              "https://hooks.example/…",
+		"https://hooks.example:8443/a/b/c?token=x": "https://hooks.example:8443/…?…",
+		"https://hooks.example?token=x":            "https://hooks.example?…",
+		"https://hooks.example/?":                  "https://hooks.example?…",
+		"http://127.0.0.1:9/hook/SECRET?a=1&b=2":   "http://127.0.0.1:9/…?…",
+		"://nonsense":                              "",
+		"":                                         "",
+		"/relative/path":                           "",
+	}
+	for in, want := range cases {
+		if got := logURL(in); got != want {
+			t.Errorf("logURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestWebhook_LogsNoPartOfThePath: a token in the first or the second path
+// segment, or in the query, of a webhook URL reaches no log line or audit row,
+// on the set and on the disable; the log names the scheme and the host only.
+// The owner's show still has the two segments, as section 16 says.
+func TestWebhook_LogsNoPartOfThePath(t *testing.T) {
+	tb := hookBroker(t)
+	rcv := newReceiver(t)
+	rcv.setStatus(http.StatusGone)
+	tb.runBackground(t)
+	tb.mailTo(t, "to a gone endpoint")
+	hookURL := rcv.URL + "/SEGONETOKEN/SEGTWOTOKEN?key=QUERYTOKEN"
+	info := tb.mustSetHook(t, "alice", "laptop", hookURL)
+	if want := rcv.URL + "/SEGONETOKEN/SEGTWOTOKEN?…"; info.URL != want {
+		t.Errorf("the owner sees %q, want %q", info.URL, want)
+	}
+	waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+
+	logs := tb.log.String()
+	for _, line := range []string{"webhook set", "webhook disabled"} {
+		if !strings.Contains(logs, line) {
+			t.Fatalf("the log has no %q line:\n%s", line, logs)
+		}
+	}
+	if want := "url=" + rcv.URL + "/…?…"; strings.Count(logs, want) != 2 {
+		t.Errorf("the log names the URL other than %q on the set and the disable:\n%s", want, logs)
+	}
+	assertNoSecret(t, "the log and the audit", logs+strings.Join(tb.auditEvents(t), "\n"),
+		"SEGONETOKEN", "SEGTWOTOKEN", "QUERYTOKEN")
+}
+
 func TestWebhookDisableEventEncoding(t *testing.T) {
 	got, err := encodeAuditEvent(webhookDisableEvent{Session: "alice/laptop", Reason: "status 410"})
 	if err != nil {
