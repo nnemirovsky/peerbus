@@ -828,6 +828,65 @@ func TestWebhook_DeleteWaitsForASetInFlight(t *testing.T) {
 	}
 }
 
+// TestDeliverer_RecreatedSessionGetsNoStalePage: a set for a new session of
+// the same name, between the store delete of the old session and the hub
+// update, reuses the sink of the old webhook while its worker holds a page
+// read for the deleted session. The worker drops that page: the new webhook
+// gets only what the new session receives, never the inbox the delete
+// removed.
+func TestDeliverer_RecreatedSessionGetsNoStalePage(t *testing.T) {
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	var tb *testBroker
+	var alice Caller
+	var fresh *receiver
+	var armed atomic.Bool
+	var once sync.Once
+	hooks := streamHooks{
+		sessionDeleted: func(k store.SessionKey) {
+			if k != key || !armed.Load() {
+				return
+			}
+			once.Do(func() {
+				if _, err := tb.svc.SessionEnsure(alice, wire.SessionEnsureRequest{Session: key.Name}); err != nil {
+					t.Errorf("SessionEnsure: %v", err)
+					return
+				}
+				req := wire.WebhookSetRequest{Session: key.Name, URL: fresh.hookURL(), Secret: webhookSecret}
+				if _, err := tb.svc.WebhookSet(alice, req); err != nil {
+					t.Errorf("WebhookSet: %v", err)
+				}
+			})
+		},
+	}
+	tb = hookBroker(t, withStreamHooks(hooks))
+	alice = Caller{Login: key.Login, TokenHash: identity.HashToken(tb.token(t, key.Login))}
+	old := newReceiver(t)
+	fresh = newReceiver(t)
+	entered, _ := old.blockRequests(t)
+	tb.mailTo(t, "one, for the deleted session")
+	tb.mailTo(t, "two, for the deleted session")
+	tb.mustSetHook(t, key.Login, key.Name, old.hookURL())
+	tb.runBackground(t)
+	// The worker holds the page of both records and posts the first.
+	waitEntered(t, entered)
+
+	armed.Store(true)
+	if err := tb.deleteAs(alice, key.Name); err != nil {
+		t.Fatalf("SessionDelete: %v", err)
+	}
+	if got := tb.svc.hub.sink(key); got != wire.SinkWebhook {
+		t.Fatalf("sink of the new session = %q, want %q", got, wire.SinkWebhook)
+	}
+	id := tb.mailTo(t, "three, for the new session")
+	if got := fresh.waitRequests(t, 1)[0].decode(t).Message.ID; got != id {
+		t.Fatalf("the new webhook got %s first, want %s: the worker posted a record of the deleted session", got, id)
+	}
+	waitUntil(t, "the new session drained", func() bool { return len(tb.unread(t, key.Login, key.Name)) == 0 })
+	if got := hookIDs(t, fresh.requests()); !slices.Equal(got, []string{id}) {
+		t.Errorf("the new webhook got %v, want only %s", got, id)
+	}
+}
+
 // rawDB opens the database of a test broker a second time, for a test that
 // makes the store fail in a way no API reaches.
 func rawDB(t *testing.T, tb *testBroker) *sql.DB {

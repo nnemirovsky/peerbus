@@ -85,8 +85,12 @@ type worker struct {
 	sink *webhookSink
 	key  store.SessionKey
 	// page holds the records read and not delivered yet; the first is the one
-	// being delivered.
-	page []store.MessageRow
+	// being delivered. pageOf is the generation (webhook row id) it was read
+	// for: a page of another generation is dropped before the next record,
+	// because the new generation can belong to a session deleted and created
+	// again under the same name, whose records the old page is not.
+	page   []store.MessageRow
+	pageOf string
 	// fails counts the failed deliveries in a row, for the backoff.
 	fails int
 }
@@ -308,7 +312,7 @@ func (w *worker) prepare(ctx context.Context, id string, owner Caller) (*posting
 		return nil, outBackoff
 	}
 
-	next, out, err := w.nextRecord()
+	next, out, err := w.nextRecord(id)
 	if err != nil {
 		s.log.Warn("webhook records not read", "session", w.key.Peer(), "err", err)
 		return nil, outBackoff
@@ -337,14 +341,22 @@ func (w *worker) liveRow(id string) (row store.Webhook, out outcome, ok bool) {
 	return row, outProgress, true
 }
 
-// nextRecord returns the record to deliver next, handed to the session. It
-// reads under the placement lock of the session, so a cursor is never placed
-// halfway through: the page, the rewind counts and the replays belong to one
-// placement. A record that fails rule 1 is handed, acked and logged here, and
-// nothing is returned for it.
-func (w *worker) nextRecord() (*posting, outcome, error) {
+// nextRecord returns the record to deliver next for the generation id, handed
+// to the session. It reads under the placement lock of the session, so a
+// cursor is never placed halfway through: the page, the rewind counts and the
+// replays belong to one placement. A page kept from another generation is
+// dropped and read again, and so is the failure count of the backoff: a set
+// can reuse the sink for a session deleted and created again under the same
+// name, and the old page holds records of the deleted session (an inbox the
+// delete removed, a broadcast from before the new session existed). A record
+// that fails rule 1 is handed, acked and logged here, and nothing is returned
+// for it.
+func (w *worker) nextRecord(id string) (*posting, outcome, error) {
 	s := w.s
 	defer s.hub.holdPlacement(w.key)()
+	if w.pageOf != id {
+		w.page, w.pageOf, w.fails = nil, id, 0
+	}
 	if len(w.sink.takeResets()) > 0 {
 		w.page = nil
 	}
