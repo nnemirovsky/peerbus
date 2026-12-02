@@ -77,13 +77,16 @@ type statusIdentity struct {
 	LoggedIn bool `json:"logged_in"`
 	// Refused says the broker refused the token: it is revoked, expired or
 	// not this broker's.
-	Refused   bool       `json:"refused,omitempty"`
-	Login     string     `json:"login,omitempty"`
-	Provider  string     `json:"provider,omitempty"`
-	Via       string     `json:"via,omitempty"`
-	TokenFrom string     `json:"token_from,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	Refused bool `json:"refused,omitempty"`
+	// CheckFailed says the token could not be checked for a reason that may
+	// pass (a timeout, a broker error): whether it works is unknown.
+	CheckFailed bool       `json:"check_failed,omitempty"`
+	Login       string     `json:"login,omitempty"`
+	Provider    string     `json:"provider,omitempty"`
+	Via         string     `json:"via,omitempty"`
+	TokenFrom   string     `json:"token_from,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	Error       string     `json:"error,omitempty"`
 }
 
 type statusSession struct {
@@ -267,11 +270,8 @@ func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved,
 	who, err := c.WhoAmI(ctx)
 	if err != nil {
 		id.Error = err.Error()
-		if wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden) {
-			id.Refused = true
-		} else {
-			rep.Session.LookupFailed = true
-		}
+		id.Refused = wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden)
+		id.CheckFailed = !id.Refused
 		return
 	}
 	id.LoggedIn = true

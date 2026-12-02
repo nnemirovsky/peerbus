@@ -29,7 +29,7 @@ func modeOf(rep statusReport) string {
 		return modeBrokerIncompat
 	case rep.Identity.Refused:
 		return modeSetupNeeded
-	case rep.Session.LookupFailed:
+	case rep.Identity.CheckFailed, rep.Session.LookupFailed:
 		return modeBrokerUnreachable
 	case !rep.Identity.LoggedIn:
 		return modeSetupNeeded

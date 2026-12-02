@@ -296,7 +296,8 @@ Other plugin notes: `not running under the plugin`, `the binary is a development
 
 - `broker.incompatible`: the broker answered `info` with another protocol version, or `GET /v2/info` came back as a `*wire.Error` with HTTP status 404 (a v1 broker, or no peerbus v2 broker at that address). Both count as reached (`broker.reachable` true); `reachable` is false only for a network error, a timeout or any other status.
 - `identity.refused`: `WhoAmI` failed with `wire.CodeUnauthorized` or `wire.CodeForbidden`.
-- `session.lookup_failed`: the session part could not be looked up for a reason that may pass: `WhoAmI` failed with anything but a refused token, or `SessionList`, `WebhookShow` or `Subscriptions` failed with anything but `unknown_session` (the `unknown_webhook` and `not_found` answers stay "no webhook", as in `statusWebhook` today).
+- `identity.check_failed`: `WhoAmI` failed with anything else (a reason that may pass). Each part reports its own failure: the session part is then not looked up, and its `lookup_failed` stays false. (Review fix: an earlier revision wrote this failure into `session.lookup_failed`.)
+- `session.lookup_failed`: the session part could not be looked up for a reason that may pass: `SessionList`, `WebhookShow` or `Subscriptions` failed with anything but `unknown_session` (the `unknown_webhook` and `not_found` answers stay "no webhook", as in `statusWebhook` today).
 
 **Mode** (`mode`, one string; the first matching row wins; "plugin" means `versions.plugin.state` is not `none`):
 
@@ -306,7 +307,7 @@ Other plugin notes: `not running under the plugin`, `the binary is a development
 | `broker-unreachable` | `broker.reachable` false: `info` failed with a network error, a timeout or a status other than 404 | if `bus_peers` worked, the shell is sandboxed away from the broker: say so and use the `bus_*` tools; otherwise tell the user; nothing is lost, messages wait |
 | `broker-incompatible` | `broker.incompatible` | load `peerbus-setup`: the broker and this binary speak different protocols; one of them needs an upgrade |
 | `setup-needed` | `identity.refused` | load `peerbus-setup` (log in again) |
-| `broker-unreachable` | `session.lookup_failed` | as above: retry later, do not bind or set up anything |
+| `broker-unreachable` | `identity.check_failed` or `session.lookup_failed` | as above: retry later, do not bind or set up anything |
 | `no-session` | logged in, and no session is named, or the broker says it does not exist | under the plugin pass `PEERBUS_SESSION` from `bus_peers`' `self`; otherwise `peerbus-setup` (`session use`) |
 | `webhook` | the session's sink is `webhook` | messages go to the webhook; do not drain or pull; check `session.webhook.state` |
 | `cc-push` | plugin, and the sink is `stream` | messages arrive by themselves as channel events; if a `bus_drain` tool exists, this adapter drains and something else (a `pull --follow`) holds the stream: messages go there; with no `bus_*` tools the adapter is not running in this session and another process holds the stream |
@@ -325,7 +326,7 @@ The launcher exports `PEERBUS_PLUGIN_VERSION` for every command, the usage skill
 - `mode`, `problems[]`, `version`
 - `versions.plugin.version|state|note`, `versions.binary.version|state|note`, `versions.broker.version|state|note`
 - `broker.url`, `broker.reachable`, `broker.incompatible`, `broker.error`, `broker.mismatch`, `broker.require_signed`
-- `identity.logged_in`, `identity.refused`, `identity.login`, `identity.error`
+- `identity.logged_in`, `identity.refused`, `identity.check_failed`, `identity.login`, `identity.error`
 - `session.name`, `session.peer`, `session.exists`, `session.sink`, `session.lookup_failed`, `session.error`, `session.webhook.state|url|failures|last_ok_at|last_error|disabled_at|disabled_reason|inactive_reason`
 - `subscriptions[].log`, `subscriptions[].unread`
 - `signing.ssh_fingerprint`, `signing.ssh_published`, `signing.ssh_error`, `signing.accept`, `signing.sender_keys`, `signing.pins.keys`, `signing.pins.logins`
@@ -531,7 +532,7 @@ Commit: `feat(cli): report the receive mode, push health and pins in status`
 - Modify: `internal/cli/status.go`, `internal/cli/status_test.go`
 - Create: `internal/cli/statusmode.go`, `internal/cli/statusmode_test.go`
 
-- [x] the classified errors per "Classified errors": `broker.incompatible` in `statusBroker`, `identity.refused` in `statusIdentity`, `session.lookup_failed` in `statusSession` and `statusWebhook`
+- [x] the classified errors per "Classified errors": `broker.incompatible` in `statusBroker`, `identity.refused` and `identity.check_failed` in `statusIdentity`, `session.lookup_failed` in `statusSession` and `statusWebhook`
 - [x] `modeOf(report) string` per the mode table; `mode` in the report; the plugin hint in `session.error`
 - [x] the webhook health line; `signing.pins` from `pins.json` for the resolved broker and its human line
 - [x] tests: the mode table row by row from constructed reports (each of the nine values, first match wins, a `WhoAmI` timeout and a failed `SessionList` read `broker-unreachable` not `setup-needed` or `no-session`, a refused token reads `setup-needed`, a protocol mismatch and an `info` 404 read `broker-incompatible`, an inactive and a disabled webhook read as no sink); `TestStatusJSONContract`: a filled report encodes every path of "The `--json` contract" (renaming one fails), and an empty report leaves out only allowed paths; the human webhook line with every part and with empty parts left out; pins none, one login, several, a corrupt `pins.json` as a problem; an end-to-end `status --json` against the package's test broker for `pull`, `follow` (a follower attached), `webhook`, `cc-drain` (`PEERBUS_PLUGIN_VERSION` through `Env.Getenv`) and `setup-needed` with a revoked token

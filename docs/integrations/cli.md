@@ -164,7 +164,7 @@ applies wins:
 | `mode` | Meaning |
 | --- | --- |
 | `setup-needed` | no broker address, no token, or the broker refused the token: install, log in |
-| `broker-unreachable` | `info` failed (network, timeout, a status other than 404), or the session could not be looked up for a reason that may pass |
+| `broker-unreachable` | `info` failed (network, timeout, a status other than 404), or the token or the session could not be checked for a reason that may pass |
 | `broker-incompatible` | the broker speaks another protocol version, or the address is no v2 broker (`GET /v2/info` answered 404) |
 | `no-session` | logged in, but no session is named, or the broker has none of that name |
 | `webhook` | the session's sink is a webhook (see `session.webhook.state` for its health) |
@@ -196,7 +196,7 @@ or dropped):
 - `broker.url`, `reachable`, `incompatible`, `error`, `mismatch`,
   `require_signed`; also `url_from`, `protocol_version`, `broker_version` and
   `provider`
-- `identity.logged_in`, `refused`, `login`, `error`
+- `identity.logged_in`, `refused`, `check_failed`, `login`, `error`
 - `session.name`, `peer`, `exists`, `sink`, `lookup_failed`, `error` and
   `session.webhook.state|url|failures|last_ok_at|last_error|disabled_at|disabled_reason|inactive_reason`
 - `subscriptions[].log`, `subscriptions[].unread`
@@ -211,11 +211,12 @@ they have no value. These are always present: `mode`, `version`,
 `session.attached`, `session.sink`, `subscriptions` (an empty array),
 `signing.hmac`, `signing.accept`, `signing.sender_keys` and `signing.pins`.
 
-**Classified errors.** `status` records three failure classes as booleans, so
+**Classified errors.** `status` records four failure classes as booleans, so
 a reader does not parse strings: `broker.incompatible` (another protocol, or a
 404 from `/v2/info`), `identity.refused` (`unauthorized` or `forbidden` from
-`whoami`) and `session.lookup_failed` (the session could not be looked up for a
-reason that may pass). `broker.reachable` is false only for a network error, a
+`whoami`), `identity.check_failed` (`whoami` failed for a reason that may pass)
+and `session.lookup_failed` (the session could not be looked up for a reason
+that may pass). `broker.reachable` is false only for a network error, a
 timeout or a status other than 404.
 
 The `ssh_key` setting is shown only when it is a fingerprint or names a file.

@@ -68,8 +68,8 @@ func TestModeOf(t *testing.T) {
 			r.Identity = statusIdentity{TokenFrom: SourceFile, Refused: true}
 		}, modeSetupNeeded},
 		{"whoami timeout is not setup", func(r *statusReport) {
-			r.Identity = statusIdentity{TokenFrom: SourceFile}
-			r.Session = statusSession{Name: "laptop", LookupFailed: true}
+			r.Identity = statusIdentity{TokenFrom: SourceFile, CheckFailed: true}
+			r.Session = statusSession{Name: "laptop", Error: "cannot look the session up without a working login"}
 		}, modeBrokerUnreachable},
 		{"failed session list is not no-session", func(r *statusReport) {
 			r.Session = statusSession{Name: "laptop", LookupFailed: true}
@@ -159,7 +159,7 @@ var contractPaths = []string{
 	"versions.binary.version", "versions.binary.state", "versions.binary.note",
 	"versions.broker.version", "versions.broker.state", "versions.broker.note",
 	"broker.url", "broker.reachable", "broker.incompatible", "broker.error", "broker.mismatch", "broker.require_signed",
-	"identity.logged_in", "identity.refused", "identity.login", "identity.error",
+	"identity.logged_in", "identity.refused", "identity.check_failed", "identity.login", "identity.error",
 	"session.name", "session.peer", "session.exists", "session.sink", "session.lookup_failed", "session.error",
 	"session.webhook.state", "session.webhook.url", "session.webhook.failures", "session.webhook.last_ok_at",
 	"session.webhook.last_error", "session.webhook.disabled_at", "session.webhook.disabled_reason",
@@ -175,7 +175,7 @@ var mayBeAbsent = map[string]bool{
 	"problems[]": true, "versions.plugin.version": true, "versions.plugin.note": true,
 	"versions.binary.note": true, "versions.broker.version": true, "versions.broker.note": true,
 	"broker.incompatible": true, "broker.error": true, "broker.mismatch": true, "broker.require_signed": true,
-	"identity.refused": true, "identity.login": true, "identity.error": true,
+	"identity.refused": true, "identity.check_failed": true, "identity.login": true, "identity.error": true,
 	"session.name": true, "session.peer": true, "session.lookup_failed": true, "session.error": true,
 	"session.webhook.state": true, "session.webhook.url": true, "session.webhook.failures": true,
 	"session.webhook.last_ok_at": true, "session.webhook.last_error": true, "session.webhook.disabled_at": true,
@@ -197,7 +197,7 @@ func filledReport() statusReport {
 			Broker: statusVersion{Version: "1.0.0", State: versionOK, Note: "n"},
 		},
 		Broker:   statusBroker{URL: "http://broker.example", Reachable: true, Incompatible: true, Error: "e", Mismatch: "m", RequireSigned: &yes},
-		Identity: statusIdentity{LoggedIn: true, Refused: true, Login: "alice", Error: "e"},
+		Identity: statusIdentity{LoggedIn: true, Refused: true, CheckFailed: true, Login: "alice", Error: "e"},
 		Session: statusSession{
 			Name: "laptop", Peer: "alice/laptop", Exists: true, LookupFailed: true, Sink: wire.SinkWebhook, Error: "e",
 			Webhook: &wire.WebhookInfo{
@@ -425,7 +425,7 @@ func TestStatusModeAgainstABroker(t *testing.T) {
 		env.set(EnvToken, "a-token-this-broker-never-issued-0123456789")
 		env.set(EnvSession, "laptop")
 		rep := statusJSON(t, env)
-		if rep.Mode != modeSetupNeeded || !rep.Identity.Refused || rep.Session.LookupFailed {
+		if rep.Mode != modeSetupNeeded || !rep.Identity.Refused || rep.Identity.CheckFailed || rep.Session.LookupFailed {
 			t.Fatalf("mode = %q, identity = %+v, session = %+v", rep.Mode, rep.Identity, rep.Session)
 		}
 	})
@@ -518,7 +518,8 @@ func TestStatusIncompatibleBroker(t *testing.T) {
 }
 
 // TestStatusLookupFailures: an answer that may pass is no reason to set
-// anything up.
+// anything up. A whoami that fails so is the identity's failure; the session
+// is then not looked up, so its lookup did not fail.
 func TestStatusLookupFailures(t *testing.T) {
 	b := brokertest.New(t)
 	ensureSession(t, b, "laptop")
@@ -539,7 +540,8 @@ func TestStatusLookupFailures(t *testing.T) {
 			e.set(EnvToken, b.Token("alice"))
 			e.set(EnvSession, "laptop")
 			rep := statusJSON(t, e)
-			if !rep.Session.LookupFailed || rep.Mode != modeBrokerUnreachable {
+			whoami := tt.fail == wire.PathWhoAmI
+			if rep.Identity.CheckFailed != whoami || rep.Session.LookupFailed == whoami || rep.Mode != modeBrokerUnreachable {
 				t.Fatalf("mode = %q, identity = %+v, session = %+v", rep.Mode, rep.Identity, rep.Session)
 			}
 			if rep.Identity.Refused {
