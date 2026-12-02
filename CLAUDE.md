@@ -248,7 +248,9 @@ cannot tell; only the push decision reads it. `PEERBUS_BIN` (one explicit
 binary, no fallback) and `PEERBUS_INSTALL_DIR` (where the launcher looks and
 `install.sh` installs, default `~/.local/bin`) are read by the launcher and the
 installer only; both must be absolute paths, and the launcher refuses a
-relative one, which would name a file of the directory it runs in. The binary never reads the last two.
+relative one, which would name a file of the directory it runs in (`is_abs`,
+the same function in both scripts: `/...`, and a drive-letter or UNC path only
+when `uname -s` names the sh of Git for Windows, MSYS2 or Cygwin). The binary never reads the last two.
 
 ## Load-bearing invariants — do NOT break
 

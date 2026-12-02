@@ -230,16 +230,22 @@ func TestInstallPicksTheAsset(t *testing.T) {
 }
 
 func TestInstallRefusesPlatform(t *testing.T) {
-	for _, tc := range []struct{ os, machine string }{
-		{"MINGW64_NT-10.0", "x86_64"},
-		{"Linux", "armv7l"},
+	for _, tc := range []struct {
+		os, machine string
+		env         []string
+	}{
+		{"MINGW64_NT-10.0", "x86_64", nil},
+		// a drive-letter PEERBUS_INSTALL_DIR is absolute there, so the
+		// refusal is the platform's, not a relative path's
+		{"MINGW64_NT-10.0", "x86_64", []string{`PEERBUS_INSTALL_DIR=C:\tools`}},
+		{"Linux", "armv7l", nil},
 	} {
-		t.Run(tc.os+"/"+tc.machine, func(t *testing.T) {
+		t.Run(tc.os+"/"+tc.machine+"/"+strings.Join(tc.env, ","), func(t *testing.T) {
 			e := newInstallEnv(t, tc.os, tc.machine)
 			rel := newRelease(t, nil)
-			r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
-			if r.code != 1 {
-				t.Fatalf("exit %d, want 1: %s", r.code, r.stderr)
+			r := e.run(e.root("0.4.0"), tc.env, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+			if r.code != 1 || !strings.Contains(r.stderr, "no release binary") {
+				t.Fatalf("exit %d, want 1 and no release binary: %s", r.code, r.stderr)
 			}
 			if n := len(rel.requests()); n != 0 {
 				t.Errorf("%d requests made", n)

@@ -37,12 +37,26 @@ while [ $# -gt 0 ]; do
 	shift 2
 done
 
+# is_abs tells whether $1 is an absolute path: /..., and under the sh of Git
+# for Windows, MSYS2 or Cygwin also C:\... or C:/... (a drive letter) and
+# \\server\share\... (UNC), which that sh takes as written; anywhere else those
+# name a file of the current directory
+is_abs() {
+	case $1 in
+	/*) return 0 ;;
+	[A-Za-z]:[\\/]* | [\\/][\\/]*)
+		case $(uname -s 2>/dev/null) in
+		MINGW* | MSYS* | CYGWIN*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
 # the plugin's launcher refuses a relative PEERBUS_INSTALL_DIR, so it is
 # refused here too, whether or not --dir is given
-case ${PEERBUS_INSTALL_DIR:-/} in
-/*) ;;
-*) usage "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it" ;;
-esac
+[ -z "${PEERBUS_INSTALL_DIR:-}" ] || is_abs "$PEERBUS_INSTALL_DIR" ||
+	usage "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it"
 
 # 1. the version: the plugin's own unless given, and nothing but three numbers
 if [ -z "$V" ]; then
@@ -155,14 +169,13 @@ first=$(command -v peerbus 2>/dev/null || true)
 [ -z "$first" ] || first=$(abs "$first")
 plugin=
 if [ -n "${PEERBUS_BIN:-}" ]; then
-	case $PEERBUS_BIN in
-	/*)
+	if is_abs "$PEERBUS_BIN"; then
 		plugin=$(abs "$PEERBUS_BIN")
 		[ "$plugin" = "$target" ] ||
 			printf 'PEERBUS_BIN is set: the plugin runs %s, not %s\n' "$PEERBUS_BIN" "$target"
-		;;
-	*) printf 'PEERBUS_BIN=%s is not an absolute path, which the plugin refuses: set PEERBUS_BIN=%s or unset it where Claude Code is launched\n' "$PEERBUS_BIN" "$target" ;;
-	esac
+	else
+		printf 'PEERBUS_BIN=%s is not an absolute path, which the plugin refuses: set PEERBUS_BIN=%s or unset it where Claude Code is launched\n' "$PEERBUS_BIN" "$target"
+	fi
 else
 	for d in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
 		[ -n "$d" ] || continue

@@ -160,7 +160,8 @@ the launcher and the first-run order are in
   hand-written server entry (`peerbus mcp-config claude`) instead of the
   plugin. `PEERBUS_BIN` points the launcher at a binary outside
   `PEERBUS_INSTALL_DIR`, `~/.local/bin` and `PATH`; it does not replace
-  `sh`.
+  `sh`. Both take a drive-letter path (`C:\tools\peerbus.exe`), a UNC path
+  or the `/c/tools/peerbus.exe` form.
 - **With Go** (the version in `go.mod` or newer):
   `go install github.com/nnemirovsky/peerbus/cmd/peerbus@latest`. A binary
   built this way reports the version `0.0.0-dev`; the plugin's launcher runs
@@ -957,8 +958,8 @@ not `PEERBUS_DB`.
 | `PEERBUS_SESSION` | session name; beats the directory binding |
 | `PEERBUS_PUSH` | `cc` adapter only: `1`/`true`/`on` or `0`/`false`/`off` decides whether it pushes; unset detects the channel flag. Set it on the launch, never in `.mcp.json` |
 | `PEERBUS_SERVER_NAME` | `cc` adapter only: the key of the server in `.mcp.json`, which the channel flag names; default `peerbus` |
-| `PEERBUS_BIN` | the plugin's launcher only: the one binary it runs, an absolute path; no other place is looked at. Set it where Claude Code is launched |
-| `PEERBUS_INSTALL_DIR` | where the launcher looks first and `scripts/install.sh` installs, an absolute path (both refuse a relative one); default `~/.local/bin` |
+| `PEERBUS_BIN` | the plugin's launcher only: the one binary it runs, an absolute path (on Windows also `C:\...` or a UNC path); no other place is looked at. Set it where Claude Code is launched |
+| `PEERBUS_INSTALL_DIR` | where the launcher looks first and `scripts/install.sh` installs, an absolute path (on Windows also `C:\...` or a UNC path; both refuse a relative one); default `~/.local/bin` |
 | `PEERBUS_PLUGIN_VERSION`, `PEERBUS_PLUGIN_ID` | set by the plugin's launcher for the binary it starts (the plugin's version, and its `<plugin>@<marketplace>` when it can tell); never set them by hand |
 
 `credentials.json`, `sessions.json`, `pins.json` (keys pinned per broker and

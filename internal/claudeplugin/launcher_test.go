@@ -365,6 +365,38 @@ func TestLauncherFindsTheBinary(t *testing.T) {
 			t.Errorf("relative ran %v, home ran %v", recorded(t, rec) != nil, recorded(t, recHome) != nil)
 		}
 	})
+	// under the sh of Git for Windows a drive-letter or UNC path is absolute
+	// and taken as written; anywhere else it names a file of the current
+	// directory and is refused like any relative path
+	t.Run("a windows path is absolute only under a windows sh", func(t *testing.T) {
+		cwd, empty, home := resolved(t), resolved(t), resolved(t)
+		win := tools(t)
+		write(t, filepath.Join(win, "uname"), "#!/bin/sh\necho MINGW64_NT-10.0-19045\n", 0o755)
+		rec := filepath.Join(resolved(t), "rec")
+		// on this OS C:\x\peerbus.exe is one file name in the current directory
+		fakeBinary(t, filepath.Join(cwd, `C:\x\peerbus.exe`), good, rec)
+		script := filepath.Join(root, "scripts", "peerbus")
+		for _, tc := range []struct{ name, setting, value, onWindows string }{
+			{"PEERBUS_BIN drive letter", "PEERBUS_BIN", `C:\x\peerbus.exe`, "is not an executable file"},
+			{"PEERBUS_BIN UNC", "PEERBUS_BIN", `\\server\share\peerbus.exe`, "is not an executable file"},
+			{"PEERBUS_INSTALL_DIR drive letter", "PEERBUS_INSTALL_DIR", `C:\x`, `not installed (looked in C:\x, `},
+			{"PEERBUS_INSTALL_DIR forward slashes", "PEERBUS_INSTALL_DIR", `c:/x`, `not installed (looked in c:/x, `},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setting := tc.setting + "=" + tc.value
+				r := launchIn(t, empty, script, env(win, home, nil, setting), "adapter")
+				failed(t, r, tc.onWindows)
+				if strings.Contains(r.stderr, "not an absolute path") {
+					t.Errorf("refused as relative under a windows sh: %q", r.stderr)
+				}
+				r = launchIn(t, cwd, script, env(tl, home, nil, setting), "adapter")
+				failed(t, r, setting+" is not an absolute path")
+			})
+		}
+		if recorded(t, rec) != nil {
+			t.Error("a file of the current directory ran")
+		}
+	})
 	t.Run("the probe gets no stdin", func(t *testing.T) {
 		bin := filepath.Join(resolved(t), "peerbus")
 		// a probe that read its stdin would take the MCP stream's first bytes
@@ -670,5 +702,78 @@ func TestLauncherRootForms(t *testing.T) {
 				t.Errorf("PEERBUS_PLUGIN_ID = %q, want peerbus@peerbus", got)
 			}
 		})
+	}
+}
+
+// isAbs extracts the is_abs function of the script at path.
+func isAbs(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	start := strings.Index(s, "\nis_abs() {\n")
+	if start < 0 {
+		t.Fatalf("%s has no is_abs function", path)
+	}
+	end := strings.Index(s[start:], "\n}\n")
+	if end < 0 {
+		t.Fatalf("%s: is_abs has no end", path)
+	}
+	return s[start+1 : start+end+3]
+}
+
+// TestIsAbs runs the path check of the launcher alone, on every OS with an
+// sh, under a stand-in uname: a drive-letter or UNC path counts as absolute
+// only under the sh of Git for Windows, MSYS2 or Cygwin, which takes it as
+// written. install.sh carries the same function.
+func TestIsAbs(t *testing.T) {
+	fn := isAbs(t, filepath.Join(repoRoot, "scripts", "peerbus"))
+	if other := isAbs(t, filepath.Join(repoRoot, "scripts", "install.sh")); other != fn {
+		t.Fatalf("install.sh has another is_abs:\n%s\nthe launcher's:\n%s", other, fn)
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not on PATH")
+	}
+	// the stand-in uname is a function, so no program of PATH answers
+	script := "uname() { printf '%s\\n' \"$PB_UNAME\"; }\n" + fn + "is_abs \"$PB_PATH\"\n"
+	unames := []string{"Linux", "Darwin", "MINGW64_NT-10.0-19045", "MSYS_NT-10.0-19045", "CYGWIN_NT-10.0-19045"}
+	for _, tc := range []struct {
+		path           string
+		posix, windows bool
+	}{
+		{"/x", true, true},
+		{"//server/share/x", true, true},
+		{`C:\x`, false, true},
+		{"c:/x", false, true},
+		{`\\server\share\x`, false, true},
+		{"rel", false, false},
+		{"./rel", false, false},
+		{"~/rel", false, false},
+		{"C:x", false, false},
+		{`\x`, false, false},
+		{"", false, false},
+	} {
+		for _, u := range unames {
+			want := tc.posix
+			if u != "Linux" && u != "Darwin" {
+				want = tc.windows
+			}
+			cmd := exec.Command(sh, "-c", script)
+			cmd.Env = append(os.Environ(), "PB_UNAME="+u, "PB_PATH="+tc.path)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if err != nil && !errors.As(err, &exit) {
+				t.Fatal(err)
+			}
+			if len(out) != 0 {
+				t.Errorf("%q under %s printed %q", tc.path, u, out)
+			}
+			if got := err == nil; got != want {
+				t.Errorf("is_abs %q under %s = %v, want %v", tc.path, u, got, want)
+			}
+		}
 	}
 }

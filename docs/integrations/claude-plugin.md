@@ -50,7 +50,11 @@ MCP channel. It does this, in order:
    `$PEERBUS_INSTALL_DIR/peerbus`, `~/.local/bin/peerbus` and `peerbus` on
    `PATH`. `PEERBUS_BIN` and `PEERBUS_INSTALL_DIR` must be absolute paths: a
    relative one would name a file of whatever directory the launcher runs in,
-   so it is refused. The install directories come before `PATH`, so a stale binary on
+   so it is refused. Under the `sh` of Git for Windows, MSYS2 or Cygwin
+   (`uname -s` starts with `MINGW`, `MSYS` or `CYGWIN`) a drive-letter path
+   (`C:\...`, `C:/...`) and a UNC path (`\\server\share\...`) are absolute
+   too; on any other system they name a file of the current directory and are
+   refused. The install directories come before `PATH`, so a stale binary on
    `PATH` never shadows the one the install script just put in place.
 4. Runs `<binary> --version` with no stdin (the MCP stream stays for the
    adapter), which must print `peerbus <plugin version>`, and starts the
