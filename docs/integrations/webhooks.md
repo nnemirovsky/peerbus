@@ -54,7 +54,8 @@ at least 16 bytes. The default signature is GitHub style: the
 header `X-Peerbus-Signature: sha256=<hex>`, an HMAC-SHA256 of the raw body.
 `--header`, `--prefix` and `--encoding hex|base64` change it to what the
 receiver expects (an empty prefix is the default `sha256=`; a bare digest
-without a prefix cannot be configured); `--format standard` signs the
+without a prefix cannot be configured; a prefix that starts or ends with a
+space is refused, because HTTP would trim it on the way); `--format standard` signs the
 [Standard Webhooks](https://www.standardwebhooks.com/) way instead
 (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
 

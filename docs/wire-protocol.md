@@ -1395,9 +1395,11 @@ All four calls are authenticated and name the caller's own session.
   `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`,
   `Proxy-Authorization`, `TE`, `Trailer`, `Upgrade`, `Expect`, `webhook-id`,
   `webhook-timestamp`, `webhook-signature` or an `X-Peerbus-*` name other
-  than the default. The prefix is at most 32 printable ASCII characters. A
-  validation error names the field and the rule and never repeats the URL or
-  the secret.
+  than the default. The prefix is at most 32 printable ASCII characters and
+  neither starts nor ends with a space: HTTP trims a leading space from a
+  header value, so the receiver would get another prefix than `show`
+  reports. A validation error names the field and the rule and never
+  repeats the URL or the secret.
 - A `set` replaces the webhook of the session, gives it a new internal
   generation and clears its failures and its disabled state. The URL must be
   allowed by the broker (`destination_not_allowed`, 403, section 16.5).

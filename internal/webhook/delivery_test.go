@@ -331,6 +331,7 @@ func TestNewSignature(t *testing.T) {
 			"github with settings", FormatGitHub, "X-Hub-Signature-256", "v1=", EncodingBase64,
 			Signature{FormatGitHub, "X-Hub-Signature-256", "v1=", EncodingBase64},
 		},
+		{"space inside the prefix", "", "", "v1 sha256=", "", Signature{FormatGitHub, DefaultHeader, "v1 sha256=", DefaultEncoding}},
 		{"standard", FormatStandard, "", "", "", Signature{Format: FormatStandard}},
 	}
 	for _, tt := range ok {
@@ -350,6 +351,9 @@ func TestNewSignature(t *testing.T) {
 		{"reserved header", "", "Trailer", "", "", "header:"},
 		{"long prefix", "", "", strings.Repeat("p", MaxPrefixLen+1), "", "prefix:"},
 		{"control in prefix", "", "", "a\nb", "", "prefix:"},
+		{"leading space in prefix", "", "", " sha256=", "", "prefix:"},
+		{"trailing space in prefix", "", "", "sha256= ", "", "prefix:"},
+		{"prefix of spaces", "", "", "   ", "", "prefix:"},
 		{"encoding", "", "", "", "base32", "encoding:"},
 	}
 	for _, tt := range bad {

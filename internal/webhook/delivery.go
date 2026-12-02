@@ -178,8 +178,10 @@ type Signature struct {
 // NewSignature checks the signature settings of a webhook against "Defaults
 // and limits" and fills in the defaults: format github, and for it the header
 // X-Peerbus-Signature, the prefix "sha256=" (an empty prefix is the default)
-// and the encoding hex. The standard format takes none of the three. An error
-// names the field and the rule and never repeats the value.
+// and the encoding hex. The prefix is printable ASCII with no leading or
+// trailing space, so the receiver gets it byte for byte. The standard format
+// takes none of the three. An error names the field and the rule and never
+// repeats the value.
 func NewSignature(format, header, prefix, encoding string) (Signature, error) {
 	sig := Signature{Format: format, Header: header, Prefix: prefix, Encoding: encoding}
 	switch sig.Format {
@@ -210,6 +212,12 @@ func NewSignature(format, header, prefix, encoding string) (Signature, error) {
 		if c := sig.Prefix[i]; c < 0x20 || c > 0x7e {
 			return sig, errors.New("prefix: printable ASCII only")
 		}
+	}
+	// The prefix is sent as it is set and shown as it is set, so it holds no
+	// byte that HTTP would change on the way: a leading space is trimmed from
+	// a header value, and a trailing one is a mistake no receiver expects.
+	if strings.TrimSpace(sig.Prefix) != sig.Prefix {
+		return sig, errors.New("prefix: no leading or trailing space")
 	}
 	switch sig.Encoding {
 	case "":
