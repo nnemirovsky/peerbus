@@ -671,9 +671,9 @@ Commit: `docs: final pass for the plugin and skills`
 **Files:**
 - Modify: `README.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `docs/integrations/*.md`, `skills/*/SKILL.md` where they drifted
 
-- [ ] re-read README, CLAUDE.md, CONTRIBUTING.md, the guides and both skills against the final code (commands, flags, env vars, file paths, the mode vocabulary, the `--json` contract, the launcher and adapter lines, the push rule); fix drift from review rounds; `go generate ./...` changes no rendered file
-- [ ] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/...` (`TestRenderedFilesAreCurrent` is the drift check)
-- [ ] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
+- [x] re-read README, CLAUDE.md, CONTRIBUTING.md, the guides and both skills against the final code (commands, flags, env vars, file paths, the mode vocabulary, the `--json` contract, the launcher and adapter lines, the push rule); fix drift from review rounds; `go generate ./...` changes no rendered file
+- [x] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/...` (`TestRenderedFilesAreCurrent` is the drift check)
+- [x] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
 
 ## Post-Completion
 
