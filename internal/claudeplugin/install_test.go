@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,8 +126,8 @@ func (e *installEnv) run(script string, extraEnv []string, args ...string) run {
 	}
 	r := run{stdout: out.String(), stderr: errb.String()}
 	if err != nil {
-		ee, ok := err.(*exec.ExitError)
-		if !ok {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
 			e.t.Fatal(err)
 		}
 		r.code = ee.ExitCode()

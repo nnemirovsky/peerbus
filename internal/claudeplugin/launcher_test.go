@@ -2,6 +2,7 @@ package claudeplugin
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,8 +129,8 @@ func launch(t *testing.T, root string, env []string, args ...string) run {
 	}
 	r := run{stdout: out.String(), stderr: errb.String()}
 	if err != nil {
-		ee, ok := err.(*exec.ExitError)
-		if !ok {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
 			t.Fatal(err)
 		}
 		r.code = ee.ExitCode()

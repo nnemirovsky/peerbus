@@ -685,3 +685,17 @@ func unmarshalArgs(raw json.RawMessage, v any) error {
 	}
 	return nil
 }
+
+// ToolNames returns the name of every tool this package can offer, once each
+// and in table order: the names a host can see in tools/list for some bus.
+func ToolNames() []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, t := range tools {
+		if !seen[t.name] {
+			seen[t.name] = true
+			names = append(names, t.name)
+		}
+	}
+	return names
+}

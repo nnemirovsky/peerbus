@@ -610,9 +610,9 @@ Commit: `test(plugin): check that the skills name only commands, flags, tools an
 - Create: `cmd/peerbus/skills_test.go`
 - Modify: `internal/mcp/tools.go` (`ToolNames`), `internal/mcp/core_test.go`
 
-- [ ] `mcp.ToolNames()`; the checks of "Skill drift check" over both skills and the snippet, against `cli.Commands()`
-- [ ] tests: the extractor on fixtures (fenced block, inline span, a pipe, `&&`, a redirection, a trailing comment, `--flag=value`, placeholders, a leading `PEERBUS_SESSION=<session>`, the `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` form); each check fails on a fixture with an unknown command, verb, flag, tool, variable and file, a bare `peerbus` line in a skill's fenced block, and an unquoted description holding `: ` (break each once); the real files pass
-- [ ] **chunk B gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 12
+- [x] `mcp.ToolNames()`; the checks of "Skill drift check" over both skills and the snippet, against `cli.Commands()`
+- [x] tests: the extractor on fixtures (fenced block, inline span, a pipe, `&&`, a redirection, a trailing comment, `--flag=value`, placeholders, a leading `PEERBUS_SESSION=<session>`, the `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` form); each check fails on a fixture with an unknown command, verb, flag, tool, variable and file, a bare `peerbus` line in a skill's fenced block, and an unquoted description holding `: ` (break each once); the real files pass
+- [x] **chunk B gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 12
 
 ### Task 12: The release check
 

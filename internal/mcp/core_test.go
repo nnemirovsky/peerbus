@@ -382,3 +382,20 @@ func TestCoreResponses(t *testing.T) {
 		t.Fatalf("the stdio core answered a response with %q, want -32601 as before", reply)
 	}
 }
+
+// TestToolNames: ToolNames lists each tool once and holds the tools a
+// document may name, so a document can be checked against it.
+func TestToolNames(t *testing.T) {
+	seen := map[string]bool{}
+	for _, n := range mcp.ToolNames() {
+		if seen[n] {
+			t.Errorf("ToolNames lists %s twice", n)
+		}
+		seen[n] = true
+	}
+	for _, want := range []string{"bus_send", "bus_drain", "bus_peers", "bus_webhook_set"} {
+		if !seen[want] {
+			t.Errorf("ToolNames misses %s", want)
+		}
+	}
+}
