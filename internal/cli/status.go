@@ -17,11 +17,38 @@ import (
 type statusReport struct {
 	Version       string              `json:"version"`
 	Problems      []string            `json:"problems,omitempty"`
+	Versions      statusVersions      `json:"versions"`
 	Broker        statusBroker        `json:"broker"`
 	Identity      statusIdentity      `json:"identity"`
 	Session       statusSession       `json:"session"`
 	Subscriptions []wire.Subscription `json:"subscriptions"`
 	Signing       statusSigning       `json:"signing"`
+}
+
+// The states of a part of statusVersions.
+const (
+	versionNone    = "none"
+	versionOK      = "ok"
+	versionDev     = "dev"
+	versionUnknown = "unknown"
+	versionSkew    = "skew"
+)
+
+// statusVersion is one of the three versions a report names. Note is the text
+// of the human line's parenthesis.
+type statusVersion struct {
+	Version string `json:"version,omitempty"`
+	State   string `json:"state"`
+	Note    string `json:"note,omitempty"`
+}
+
+// statusVersions holds the version of the plugin that launched this binary,
+// of the binary and of the broker. None of them is a problem by itself: the
+// protocol check decides whether the broker is compatible.
+type statusVersions struct {
+	Plugin statusVersion `json:"plugin"`
+	Binary statusVersion `json:"binary"`
+	Broker statusVersion `json:"broker"`
 }
 
 type statusBroker struct {
@@ -114,6 +141,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 
 	c := client.New(r.URL, r.Token)
 	reachable := a.statusBroker(ctx, &rep, r, c)
+	rep.Versions = a.statusVersions(rep.Broker)
 	a.statusIdentity(ctx, &rep, r, c, reachable)
 	a.statusSession(ctx, &rep, r, c)
 	a.statusSSH(ctx, &rep, r)
@@ -150,10 +178,44 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	switch {
 	case info.ProtocolVersion != wire.ProtocolVersion:
 		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
-	case info.BrokerVersion != version.Version:
+	case info.BrokerVersion != version.Version && !version.IsDev(info.BrokerVersion) && !version.IsDev(version.Version):
 		b.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, info.BrokerVersion)
 	}
 	return true
+}
+
+// statusVersions works out the three versions of the report. The plugin is
+// "none" when the launcher did not set its variable, or set it to a version
+// other than that of a binary that is not dev (only possible by hand: the
+// launcher never starts such a binary).
+func (a *app) statusVersions(b statusBroker) statusVersions {
+	bin := version.Version
+	v := statusVersions{Binary: statusVersion{Version: bin, State: versionOK}}
+	if version.IsDev(bin) {
+		v.Binary.State = versionDev
+	}
+
+	plugin := a.getenv(version.EnvPluginVersion)
+	switch {
+	case plugin == "" || (!version.IsDev(bin) && plugin != bin):
+		v.Plugin = statusVersion{State: versionNone, Note: "not running under the plugin"}
+	case version.IsDev(bin):
+		v.Plugin = statusVersion{Version: plugin, State: versionDev, Note: "the binary is a development build"}
+	default:
+		v.Plugin = statusVersion{Version: plugin, State: versionOK, Note: "matches the binary"}
+	}
+
+	switch {
+	case !b.Reachable || b.BrokerVersion == "":
+		v.Broker = statusVersion{State: versionUnknown, Note: "not reached"}
+	case version.IsDev(bin) || version.IsDev(b.BrokerVersion):
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionDev, Note: "a development build is involved"}
+	case b.BrokerVersion == bin:
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionOK, Note: "matches the binary"}
+	default:
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionSkew, Note: "differs from the binary " + bin}
+	}
+	return v
 }
 
 func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, reachable bool) {
@@ -274,9 +336,10 @@ func (a *app) printStatus(rep statusReport) {
 	default:
 		p("broker:   %s (%s), protocol %s, version %s, %s provider\n",
 			b.URL, b.URLFrom, b.ProtocolVersion, b.BrokerVersion, b.Provider)
-		if b.Mismatch != "" {
-			p("          version mismatch: %s\n", b.Mismatch)
-		}
+	}
+	printVersions(p, rep.Versions)
+	if b.Mismatch != "" {
+		p("mismatch: %s\n", b.Mismatch)
 	}
 
 	id := rep.Identity
@@ -355,6 +418,24 @@ func (a *app) printStatus(rep statusReport) {
 	if g.KeyWarning != "" {
 		p("warning:  %s\n", g.KeyWarning)
 	}
+}
+
+// printVersions writes the three versions lines, aligned under the first.
+func printVersions(p func(string, ...any), v statusVersions) {
+	line := func(label string, part statusVersion) {
+		shown := part.Version
+		if shown == "" {
+			shown = part.State
+		}
+		if part.Note != "" {
+			p("%s %s (%s)\n", label, shown, part.Note)
+			return
+		}
+		p("%s %s\n", label, shown)
+	}
+	line("versions: plugin", v.Plugin)
+	line("          binary", v.Binary)
+	line("          broker", v.Broker)
 }
 
 // logLabel names a log for a human.

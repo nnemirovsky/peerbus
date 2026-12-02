@@ -500,10 +500,10 @@ Commit: `feat(cli): report plugin, binary and broker versions in status`
 **Files:**
 - Modify: `internal/cli/status.go`, `internal/cli/status_test.go`
 
-- [ ] `statusReport.Versions` per "Versions" with the state rules and notes (`plugin` is `none|ok|dev`); `broker.mismatch` no longer set when a side is dev
-- [ ] human form: the three `versions:` lines, and a `mismatch:` line whenever `broker.mismatch` is set, replace `version mismatch`
-- [ ] tests: every state of each part (plugin none, ok, dev, and a hand-set other value read as none; binary ok/dev; broker unknown/ok/skew/dev), no `problems` entry from versions, `mismatch` for protocol and for non-dev versions only, the human lines including the `mismatch:` line of a broker that answers `info` with another protocol version
-- [ ] run `go test -race -count=1 ./internal/cli/...` - must pass before task 4
+- [x] `statusReport.Versions` per "Versions" with the state rules and notes (`plugin` is `none|ok|dev`); `broker.mismatch` no longer set when a side is dev
+- [x] human form: the three `versions:` lines, and a `mismatch:` line whenever `broker.mismatch` is set, replace `version mismatch`
+- [x] tests: every state of each part (plugin none, ok, dev, and a hand-set other value read as none; binary ok/dev; broker unknown/ok/skew/dev), no `problems` entry from versions, `mismatch` for protocol and for non-dev versions only, the human lines including the `mismatch:` line of a broker that answers `info` with another protocol version
+- [x] run `go test -race -count=1 ./internal/cli/...` - must pass before task 4
 
 ### Task 4: Mode, push health and pins in status
 

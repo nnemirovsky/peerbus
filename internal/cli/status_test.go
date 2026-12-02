@@ -258,39 +258,171 @@ func TestStatusSessionFromBinding(t *testing.T) {
 	}
 }
 
-// TestStatusVersionMismatch: a broker of another version, or of another
-// protocol, is flagged.
+// infoServer answers every request with an info of the given versions.
+func infoServer(t *testing.T, brokerVersion, protocolVersion string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.InfoReply{
+			ProtocolVersion: protocolVersion,
+			BrokerVersion:   brokerVersion,
+			Auth:            wire.InfoAuth{Provider: "static"},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// withBinaryVersion sets the version of this binary for one test.
+func withBinaryVersion(t *testing.T, v string) {
+	t.Helper()
+	old := version.Version
+	version.Version = v
+	t.Cleanup(func() { version.Version = old })
+}
+
+// TestStatusVersionMismatch: a broker of another protocol, or of another
+// version when neither side is a development build, sets the mismatch.
 func TestStatusVersionMismatch(t *testing.T) {
 	tests := []struct {
 		name            string
+		binary          string
 		brokerVersion   string
 		protocolVersion string
 		want            string
 	}{
-		{"other build", "9.9.9", wire.ProtocolVersion, "this binary is " + version.Version + ", the broker 9.9.9"},
-		{"other protocol", version.Version, "v3", "this binary speaks protocol v2, the broker v3"},
-		{"same", version.Version, wire.ProtocolVersion, ""},
+		{"other build", "1.0.0", "9.9.9", wire.ProtocolVersion, "this binary is 1.0.0, the broker 9.9.9"},
+		{"other protocol", "1.0.0", "1.0.0", "v3", "this binary speaks protocol v2, the broker v3"},
+		{"other protocol of a dev build", version.Dev, version.Dev, "v3", "this binary speaks protocol v2, the broker v3"},
+		{"same", "1.0.0", "1.0.0", wire.ProtocolVersion, ""},
+		{"dev binary", version.Dev, "9.9.9", wire.ProtocolVersion, ""},
+		{"dev broker", "1.0.0", version.Dev, wire.ProtocolVersion, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(wire.InfoReply{
-					ProtocolVersion: tt.protocolVersion,
-					BrokerVersion:   tt.brokerVersion,
-					Auth:            wire.InfoAuth{Provider: "static"},
-				})
-			}))
-			t.Cleanup(srv.Close)
+			withBinaryVersion(t, tt.binary)
 			env := newCLIEnv(t)
-			env.set(EnvURL, srv.URL)
+			env.set(EnvURL, infoServer(t, tt.brokerVersion, tt.protocolVersion).URL)
 			rep := statusJSON(t, env)
 			if rep.Broker.Mismatch != tt.want {
 				t.Fatalf("mismatch = %q, want %q", rep.Broker.Mismatch, tt.want)
 			}
+			if len(rep.Problems) != 0 {
+				t.Fatalf("problems = %q", rep.Problems)
+			}
 			out := runCLI(t, env, "status").wantCode(t, 0).stdout
-			if got := strings.Contains(out, "version mismatch: "+tt.want); tt.want != "" && !got {
-				t.Fatalf("human output does not flag the mismatch:\n%s", out)
+			if got := strings.Contains(out, "\nmismatch: "+tt.want+"\n"); tt.want != "" && !got {
+				t.Fatalf("human output has no mismatch line:\n%s", out)
+			}
+			if tt.want == "" && strings.Contains(out, "mismatch:") {
+				t.Fatalf("human output flags a mismatch:\n%s", out)
+			}
+			if strings.Contains(out, "version mismatch") {
+				t.Fatalf("human output has the old wording:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestStatusVersions: the state of each part, and the human lines.
+func TestStatusVersions(t *testing.T) {
+	tests := []struct {
+		name          string
+		binary        string
+		plugin        string
+		brokerVersion string // empty: the broker is not reached
+		want          statusVersions
+		lines         []string
+	}{
+		{
+			name: "plugin matches, broker matches", binary: "1.0.0", plugin: "1.0.0", brokerVersion: "1.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"1.0.0", "ok", "matches the binary"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{"1.0.0", "ok", "matches the binary"},
+			},
+			lines: []string{
+				"versions: plugin 1.0.0 (matches the binary)\n",
+				"          binary 1.0.0\n",
+				"          broker 1.0.0 (matches the binary)\n",
+			},
+		},
+		{
+			name: "no plugin, broker skew", binary: "1.0.0", plugin: "", brokerVersion: "2.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"", "none", "not running under the plugin"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{"2.0.0", "skew", "differs from the binary 1.0.0"},
+			},
+			lines: []string{
+				"versions: plugin none (not running under the plugin)\n",
+				"          broker 2.0.0 (differs from the binary 1.0.0)\n",
+				"mismatch: this binary is 1.0.0, the broker 2.0.0\n",
+			},
+		},
+		{
+			name: "a hand-set plugin version that differs reads as none", binary: "1.0.0", plugin: "3.0.0", brokerVersion: "1.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"", "none", "not running under the plugin"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{"1.0.0", "ok", "matches the binary"},
+			},
+		},
+		{
+			name: "dev binary under the plugin", binary: version.Dev, plugin: "1.0.0", brokerVersion: "1.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"1.0.0", "dev", "the binary is a development build"},
+				Binary: statusVersion{version.Dev, "dev", ""},
+				Broker: statusVersion{"1.0.0", "dev", "a development build is involved"},
+			},
+			lines: []string{
+				"versions: plugin 1.0.0 (the binary is a development build)\n",
+				"          binary 0.0.0-dev\n",
+				"          broker 1.0.0 (a development build is involved)\n",
+			},
+		},
+		{
+			name: "dev broker", binary: "1.0.0", plugin: "1.0.0", brokerVersion: version.Dev,
+			want: statusVersions{
+				Plugin: statusVersion{"1.0.0", "ok", "matches the binary"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{version.Dev, "dev", "a development build is involved"},
+			},
+		},
+		{
+			name: "broker not reached", binary: "1.0.0", plugin: "1.0.0", brokerVersion: "",
+			want: statusVersions{
+				Plugin: statusVersion{"1.0.0", "ok", "matches the binary"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{"", "unknown", "not reached"},
+			},
+			lines: []string{"          broker unknown (not reached)\n"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withBinaryVersion(t, tt.binary)
+			env := newCLIEnv(t)
+			if tt.plugin != "" {
+				env.set(version.EnvPluginVersion, tt.plugin)
+			}
+			if tt.brokerVersion != "" {
+				env.set(EnvURL, infoServer(t, tt.brokerVersion, wire.ProtocolVersion).URL)
+			}
+			rep := statusJSON(t, env)
+			if rep.Versions != tt.want {
+				t.Fatalf("versions = %+v, want %+v", rep.Versions, tt.want)
+			}
+			for _, p := range rep.Problems {
+				if strings.Contains(p, "version") {
+					t.Fatalf("versions made a problem: %q", p)
+				}
+			}
+			out := runCLI(t, env, "status").wantCode(t, 0).stdout
+			for _, line := range tt.lines {
+				if !strings.Contains(out, line) {
+					t.Fatalf("human output lacks %q:\n%s", line, out)
+				}
 			}
 		})
 	}
