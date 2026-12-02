@@ -41,6 +41,13 @@ type Env struct {
 	// Sleep waits for d or until ctx ends. Nil means a real timer. A test
 	// replaces it so that a polling loop needs no real waiting.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Executable returns the path of the running binary. Nil means
+	// os.Executable. `mcp-config` prints it.
+	Executable func() (string, error)
+	// LookPath finds a program on PATH. Nil means exec.LookPath.
+	// `mcp-config` prefers its answer for peerbus when it is the same file
+	// as Executable.
+	LookPath func(file string) (string, error)
 }
 
 // exitError carries an exit code. An empty message prints nothing: the
@@ -201,6 +208,11 @@ func commands() []command {
 			detail: "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] " +
 				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
 			summary: "push the session's messages to a webhook", run: (*app).webhook,
+		},
+		{
+			name:    "mcp-config",
+			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
+			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{

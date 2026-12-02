@@ -1,0 +1,5 @@
+[mcp_servers.peerbus]
+command = "/home/alice/.local/bin/peerbus"
+args = ["adapter", "--adapter=generic"]
+env = { PEERBUS_SESSION = "codex" }
+env_vars = ["PEERBUS_CONFIG_DIR", "PEERBUS_URL", "PEERBUS_TOKEN", "PEERBUS_HMAC_SECRET", "PEERBUS_SSH_KEY", "PEERBUS_ACCEPT", "PEERBUS_GITHUB_API_URL", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "APPDATA"]
