@@ -121,9 +121,9 @@ func TestMCPConfigLookPath(t *testing.T) {
 		t.Skip("a symlink needs privileges on windows")
 	}
 	dir := t.TempDir()
-	real := filepath.Join(dir, "Cellar", "1.2.3", "peerbus")
+	target := filepath.Join(dir, "Cellar", "1.2.3", "peerbus")
 	other := filepath.Join(dir, "other", "peerbus")
-	for _, p := range []string{real, other} {
+	for _, p := range []string{target, other} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +135,7 @@ func TestMCPConfigLookPath(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, link); err != nil {
+	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
@@ -144,13 +144,13 @@ func TestMCPConfigLookPath(t *testing.T) {
 		want string
 	}{
 		{"the same file through a link", func(string) (string, error) { return link, nil }, link},
-		{"another file", func(string) (string, error) { return other, nil }, real},
-		{"a path that does not exist", func(string) (string, error) { return filepath.Join(dir, "gone"), nil }, real},
-		{"not on PATH", notOnPath, real},
+		{"another file", func(string) (string, error) { return other, nil }, target},
+		{"a path that does not exist", func(string) (string, error) { return filepath.Join(dir, "gone"), nil }, target},
+		{"not on PATH", notOnPath, target},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res := runMCPConfig(t, mcpEnv(t), real, tt.look, "stdio", "--session", "agent")
+			res := runMCPConfig(t, mcpEnv(t), target, tt.look, "stdio", "--session", "agent")
 			if res.code != ExitOK {
 				t.Fatalf("exit %d: %s", res.code, res.stderr)
 			}

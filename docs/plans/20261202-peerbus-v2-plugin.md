@@ -538,10 +538,10 @@ Commit: `feat(cli): expose the command table and check each usage line against i
 **Files:**
 - Modify: `internal/cli/cli.go`, `internal/cli/cli_test.go` and the usage strings found wrong
 
-- [ ] the `verbs` field of the table; the unexported hook on `app` that sees every flag set `flagSet` builds; `cli.Commands()` per "Skill drift check"
-- [ ] `TestUsageNamesEveryFlag`; fix the usage lines it reports (`login` `--github-api-url` at least); `peerbus --help` reflects them
-- [ ] tests: `Commands()` holds every client command with its verbs and flags (`status` has `--session`, `mcp-config` has `--name`); the verbs equal the usage line's alternatives; the usage check fails when a flag is added without its usage (break one usage line once and see it fail)
-- [ ] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 7
+- [x] the `verbs` field of the table; the unexported hook on `app` that sees every flag set `flagSet` builds; `cli.Commands()` per "Skill drift check"
+- [x] `TestUsageNamesEveryFlag`; fix the usage lines it reports (`login` `--github-api-url` at least); `peerbus --help` reflects them
+- [x] tests: `Commands()` holds every client command with its verbs and flags (`status` has `--session`, `mcp-config` has `--name`); the verbs equal the usage line's alternatives; the usage check fails when a flag is added without its usage (break one usage line once and see it fail)
+- [x] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 7
 
 ### Task 7: Manifests and the tag check
 

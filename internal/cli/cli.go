@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -100,6 +103,9 @@ var errSilentUsage = &exitError{code: ExitUsage}
 // shares.
 type app struct {
 	env Env
+	// flagHook, when set, sees every flag set flagSet builds. Commands uses
+	// it to learn the flags of each command and verb.
+	flagHook func(name, usage string, fs *flag.FlagSet)
 }
 
 func (a *app) now() time.Time {
@@ -147,7 +153,11 @@ type command struct {
 	usage string
 	// detail is the usage the command itself prints, for a command that says
 	// more there than its line of the list has room for. Empty means usage.
-	detail  string
+	detail string
+	// verbs are the alternatives after the command's name in usage
+	// ("use|show|list|rm"); empty when the command takes none. A test checks
+	// them against usage.
+	verbs   []string
 	summary string
 	run     func(a *app, ctx context.Context, args []string) error
 }
@@ -159,7 +169,7 @@ func commands() []command {
 	return []command{
 		{
 			name:    "login",
-			usage:   "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
 			summary: "log in to a broker", run: (*app).login,
 		},
 		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
@@ -170,15 +180,18 @@ func commands() []command {
 		},
 		{
 			name: "hmac", usage: "hmac set|clear",
+			verbs:   []string{"set", "clear"},
 			summary: "store or remove the shared HMAC secret (read from stdin)", run: (*app).hmac,
 		},
 		{
 			name: "session", usage: "session use|show|list|rm",
+			verbs:   []string{"use", "show", "list", "rm"},
 			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
 			summary: "manage the session of this directory", run: (*app).session,
 		},
 		{
 			name: "key", usage: "key init|show|fetch|pin|unpin|pins",
+			verbs: []string{"init", "show", "fetch", "pin", "unpin", "pins"},
 			detail: "key init [--file PATH] [--comment TEXT] | show | fetch LOGIN [--fresh] | " +
 				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
 			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
@@ -186,6 +199,7 @@ func commands() []command {
 		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",
+			verbs:   []string{"create", "info", "list"},
 			detail:  "topic create NAME | info NAME | list [PREFIX]",
 			summary: "create, inspect or list topics", run: (*app).topic,
 		},
@@ -205,16 +219,21 @@ func commands() []command {
 		},
 		{
 			name: "webhook", usage: "webhook set|show|clear|test",
+			verbs: []string{"set", "show", "clear", "test"},
 			detail: "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] " +
 				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
 			summary: "push the session's messages to a webhook", run: (*app).webhook,
 		},
 		{
 			name:    "mcp-config",
+			verbs:   []string{"claude", "codex", "stdio", "remote"},
 			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
 			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
-		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
+		{
+			name: "message", usage: "message get ID [--json]",
+			verbs: []string{"get"}, summary: "show a message by id", run: (*app).message,
+		},
 		{
 			name: "verify", usage: "verify ID [--json]",
 			summary: "check a stored message against fresh keys of its sender", run: (*app).verify,
@@ -239,6 +258,76 @@ func usageOf(name string) string {
 	}
 	return name
 }
+
+// Command is a client command as the table holds it, with the flags its
+// flag sets define. The skills' drift check reads it.
+type Command struct {
+	// Name is the word that starts the command.
+	Name string
+	// Flags are the flag names (without dashes) the command itself defines,
+	// sorted.
+	Flags []string
+	// Verbs are the alternatives after the name, in table order.
+	Verbs []Verb
+}
+
+// Verb is one alternative after a command's name.
+type Verb struct {
+	// Name is the verb.
+	Name string
+	// Flags are the flag names (without dashes) its flag set defines,
+	// sorted.
+	Flags []string
+}
+
+// flagSetInfo is one flag set a probe saw built.
+type flagSetInfo struct {
+	name, usage string
+	fs          *flag.FlagSet
+}
+
+// probe runs c with args on a silent app and returns every flag set it
+// built. Callers pass -h, so the run ends in the flag parse, before any
+// side effect.
+func probe(c command, args []string) []flagSetInfo {
+	var got []flagSetInfo
+	a := &app{
+		env: Env{Stdout: io.Discard, Stderr: io.Discard},
+		flagHook: func(name, usage string, fs *flag.FlagSet) {
+			got = append(got, flagSetInfo{name: name, usage: usage, fs: fs})
+		},
+	}
+	_ = c.run(a, context.Background(), args)
+	return got
+}
+
+// flagNames returns the sorted names of the flags every set defines.
+func flagNames(sets []flagSetInfo) []string {
+	seen := map[string]bool{}
+	for _, s := range sets {
+		s.fs.VisitAll(func(f *flag.Flag) { seen[f.Name] = true })
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// commandList is Commands, computed once.
+var commandList = sync.OnceValue(func() []Command {
+	var out []Command
+	for _, c := range commands() {
+		cmd := Command{Name: c.name, Flags: flagNames(probe(c, []string{"-h"}))}
+		for _, v := range c.verbs {
+			cmd.Verbs = append(cmd.Verbs, Verb{Name: v, Flags: flagNames(probe(c, []string{v, "-h"}))})
+		}
+		out = append(out, cmd)
+	}
+	return out
+})
+
+// Commands returns every client command with its verbs and the flags its
+// flag sets define, in table order. The flags are collected by running each
+// command and verb with -h, so they cannot drift from the code. The result
+// is shared: do not change it.
+func Commands() []Command { return commandList() }
 
 // Handles reports whether name is a command of this package.
 func Handles(name string) bool {
@@ -322,6 +411,9 @@ func (a *app) flagSet(name, usage string) *flag.FlagSet {
 	fs := flag.NewFlagSet(programName+" "+name, flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 	fs.Usage = func() { _, _ = fmt.Fprintf(a.stderr(), "usage: %s %s\n", programName, usage) }
+	if a.flagHook != nil {
+		a.flagHook(name, usage, fs)
+	}
 	return fs
 }
 
