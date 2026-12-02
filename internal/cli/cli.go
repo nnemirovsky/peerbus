@@ -474,7 +474,7 @@ const (
 	hintNoSession = "no session is set: run `peerbus session use NAME`"
 	// hintNoSessionPlugin is hintNoSession under the plugin, whose adapter
 	// names its own session.
-	hintNoSessionPlugin = "the plugin's adapter names its own session: pass " + EnvSession +
+	hintNoSessionPlugin = "the plugin's adapter names its own session: pass --session (or " + EnvSession + ")" +
 		" with the session part of `self` from `bus_peers`, or bind one with `peerbus session use NAME`"
 )
 
