@@ -462,8 +462,12 @@ installer only. The binary never reads the last two.
   that starts with an assignment glob such as `PEERBUS_SESSION=*` also matches
   `PEERBUS_BIN=...`, which the launcher runs), names `status`, `peers`,
   `topic list`, `message get` or `verify`, and passes the session as
-  `--session`. Calls that change state carry `PEERBUS_SESSION=<session>` in
-  front and are never pre-approved. The skills drift test enforces it.
+  `--session`. A glob also matches every flag after it, so a rule with one
+  is only for a command whose flags (`cli.Commands()`) are all `--json`,
+  `--all` or `--session`; any other command (`status`, which takes `--url`:
+  an env token goes to any address) is approved only as an exact line. Calls
+  that change state carry `PEERBUS_SESSION=<session>` in front and are never
+  pre-approved. The skills drift test enforces it.
 - **One version.** The git tag `vX.Y.Z`, `version` in `.claude-plugin/plugin.json`
   and the `ref` of the marketplace entry are the same, checked by `go run
   ./internal/claudeplugin/gen -check-tag` before the release builds, and the

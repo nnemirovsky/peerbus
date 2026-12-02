@@ -106,10 +106,14 @@ config file.
   `unknown_recipient`. If the delete is lost, the session stays up to its TTL.
 - The usage skill takes the session part of `self` from `bus_peers` and passes
   it to every CLI command that uses one, so a `cd` in the Bash tool cannot
-  point a command at another session: `status` and `peers` as
-  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" <command> --session <session>`,
-  and `send`, `subscribe`, `unsubscribe` and `pull` with
-  `PEERBUS_SESSION=<session>` in front. Claude Code substitutes only the braced
+  point a command at another session: `peers` as
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers --session <session>`, and
+  `send`, `subscribe`, `unsubscribe` and `pull` with
+  `PEERBUS_SESSION=<session>` in front. `status` is the exception: the skill
+  runs the exact `status --json` from the project directory, which reads the
+  binding `session use` made, and checks its `session.name` against `self`.
+  When they differ (a minted session with no binding, or another directory),
+  it runs `status --json --session <session>`, which asks for approval. Claude Code substitutes only the braced
   `${CLAUDE_PLUGIN_ROOT}` in a skill; the Bash tool's environment has no such
   variable.
 - Every command run through the launcher counts as under the plugin, the
@@ -169,7 +173,7 @@ skill.
 
 | Skill | When | `allowed-tools` |
 | --- | --- | --- |
-| `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands in one form each, with nothing in front of `sh`: `status --json [--session *]`, `peers --session *`, `topic list *`, `message get *`, `verify *`. No rule starts with a variable assignment: a glob such as `PEERBUS_SESSION=*` would also match more assignments, `PEERBUS_BIN` among them. Sends, subscriptions and pulls prompt for approval |
+| `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands in one form each, with nothing in front of `sh`: the exact `status --json`, `peers --session *`, `topic list *`, `message get *`, `verify *`. No rule starts with a variable assignment: a glob such as `PEERBUS_SESSION=*` would also match more assignments, `PEERBUS_BIN` among them. A glob also matches every flag after it, so it is kept only on commands whose flags change no address, credential or state (`--json`, `--all`, `--session`); `status` takes `--url` and is approved only as the exact line. `status --json --session <session>`, sends, subscriptions and pulls prompt for approval |
 | `peerbus-setup` | install, login, sessions, keys, modes, webhooks | none: every command prompts |
 
 `allowed-tools` covers only the skill's own Bash calls. Loading the skill and
@@ -177,6 +181,12 @@ calling the `bus_*` tools follow the session's permission mode: in the
 `default` mode both ask first, and a `claude -p` run refuses them unless a rule
 allows them, such as `Skill(peerbus:peerbus)` and
 `mcp__plugin_peerbus_peerbus__bus_peers`.
+
+Known limit: a token in `PEERBUS_TOKEN` goes to any `--url` a command is
+given. Only the stored token is kept to the broker that issued it. Keep
+`PEERBUS_TOKEN` in the environment only where sending it to an address on a
+command line is intended, and approve a prompted command with `--url` only
+when you know the address.
 
 Both skills run the launcher through `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"`
 and never a bare `peerbus`, so a stale binary on `PATH` is not used and the
