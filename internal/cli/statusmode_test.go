@@ -273,6 +273,17 @@ func TestWebhookHealthLine(t *testing.T) {
 			"u, disabled: last ok never, disabled 2026-01-02T03:04:05Z",
 		},
 		{
+			"disabled at a time the broker did not give",
+			wire.WebhookInfo{URL: "u", State: wire.WebhookStateDisabled},
+			"u, disabled: last ok never, disabled at an unknown time",
+		},
+		{
+			// the state decides, as in `webhook show`
+			"a disable time on a webhook that is not disabled",
+			wire.WebhookInfo{URL: "u", State: wire.WebhookStateActive, DisabledAt: &at, DisabledReason: "unauthorized"},
+			"u, active: last ok never",
+		},
+		{
 			"inactive",
 			wire.WebhookInfo{URL: "u", State: wire.WebhookStateInactive, InactiveReason: wire.InactiveKey},
 			"u, inactive: this broker's key cannot open the stored webhook, last ok never",

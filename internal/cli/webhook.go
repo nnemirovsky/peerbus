@@ -169,13 +169,23 @@ func (a *app) printWebhook(h wire.WebhookInfo) {
 	if h.LastError != "" {
 		p("last error: %s\n", h.LastError)
 	}
-	if h.State == wire.WebhookStateDisabled {
-		p("disabled: %s", orUnknown(h.DisabledAt))
-		if h.DisabledReason != "" {
-			p(" (%s)", h.DisabledReason)
-		}
-		p("; run `peerbus webhook set` again to enable it\n")
+	if d, ok := webhookDisabled(h); ok {
+		p("disabled: %s; run `peerbus webhook set` again to enable it\n", d)
 	}
+}
+
+// webhookDisabled words when and why the broker disabled h, and reports
+// whether it did. The state decides, for `webhook show` and the webhook line
+// of `status` alike.
+func webhookDisabled(h wire.WebhookInfo) (string, bool) {
+	if h.State != wire.WebhookStateDisabled {
+		return "", false
+	}
+	d := orUnknown(h.DisabledAt)
+	if h.DisabledReason != "" {
+		d += " (" + h.DisabledReason + ")"
+	}
+	return d, true
 }
 
 func orUnknown(t *time.Time) string {

@@ -281,7 +281,7 @@ New: `version.EnvPluginVersion`, `version.Dev = "0.0.0-dev"` (a version is dev w
 
 No plugin skew state and no skew problem: behind the launcher it cannot happen.
 
-`broker.mismatch` keeps its JSON name and is set for a protocol mismatch, or a version difference where neither side is dev. The human form prints the `versions:` block and, whenever `broker.mismatch` is set, a `mismatch:` line under it (so a protocol mismatch stays visible):
+`broker.mismatch` keeps its JSON name and is set for a protocol mismatch, or a version difference where neither side is dev (exactly when `versions.broker.state` is `skew`: the version text is set from that state, so the rule lives in one place). The human form prints the `versions:` block and, whenever `broker.mismatch` is set, a `mismatch:` line under it (so a protocol mismatch stays visible):
 
 ```
 versions: plugin 0.4.0 (matches the binary)
@@ -317,7 +317,7 @@ Other plugin notes: `not running under the plugin`, `the binary is a development
 
 The launcher exports `PEERBUS_PLUGIN_VERSION` for every command, the usage skill's own `status` too, so through the launcher the mode is never `follow` or `pull`: a CLI-only setup (the server failed or is off, a `pull --follow` in a terminal) reads `cc-drain` or `cc-push`. The usage skill tells these apart by its tools: no `bus_*` tool means the adapter is not running in the session, and it reads with the bounded pull; `docs/integrations/cli.md` states the limit. A record count does not bound bytes (a message may be up to 256 KiB), and no flag makes one huge message fit a tool result; `--limit 5` keeps an ordinary read short, which is why the skills and the snippet use 5, not 20. The CLI cannot see the adapter, so `cc-push` and `cc-drain` describe the broker's view; the skill checks it against the tools the running server offers (`bus_drain` exists exactly when the adapter drains). An inactive or disabled webhook is no sink (plan 3), so such a session reads `cc-drain` or `pull`, and `session.webhook.state` says why its push stopped. The remote MCP is invisible to the CLI: its sessions read `webhook` or `pull`. Under the plugin without a session, `session.error` says: "the plugin's adapter names its own session: pass --session (or PEERBUS_SESSION) with the session part of `self` from `bus_peers`, or bind one with `peerbus session use NAME`".
 
-**Push health** stays in `session.sink` and `session.webhook` (already there, now part of the contract). The human `webhook:` line becomes `webhook:  <url>, <state>: <failures> failures, last ok <time|never>, last error <class>, disabled <time> (<reason>)`, leaving out the parts that are empty.
+**Push health** stays in `session.sink` and `session.webhook` (already there, now part of the contract). The human `webhook:` line becomes `webhook:  <url>, <state>: <failures> failures, last ok <time|never>, last error <class>, disabled <time> (<reason>)`, leaving out the parts that are empty. The `disabled` part is there when the state is `disabled`, the condition `webhook show` uses too (one helper, `webhookDisabled`); a disable time the broker did not give reads `at an unknown time`.
 
 **Pins**: `signing.pins` = `{keys, logins}`: the number of keys pinned for the resolved broker and the sorted logins they belong to (from `pins.json`, read as `Dial` reads it; a corrupt file is the existing `*ConfigError` problem). Human line `pins:     2 keys for alice, bob` or `pins:     none`.
 

@@ -219,9 +219,7 @@ func commands() []command {
 			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
 			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
-		{
-			name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message,
-		},
+		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{
 			name: "verify", usage: "verify ID [--json]",
 			summary: "check a stored message against fresh keys of its sender", run: (*app).verify,
@@ -312,6 +310,12 @@ func flagNames(sets []flagSetInfo) []string {
 // Commands returns every client command with its verbs and the flags its
 // flag sets define, in table order. The flags are collected by running each
 // command and verb with -h, so they cannot drift from the code.
+//
+// Its one caller is the skills' drift check in cmd/peerbus, which reads the
+// skills of the plugin root and cannot reach a test-only seam of this
+// package; so the hook it needs (app.flagHook, nil in every real run, where
+// it costs a nil check per flag set) and Command, Verb and probe are
+// production code.
 func Commands() []Command {
 	var out []Command
 	for _, c := range commands() {

@@ -165,9 +165,12 @@ func (a *app) status(ctx context.Context, args []string) error {
 	}
 
 	c := client.New(r.URL, r.Token)
-	reachable := a.statusBroker(ctx, &rep, r, c)
+	infoOK := a.statusBroker(ctx, &rep, r, c)
 	rep.Versions = a.statusVersions(rep.Broker)
-	a.statusIdentity(ctx, &rep, r, c, reachable)
+	if rep.Broker.Mismatch == "" && rep.Versions.Broker.State == versionSkew {
+		rep.Broker.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, rep.Broker.BrokerVersion)
+	}
+	a.statusIdentity(ctx, &rep, r, c, infoOK)
 	a.statusSession(ctx, &rep, r, c)
 	a.statusSSH(ctx, &rep, r)
 	a.statusPins(&rep, r)
@@ -185,8 +188,10 @@ func (a *app) status(ctx context.Context, args []string) error {
 	return nil
 }
 
-// statusBroker fills the broker part and reports whether the broker
-// answered.
+// statusBroker fills the broker part and reports whether info succeeded. A
+// broker that answered info with 404 is reachable (it answered) but did not
+// give info. A protocol mismatch is set here; a version skew is set from the
+// versions part, which decides it.
 func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c *client.Client) bool {
 	b := &rep.Broker
 	b.URL, b.URLFrom = r.URL, r.URLFrom
@@ -208,12 +213,9 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	b.Reachable = true
 	b.ProtocolVersion, b.BrokerVersion, b.Provider = info.ProtocolVersion, info.BrokerVersion, info.Auth.Provider
 	b.RequireSigned = &info.Signing.RequireSigned
-	switch {
-	case info.ProtocolVersion != wire.ProtocolVersion:
+	if info.ProtocolVersion != wire.ProtocolVersion {
 		b.Incompatible = true
 		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
-	case info.BrokerVersion != version.Version && info.BrokerVersion != version.Dev && version.Version != version.Dev:
-		b.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, info.BrokerVersion)
 	}
 	return true
 }
@@ -252,7 +254,9 @@ func (a *app) statusVersions(b statusBroker) statusVersions {
 	return v
 }
 
-func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, reachable bool) {
+// statusIdentity fills the identity part. infoOK is what statusBroker
+// returned: whoami is asked only of a broker that gave info.
+func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, infoOK bool) {
 	id := &rep.Identity
 	if r.Token == "" {
 		id.Error = r.NoTokenHint()
@@ -260,10 +264,10 @@ func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved,
 	}
 	id.TokenFrom = r.TokenFrom
 	switch {
-	case rep.Broker.Incompatible && !reachable:
+	case rep.Broker.Incompatible && !infoOK:
 		id.Error = "cannot check the token: the broker is not a peerbus v2 broker"
 		return
-	case !reachable:
+	case !infoOK:
 		id.Error = "cannot check the token: the broker is not reachable"
 		return
 	}
@@ -536,12 +540,8 @@ func webhookHealth(h wire.WebhookInfo) string {
 	if h.LastError != "" {
 		parts = append(parts, "last error "+h.LastError)
 	}
-	if h.DisabledAt != nil {
-		d := "disabled " + h.DisabledAt.UTC().Format(time.RFC3339)
-		if h.DisabledReason != "" {
-			d += " (" + h.DisabledReason + ")"
-		}
-		parts = append(parts, d)
+	if d, ok := webhookDisabled(h); ok {
+		parts = append(parts, "disabled "+d)
 	}
 	return out + ": " + strings.Join(parts, ", ")
 }
