@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -270,6 +272,57 @@ func TestForwardedEnvIsRead(t *testing.T) {
 		if strings.HasPrefix(name, "PEERBUS_") && !read[name] {
 			t.Errorf("%s is forwarded but the client does not read it", name)
 		}
+	}
+	// and the other way: every client setting reaches a Codex server, but the
+	// session, which the config sets itself
+	for name := range read {
+		if strings.HasPrefix(name, "PEERBUS_") && name != EnvSession && !slices.Contains(forwardedEnv, name) {
+			t.Errorf("the client reads %s but a Codex server is not given it", name)
+		}
+	}
+}
+
+// TestMCPConfigRemoteURL: the /mcp path goes under the broker's own path,
+// with or without a trailing slash.
+func TestMCPConfigRemoteURL(t *testing.T) {
+	for _, tc := range []struct{ broker, want string }{
+		{"https://broker.example", "https://broker.example/mcp"},
+		{"https://broker.example/", "https://broker.example/mcp"},
+		{"https://broker.example/peerbus", "https://broker.example/peerbus/mcp"},
+		{"https://broker.example/peerbus/", "https://broker.example/peerbus/mcp"},
+	} {
+		env := mcpEnv(t)
+		env.set(EnvURL, tc.broker)
+		r := runMCPConfig(t, env, fakeBinary, notOnPath, "remote", "--session", "remote").wantCode(t, 0)
+		var cfg struct {
+			MCPServers map[string]struct {
+				URL string `json:"url"`
+			} `json:"mcpServers"`
+		}
+		if err := json.Unmarshal([]byte(r.stdout), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.MCPServers["peerbus"].URL; got != tc.want {
+			t.Errorf("broker %s: url = %q, want %q", tc.broker, got, tc.want)
+		}
+	}
+}
+
+// TestMCPConfigExecutableError: a binary that cannot find its own path
+// prints no config.
+func TestMCPConfigExecutableError(t *testing.T) {
+	env := mcpEnv(t)
+	var stdout, stderr bytes.Buffer
+	code := RunContext(context.Background(), []string{"mcp-config", "stdio", "--session", "agent"}, Env{
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		Getenv:     func(k string) string { return env.vars[k] },
+		Cwd:        env.cwd,
+		Executable: func() (string, error) { return "", errors.New("no proc") },
+		LookPath:   notOnPath,
+	})
+	if code != ExitFailed || stdout.Len() != 0 || !strings.Contains(stderr.String(), "cannot find the path of this binary") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 	}
 }
 

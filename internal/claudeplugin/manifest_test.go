@@ -111,6 +111,14 @@ func TestReadManifestsRefuses(t *testing.T) {
 		{"no entry", pluginDoc("1.2.3"), `{"plugins":[]}`, "exactly one entry"},
 		{"two entries", pluginDoc("1.2.3"), `{"plugins":[{"name":"peerbus","source":` + good + `},{"name":"peerbus","source":` + good + `}]}`, "exactly one entry"},
 		{"bad json", pluginDoc("1.2.3"), `{`, "parse"},
+		{
+			"a version line that is not the JSON version", "{\n  \"name\": \"peerbus\",\n  \"version\": \"1.2.3\",\n  \"version\": \"1.2.4\"\n}\n",
+			marketDoc(good), `the version line "1.2.3" is not the JSON version "1.2.4"`,
+		},
+		{
+			"a name line that is not the JSON name", "{\n  \"name\": \"peerbus\",\n  \"version\": \"1.2.3\",\n  \"name\": \"other\"\n}\n",
+			marketDoc(good), `the name line "peerbus" is not the JSON name "other"`,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -120,8 +128,16 @@ func TestReadManifestsRefuses(t *testing.T) {
 			}
 		})
 	}
-	if _, err := ReadManifests(t.TempDir()); err == nil {
-		t.Error("missing manifests were read")
+	if _, err := ReadManifests(t.TempDir()); err == nil || !strings.Contains(err.Error(), "read plugin manifest") {
+		t.Errorf("missing manifests: err = %v", err)
+	}
+	// a good plugin.json and no marketplace.json
+	root := fixture(t, pluginDoc("1.2.3"), marketDoc(good))
+	if err := os.Remove(filepath.Join(root, ".claude-plugin", "marketplace.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifests(root); err == nil || !strings.Contains(err.Error(), "read marketplace manifest") {
+		t.Errorf("missing marketplace.json: err = %v", err)
 	}
 }
 

@@ -50,7 +50,7 @@ func TestRunCheckTag(t *testing.T) {
 	}{
 		{"right tag", []string{"-root", root, "-check-tag", "v1.2.3"}, 0, "", "v1.2.3", true},
 		{"wrong tag", []string{"-root", root, "-check-tag", "v1.2.4"}, 1, `tag "v1.2.4"`, "", false},
-		{"tag without v", []string{"-root", root, "-check-tag", "1.2.3"}, 1, "tag", "", false},
+		{"tag without v", []string{"-root", root, "-check-tag", "1.2.3"}, 1, `tag "1.2.3" is not "v1.2.3"`, "", false},
 		{"bad flag", []string{"-nope"}, 2, "flag provided but not defined", "", false},
 		{"stray argument", []string{"-root", root, "extra"}, 2, "unexpected argument", "", false},
 		{"no manifests", []string{"-root", t.TempDir(), "-check-tag", "v1.2.3"}, 1, "plugin manifest", "", false},
@@ -79,6 +79,12 @@ func TestRunRefMismatch(t *testing.T) {
 	var out, errb bytes.Buffer
 	if got := run([]string{"-root", root, "-check-tag", "v1.2.3"}, &out, &errb); got != 1 {
 		t.Fatalf("exit = %d", got)
+	}
+	if want := `the marketplace ref is "v1.2.2", want "v1.2.3"`; !strings.Contains(errb.String(), want) {
+		t.Errorf("stderr = %q, want %q", errb.String(), want)
+	}
+	if strings.Contains(errb.String(), "tag ") {
+		t.Errorf("stderr = %q blames the tag, which is right", errb.String())
 	}
 }
 

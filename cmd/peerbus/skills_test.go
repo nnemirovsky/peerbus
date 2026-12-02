@@ -3,8 +3,10 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +16,8 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // launcherForm is how a skill runs the binary: through the plugin's launcher.
@@ -683,5 +687,67 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 	}
 	for _, p := range problems {
 		t.Error(p)
+	}
+}
+
+// TestSetupSecretRecipes: each one-call recipe of the setup skill that makes
+// a webhook secret file runs under sh, prints only the path, and leaves a
+// secret the broker takes for its format: no line break, within the length
+// bounds, and a standard one that parses with a key long enough.
+func TestSetupSecretRecipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the recipes are POSIX sh")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not on PATH")
+	}
+	text := readFile(t, filepath.Join("..", "..", "skills", "peerbus-setup", "SKILL.md"))
+	var recipes []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "umask 077; d=$(mktemp -d);") {
+			recipes = append(recipes, line)
+		}
+	}
+	if len(recipes) != 2 {
+		t.Fatalf("found %d secret recipes, want the github one and the standard one", len(recipes))
+	}
+	formats := map[string]bool{}
+	for _, recipe := range recipes {
+		cmd := exec.Command(sh, "-c", recipe)
+		cmd.Env = append(os.Environ(), "TMPDIR="+t.TempDir())
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: %v", recipe, err)
+		}
+		path := strings.TrimSuffix(string(out), "\n")
+		if strings.Contains(path, "\n") || !filepath.IsAbs(path) {
+			t.Fatalf("%s printed %q, want only the path", recipe, out)
+		}
+		secret, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s: the secret file is readable by others: %v", recipe, err)
+		}
+		format := webhook.FormatGitHub
+		if strings.HasPrefix(string(secret), "whsec_") {
+			format = webhook.FormatStandard
+		}
+		formats[format] = true
+		if strings.ContainsAny(string(secret), "\r\n \t") {
+			t.Errorf("%s: the secret holds white space or a line break", recipe)
+		}
+		if n := len(secret); n < wire.MinWebhookSecretBytes || n > wire.MaxWebhookSecretBytes {
+			t.Errorf("%s: the secret is %d bytes", recipe, n)
+		}
+		key, err := webhook.ParseSecret(format, secret)
+		if err != nil || len(key) < wire.MinWebhookSecretBytes {
+			t.Errorf("%s: the %s secret does not parse to a key of %d bytes or more: %v", recipe, format, wire.MinWebhookSecretBytes, err)
+		}
+	}
+	if !formats[webhook.FormatGitHub] || !formats[webhook.FormatStandard] {
+		t.Errorf("formats = %v, want both", formats)
 	}
 }

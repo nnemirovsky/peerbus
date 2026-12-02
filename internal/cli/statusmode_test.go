@@ -8,6 +8,10 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,10 +185,11 @@ var mayBeAbsent = map[string]bool{
 	"signing.pins.keys": true, "signing.pins.logins": true,
 }
 
-func TestStatusJSONContract(t *testing.T) {
+// filledReport is a report with every field set.
+func filledReport() statusReport {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	yes := true
-	filled := statusReport{
+	return statusReport{
 		Version: "1.0.0", Mode: modeWebhook, Problems: []string{"a problem"},
 		Versions: statusVersions{
 			Plugin: statusVersion{Version: "1.0.0", State: versionOK, Note: "n"},
@@ -206,6 +211,10 @@ func TestStatusJSONContract(t *testing.T) {
 			Pins: statusPins{Keys: 2, Logins: []string{"alice", "bob"}},
 		},
 	}
+}
+
+func TestStatusJSONContract(t *testing.T) {
+	filled := filledReport()
 	raw, err := json.Marshal(filled)
 	if err != nil {
 		t.Fatal(err)
@@ -540,18 +549,31 @@ func TestStatusLookupFailures(t *testing.T) {
 	}
 }
 
-// TestStatusInactiveAndDisabledWebhookAreNoSink: the broker reports no sink
-// for a webhook that is not running, so the mode reads drain or pull.
-func TestStatusInactiveAndDisabledWebhookAreNoSink(t *testing.T) {
-	rep := healthy()
-	rep.Session.Webhook = &wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: wire.InactiveWebhooksOff}
-	if got := modeOf(rep); got != modePull {
-		t.Fatalf("inactive: %q", got)
+// TestStatusDisabledWebhookIsNoSink: a real status run after the broker
+// disabled a session's webhook reports no sink, so the mode reads pull (or
+// cc-drain under the plugin), and the webhook's state says why push stopped.
+func TestStatusDisabledWebhookIsNoSink(t *testing.T) {
+	gone := receiverServer(t, http.StatusGone)
+	b, env := webhookUser(t, gone.URL)
+	setHook(t, env, gone.URL+hookPath).wantCode(t, 0)
+	if rep := statusJSON(t, env); rep.Mode != modeWebhook {
+		t.Fatalf("before the disable: mode = %q", rep.Mode)
 	}
-	rep.Session.Webhook.State = wire.WebhookStateDisabled
-	rep.Versions.Plugin = statusVersion{State: versionOK}
-	if got := modeOf(rep); got != modeCCDrain {
-		t.Fatalf("disabled: %q", got)
+	bob := userWithSession(t, b, "bob", "desk")
+	runCLI(t, bob, "send", "--to", "alice/laptop", "hello").wantCode(t, 0)
+	brokertest.Eventually(t, 10*time.Second, "the webhook to be disabled", func() bool {
+		rep := statusJSON(t, env)
+		return rep.Session.Webhook != nil && rep.Session.Webhook.State == wire.WebhookStateDisabled
+	})
+
+	rep := statusJSON(t, env)
+	if rep.Mode != modePull || rep.Session.Sink != "" {
+		t.Fatalf("mode = %q, session = %+v", rep.Mode, rep.Session)
+	}
+	withBinaryVersion(t, "1.0.0")
+	env.set(version.EnvPluginVersion, "1.0.0")
+	if rep := statusJSON(t, env); rep.Mode != modeCCDrain || rep.Session.Webhook.State != wire.WebhookStateDisabled {
+		t.Fatalf("under the plugin: mode = %q, session = %+v", rep.Mode, rep.Session)
 	}
 }
 
@@ -572,4 +594,46 @@ func failingProxy(t *testing.T, target, path string) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// TestSkillsNameOnlyStatusPaths: every status --json path that the skills
+// and the agents snippet name (a code span such as `session.webhook.state`)
+// is in a filled report and in the contract.
+func TestSkillsNameOnlyStatusPaths(t *testing.T) {
+	raw, err := json.Marshal(filledReport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := statusPaths(t, raw)
+	pathRE := regexp.MustCompile("`([a-z_]+(?:\\.[a-z_]+)+)`")
+	root := filepath.Join("..", "..")
+	files, err := filepath.Glob(filepath.Join(root, "skills", "*", "SKILL.md"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no skills found: %v", err)
+	}
+	files = append(files, filepath.Join(root, "docs", "integrations", "agents-snippet.md"))
+	named := 0
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range pathRE.FindAllStringSubmatch(string(b), -1) {
+			p := m[1]
+			top, _, _ := strings.Cut(p, ".")
+			if !paths[top] {
+				continue // not a status path, such as body.type of a webhook
+			}
+			named++
+			if !paths[p] {
+				t.Errorf("%s names %q, which status --json does not have", f, p)
+			}
+			if !slices.Contains(contractPaths, p) {
+				t.Errorf("%s names %q, which is no contract path", f, p)
+			}
+		}
+	}
+	if named == 0 {
+		t.Fatal("the skills name no status path: the extraction is broken")
+	}
 }
