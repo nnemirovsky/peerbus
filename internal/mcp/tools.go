@@ -263,7 +263,7 @@ var tools = []tool{
 	},
 	{
 		name:        toolPeers,
-		description: "Return {self, peers}: this session's own peer name and the other sessions, each with 'attached' (a connection is following it) and 'last_seen_at'.",
+		description: "Return {self, peers}: this session's own peer name and the other sessions, each with 'attached' (a push sink follows it: a connected stream or an active webhook, so it does not mean a live agent), 'sink' (stream or webhook, absent when none) and 'last_seen_at'.",
 		props:       map[string]any{},
 		call:        callPeers,
 	},

@@ -87,7 +87,7 @@ with the old session; the adapter logs that on stderr. Subscribe again.
 | `bus_subscribe` | `topic`, `from?` | subscribe; `from` is `start`, `end`, `seq:N` or `session:NAME`; omitted keeps an existing position and starts a new one at the start |
 | `bus_unsubscribe` | `topic` | stop receiving a topic; a later subscribe starts over |
 | `bus_topics` | `prefix?` | list topics |
-| `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` and `last_seen_at`. Only sessions that are attached or were seen in the last 24 hours are listed, as `peerbus peers` lists them |
+| `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` (a push sink follows it: a connected stream or an active webhook, so not necessarily a live agent), `sink` (`stream`, `webhook`, or absent) and `last_seen_at`. Only sessions that are attached or were seen in the last 24 hours are listed, as `peerbus peers` lists them |
 | `bus_drain` | none | return the messages that arrived since the last drain |
 
 `body` is any JSON value. A tool failure is an MCP result with `isError: true`
@@ -108,7 +108,7 @@ content is the same JSON):
 | `bus_subscribe` | `{"subscribed": true, "topic": "<topic>"}` |
 | `bus_unsubscribe` | `{"unsubscribed": true, "topic": "<topic>"}` |
 | `bus_topics` | `{"topics": [{"name", "created_at", "created_by", "head", "last_activity_at"}]}` |
-| `bus_peers` | `{"self": "<login>/<session>", "peers": [{"name", "attached", "last_seen_at"}]}` |
+| `bus_peers` | `{"self": "<login>/<session>", "peers": [{"name", "attached", "sink"?, "last_seen_at"}]}` |
 | `bus_drain` | `{"messages": [...], "more": false}`, see [bus_drain](#bus_drain) |
 
 The server reads its input while a tool call runs: it answers `ping` and

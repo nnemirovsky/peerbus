@@ -176,7 +176,7 @@ Audit (through the single appender): `webhook_set {session, host, format}` (the 
 
 - The method dispatch (`initialize`, `tools/list`, `tools/call` against the table, errors) moves into a transport-independent core: `(*mcp.Core).Handle(ctx, bus Bus, raw []byte) (reply []byte, ok bool)` for one message or a batch, run synchronously; `ok` is false when nothing needs an answer. Options, one type (`CoreOption`) for every setting: `WithVersions(supported []string, fallback string)`, `WithInstructions(text)`, `WithServerName(name)`, `WithChannelCapability()`, `WithRemote(batchMembers, batchReplyBytes)`. `NewServer(bus, in, out, opts ...CoreOption)` builds the stdio `Server`'s core with them (there is no separate `ServerOption`).
 - Tools are offered by optional interfaces of the bus, as `drains` does today: `Drainer` (stdio `bus_drain`), `AckDrainer` (stateless `bus_drain`), `MessageGetter`, `Webhooks`. A bus that implements none of the new ones gets exactly today's list.
-- The stdio `Server` keeps its read loop, call queue, `notifications/cancelled`, the batch rule and the `Undelivered` bookkeeping, and calls the core for the dispatch. Its `tools/list` output is byte-identical to today's, pinned by a golden test.
+- The stdio `Server` keeps its read loop, call queue, `notifications/cancelled`, the batch rule and the `Undelivered` bookkeeping, and calls the core for the dispatch. Its `tools/list` output is byte-identical to today's, pinned by a golden test, with one change made on purpose: the `bus_peers` description (shared by every surface) says that `attached` means a push sink follows the session, a stream or an active webhook, and names `sink`, since `PeerInfo` carries both; the golden was regenerated for it.
 
 ### Broker configuration added
 
