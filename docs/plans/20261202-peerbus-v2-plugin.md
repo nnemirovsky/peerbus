@@ -622,10 +622,10 @@ Commit: `ci(release): refuse a tag that differs from the plugin version`
 **Files:**
 - Modify: `.github/workflows/release.yml`, `.github/workflows/docker.yml`, `CONTRIBUTING.md`
 
-- [ ] the `-check-tag` step before goreleaser and before the image build (docker gains `actions/setup-go` with `go-version-file: go.mod`)
-- [ ] CONTRIBUTING: `go generate ./...` (or `make generate`) before a PR, with the drift test as the check; the release procedure of "One version and the release check" (version and `ref` together, tag right away, tags never moved); local plugin development with `claude --plugin-dir <checkout>`
-- [ ] tests: `go run ./internal/claudeplugin/gen -check-tag v0.4.0` passes and `-check-tag v0.4.1` fails locally (the `run` tests cover the logic); `goreleaser check` if installed, else the `release-config` job covers it
-- [ ] run `go run ./internal/claudeplugin/gen -root . -check-tag "v$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' .claude-plugin/plugin.json)" && go test -race -count=1 ./internal/claudeplugin/...` - must pass before task 13
+- [x] the `-check-tag` step before goreleaser and before the image build (docker gains `actions/setup-go` with `go-version-file: go.mod`)
+- [x] CONTRIBUTING: `go generate ./...` (or `make generate`) before a PR, with the drift test as the check; the release procedure of "One version and the release check" (version and `ref` together, tag right away, tags never moved); local plugin development with `claude --plugin-dir <checkout>`
+- [x] tests: `go run ./internal/claudeplugin/gen -check-tag v0.4.0` passes and `-check-tag v0.4.1` fails locally (the `run` tests cover the logic); `goreleaser check` if installed, else the `release-config` job covers it (goreleaser not installed here: the release-config job covers it)
+- [x] run `go run ./internal/claudeplugin/gen -root . -check-tag "v$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' .claude-plugin/plugin.json)" && go test -race -count=1 ./internal/claudeplugin/...` - must pass before task 13
 
 ### Task 13: Documentation
 
