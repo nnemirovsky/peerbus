@@ -585,9 +585,9 @@ Commit: `feat(plugin): install the release binary of the plugin version with a c
 **Files:**
 - Create: `scripts/install.sh` (mode 100755), `internal/claudeplugin/install_test.go`
 
-- [ ] `scripts/install.sh` per "Install script"
-- [ ] tests (skipped on windows with the reason; skipped when `curl` is not on `PATH`), against an `httptest` release server that records requests, with a fake `uname` first on `PATH` and a fake asset (a script printing `peerbus <version>`): `sh -n` passes; linux/x86_64 installs `peerbus_linux_amd64`; darwin/arm64 and linux/aarch64 pick `arm64`; `MINGW64_NT-10.0` and `armv7l` refused with exit 1; checksum mismatch (nothing installed, an existing binary untouched); no entry for the asset; `checksums.txt` 404; asset 404; an asset reporting another version refused; dev, empty and `1.2` and `1.2.3/../x` versions exit 2 with no request made; a non-loopback `http://` base URL exits 2 with no request made; `PEERBUS_INSTALL_DIR` used without `--dir`; an existing binary replaced; the default version read from `plugin.json`; the shadowing note when another `peerbus` is first on `PATH`; no `.peerbus-install.*` directory left after success or failure
-- [ ] run `go test -race -count=1 -run 'TestInstall' ./internal/claudeplugin/...` - must pass before task 10
+- [x] `scripts/install.sh` per "Install script"
+- [x] tests (skipped on windows with the reason; skipped when `curl` is not on `PATH`), against an `httptest` release server that records requests, with a fake `uname` first on `PATH` and a fake asset (a script printing `peerbus <version>`): `sh -n` passes; linux/x86_64 installs `peerbus_linux_amd64`; darwin/arm64 and linux/aarch64 pick `arm64`; `MINGW64_NT-10.0` and `armv7l` refused with exit 1; checksum mismatch (nothing installed, an existing binary untouched); no entry for the asset; `checksums.txt` 404; asset 404; an asset reporting another version refused; dev, empty and `1.2` and `1.2.3/../x` versions exit 2 with no request made; a non-loopback `http://` base URL exits 2 with no request made; `PEERBUS_INSTALL_DIR` used without `--dir`; an existing binary replaced; the default version read from `plugin.json`; the shadowing note when another `peerbus` is first on `PATH`; no `.peerbus-install.*` directory left after success or failure
+- [x] run `go test -race -count=1 -run 'TestInstall' ./internal/claudeplugin/...` - must pass before task 10
 
 ### Task 10: The skills, the agents snippet and the generator
 
