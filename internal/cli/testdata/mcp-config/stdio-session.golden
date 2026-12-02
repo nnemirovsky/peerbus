@@ -2,7 +2,10 @@
   "mcpServers": {
     "peerbus": {
       "command": "/home/alice/.local/bin/peerbus",
-      "args": ["adapter", "--adapter=generic"],
+      "args": [
+        "adapter",
+        "--adapter=generic"
+      ],
       "env": {
         "PEERBUS_SESSION": "agent"
       }

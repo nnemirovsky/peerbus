@@ -29,40 +29,41 @@ const (
 //go:embed agents-snippet.md.tmpl
 var templates embed.FS
 
-// Target is a generated file: its path under the root in slash form, and the
+// snippet is the template of AgentsSnippet. It is embedded, so it parses or
+// the build's tests fail.
+var snippet = template.Must(template.ParseFS(templates, "agents-snippet.md.tmpl"))
+
+// target is a generated file: its path under the root in slash form, and the
 // function that makes its new bytes from its current bytes (nil when the file
 // does not exist yet).
-type Target struct {
-	Path   string
-	Render func(current []byte) ([]byte, error)
+type target struct {
+	path   string
+	render func(current []byte) ([]byte, error)
 }
 
-// Targets returns the generated files. The usage skill is rendered in place
+// targets are the generated files. The usage skill is rendered in place
 // between its markers, so it must exist; the snippet is rendered whole.
-func Targets() ([]Target, error) {
-	snippet, err := template.ParseFS(templates, "agents-snippet.md.tmpl")
-	if err != nil {
-		return nil, fmt.Errorf("parse the snippet template: %w", err)
+var targets = []target{{UsageSkill, renderSkill}, {AgentsSnippet, renderSnippet}}
+
+// renderSkill renders the rules region of the usage skill.
+func renderSkill(current []byte) ([]byte, error) {
+	if current == nil {
+		return nil, errors.New("the file does not exist: it holds the rules markers")
 	}
-	return []Target{
-		{Path: UsageSkill, Render: func(current []byte) ([]byte, error) {
-			if current == nil {
-				return nil, errors.New("the file does not exist: it holds the rules markers")
-			}
-			return renderRegion(current, rulesRegion())
-		}},
-		{Path: AgentsSnippet, Render: func([]byte) ([]byte, error) {
-			var b bytes.Buffer
-			data := struct {
-				Preamble string
-				Rules    []string
-			}{framing.Preamble, framing.Rules()}
-			if err := snippet.Execute(&b, data); err != nil {
-				return nil, fmt.Errorf("render the snippet: %w", err)
-			}
-			return b.Bytes(), nil
-		}},
-	}, nil
+	return renderRegion(current, rulesRegion())
+}
+
+// renderSnippet renders the agents snippet from its template.
+func renderSnippet([]byte) ([]byte, error) {
+	var b bytes.Buffer
+	data := struct {
+		Preamble string
+		Rules    []string
+	}{framing.Preamble, framing.Rules()}
+	if err := snippet.Execute(&b, data); err != nil {
+		return nil, fmt.Errorf("render the snippet: %w", err)
+	}
+	return b.Bytes(), nil
 }
 
 // rulesRegion is the text between the markers: the preamble, then one bullet
@@ -106,25 +107,21 @@ func renderRegion(current []byte, body string) ([]byte, error) {
 	}
 	var out strings.Builder
 	out.WriteString(strings.Join(lines[:begin+1], ""))
-	if !strings.HasSuffix(lines[begin], "\n") {
-		return nil, errors.New("the rules begin marker has no line after it")
-	}
 	out.WriteString(body)
 	out.WriteString(strings.Join(lines[end:], ""))
 	return []byte(out.String()), nil
 }
 
-func readCurrent(root string, t Target) ([]byte, []byte, error) {
-	cur, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(t.Path)))
+// readCurrent reads the current bytes of t under root (nil when the file does
+// not exist) and renders its new bytes.
+func readCurrent(root string, t target) ([]byte, []byte, error) {
+	cur, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(t.path)))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, fmt.Errorf("read %s: %w", t.Path, err)
+		return nil, nil, fmt.Errorf("read %s: %w", t.path, err)
 	}
+	want, err := t.render(cur)
 	if err != nil {
-		cur = nil
-	}
-	want, err := t.Render(cur)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", t.Path, err)
+		return nil, nil, fmt.Errorf("%s: %w", t.path, err)
 	}
 	return cur, want, nil
 }
@@ -132,10 +129,6 @@ func readCurrent(root string, t Target) ([]byte, []byte, error) {
 // Write renders every target under root and writes those whose bytes
 // changed. It returns the paths it wrote.
 func Write(root string) ([]string, error) {
-	targets, err := Targets()
-	if err != nil {
-		return nil, err
-	}
 	var wrote []string
 	for _, t := range targets {
 		cur, want, err := readCurrent(root, t)
@@ -145,14 +138,14 @@ func Write(root string) ([]string, error) {
 		if bytes.Equal(cur, want) && cur != nil {
 			continue
 		}
-		path := filepath.Join(root, filepath.FromSlash(t.Path))
+		path := filepath.Join(root, filepath.FromSlash(t.path))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return wrote, fmt.Errorf("create the directory of %s: %w", t.Path, err)
+			return wrote, fmt.Errorf("create the directory of %s: %w", t.path, err)
 		}
 		if err := os.WriteFile(path, want, 0o644); err != nil {
-			return wrote, fmt.Errorf("write %s: %w", t.Path, err)
+			return wrote, fmt.Errorf("write %s: %w", t.path, err)
 		}
-		wrote = append(wrote, t.Path)
+		wrote = append(wrote, t.path)
 	}
 	return wrote, nil
 }
@@ -160,10 +153,6 @@ func Write(root string) ([]string, error) {
 // Check lists the generated files under root that differ from what Write
 // would make now.
 func Check(root string) ([]string, error) {
-	targets, err := Targets()
-	if err != nil {
-		return nil, err
-	}
 	var stale []string
 	for _, t := range targets {
 		cur, want, err := readCurrent(root, t)
@@ -171,7 +160,7 @@ func Check(root string) ([]string, error) {
 			return stale, err
 		}
 		if cur == nil || !bytes.Equal(cur, want) {
-			stale = append(stale, t.Path)
+			stale = append(stale, t.path)
 		}
 	}
 	return stale, nil

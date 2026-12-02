@@ -209,7 +209,7 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	case info.ProtocolVersion != wire.ProtocolVersion:
 		b.Incompatible = true
 		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
-	case info.BrokerVersion != version.Version && !version.IsDev(info.BrokerVersion) && !version.IsDev(version.Version):
+	case info.BrokerVersion != version.Version && info.BrokerVersion != version.Dev && version.Version != version.Dev:
 		b.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, info.BrokerVersion)
 	}
 	return true
@@ -222,15 +222,15 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 func (a *app) statusVersions(b statusBroker) statusVersions {
 	bin := version.Version
 	v := statusVersions{Binary: statusVersion{Version: bin, State: versionOK}}
-	if version.IsDev(bin) {
+	if bin == version.Dev {
 		v.Binary.State = versionDev
 	}
 
 	plugin := a.getenv(version.EnvPluginVersion)
 	switch {
-	case plugin == "" || (!version.IsDev(bin) && plugin != bin):
+	case plugin == "" || (bin != version.Dev && plugin != bin):
 		v.Plugin = statusVersion{State: versionNone, Note: "not running under the plugin"}
-	case version.IsDev(bin):
+	case bin == version.Dev:
 		v.Plugin = statusVersion{Version: plugin, State: versionDev, Note: "the binary is a development build"}
 	default:
 		v.Plugin = statusVersion{Version: plugin, State: versionOK, Note: "matches the binary"}
@@ -239,7 +239,7 @@ func (a *app) statusVersions(b statusBroker) statusVersions {
 	switch {
 	case !b.Reachable || b.BrokerVersion == "":
 		v.Broker = statusVersion{State: versionUnknown, Note: "not reached"}
-	case version.IsDev(bin) || version.IsDev(b.BrokerVersion):
+	case bin == version.Dev || b.BrokerVersion == version.Dev:
 		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionDev, Note: "a development build is involved"}
 	case b.BrokerVersion == bin:
 		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionOK, Note: "matches the binary"}

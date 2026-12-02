@@ -20,9 +20,6 @@ const EnvPluginID = "PEERBUS_PLUGIN_ID"
 // overridden at build time via -ldflags "-X .../internal/version.Version=...".
 var Version = Dev
 
-// IsDev reports whether v is the version of an unstamped build.
-func IsDev(v string) bool { return v == Dev }
-
 // String returns the human-readable version string.
 func String() string {
 	return "peerbus " + Version

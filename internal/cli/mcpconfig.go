@@ -5,11 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -51,9 +49,9 @@ type mcpServer struct {
 	Type    string            `json:"type,omitempty"`
 	Command string            `json:"command,omitempty"`
 	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
 	URL     string            `json:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
 }
 
 // mcpConfig implements `peerbus mcp-config claude|codex|stdio|remote`. It
@@ -140,81 +138,18 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 	return err
 }
 
-// jsonServers renders `{"mcpServers": {name: server}}` the way the docs show
-// it: two-space indent, the arguments on one line, the keys of env and
-// headers sorted, a final newline.
+// jsonServers renders `{"mcpServers": {name: server}}` with a two-space
+// indent, no HTML escaping and a final newline; the keys of env and headers
+// come sorted.
 func jsonServers(name string, server mcpServer) ([]byte, error) {
-	var parts []string
-	add := func(key string, value any) error {
-		raw, err := jsonValue(value)
-		if err != nil {
-			return err
-		}
-		parts = append(parts, fmt.Sprintf("      %q: %s", key, raw))
-		return nil
-	}
-	if server.Type != "" {
-		if err := add("type", server.Type); err != nil {
-			return nil, err
-		}
-	}
-	if server.Command != "" {
-		if err := add("command", server.Command); err != nil {
-			return nil, err
-		}
-	}
-	if len(server.Args) > 0 {
-		quoted := make([]string, len(server.Args))
-		for i, arg := range server.Args {
-			raw, err := jsonValue(arg)
-			if err != nil {
-				return nil, err
-			}
-			quoted[i] = raw
-		}
-		parts = append(parts, fmt.Sprintf("      %q: [%s]", "args", strings.Join(quoted, ", ")))
-	}
-	if server.URL != "" {
-		if err := add("url", server.URL); err != nil {
-			return nil, err
-		}
-	}
-	for _, m := range []struct {
-		key    string
-		values map[string]string
-	}{{"headers", server.Headers}, {"env", server.Env}} {
-		if len(m.values) == 0 {
-			continue
-		}
-		keys := slices.Sorted(maps.Keys(m.values))
-		lines := make([]string, len(keys))
-		for i, k := range keys {
-			raw, err := jsonValue(m.values[k])
-			if err != nil {
-				return nil, err
-			}
-			lines[i] = fmt.Sprintf("        %q: %s", k, raw)
-		}
-		parts = append(parts, fmt.Sprintf("      %q: {\n%s\n      }", m.key, strings.Join(lines, ",\n")))
-	}
-	// the key goes through jsonValue too: the pattern allows no escape, but
-	// the quoting stays the encoder's
-	key, err := jsonValue(name)
-	if err != nil {
-		return nil, err
-	}
-	return []byte(fmt.Sprintf("{\n  \"mcpServers\": {\n    %s: {\n%s\n    }\n  }\n}\n", key, strings.Join(parts, ",\n"))), nil
-}
-
-// jsonValue encodes one value without HTML escaping.
-func jsonValue(v any) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return "", err
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(map[string]map[string]mcpServer{"mcpServers": {name: server}}); err != nil {
+		return nil, err
 	}
-	return strings.TrimSuffix(buf.String(), "\n"), nil
+	return buf.Bytes(), nil
 }
 
 // codexConfig renders the `[mcp_servers.NAME]` table of ~/.codex/config.toml.

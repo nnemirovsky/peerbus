@@ -48,8 +48,8 @@ func TestCCOff_AdvertisesDrainAndNoChannel(t *testing.T) {
 	if out.Capabilities.Tools == nil {
 		t.Error("no tools capability")
 	}
-	if out.Instructions != framing.InstructionsNoPush() ||
-		!strings.HasPrefix(out.Instructions, framing.Instructions()) ||
+	if out.Instructions != framing.InstructionsNoPush ||
+		!strings.HasPrefix(out.Instructions, framing.Instructions) ||
 		!strings.Contains(out.Instructions, "Push is off") || !strings.Contains(out.Instructions, "bus_drain") {
 		t.Errorf("instructions = %q, want the rules text and a line that says push is off and bus_drain reads", out.Instructions)
 	}

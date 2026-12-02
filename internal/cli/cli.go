@@ -11,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -153,11 +152,7 @@ type command struct {
 	usage string
 	// detail is the usage the command itself prints, for a command that says
 	// more there than its line of the list has room for. Empty means usage.
-	detail string
-	// verbs are the alternatives after the command's name in usage
-	// ("use|show|list|rm"); empty when the command takes none. A test checks
-	// them against usage.
-	verbs   []string
+	detail  string
 	summary string
 	run     func(a *app, ctx context.Context, args []string) error
 }
@@ -180,18 +175,15 @@ func commands() []command {
 		},
 		{
 			name: "hmac", usage: "hmac set|clear",
-			verbs:   []string{"set", "clear"},
 			summary: "store or remove the shared HMAC secret (read from stdin)", run: (*app).hmac,
 		},
 		{
 			name: "session", usage: "session use|show|list|rm",
-			verbs:   []string{"use", "show", "list", "rm"},
 			detail:  "session use NAME [--dir DIR] | show | list | rm NAME",
 			summary: "manage the session of this directory", run: (*app).session,
 		},
 		{
 			name: "key", usage: "key init|show|fetch|pin|unpin|pins",
-			verbs: []string{"init", "show", "fetch", "pin", "unpin", "pins"},
 			detail: "key init [--file PATH] [--comment TEXT] | show | fetch LOGIN [--fresh] | " +
 				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
 			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
@@ -199,7 +191,6 @@ func commands() []command {
 		{name: "peers", usage: "peers [--all] [--session NAME]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",
-			verbs:   []string{"create", "info", "list"},
 			detail:  "topic create NAME | info NAME | list [PREFIX]",
 			summary: "create, inspect or list topics", run: (*app).topic,
 		},
@@ -219,20 +210,17 @@ func commands() []command {
 		},
 		{
 			name: "webhook", usage: "webhook set|show|clear|test",
-			verbs: []string{"set", "show", "clear", "test"},
 			detail: "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] " +
 				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
 			summary: "push the session's messages to a webhook", run: (*app).webhook,
 		},
 		{
 			name:    "mcp-config",
-			verbs:   []string{"claude", "codex", "stdio", "remote"},
 			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
 			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
 		{
-			name: "message", usage: "message get ID [--json]",
-			verbs: []string{"get"}, summary: "show a message by id", run: (*app).message,
+			name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message,
 		},
 		{
 			name: "verify", usage: "verify ID [--json]",
@@ -244,6 +232,17 @@ func commands() []command {
 			summary: "print unread messages and ack them", run: (*app).pull,
 		},
 	}
+}
+
+// verbs returns the alternatives right after the command's name in its usage
+// line ("use|show|list|rm", or a single "get"); nil when the word after the
+// name is no verb (a flag, a placeholder).
+func (c command) verbs() []string {
+	words := strings.Fields(c.usage)
+	if len(words) < 2 || words[1][0] < 'a' || words[1][0] > 'z' {
+		return nil
+	}
+	return strings.Split(words[1], "|")
 }
 
 // usageOf returns the usage the command called name prints about itself.
@@ -310,24 +309,20 @@ func flagNames(sets []flagSetInfo) []string {
 	return slices.Sorted(maps.Keys(seen))
 }
 
-// commandList is Commands, computed once.
-var commandList = sync.OnceValue(func() []Command {
+// Commands returns every client command with its verbs and the flags its
+// flag sets define, in table order. The flags are collected by running each
+// command and verb with -h, so they cannot drift from the code.
+func Commands() []Command {
 	var out []Command
 	for _, c := range commands() {
 		cmd := Command{Name: c.name, Flags: flagNames(probe(c, []string{"-h"}))}
-		for _, v := range c.verbs {
+		for _, v := range c.verbs() {
 			cmd.Verbs = append(cmd.Verbs, Verb{Name: v, Flags: flagNames(probe(c, []string{v, "-h"}))})
 		}
 		out = append(out, cmd)
 	}
 	return out
-})
-
-// Commands returns every client command with its verbs and the flags its
-// flag sets define, in table order. The flags are collected by running each
-// command and verb with -h, so they cannot drift from the code. The result
-// is shared: do not change it.
-func Commands() []Command { return commandList() }
+}
 
 // Handles reports whether name is a command of this package.
 func Handles(name string) bool {

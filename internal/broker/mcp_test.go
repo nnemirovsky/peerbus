@@ -878,7 +878,7 @@ func TestMCP_RemoteTextInBothShapes(t *testing.T) {
 		if err := json.Unmarshal(rpc.Result, &res); err != nil {
 			t.Fatalf("%s: %v", shape, err)
 		}
-		if res.Instructions != framing.RemoteInstructions() {
+		if res.Instructions != framing.RemoteInstructions {
 			t.Errorf("%s instructions = %q, want framing.RemoteInstructions", shape, res.Instructions)
 		}
 	}

@@ -97,7 +97,7 @@ func startHarness(t *testing.T, bus mcp.Bus) *harness {
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	srv := channel.NewServer(bus, inR, outW, mcp.WithInstructions(framing.Instructions()))
+	srv := channel.NewServer(bus, inR, outW, mcp.WithInstructions(framing.Instructions))
 
 	serveDone := make(chan struct{})
 	go func() {
@@ -199,7 +199,7 @@ func (h *harness) initialize() {
 	if r.Result.ServerInfo.Name != "peerbus-cc-adapter" {
 		h.t.Fatalf("serverInfo.name = %q, want peerbus-cc-adapter", r.Result.ServerInfo.Name)
 	}
-	if r.Result.Instructions != framing.Instructions() {
+	if r.Result.Instructions != framing.Instructions {
 		h.t.Fatalf("instructions = %q, want framing.Instructions", r.Result.Instructions)
 	}
 	h.notify("notifications/initialized")

@@ -38,28 +38,17 @@ func usageProblems(sets []flagSetInfo) []string {
 	return problems
 }
 
-// verbsOfUsage returns the alternatives right after the command's name in a
-// usage line ("use|show|list|rm"), or none when the next word is an
-// argument, a flag or a group.
-func verbsOfUsage(usage string) []string {
-	words := strings.Fields(usage)
-	if len(words) < 2 || words[1][0] < 'a' || words[1][0] > 'z' {
-		return nil
-	}
-	return strings.Split(words[1], "|")
-}
-
 // TestUsageNamesEveryFlag: for each command and verb, the flags its flag set
 // defines are the flags its usage line names.
 func TestUsageNamesEveryFlag(t *testing.T) {
 	for _, c := range commands() {
 		runs := [][]string{{"-h"}}
-		for _, v := range c.verbs {
+		for _, v := range c.verbs() {
 			runs = append(runs, []string{v, "-h"})
 		}
 		for _, args := range runs {
 			sets := probe(c, args)
-			if len(sets) == 0 && len(args) == 1 && len(c.verbs) > 0 {
+			if len(sets) == 0 && len(args) == 1 && len(c.verbs()) > 0 {
 				continue // a command with verbs builds no flag set before its verb
 			}
 			if len(sets) == 0 {
@@ -172,13 +161,23 @@ func TestCommandsHoldEveryCommand(t *testing.T) {
 	}
 }
 
-// TestVerbsEqualUsage: the verbs field of each table entry is the list of
-// alternatives of its usage line, and a usage line with no such list has no
-// verbs.
-func TestVerbsEqualUsage(t *testing.T) {
-	for _, c := range commands() {
-		if want := verbsOfUsage(c.usage); !slices.Equal(c.verbs, want) {
-			t.Errorf("%s: verbs %v, usage %q has %v", c.name, c.verbs, c.usage, want)
+// TestCommandVerbs: the verbs of a command are the alternatives right after
+// its name in the usage line, and a usage line with none there has none.
+func TestCommandVerbs(t *testing.T) {
+	for _, tc := range []struct {
+		usage string
+		want  []string
+	}{
+		{"hmac set|clear", []string{"set", "clear"}},
+		{"message get ID [--json]", []string{"get"}},
+		{"mcp-config claude|codex|stdio|remote [--session NAME]", []string{"claude", "codex", "stdio", "remote"}},
+		{"peers [--all]", nil},
+		{"subscribe TOPIC [--from FROM]", nil},
+		{"send (--topic T | --broadcast)", nil},
+		{"logout", nil},
+	} {
+		if got := (command{usage: tc.usage}).verbs(); !slices.Equal(got, tc.want) {
+			t.Errorf("verbs of %q = %v, want %v", tc.usage, got, tc.want)
 		}
 	}
 }
