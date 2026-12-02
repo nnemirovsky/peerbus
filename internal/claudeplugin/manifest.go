@@ -129,8 +129,8 @@ func onlyLine(raw []byte, re *regexp.Regexp, what string) (string, error) {
 }
 
 // CheckTag checks a release tag against the manifests under root: the tag is
-// "v" plus the plugin.json version, and the marketplace entry is the github
-// source of Repo with a ref equal to the tag.
+// "v" plus the plugin.json version, the marketplace entry is the github
+// source of Repo with a ref equal to the tag, and no generated file is stale.
 func CheckTag(root, tag string) error {
 	m, err := ReadManifests(root)
 	if err != nil {
@@ -149,6 +149,13 @@ func CheckTag(root, tag string) error {
 	}
 	if m.Source.Ref != want {
 		problems = append(problems, fmt.Sprintf("the marketplace ref is %q, want %q", m.Source.Ref, want))
+	}
+	stale, err := Check(root)
+	if err != nil {
+		return err
+	}
+	if len(stale) > 0 {
+		problems = append(problems, fmt.Sprintf("generated files are stale (run go generate ./internal/claudeplugin): %s", strings.Join(stale, ", ")))
 	}
 	if len(problems) > 0 {
 		return errors.New(strings.Join(problems, "; "))

@@ -23,7 +23,24 @@ func fixture(t *testing.T, plugin, marketplace string) string {
 	if err := os.WriteFile(filepath.Join(dir, "marketplace.json"), []byte(marketplace), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	seedRendered(t, root)
 	return root
+}
+
+// seedRendered writes a skill with the rules markers under root and renders
+// the generated files, so a fixture has nothing stale.
+func seedRendered(t *testing.T, root string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(UsageSkill))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# skill\n"+RulesBegin+"\n"+RulesEnd+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Write(root); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func pluginDoc(version string) string {
@@ -187,5 +204,19 @@ func TestGitattributesKeepsPluginFilesLF(t *testing.T) {
 		if !strings.Contains(string(raw), rule+"\n") {
 			t.Errorf(".gitattributes lacks %q", rule)
 		}
+	}
+}
+
+func TestCheckTagStaleFile(t *testing.T) {
+	root := fixture(t, pluginDoc("1.2.3"), marketDoc(githubSource(Repo, "v1.2.3")))
+	if err := CheckTag(root, "v1.2.3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(AgentsSnippet)), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := CheckTag(root, "v1.2.3")
+	if err == nil || !strings.Contains(err.Error(), "run go generate ./internal/claudeplugin") || !strings.Contains(err.Error(), AgentsSnippet) {
+		t.Fatalf("err = %v, want the stale snippet named", err)
 	}
 }

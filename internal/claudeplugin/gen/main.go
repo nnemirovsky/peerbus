@@ -1,5 +1,5 @@
-// Command gen checks the plugin manifests against a release tag. Plan task 10
-// gives it the rendering of the generated files.
+// Command gen writes the files generated from internal/framing, or with
+// -check-tag checks the plugin manifests and those files against a release tag.
 package main
 
 import (
@@ -16,12 +16,12 @@ func main() {
 }
 
 // run is main with its streams: it returns the exit code, 0 on success, 1 on
-// a failed check and 2 on a bad flag.
+// a failed write or check and 2 on a bad flag.
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", ".", "repository root")
-	tag := fs.String("check-tag", "", "check this release tag against the manifests and exit")
+	tag := fs.String("check-tag", "", "check this release tag against the manifests and the generated files, write nothing")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -30,6 +30,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *tag == "" {
+		wrote, err := claudeplugin.Write(*root)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "gen: %v\n", err)
+			return 1
+		}
+		for _, p := range wrote {
+			_, _ = fmt.Fprintf(stdout, "gen: wrote %s\n", p)
+		}
 		return 0
 	}
 	if err := claudeplugin.CheckTag(*root, *tag); err != nil {
