@@ -826,6 +826,10 @@ func TestWebhook_LogsNoPartOfThePath(t *testing.T) {
 		t.Errorf("the owner sees %q, want %q", info.URL, want)
 	}
 	waitUntil(t, "the webhook to be disabled", func() bool { return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero() })
+	// The disable is logged after the row is written; the sink goes after
+	// the log line.
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
 
 	logs := tb.log.String()
 	for _, line := range []string{"webhook set", "webhook disabled"} {
