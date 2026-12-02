@@ -119,10 +119,20 @@ Two failures look the same to Claude Code: the launcher exits 1 with one
 Claude Code then:
 
 - shows `plugin:peerbus:peerbus` as `failed` in `/mcp` (Reconnect retries) and
-  offers no `bus_*` tools; `claude -p` runs without them;
-- skips the server in new sessions for 15 minutes (`recent failure cached`);
-  `/mcp` Reconnect retries sooner;
-- keeps the stderr line in the debug log (`claude --debug`).
+  offers no `bus_*` tools; `claude -p` runs without them. `claude mcp list`
+  prints `plugin:peerbus:peerbus: sh .../scripts/peerbus adapter --adapter=cc -
+  ✘ Failed to connect — CONNECTION_CLOSED: Connection closed`;
+- skips the server in new sessions for 15 minutes, in every project: such a
+  session does not start the server at all and logs nothing about it. The
+  skip is remembered per server name (`plugin:peerbus:peerbus`) together with
+  a fingerprint of the server's command line, so a copy of the plugin at
+  another path (another marketplace, `--plugin-dir`) is started again. `/mcp`
+  Reconnect retries sooner; `claude mcp list` always starts the server, and a
+  successful start there clears the skip;
+- keeps the stderr line in the debug log (`claude --debug`, or
+  `--debug-file FILE`), as `MCP server "plugin:peerbus:peerbus" Server stderr:
+  peerbus plugin: ...`. Claude Code starts a server that closes before
+  `initialize` a second time, so the line shows up twice.
 
 So the order of a first run matters: no binary, then no login. The usage skill
 does not depend on the tools: it runs `status --json` through the launcher,
@@ -150,6 +160,12 @@ skill.
 | --- | --- | --- |
 | `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands: `status`, `peers`, `topic list`, `message get`, `verify`, each with the `PEERBUS_SESSION=` prefix (`status` also without it). Sends, subscriptions and pulls prompt for approval |
 | `peerbus-setup` | install, login, sessions, keys, modes, webhooks | none: every command prompts |
+
+`allowed-tools` covers only the skill's own Bash calls. Loading the skill and
+calling the `bus_*` tools follow the session's permission mode: in the
+`default` mode both ask first, and a `claude -p` run refuses them unless a rule
+allows them, such as `Skill(peerbus:peerbus)` and
+`mcp__plugin_peerbus_peerbus__bus_peers`.
 
 Both skills run the launcher through `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"`
 and never a bare `peerbus`, so a stale binary on `PATH` is not used and the
