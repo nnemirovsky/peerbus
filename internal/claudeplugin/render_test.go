@@ -10,7 +10,7 @@ import (
 )
 
 func TestRenderedFilesAreCurrent(t *testing.T) {
-	stale, err := Check(repoRoot)
+	stale, err := check(repoRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestWriteOnTempTree(t *testing.T) {
 		t.Fatalf("Write without a skill: %v", err)
 	}
 	seedRendered(t, root)
-	if stale, err := Check(root); err != nil || len(stale) != 0 {
+	if stale, err := check(root); err != nil || len(stale) != 0 {
 		t.Fatalf("after Write: stale %v, err %v", stale, err)
 	}
 	wrote, err := Write(root)
@@ -151,7 +151,7 @@ func TestWriteOnTempTree(t *testing.T) {
 	if err := os.WriteFile(skill, []byte("# skill\n"+RulesBegin+"\nhand edit\n"+RulesEnd+"\nkept\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := Check(root)
+	stale, err := check(root)
 	if err != nil || len(stale) != 1 || stale[0] != UsageSkill {
 		t.Fatalf("Check = %v, %v", stale, err)
 	}

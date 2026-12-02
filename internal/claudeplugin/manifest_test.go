@@ -51,8 +51,8 @@ func marketDoc(source string) string {
 	return `{"name":"peerbus","plugins":[{"name":"peerbus","source":` + source + `}]}`
 }
 
-func githubSource(repo, ref string) string {
-	return `{"source":"github","repo":"` + repo + `","ref":"` + ref + `"}`
+func githubSource(repository, ref string) string {
+	return `{"source":"github","repo":"` + repository + `","ref":"` + ref + `"}`
 }
 
 func TestManifestsAgree(t *testing.T) {
@@ -60,10 +60,10 @@ func TestManifestsAgree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Name != PluginName {
+	if m.Name != pluginName {
 		t.Errorf("name = %q", m.Name)
 	}
-	if m.Source.Source != "github" || m.Source.Repo != Repo || m.Source.Ref != "v"+m.Version {
+	if m.Source.Source != "github" || m.Source.Repo != repo || m.Source.Ref != "v"+m.Version {
 		t.Errorf("source = %+v, version %s", m.Source, m.Version)
 	}
 	if err := CheckTag(repoRoot, "v"+m.Version); err != nil {
@@ -71,7 +71,7 @@ func TestManifestsAgree(t *testing.T) {
 	}
 	// The launcher's sed patterns match exactly one line and yield the JSON
 	// values.
-	raw, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "plugin.json"))
+	raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(PluginManifest)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestManifestsAgree(t *testing.T) {
 		t.Errorf("name line = %q, %v; JSON %q", got, err, p.Name)
 	}
 	var mk map[string]json.RawMessage
-	mraw, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "marketplace.json"))
+	mraw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(MarketplaceManifest)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestManifestsAgree(t *testing.T) {
 }
 
 func TestReadManifestsRefuses(t *testing.T) {
-	good := githubSource(Repo, "v1.2.3")
+	good := githubSource(repo, "v1.2.3")
 	cases := []struct {
 		name, plugin, market, want string
 	}{
@@ -145,13 +145,13 @@ func TestCheckTag(t *testing.T) {
 	cases := []struct {
 		name, tag, source, want string
 	}{
-		{"right tag", "v1.2.3", githubSource(Repo, "v1.2.3"), ""},
-		{"wrong tag", "v1.2.4", githubSource(Repo, "v1.2.3"), `tag "v1.2.4"`},
-		{"tag without v", "1.2.3", githubSource(Repo, "v1.2.3"), `tag "1.2.3"`},
-		{"ref differs", "v1.2.3", githubSource(Repo, "v1.2.2"), "marketplace ref"},
-		{"ref without v", "v1.2.3", githubSource(Repo, "1.2.3"), "marketplace ref"},
+		{"right tag", "v1.2.3", githubSource(repo, "v1.2.3"), ""},
+		{"wrong tag", "v1.2.4", githubSource(repo, "v1.2.3"), `tag "v1.2.4"`},
+		{"tag without v", "1.2.3", githubSource(repo, "v1.2.3"), `tag "1.2.3"`},
+		{"ref differs", "v1.2.3", githubSource(repo, "v1.2.2"), "marketplace ref"},
+		{"ref without v", "v1.2.3", githubSource(repo, "1.2.3"), "marketplace ref"},
 		{"other repo", "v1.2.3", githubSource("example-org/peerbus", "v1.2.3"), "marketplace repo"},
-		{"other source kind", "v1.2.3", `{"source":"url","repo":"` + Repo + `","ref":"v1.2.3"}`, "github source"},
+		{"other source kind", "v1.2.3", `{"source":"url","repo":"` + repo + `","ref":"v1.2.3"}`, "github source"},
 		{"path source", "v1.2.3", `"./"`, "not a source object"},
 	}
 	for _, c := range cases {
@@ -168,7 +168,7 @@ func TestCheckTag(t *testing.T) {
 }
 
 func TestMCPConfig(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join(repoRoot, ".claude-plugin", "mcp.json"))
+	raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(mcpConfig)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestGitattributesKeepsPluginFilesLF(t *testing.T) {
 }
 
 func TestCheckTagStaleFile(t *testing.T) {
-	root := fixture(t, pluginDoc("1.2.3"), marketDoc(githubSource(Repo, "v1.2.3")))
+	root := fixture(t, pluginDoc("1.2.3"), marketDoc(githubSource(repo, "v1.2.3")))
 	if err := CheckTag(root, "v1.2.3"); err != nil {
 		t.Fatal(err)
 	}

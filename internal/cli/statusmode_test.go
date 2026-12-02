@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/claudeplugin"
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -624,7 +625,7 @@ func TestSkillsNameOnlyStatusPaths(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no skills found: %v", err)
 	}
-	files = append(files, filepath.Join(root, "docs", "integrations", "agents-snippet.md"))
+	files = append(files, filepath.Join(root, filepath.FromSlash(claudeplugin.AgentsSnippet)))
 	named := 0
 	for _, f := range files {
 		b, err := os.ReadFile(f)

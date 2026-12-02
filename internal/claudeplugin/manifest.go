@@ -14,14 +14,14 @@ import (
 const (
 	PluginManifest      = ".claude-plugin/plugin.json"
 	MarketplaceManifest = ".claude-plugin/marketplace.json"
-	MCPConfig           = ".claude-plugin/mcp.json"
+	mcpConfig           = ".claude-plugin/mcp.json"
 )
 
-// PluginName and Repo name the plugin and the repository its marketplace
+// pluginName and repo name the plugin and the repository its marketplace
 // entry must fetch.
 const (
-	PluginName = "peerbus"
-	Repo       = "nnemirovsky/peerbus"
+	pluginName = "peerbus"
+	repo       = "nnemirovsky/peerbus"
 )
 
 var (
@@ -43,7 +43,7 @@ type Manifests struct {
 	Name string
 	// Version is the version of plugin.json, as the launcher's sed reads it.
 	Version string
-	// Source is the source of the marketplace entry named PluginName.
+	// Source is the source of the marketplace entry named pluginName.
 	Source Source
 }
 
@@ -63,7 +63,7 @@ type marketplaceJSON struct {
 // ReadManifests reads plugin.json and marketplace.json under root. The
 // version and the name must be a line of the exact shape the launcher's sed
 // reads, and must equal the JSON value. The marketplace has no top-level
-// version and exactly one entry named PluginName with a source object; a
+// version and exactly one entry named pluginName with a source object; a
 // string source (a path) is reported as an error by CheckTag, not here.
 func ReadManifests(root string) (Manifests, error) {
 	var m Manifests
@@ -107,15 +107,15 @@ func ReadManifests(root string) (Manifests, error) {
 	}
 	var entries []json.RawMessage
 	for _, e := range mk.Plugins {
-		if e.Name == PluginName {
+		if e.Name == pluginName {
 			entries = append(entries, e.Source)
 		}
 	}
 	if len(entries) != 1 {
-		return m, fmt.Errorf("%s: want exactly one entry named %q, found %d", MarketplaceManifest, PluginName, len(entries))
+		return m, fmt.Errorf("%s: want exactly one entry named %q, found %d", MarketplaceManifest, pluginName, len(entries))
 	}
 	if err := json.Unmarshal(entries[0], &m.Source); err != nil {
-		return m, fmt.Errorf("%s: the source of %q is not a source object (a path source would fetch no tag): %w", MarketplaceManifest, PluginName, err)
+		return m, fmt.Errorf("%s: the source of %q is not a source object (a path source would fetch no tag): %w", MarketplaceManifest, pluginName, err)
 	}
 	return m, nil
 }
@@ -130,7 +130,7 @@ func onlyLine(raw []byte, re *regexp.Regexp, what string) (string, error) {
 
 // CheckTag checks a release tag against the manifests under root: the tag is
 // "v" plus the plugin.json version, the marketplace entry is the github
-// source of Repo with a ref equal to the tag, and no generated file is stale.
+// source of repo with a ref equal to the tag, and no generated file is stale.
 func CheckTag(root, tag string) error {
 	m, err := ReadManifests(root)
 	if err != nil {
@@ -144,13 +144,13 @@ func CheckTag(root, tag string) error {
 	if m.Source.Source != "github" {
 		problems = append(problems, fmt.Sprintf("the marketplace source is %q, want the github source", m.Source.Source))
 	}
-	if m.Source.Repo != Repo {
-		problems = append(problems, fmt.Sprintf("the marketplace repo is %q, want %q", m.Source.Repo, Repo))
+	if m.Source.Repo != repo {
+		problems = append(problems, fmt.Sprintf("the marketplace repo is %q, want %q", m.Source.Repo, repo))
 	}
 	if m.Source.Ref != want {
 		problems = append(problems, fmt.Sprintf("the marketplace ref is %q, want %q", m.Source.Ref, want))
 	}
-	stale, err := Check(root)
+	stale, err := check(root)
 	if err != nil {
 		return err
 	}

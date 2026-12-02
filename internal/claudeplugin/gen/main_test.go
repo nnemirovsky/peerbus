@@ -10,27 +10,27 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/claudeplugin"
 )
 
+// repoPath is the file of the tree at root that rel, in slash form, names.
+func repoPath(root, rel string) string {
+	return filepath.Join(root, filepath.FromSlash(rel))
+}
+
 func tree(t *testing.T, version, ref string) string {
 	t.Helper()
 	root := t.TempDir()
-	dir := filepath.Join(root, ".claude-plugin")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	plugin := "{\n  \"name\": \"peerbus\",\n  \"version\": \"" + version + "\",\n  \"license\": \"MIT\"\n}\n"
 	market := `{"plugins":[{"name":"peerbus","source":{"source":"github","repo":"nnemirovsky/peerbus","ref":"` + ref + `"}}]}`
-	for name, body := range map[string]string{"plugin.json": plugin, "marketplace.json": market} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+	skill := "# skill\n" + claudeplugin.RulesBegin + "\n" + claudeplugin.RulesEnd + "\n"
+	for rel, body := range map[string]string{
+		claudeplugin.PluginManifest: plugin, claudeplugin.MarketplaceManifest: market, claudeplugin.UsageSkill: skill,
+	} {
+		path := repoPath(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	skill := filepath.Join(root, "skills", "peerbus", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := "# skill\n" + claudeplugin.RulesBegin + "\n" + claudeplugin.RulesEnd + "\n"
-	if err := os.WriteFile(skill, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := claudeplugin.Write(root); err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestRunRefMismatch(t *testing.T) {
 
 func TestRunWritesRenderedFiles(t *testing.T) {
 	root := tree(t, "1.2.3", "v1.2.3")
-	snippet := filepath.Join(root, "docs", "integrations", "agents-snippet.md")
+	snippet := repoPath(root, claudeplugin.AgentsSnippet)
 	if err := os.WriteFile(snippet, []byte("stale\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestRunWritesRenderedFiles(t *testing.T) {
 	if got := run([]string{"-root", root}, &out, &errb); got != 0 {
 		t.Fatalf("exit = %d, stderr %q", got, errb.String())
 	}
-	if !strings.Contains(out.String(), "agents-snippet.md") || strings.Contains(out.String(), "SKILL.md") {
+	if !strings.Contains(out.String(), claudeplugin.AgentsSnippet) || strings.Contains(out.String(), claudeplugin.UsageSkill) {
 		t.Errorf("stdout = %q, want only the stale file reported", out.String())
 	}
 	if got, _ := os.ReadFile(snippet); string(got) == "stale\n" {
@@ -111,7 +111,7 @@ func TestRunWritesRenderedFiles(t *testing.T) {
 	}
 	// A tree whose skill has no markers fails.
 	bad := tree(t, "1.2.3", "v1.2.3")
-	if err := os.WriteFile(filepath.Join(bad, "skills", "peerbus", "SKILL.md"), []byte("no markers\n"), 0o644); err != nil {
+	if err := os.WriteFile(repoPath(bad, claudeplugin.UsageSkill), []byte("no markers\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	errb.Reset()
@@ -122,7 +122,7 @@ func TestRunWritesRenderedFiles(t *testing.T) {
 
 func TestRunCheckTagStale(t *testing.T) {
 	root := tree(t, "1.2.3", "v1.2.3")
-	if err := os.WriteFile(filepath.Join(root, "docs", "integrations", "agents-snippet.md"), []byte("old\n"), 0o644); err != nil {
+	if err := os.WriteFile(repoPath(root, claudeplugin.AgentsSnippet), []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out, errb bytes.Buffer

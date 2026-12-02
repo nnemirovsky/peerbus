@@ -150,9 +150,9 @@ func Write(root string) ([]string, error) {
 	return wrote, nil
 }
 
-// Check lists the generated files under root that differ from what Write
+// check lists the generated files under root that differ from what Write
 // would make now.
-func Check(root string) ([]string, error) {
+func check(root string) ([]string, error) {
 	var stale []string
 	for _, t := range targets {
 		cur, want, err := readCurrent(root, t)

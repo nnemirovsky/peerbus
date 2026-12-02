@@ -136,7 +136,9 @@ before changing behaviour. Do not duplicate the protocol here.
   made from `internal/framing` (the rules region of `skills/peerbus/SKILL.md`
   and `docs/integrations/agents-snippet.md`), the drift check and the release
   tag check; `internal/claudeplugin/gen` is the `go generate` and `-check-tag`
-  command. `mcp.ToolNames` (every tool the package can offer) and
+  command. Its exported names are those used outside it: the path constants
+  of the files it reads and renders (tests use them instead of writing the
+  paths), the rules markers, `ReadManifests`, `Write` and `CheckTag`. `mcp.ToolNames` (every tool the package can offer) and
   `cli.Commands` (the command table, with a check of every usage line against
   its flags) are what the skills drift test compares the skills with. `status`
   reports a `mode` (see `docs/integrations/cli.md`) that the usage skill
@@ -152,8 +154,9 @@ Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
 `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
 `broker` ← `cmd/peerbus`; the tests of `cmd/peerbus` (the skills drift test)
-also import `cli`, `mcp`, `adapter`, `version`, `webhook` and `wire`. `sshsig`
-imports no package of this module.
+also import `cli`, `mcp`, `adapter`, `claudeplugin`, `version`, `webhook` and
+`wire`, and the tests of `cli` and `e2e` import `claudeplugin` (for its path
+constants and `ReadManifests`). `sshsig` imports no package of this module.
 `broker` never imports `client`. `mcp` never imports `broker`, so the broker
 can serve it. `mcptest` is imported by tests only.
 

@@ -97,7 +97,7 @@ internal/claudeplugin/agents-snippet.md.tmpl (embedded)
 
 The package is `claudeplugin`, not `plugin`, so it does not shadow the standard library package.
 
-Import graph: `framing` ← `claudeplugin` ← `claudeplugin/gen`; nothing else imports `claudeplugin`. New edge: `version` ← `adapter` (for `version.EnvPluginVersion` and `version.EnvPluginID`). `cmd/peerbus/skills_test.go` imports `internal/cli` and `internal/mcp` (test only).
+Import graph: `framing` ← `claudeplugin` ← `claudeplugin/gen`; no other non-test package imports `claudeplugin` (the tests of `cmd/peerbus`, `cli` and `e2e` do, for its path constants and `ReadManifests`; names nothing outside uses are unexported: `check`, `pluginName`, `repo`, `mcpConfig`). New edge: `version` ← `adapter` (for `version.EnvPluginVersion` and `version.EnvPluginID`). `cmd/peerbus/skills_test.go` imports `internal/cli` and `internal/mcp` (test only).
 
 The scripts are committed with mode 100755 (`git update-index --chmod=+x`) so a person can run them directly; nothing depends on it, because the MCP config and the skills run them through `sh`.
 
@@ -399,7 +399,7 @@ Exit 2 for an unknown host, a missing required session, an invalid session or na
   - `targets` (unexported, two entries): each is a path and a render function from the file's current bytes to its new bytes (`renderSkill`, `renderSnippet`); the embedded snippet template is parsed once with `template.Must`.
   - `skills/peerbus/SKILL.md`: the region between `<!-- peerbus:rules begin (rendered by go generate ./internal/claudeplugin from internal/framing; do not edit) -->` and `<!-- peerbus:rules end -->` becomes the preamble and one `- ` bullet per rule; a file without both markers, or with them out of order, is an error.
   - `docs/integrations/agents-snippet.md`: whole file from the embedded `agents-snippet.md.tmpl` with `.Preamble` and `.Rules`; its first line is an HTML comment saying it is rendered.
-  - `Write(root)` writes the targets whose bytes changed; `Check(root) ([]string, error)` lists the stale ones; `CheckTag(root, tag)`: `tag` is `v` + the `plugin.json` version, the marketplace entry is the `github` source of `nnemirovsky/peerbus` with `ref` equal to `tag`, and `Check` finds nothing stale.
+  - `Write(root)` writes the targets whose bytes changed; `check(root) ([]string, error)` (unexported: only `CheckTag` uses it) lists the stale ones; `CheckTag(root, tag)`: `tag` is `v` + the `plugin.json` version, the marketplace entry is the `github` source of `nnemirovsky/peerbus` with `ref` equal to `tag`, and `check` finds nothing stale.
 - `internal/claudeplugin/gen/main.go`: `run(args, stdout, stderr) int` (tested) with `-root DIR` (default `.`) and `-check-tag TAG`; without `-check-tag` it writes. `doc.go` carries `//go:generate go run ./gen -root ../..`, so `go generate ./...` from the root works. `make generate` runs `go generate ./...`. The everyday check is `TestRenderedFilesAreCurrent`; `-check-tag` runs only in the release step.
 - The remote MCP needs no rendering: `internal/broker/mcp.go` already uses `framing.RemoteInstructions`.
 

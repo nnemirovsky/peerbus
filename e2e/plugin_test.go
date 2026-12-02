@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/claudeplugin"
 )
 
 // The plugin's launcher in front of the real binary. The launcher is
@@ -28,26 +28,27 @@ func repoFile(t testing.TB, rel ...string) []byte {
 	return b
 }
 
-// pluginVersion is the version in the checkout's plugin.json.
+// pluginVersion is the version in the checkout's plugin.json, read as the
+// launcher reads it.
 func pluginVersion(t testing.TB) string {
 	t.Helper()
-	m := regexp.MustCompile(`(?m)^  "version": "([^"]*)",$`).FindSubmatch(repoFile(t, ".claude-plugin", "plugin.json"))
-	if m == nil {
-		t.Fatal("plugin.json has no version line")
+	m, err := claudeplugin.ReadManifests("..")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return string(m[1])
+	return m.Version
 }
 
 // pluginRootAt copies the launcher and plugin.json to root and returns the
 // command that runs the launcher.
 func pluginRootAt(t testing.TB, root string) []string {
 	t.Helper()
-	for _, rel := range [][]string{{".claude-plugin", "plugin.json"}, {"scripts", "peerbus"}} {
-		dst := filepath.Join(append([]string{root}, rel...)...)
+	for _, rel := range []string{claudeplugin.PluginManifest, "scripts/peerbus"} {
+		dst := filepath.Join(root, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(dst, repoFile(t, rel...), 0o700); err != nil {
+		if err := os.WriteFile(dst, repoFile(t, strings.Split(rel, "/")...), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

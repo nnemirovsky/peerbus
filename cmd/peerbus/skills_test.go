@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/adapter"
+	"github.com/nnemirovsky/peerbus/internal/claudeplugin"
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -239,18 +240,15 @@ func checkLauncherRefs(path, text string) []string {
 // YAML list or block form are refused, because what follows on other lines
 // is never read here (checkFrontmatter refuses those lines too).
 func checkAllowedTools(path, text string, cmds []cli.Command) []string {
-	lines := strings.Split(text, "\n")
-	end := 0
-	if len(lines) > 0 && lines[0] == "---" {
-		end = slices.Index(lines[1:], "---") + 1
-	}
+	// no frontmatter is checkFrontmatter's problem
+	lines, _ := frontmatterLines(path, text)
 	var problems []string
-	for i, line := range lines[:max(end, 0)] {
+	for i, line := range lines {
 		value, ok := strings.CutPrefix(line, "allowed-tools:")
 		if !ok {
 			continue
 		}
-		where := fmt.Sprintf("%s:%d", path, i+1)
+		where := fmt.Sprintf("%s:%d", path, i+2)
 		switch v := strings.TrimSpace(value); {
 		case v == "":
 			problems = append(problems, where+": allowed-tools is empty; write its rules on this line, a YAML list below it is not checked")
@@ -384,19 +382,34 @@ func checkFiles(path, text, root string) []string {
 	return problems
 }
 
-// checkFrontmatter checks the frontmatter of a skill whose directory is dir.
-func checkFrontmatter(path, dir, text string) []string {
+// maxDescription is the length of the longest skill description that
+// Claude Code takes.
+const maxDescription = 1535
+
+// frontmatterLines returns the lines of a skill's frontmatter, between the
+// --- on line 1 and the next ---: line i of them is line i+2 of the file. When
+// there is no such frontmatter it returns no lines and the problem.
+func frontmatterLines(path, text string) ([]string, string) {
 	lines := strings.Split(text, "\n")
-	if len(lines) == 0 || lines[0] != "---" {
-		return []string{path + ":1: the frontmatter must open on line 1"}
+	if lines[0] != "---" {
+		return nil, path + ":1: the frontmatter must open on line 1"
 	}
 	end := slices.Index(lines[1:], "---")
 	if end < 0 {
-		return []string{path + ": the frontmatter is never closed"}
+		return nil, path + ": the frontmatter is never closed"
+	}
+	return lines[1 : end+1], ""
+}
+
+// checkFrontmatter checks the frontmatter of a skill whose directory is dir.
+func checkFrontmatter(path, dir, text string) []string {
+	lines, problem := frontmatterLines(path, text)
+	if problem != "" {
+		return []string{problem}
 	}
 	var problems []string
 	values := map[string]string{}
-	for i, line := range lines[1 : end+1] {
+	for i, line := range lines {
 		// one-line key: value pairs only; an indented line, a list item, a
 		// block scalar or an empty value would carry a value the line checks
 		// (allowed-tools among them) never read
@@ -431,8 +444,8 @@ func checkFrontmatter(path, dir, text string) []string {
 		switch {
 		case err != nil:
 			problems = append(problems, path+": description must be a double-quoted string")
-		case len(unquoted) >= 1536:
-			problems = append(problems, fmt.Sprintf("%s: description is %d characters, the limit is 1,535", path, len(unquoted)))
+		case len(unquoted) > maxDescription:
+			problems = append(problems, fmt.Sprintf("%s: description is %d characters, the limit is %d", path, len(unquoted), maxDescription))
 		}
 	}
 	return problems
@@ -729,7 +742,7 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 	if err != nil || len(skills) == 0 {
 		t.Fatalf("no skills found under %s: %v", root, err)
 	}
-	snippet := filepath.Join(root, "docs", "integrations", "agents-snippet.md")
+	snippet := filepath.Join(root, filepath.FromSlash(claudeplugin.AgentsSnippet))
 
 	vars := knownVariables(t, root)
 	known := func(v string) bool { return vars[v] }
