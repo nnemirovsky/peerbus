@@ -196,7 +196,7 @@ func commands() []command {
 				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
 			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
 		},
-		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
+		{name: "peers", usage: "peers [--all] [--session NAME]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",
 			verbs:   []string{"create", "info", "list"},
@@ -685,7 +685,13 @@ type conn struct {
 // connect resolves the configuration and builds a client. It needs a
 // broker address and a token and says how to get them when one is missing.
 func (a *app) connect() (*conn, error) {
-	d, err := Dial(Flags{}, a.getenv, a.env.Cwd, a.env.Clock)
+	return a.connectWith(Flags{})
+}
+
+// connectWith is connect with the flags of a command that takes some, such
+// as --session.
+func (a *app) connectWith(flags Flags) (*conn, error) {
+	d, err := Dial(flags, a.getenv, a.env.Cwd, a.env.Clock)
 	if err != nil {
 		return nil, err
 	}

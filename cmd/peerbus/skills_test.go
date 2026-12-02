@@ -2,10 +2,6 @@ package main
 
 import (
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nnemirovsky/peerbus/internal/adapter"
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/mcp"
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // launcherForm is how a skill runs the binary: through the plugin's launcher.
@@ -29,7 +27,14 @@ var (
 	toolRE        = regexp.MustCompile(`\bbus_[a-z_]+`)
 	variableRE    = regexp.MustCompile(`PEERBUS_[A-Z0-9_]+`)
 	pluginPathRE  = regexp.MustCompile(`\$\{CLAUDE_PLUGIN_ROOT\}/([A-Za-z0-9_./-]+)`)
+	launcherRefRE = regexp.MustCompile(`scripts/peerbus(?:[^\w.-]|$)`)
+	ruleRE        = regexp.MustCompile(`Bash\(([^)]*)\)`)
+	scriptVarRE   = regexp.MustCompile(`\$\{?(PEERBUS_[A-Z0-9_]+)`)
 )
+
+// readOnly are the commands, with their verb, that a skill may pre-approve in
+// allowed-tools: they change nothing on the broker or on disk.
+var readOnly = []string{"status", "peers", "topic list", "message get", "verify"}
 
 // invocation is one run of the peerbus binary that a document spells out.
 type invocation struct {
@@ -125,9 +130,9 @@ func wordsOf(rest string) []string {
 }
 
 // isPlaceholder reports whether w stands for a value: an upper-case word,
-// <...>, ${...}, or @<...>.
+// <...>, ${...}, @<...>, or the * of a permission rule.
 func isPlaceholder(w string) bool {
-	return upperWordRE.MatchString(w) || strings.HasPrefix(w, "<") ||
+	return w == "*" || upperWordRE.MatchString(w) || strings.HasPrefix(w, "<") ||
 		strings.HasPrefix(w, "${") || strings.HasPrefix(w, "@")
 }
 
@@ -137,78 +142,162 @@ func checkInvocations(path, text string, cmds []cli.Command, bareOK bool) []stri
 	var problems []string
 	for _, inv := range invocations(text) {
 		where := fmt.Sprintf("%s:%d", path, inv.line)
-		var cmd *cli.Command
-		var flags []string
-		var verbWord string
-		cmdAt := -1
-		for i, raw := range inv.words {
-			w := strings.Trim(raw, "[]")
-			switch {
-			case w == "":
-			case strings.HasPrefix(w, "--"):
-				flags = append(flags, strings.TrimPrefix(strings.SplitN(w, "=", 2)[0], "--"))
-			case isPlaceholder(w):
-			case cmd == nil && cmdAt < 0:
-				cmdAt = i
-				if !commandWordRE.MatchString(w) {
-					break // prose such as "peerbus plugin:", not a command
-				}
-				j := slices.IndexFunc(cmds, func(c cli.Command) bool { return c.Name == w })
-				if j < 0 {
-					problems = append(problems, fmt.Sprintf("%s: unknown command %q", where, w))
-					break
-				}
-				cmd = &cmds[j]
-			}
-			if cmd != nil && i == cmdAt+1 && len(cmd.Verbs) > 0 && !strings.HasPrefix(w, "--") && w != "" && !isPlaceholder(w) {
-				verbWord = w
-			}
+		cmd, _, found := checkInvocation(where, inv, cmds)
+		problems = append(problems, found...)
+		if cmd != nil && inv.bare && inv.fenced && !bareOK {
+			problems = append(problems, fmt.Sprintf("%s: a bare peerbus command in a fenced block; run it through the launcher", where))
 		}
-		if cmd != nil {
-			if inv.bare && inv.fenced && !bareOK {
-				problems = append(problems, fmt.Sprintf("%s: a bare peerbus command in a fenced block; run it through the launcher", where))
+	}
+	return problems
+}
+
+// checkInvocation checks the command, verb and flags of one invocation
+// against the command table. It returns the command (nil for prose such as
+// "peerbus plugin:" or an unknown command) and the verb it names.
+func checkInvocation(where string, inv invocation, cmds []cli.Command) (*cli.Command, string, []string) {
+	var problems []string
+	var cmd *cli.Command
+	var flags []string
+	var verbWord string
+	cmdAt := -1
+	for i, raw := range inv.words {
+		w := strings.Trim(raw, "[]")
+		switch {
+		case w == "":
+		case strings.HasPrefix(w, "--"):
+			flags = append(flags, strings.TrimPrefix(strings.SplitN(w, "=", 2)[0], "--"))
+		case isPlaceholder(w):
+		case cmd == nil && cmdAt < 0:
+			cmdAt = i
+			if !commandWordRE.MatchString(w) {
+				break // prose such as "peerbus plugin:", not a command
 			}
-			allowed := slices.Clone(cmd.Flags)
-			if verbWord != "" {
-				j := slices.IndexFunc(cmd.Verbs, func(v cli.Verb) bool { return v.Name == verbWord })
-				if j < 0 {
-					problems = append(problems, fmt.Sprintf("%s: %s has no verb %q", where, cmd.Name, verbWord))
-				} else {
-					allowed = append(allowed, cmd.Verbs[j].Flags...)
-				}
+			j := slices.IndexFunc(cmds, func(c cli.Command) bool { return c.Name == w })
+			if j < 0 {
+				problems = append(problems, fmt.Sprintf("%s: unknown command %q", where, w))
+				break
 			}
-			for _, f := range flags {
-				if !slices.Contains(allowed, f) {
-					problems = append(problems, fmt.Sprintf("%s: %s %s has no flag --%s", where, cmd.Name, verbWord, f))
+			cmd = &cmds[j]
+		}
+		if cmd != nil && i == cmdAt+1 && len(cmd.Verbs) > 0 && !strings.HasPrefix(w, "--") && w != "" && !isPlaceholder(w) {
+			verbWord = w
+		}
+	}
+	if cmd == nil {
+		return nil, "", problems
+	}
+	allowed := slices.Clone(cmd.Flags)
+	if verbWord != "" {
+		j := slices.IndexFunc(cmd.Verbs, func(v cli.Verb) bool { return v.Name == verbWord })
+		if j < 0 {
+			problems = append(problems, fmt.Sprintf("%s: %s has no verb %q", where, cmd.Name, verbWord))
+		} else {
+			allowed = append(allowed, cmd.Verbs[j].Flags...)
+		}
+	}
+	for _, f := range flags {
+		if !slices.Contains(allowed, f) {
+			problems = append(problems, fmt.Sprintf("%s: %s %s has no flag --%s", where, cmd.Name, verbWord, f))
+		}
+	}
+	return cmd, verbWord, problems
+}
+
+// checkLauncherRefs reports every reference to scripts/peerbus that is not
+// the launcher form: the launcher always runs through sh and with the braced
+// ${CLAUDE_PLUGIN_ROOT}, which is the only form Claude Code substitutes in a
+// skill.
+func checkLauncherRefs(path, text string) []string {
+	var problems []string
+	for i, line := range strings.Split(text, "\n") {
+		if launcherRefRE.MatchString(strings.ReplaceAll(line, launcherForm, "")) {
+			problems = append(problems, fmt.Sprintf("%s:%d: run the launcher as %s", path, i+1, launcherForm))
+		}
+	}
+	return problems
+}
+
+// checkAllowedTools checks the allowed-tools of a skill's frontmatter. Every
+// entry is a Bash rule that starts with the launcher form and nothing in
+// front of it (an assignment glob such as PEERBUS_SESSION=* would also match
+// more assignments, PEERBUS_BIN among them), names a command, verb and flags
+// that exist, and is one of the read-only commands.
+func checkAllowedTools(path, text string, cmds []cli.Command) []string {
+	lines := strings.Split(text, "\n")
+	end := 0
+	if len(lines) > 0 && lines[0] == "---" {
+		end = slices.Index(lines[1:], "---") + 1
+	}
+	var problems []string
+	for i, line := range lines[:max(end, 0)] {
+		value, ok := strings.CutPrefix(line, "allowed-tools:")
+		if !ok {
+			continue
+		}
+		where := fmt.Sprintf("%s:%d", path, i+1)
+		if rest := strings.TrimSpace(ruleRE.ReplaceAllString(value, "")); rest != "" {
+			problems = append(problems, fmt.Sprintf("%s: allowed-tools holds %q, which is no Bash rule of the launcher", where, rest))
+		}
+		for _, m := range ruleRE.FindAllStringSubmatch(value, -1) {
+			rule := m[1]
+			args, ok := strings.CutPrefix(rule, launcherForm+" ")
+			if !ok {
+				problems = append(problems, fmt.Sprintf("%s: the rule %q must start with %s and nothing in front", where, rule, launcherForm))
+				continue
+			}
+			cmd, verb, found := checkInvocation(where, invocation{words: wordsOf(args)}, cmds)
+			problems = append(problems, found...)
+			if cmd == nil {
+				if len(found) == 0 {
+					problems = append(problems, fmt.Sprintf("%s: the rule %q names no command", where, rule))
 				}
+				continue
+			}
+			name := strings.TrimSpace(cmd.Name + " " + verb)
+			if !slices.Contains(readOnly, name) {
+				problems = append(problems, fmt.Sprintf("%s: the rule %q pre-approves %s, which is not read-only", where, rule, name))
 			}
 		}
 	}
 	return problems
 }
 
-// checkBoundedPulls reports every pull of text that acks without a --limit.
-// pull acks everything it prints and an agent reads it from a tool result
-// that is cut short when it is long, so an unbounded acking pull could ack
-// messages the agent never saw. --follow (a watcher) and --no-ack are left
-// alone.
+// maxPull is the largest --limit of a pull a document may tell an agent to
+// run.
+const maxPull = 5
+
+// checkBoundedPulls reports every pull of text that acks without a --limit
+// of 1 to maxPull. pull acks everything it prints and an agent reads it from
+// a tool result that is cut short when it is long, so a long acking pull
+// could ack messages the agent never saw. --follow (a watcher) and --no-ack
+// are left alone.
 func checkBoundedPulls(path, text string) []string {
 	var problems []string
 	for _, inv := range invocations(text) {
-		var cmd string
+		var cmd, limit string
 		flags := map[string]bool{}
-		for _, raw := range inv.words {
+		for i, raw := range inv.words {
 			w := strings.Trim(raw, "[]")
 			switch {
 			case strings.HasPrefix(w, "--"):
-				flags[strings.TrimPrefix(strings.SplitN(w, "=", 2)[0], "--")] = true
+				name, value, hasValue := strings.Cut(strings.TrimPrefix(w, "--"), "=")
+				flags[name] = true
+				if name == "limit" {
+					if !hasValue && i+1 < len(inv.words) {
+						value = inv.words[i+1]
+					}
+					limit = value
+				}
 			case w == "" || isPlaceholder(w):
 			case cmd == "":
 				cmd = w
 			}
 		}
-		if cmd == "pull" && !flags["follow"] && !flags["no-ack"] && !flags["limit"] {
-			problems = append(problems, fmt.Sprintf("%s:%d: a pull that acks needs --limit, so the agent sees all it acks", path, inv.line))
+		if cmd != "pull" || flags["follow"] || flags["no-ack"] {
+			continue
+		}
+		if n, err := strconv.Atoi(limit); err != nil || n < 1 || n > maxPull {
+			problems = append(problems, fmt.Sprintf("%s:%d: a pull that acks needs --limit 1 to %d, so the agent sees all it acks", path, inv.line, maxPull))
 		}
 	}
 	return problems
@@ -301,44 +390,24 @@ func checkFrontmatter(path, dir, text string) []string {
 	return problems
 }
 
-// goStringLiterals returns the text of every string literal of the non-test
-// Go files under root.
-func goStringLiterals(t *testing.T, root string) string {
+// knownVariables are the exact variables a skill may name: those the
+// client and the adapters read, and those the scripts read.
+func knownVariables(t *testing.T, root string) map[string]bool {
 	t.Helper()
-	var b strings.Builder
-	set := token.NewFileSet()
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
-			return nil
-		}
-		f, err := parser.ParseFile(set, p, nil, 0)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", p, err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				if s, err := strconv.Unquote(lit.Value); err == nil {
-					b.WriteString(s)
-					b.WriteByte('\n')
-				}
-			}
-			return true
-		})
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+	known := map[string]bool{}
+	for _, v := range []string{
+		cli.EnvConfigDir, cli.EnvURL, cli.EnvToken, cli.EnvHMACSecret, cli.EnvSession,
+		cli.EnvSSHKey, cli.EnvAccept, cli.EnvGitHubAPIURL,
+		adapter.EnvPush, adapter.EnvServerName, version.EnvPluginVersion, version.EnvPluginID,
+	} {
+		known[v] = true
 	}
-	return b.String()
+	for _, s := range []string{"peerbus", "install.sh"} {
+		for _, m := range scriptVarRE.FindAllStringSubmatch(readFile(t, filepath.Join(root, "scripts", s)), -1) {
+			known[m[1]] = true
+		}
+	}
+	return known
 }
 
 // readFile reads path or fails the test.
@@ -420,8 +489,8 @@ func TestInvocationChecks(t *testing.T) {
 	}
 }
 
-// TestBoundedPullCheck: a pull that acks must carry --limit; a follow and a
-// pull without ack need none.
+// TestBoundedPullCheck: a pull that acks must carry a small --limit; a follow
+// and a pull without ack need none.
 func TestBoundedPullCheck(t *testing.T) {
 	tests := []struct {
 		name, text string
@@ -429,8 +498,12 @@ func TestBoundedPullCheck(t *testing.T) {
 	}{
 		{"unbounded pull in a fenced block", "```sh\nPEERBUS_SESSION=<session> " + launcherForm + " pull --json\n```", true},
 		{"unbounded bare pull in prose", "run `peerbus pull` now", true},
-		{"bounded pull", "```sh\n" + launcherForm + " pull --json --limit 20\n```", false},
+		{"bounded pull", "```sh\n" + launcherForm + " pull --json --limit 5\n```", false},
 		{"bounded with =", "`peerbus pull --limit=5`", false},
+		{"a limit too large", "```sh\n" + launcherForm + " pull --json --limit 20\n```", true},
+		{"a limit too large with =", "`peerbus pull --limit=6`", true},
+		{"a zero limit", "`peerbus pull --limit 0`", true},
+		{"a placeholder limit", "`peerbus pull --limit N`", true},
 		{"follow", "`peerbus pull --follow --json`", false},
 		{"no ack", "`peerbus pull --no-ack`", false},
 		{"another command", "`peerbus peers --json`", false},
@@ -501,6 +574,83 @@ func TestFrontmatterChecks(t *testing.T) {
 	}
 }
 
+// TestLauncherRefCheck: the launcher runs only in the launcher form.
+func TestLauncherRefCheck(t *testing.T) {
+	tests := []struct {
+		name, text string
+		want       bool // a problem
+	}{
+		{"launcher form", "```sh\nPEERBUS_SESSION=<s> " + launcherForm + " pull --limit 5\n```", false},
+		{"two on a line", "`" + launcherForm + "` and `" + launcherForm + " status`", false},
+		{"another script", "`sh \"${CLAUDE_PLUGIN_ROOT}/scripts/install.sh\"`", false},
+		{"without sh", "```sh\n\"${CLAUDE_PLUGIN_ROOT}/scripts/peerbus\" status --bogus\n```", true},
+		{"unbraced variable", "```sh\nsh \"$CLAUDE_PLUGIN_ROOT/scripts/peerbus\" status\n```", true},
+		{"unquoted", "`sh ${CLAUDE_PLUGIN_ROOT}/scripts/peerbus status`", true},
+		{"at the end of a line", "the launcher is scripts/peerbus", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLauncherRefs("f.md", tc.text)
+			if (len(got) > 0) != tc.want {
+				t.Errorf("problems = %v, want a problem: %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAllowedToolsCheck: allowed-tools holds only read-only launcher rules,
+// in the launcher form, naming what exists.
+func TestAllowedToolsCheck(t *testing.T) {
+	cmds := cli.Commands()
+	rule := func(args string) string { return "Bash(" + launcherForm + " " + args + ")" }
+	tests := []struct {
+		name, tools, wantErr string // wantErr empty: no problem
+	}{
+		{"read-only rules", rule("status --json") + " " + rule("peers --session *") + " " + rule("topic list *") +
+			" " + rule("message get *") + " " + rule("verify *"), ""},
+		{"an assignment in front", "Bash(PEERBUS_SESSION=* " + launcherForm + " status *)", "nothing in front"},
+		{"another program", "Bash(git status *)", "nothing in front"},
+		{"not a Bash rule", rule("status *") + " Read", "no Bash rule"},
+		{"a command that changes state", rule("send *"), "not read-only"},
+		{"a verb that changes state", rule("topic create *"), "not read-only"},
+		{"an unknown command", rule("frobnicate *"), "unknown command"},
+		{"an unknown flag", rule("peers --bogus *"), "no flag --bogus"},
+		{"an unknown verb", rule("topic launch *"), "no verb"},
+		{"no command", rule("*"), "names no command"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// the second allowed-tools line is in the body, not the frontmatter
+			text := "---\nname: demo\ndescription: \"x\"\nallowed-tools: " + tc.tools + "\n---\nallowed-tools: " + rule("send *") + "\n"
+			got := strings.Join(checkAllowedTools("f.md", text, cmds), "\n")
+			switch {
+			case tc.wantErr == "" && got != "":
+				t.Errorf("unexpected problems: %s", got)
+			case tc.wantErr != "" && !strings.Contains(got, tc.wantErr):
+				t.Errorf("problems = %q, want one holding %q", got, tc.wantErr)
+			case tc.wantErr != "" && !strings.Contains(got, "f.md:4:"):
+				t.Errorf("problems = %q, want the file and line named", got)
+			}
+		})
+	}
+}
+
+// TestKnownVariables: a variable is known by its exact name; a prefix of one,
+// a rejected v1 name and a broker-only variable are not.
+func TestKnownVariables(t *testing.T) {
+	known := knownVariables(t, filepath.Join("..", ".."))
+	for _, v := range []string{"PEERBUS_SESSION", "PEERBUS_PUSH", "PEERBUS_BIN", "PEERBUS_INSTALL_DIR", "PEERBUS_PLUGIN_ID"} {
+		if !known[v] {
+			t.Errorf("%s is not known", v)
+		}
+	}
+	for _, v := range []string{"PEERBUS_SESS", "PEERBUS_NAME", "PEERBUS_TOKENS", "PEERBUS_STATIC_TOKENS", "PEERBUS_WEBHOOK_KEY"} {
+		if known[v] {
+			t.Errorf("%s is known", v)
+		}
+	}
+}
+
 // TestSkillsNameOnlyWhatExists: the real skills and the agents snippet name
 // only commands, verbs, flags, tools, variables and files that exist.
 func TestSkillsNameOnlyWhatExists(t *testing.T) {
@@ -511,14 +661,8 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 	}
 	snippet := filepath.Join(root, "docs", "integrations", "agents-snippet.md")
 
-	literals := goStringLiterals(t, root)
-	var scripts strings.Builder
-	for _, s := range []string{"peerbus", "install.sh"} {
-		scripts.WriteString(readFile(t, filepath.Join(root, "scripts", s)))
-	}
-	known := func(v string) bool {
-		return strings.Contains(literals, v) || regexp.MustCompile(`\$\{?`+v+`\b`).MatchString(scripts.String())
-	}
+	vars := knownVariables(t, root)
+	known := func(v string) bool { return vars[v] }
 
 	cmds := cli.Commands()
 	names := mcp.ToolNames()
@@ -531,8 +675,10 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 		problems = append(problems, checkTools(p, text, names)...)
 		problems = append(problems, checkVariables(p, text, known)...)
 		problems = append(problems, checkFiles(p, text, root)...)
+		problems = append(problems, checkLauncherRefs(p, text)...)
 		if isSkill {
 			problems = append(problems, checkFrontmatter(p, filepath.Base(filepath.Dir(p)), text)...)
+			problems = append(problems, checkAllowedTools(p, text, cmds)...)
 		}
 	}
 	for _, p := range problems {

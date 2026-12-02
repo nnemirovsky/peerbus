@@ -236,3 +236,22 @@ func TestPeersDefaultsToActiveSessions(t *testing.T) {
 		}
 	}
 }
+
+// TestPeersSessionFlag: --session names the session marked as you, ahead of
+// PEERBUS_SESSION and the directory binding.
+func TestPeersSessionFlag(t *testing.T) {
+	b := brokertest.New(t)
+	env := userWithSession(t, b, "alice", "laptop")
+	runCLI(t, env, "session", "use", "desk", "--dir", t.TempDir()).wantCode(t, 0)
+	env.set(EnvSession, "laptop")
+
+	r := runCLI(t, env, "peers", "--all", "--session", "desk").wantCode(t, 0)
+	for _, line := range strings.Split(strings.TrimSpace(r.stdout), "\n") {
+		if strings.Contains(line, "(you)") != strings.Contains(line, "alice/desk") {
+			t.Errorf("only alice/desk is marked: %q", line)
+		}
+	}
+	if !strings.Contains(r.stdout, "alice/laptop") {
+		t.Fatalf("peers:\n%s", r.stdout)
+	}
+}

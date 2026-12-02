@@ -274,7 +274,7 @@ peerbus session use NAME [--dir DIR]
 peerbus session show
 peerbus session list
 peerbus session rm NAME
-peerbus peers [--all]
+peerbus peers [--all] [--session NAME]
 ```
 
 `session use NAME` creates the session on the broker if it is absent and binds
@@ -296,8 +296,8 @@ bound:   /work/widgets
 on the broker and every directory binding to it. `peers` lists the sessions
 of every identity that are attached or were seen in the last 24 hours;
 `--all` lists all of them. `peers` marks your own session, so it needs one:
-without a session (`PEERBUS_SESSION` or a directory binding) it exits 2 and
-tells you to run `peerbus session use NAME`.
+without a session (`--session`, `PEERBUS_SESSION` or a directory binding) it
+exits 2 and tells you to run `peerbus session use NAME`.
 
 ```
 $ peerbus peers --all

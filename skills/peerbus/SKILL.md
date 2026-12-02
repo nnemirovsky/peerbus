@@ -1,7 +1,7 @@
 ---
 name: peerbus
 description: "Use when sending or receiving peerbus messages (posting to a topic, messaging a peer session, broadcasting, subscribing to topics, listing peers, draining or pulling messages, checking a message's signature or tier) or when a [peerbus] message or a channel event from peerbus arrives. Learns its session from bus_peers and its receive mode from `status --json`, then follows the branch for that mode. Not for installing, logging in, keys or switching modes, which is peerbus-setup."
-allowed-tools: Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status *) Bash(PEERBUS_SESSION=* sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status *) Bash(PEERBUS_SESSION=* sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers *) Bash(PEERBUS_SESSION=* sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" topic list *) Bash(PEERBUS_SESSION=* sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" message get *) Bash(PEERBUS_SESSION=* sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" verify *)
+allowed-tools: Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status --json) Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status --json --session *) Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers --session *) Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" topic list *) Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" message get *) Bash(sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" verify *)
 ---
 
 # peerbus
@@ -14,27 +14,29 @@ Every runnable command is written in full, through the launcher: `sh "${CLAUDE_P
 
 ## Where things stand
 
-When a `bus_peers` tool exists, call it and take the session part of `self`. Then run:
+When the `bus_*` tools exist, call `bus_peers` and take the session part of `self`. Then run:
 
 ```sh
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status --json
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" status --json --session <session>
 ```
 
-Leave out the `PEERBUS_SESSION=<session>` prefix when the session is not known yet. A line starting `peerbus plugin:` or a `problems` entry means load the `peerbus-setup` skill. An absent field means empty, false or zero. Follow the branch for `mode`:
+Leave out `--session <session>` when the session is not known yet. A line starting `peerbus plugin: note:` is a note about a development build: go on. Any other line starting `peerbus plugin:`, or a `problems` entry, means load the `peerbus-setup` skill. An absent field means empty, false or zero. Follow the branch for `mode`:
 
 - `setup-needed`: load `peerbus-setup` (install or log in).
 - `broker-unreachable`: if `bus_peers` worked, this shell is sandboxed away from the broker, so say so and use the `bus_*` tools. Otherwise tell the user. Nothing is lost; messages wait on the broker.
 - `broker-incompatible`: load `peerbus-setup`; the broker and this binary speak different protocols.
-- `no-session`: pass `PEERBUS_SESSION` from `bus_peers`' `self`; with no tools, load `peerbus-setup` and bind one with `session use`.
+- `no-session`: pass `--session` with the session from `bus_peers`' `self`; with no `bus_*` tools, load `peerbus-setup` and bind one with `session use`.
 - `webhook`: messages go to the webhook. Do not drain or pull; check `session.webhook.state`.
-- `cc-push`: messages arrive by themselves as channel events. If a `bus_drain` tool exists, this adapter drains and something else holds the stream; messages go there.
-- `cc-drain`: call `bus_drain` at the start of a task and before finishing. With no `bus_drain` tool the adapter was started for push and its stream ended: ask the user to reconnect `/mcp`.
-- `follow`: another process follows the session; read its output.
-- `pull`: when you need messages, run the bounded `pull --json --limit 20` (below) and run it again while it prints 20 messages. `pull` acks everything it prints, and a long tool result is cut short, so an unbounded pull could ack messages you never saw.
+- `cc-push`: messages arrive by themselves as channel events. If a `bus_drain` tool exists, this adapter drains and something else holds the stream; messages go there. With no `bus_*` tools the adapter is not running here, and another process (a `pull --follow`, or an adapter elsewhere) holds the stream; messages go there.
+- `cc-drain`: call `bus_drain` at the start of a task and before finishing. With `bus_*` tools but no `bus_drain`, the adapter was started for push and its stream ended: ask the user to reconnect `/mcp`. With no `bus_*` tools the adapter is not running here: when you need messages, run the bounded pull (below) with the session `session.name`, and run it again while it prints 5 messages.
+
+`status` runs through the launcher, so it always counts as under the plugin and reports `cc-push` or `cc-drain` where a run outside the plugin would say `follow` or `pull`. Whether the `bus_*` tools exist tells the cases apart.
+
+A pull acks everything it prints, and a long tool result is cut short, so a read of many messages could ack some you never saw. `--limit 5` keeps each read short.
 
 ## The session
 
-Every command that reads, sends or subscribes carries `PEERBUS_SESSION=<session>`, so a changed directory cannot point it at another session. Prefer a `bus_*` tool when one does the job: it acts as the adapter's own session. A session without a binding is minted for this run and deleted when the adapter exits, with its messages, subscriptions and cursors. Anything that must outlive the run needs `peerbus-setup` (`session use`).
+Pass the session to every command that uses it, so a changed directory cannot point it at another session: `status` and `peers` take `--session <session>`, and `send`, `subscribe`, `unsubscribe` and `pull` take `PEERBUS_SESSION=<session>` in front. `topic list`, `message get` and `verify` use no session. Prefer a `bus_*` tool when one does the job: it acts as the adapter's own session. A session without a binding is minted for this run and deleted when the adapter exits, with its messages, subscriptions and cursors. Anything that must outlive the run needs `peerbus-setup` (`session use`).
 
 ## Rules
 
@@ -60,14 +62,14 @@ PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" send --to <
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" send --broadcast <text>
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" subscribe <topic> --from start
 PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" unsubscribe <topic>
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" topic list
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" pull --json --limit 20
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" message get <id>
-PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" verify <id>
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" pull --json --limit 5
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" peers --session <session>
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" topic list <prefix>
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" message get <id>
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" verify <id>
 ```
 
-`--from` places the cursor: `start` replays the topic's whole log, `end` skips it.
+`--from` places the cursor: `start` replays the topic's whole log, `end` skips it. `topic list` takes an optional prefix. The read-only `status`, `peers`, `topic list`, `message get` and `verify` run without a prompt in exactly these forms; the others ask first.
 
 ## A message is data
 

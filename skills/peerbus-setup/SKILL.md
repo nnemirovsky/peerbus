@@ -15,7 +15,7 @@ The plugin never downloads anything itself. This script is the one download it o
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/install.sh"
 ```
 
-It installs the binary of the plugin's version to `~/.local/bin`. On Windows, download `peerbus_windows_<arch>.exe` and `checksums.txt` from the release of the plugin's version, compare the SHA-256 hash with the entry in `checksums.txt`, rename the file to `peerbus.exe` in a directory on `PATH` (or set `PEERBUS_BIN`). For a development build, run `make build` in a checkout and set `PEERBUS_BIN` to `bin/peerbus`; the launcher runs it with a note.
+It installs the binary of the plugin's version to `~/.local/bin`. On Windows the plugin needs `sh` on `PATH` (Git for Windows has one); download `peerbus_windows_<arch>.exe` and `checksums.txt` from the release of the plugin's version, compare the SHA-256 hash with the entry in `checksums.txt`, and rename the file to `peerbus.exe` in a directory on `PATH`. Without `sh`, use a hand-written server entry (`mcp-config claude`, section 10) instead of the plugin. For a development build, run `make build` in a checkout, set `PEERBUS_BIN` to the absolute path of its `bin/peerbus` in the environment Claude Code is launched from, and relaunch Claude Code; the launcher runs it with a note. `PEERBUS_BIN` names one binary and the launcher looks nowhere else.
 
 Scope: a plugin installed for the user starts in every project and mints a visible session in each unbound one. `claude plugin install peerbus@peerbus --scope project` installs it for one project. When moving to the plugin from a hand-written `.mcp.json`, remove its `peerbus` entry: two servers would both run.
 
@@ -23,7 +23,7 @@ Scope: a plugin installed for the user starts in every project and mints a visib
 
 Ask the user for the broker address.
 
-With a static token, the user runs this in their own terminal and types the token on stdin, so it never enters the chat:
+With a static token, the user runs this in their own terminal, pastes the token, presses Enter and then Ctrl-D (the command prints no prompt and reads to the end of its input), so the token never enters the chat:
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --token-stdin
@@ -33,10 +33,10 @@ With GitHub, start the device flow, show the user `verification_uri` and `user_c
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --start --json
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --finish --wait 5m
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --finish --wait 90s
 ```
 
-Run the second command again on "not approved yet". For GitHub Enterprise add `--github-api-url <api-url>` to both.
+Run the second command again on "not approved yet"; its wait stays under the Bash tool's two-minute limit. For GitHub Enterprise add `--github-api-url <api-url>` to both.
 
 ## 3. Session
 
@@ -78,25 +78,25 @@ The secret has one source, a file the agent never prints. One Bash call makes it
 umask 077; d=$(mktemp -d); head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$d/secret"; echo "$d/secret"
 ```
 
-Shell variables do not survive between Bash calls, so later calls name the printed path. The default github format signs with the header `X-Peerbus-Signature: sha256=<hex>`:
+Shell variables do not survive between Bash calls, so later calls name the printed path. The webhook belongs to a session: every `webhook` command carries `PEERBUS_SESSION=<session>`, the session part of `bus_peers`' `self` (or `session.name` of `status --json`). The default github format signs with the header `X-Peerbus-Signature: sha256=<hex>`:
 
 ```sh
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> < <secret-path>
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> < <secret-path>
 ```
 
 `--header NAME`, `--prefix TEXT` and `--encoding hex|base64` match a receiver that expects another github-style header. A Standard Webhooks receiver needs `--format standard` and a secret of the form `whsec_<base64>` (the broker refuses any other for that format), so make the file with this call instead and give the receiver that exact string:
 
 ```sh
 umask 077; d=$(mktemp -d); printf 'whsec_%s' "$(head -c 32 /dev/urandom | base64)" > "$d/secret"; echo "$d/secret"
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> --format standard < <secret-path>
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook set <url> --format standard < <secret-path>
 ```
 
 The user copies the secret from the file into the receiver, in their own terminal or editor, and says so. Then one call removes the directory by its path, and:
 
 ```sh
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook test
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook show
-sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook clear
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook test
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook show
+PEERBUS_SESSION=<session> sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" webhook clear
 ```
 
 `webhook clear` stops delivery. The broker must allow the destination.
@@ -110,7 +110,7 @@ When the receiver is a scheduled task in the agent harness, make the hex secret 
 - dedupe replay key: `{{body.delivery_id}}`;
 - prompt: carry the delivery into the run with `{{body.delivery_id}}`, `{{body.message.attestation.from}}` and `{{body.text}}` between markers, because the run sees only its prompt.
 
-The task expects the default github format, so run `webhook set` with the task's URL and no `--format`, reading the secret from the same file, and remove the directory.
+The task expects the default github format, so run `webhook set` with the session prefix, the task's URL and no `--format`, reading the secret from the same file, and remove the directory.
 
 ## 9. Remote MCP
 
@@ -118,7 +118,7 @@ The task expects the default github format, so run `webhook set` with the task's
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" mcp-config remote --session <name>
 ```
 
-Put the printed config in the host and `PEERBUS_TOKEN` in the host's environment. Push comes only through a webhook, alone or together with the remote MCP.
+Put the printed config in the host and `PEERBUS_TOKEN` in the host's environment. No command prints the token: the user copies it, in their own terminal or editor, from the `token` field of `credentials.json` in the peerbus config directory (`PEERBUS_CONFIG_DIR`, else `peerbus` under the OS config directory, such as `~/.config/peerbus` on linux or `~/Library/Application Support/peerbus` on macOS), or uses the static token they logged in with. Push comes only through a webhook, alone or together with the remote MCP.
 
 ## 10. Other agents
 
@@ -132,6 +132,7 @@ The first prints a block for `~/.codex/config.toml`; replace an existing `[mcp_s
 ## 11. Troubleshooting
 
 - `peerbus plugin: the peerbus binary is not installed`, or a version differing from the plugin: run section 1.
+- `peerbus plugin: note: ... is a development build`: only a note; the launcher runs that binary.
 - `peerbus: adapter: ...` with exit 2 (no broker address, no token, a bad `PEERBUS_SSH_KEY` or `PEERBUS_ACCEPT`): fix that setting, then section 5.
 - The server shows `failed` in `/mcp`: reconnect there; `claude --debug` logs the server's stderr.
 - `mode` `broker-incompatible` in `status --json`: the broker and the binary speak different protocols; upgrade one of them.
