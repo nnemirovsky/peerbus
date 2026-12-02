@@ -958,7 +958,7 @@ not `PEERBUS_DB`.
 | `PEERBUS_PUSH` | `cc` adapter only: `1`/`true`/`on` or `0`/`false`/`off` decides whether it pushes; unset detects the channel flag. Set it on the launch, never in `.mcp.json` |
 | `PEERBUS_SERVER_NAME` | `cc` adapter only: the key of the server in `.mcp.json`, which the channel flag names; default `peerbus` |
 | `PEERBUS_BIN` | the plugin's launcher only: the one binary it runs, an absolute path; no other place is looked at. Set it where Claude Code is launched |
-| `PEERBUS_INSTALL_DIR` | where the launcher looks first and `scripts/install.sh` installs; default `~/.local/bin` |
+| `PEERBUS_INSTALL_DIR` | where the launcher looks first and `scripts/install.sh` installs, an absolute path (both refuse a relative one); default `~/.local/bin` |
 | `PEERBUS_PLUGIN_VERSION`, `PEERBUS_PLUGIN_ID` | set by the plugin's launcher for the binary it starts (the plugin's version, and its `<plugin>@<marketplace>` when it can tell); never set them by hand |
 
 `credentials.json`, `sessions.json`, `pins.json` (keys pinned per broker and

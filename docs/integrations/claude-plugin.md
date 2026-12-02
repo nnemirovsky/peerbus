@@ -48,7 +48,9 @@ MCP channel. It does this, in order:
    variable is unset, which keeps push off.
 3. Finds the binary: `PEERBUS_BIN` (when set it is the only candidate), then
    `$PEERBUS_INSTALL_DIR/peerbus`, `~/.local/bin/peerbus` and `peerbus` on
-   `PATH`. The install directories come before `PATH`, so a stale binary on
+   `PATH`. `PEERBUS_BIN` and `PEERBUS_INSTALL_DIR` must be absolute paths: a
+   relative one would name a file of whatever directory the launcher runs in,
+   so it is refused. The install directories come before `PATH`, so a stale binary on
    `PATH` never shadows the one the install script just put in place.
 4. Runs `<binary> --version` with no stdin (the MCP stream stays for the
    adapter), which must print `peerbus <plugin version>`, and starts the
@@ -57,6 +59,7 @@ MCP channel. It does this, in order:
 | Situation | stderr line (starts with `peerbus plugin: `) | Exit |
 | --- | --- | --- |
 | no version line in `plugin.json` | `cannot tell the plugin version: ... has no version line` | 1 |
+| `PEERBUS_BIN` or `PEERBUS_INSTALL_DIR` is not an absolute path | `PEERBUS_BIN=<path> is not an absolute path: set the absolute path of the binary or unset it, or run /peerbus:peerbus-setup` (`PEERBUS_INSTALL_DIR=<dir> ... of the directory ...` for the other) | 1 |
 | `PEERBUS_BIN` is not an executable file | `PEERBUS_BIN=<path> is not an executable file: fix it or unset it, or run /peerbus:peerbus-setup` | 1 |
 | no binary found | `the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install <version>`; with `PEERBUS_INSTALL_DIR` set, `(looked in <that dir>, ~/.local/bin and PATH)` | 1 |
 | `--version` fails or prints something else | `<path> does not report a peerbus version: run /peerbus:peerbus-setup to install <version>` | 1 |

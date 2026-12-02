@@ -37,6 +37,13 @@ while [ $# -gt 0 ]; do
 	shift 2
 done
 
+# the plugin's launcher refuses a relative PEERBUS_INSTALL_DIR, so it is
+# refused here too, whether or not --dir is given
+case ${PEERBUS_INSTALL_DIR:-/} in
+/*) ;;
+*) usage "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it" ;;
+esac
+
 # 1. the version: the plugin's own unless given, and nothing but three numbers
 if [ -z "$V" ]; then
 	root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || usage "cannot find the plugin root"
@@ -148,9 +155,14 @@ first=$(command -v peerbus 2>/dev/null || true)
 [ -z "$first" ] || first=$(abs "$first")
 plugin=
 if [ -n "${PEERBUS_BIN:-}" ]; then
-	plugin=$(abs "$PEERBUS_BIN")
-	[ "$plugin" = "$target" ] ||
-		printf 'PEERBUS_BIN is set: the plugin runs %s, not %s\n' "$PEERBUS_BIN" "$target"
+	case $PEERBUS_BIN in
+	/*)
+		plugin=$(abs "$PEERBUS_BIN")
+		[ "$plugin" = "$target" ] ||
+			printf 'PEERBUS_BIN is set: the plugin runs %s, not %s\n' "$PEERBUS_BIN" "$target"
+		;;
+	*) printf 'PEERBUS_BIN=%s is not an absolute path, which the plugin refuses: set PEERBUS_BIN=%s or unset it where Claude Code is launched\n' "$PEERBUS_BIN" "$target" ;;
+	esac
 else
 	for d in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
 		[ -n "$d" ] || continue

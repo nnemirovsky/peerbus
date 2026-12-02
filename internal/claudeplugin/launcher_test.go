@@ -337,6 +337,34 @@ func TestLauncherFindsTheBinary(t *testing.T) {
 			t.Error("the binary of a relative PATH entry ran")
 		}
 	})
+	// a relative PEERBUS_BIN or PEERBUS_INSTALL_DIR would name a file of the
+	// directory the launcher is started in, an untrusted checkout among them
+	t.Run("a relative PEERBUS_BIN is refused", func(t *testing.T) {
+		cwd, home := resolved(t), resolved(t)
+		rec, recHome := filepath.Join(resolved(t), "rec"), filepath.Join(resolved(t), "home")
+		fakeBinary(t, filepath.Join(cwd, "rel", "peerbus"), good, rec)
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, recHome)
+		for _, v := range []string{filepath.Join("rel", "peerbus"), "./" + filepath.Join("rel", "peerbus")} {
+			r := launchIn(t, cwd, filepath.Join(root, "scripts", "peerbus"), env(tl, home, nil, "PEERBUS_BIN="+v), "adapter")
+			failed(t, r, "PEERBUS_BIN="+v+" is not an absolute path", "/peerbus:peerbus-setup")
+		}
+		if recorded(t, rec) != nil || recorded(t, recHome) != nil {
+			t.Errorf("relative ran %v, home ran %v", recorded(t, rec) != nil, recorded(t, recHome) != nil)
+		}
+	})
+	t.Run("a relative PEERBUS_INSTALL_DIR is refused", func(t *testing.T) {
+		cwd, home := resolved(t), resolved(t)
+		rec, recHome := filepath.Join(resolved(t), "rec"), filepath.Join(resolved(t), "home")
+		fakeBinary(t, filepath.Join(cwd, "rel", "peerbus"), good, rec)
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, recHome)
+		for _, v := range []string{"rel", "./rel", "~/rel"} {
+			r := launchIn(t, cwd, filepath.Join(root, "scripts", "peerbus"), env(tl, home, nil, "PEERBUS_INSTALL_DIR="+v), "adapter")
+			failed(t, r, "PEERBUS_INSTALL_DIR="+v+" is not an absolute path", "/peerbus:peerbus-setup")
+		}
+		if recorded(t, rec) != nil || recorded(t, recHome) != nil {
+			t.Errorf("relative ran %v, home ran %v", recorded(t, rec) != nil, recorded(t, recHome) != nil)
+		}
+	})
 	t.Run("the probe gets no stdin", func(t *testing.T) {
 		bin := filepath.Join(resolved(t), "peerbus")
 		// a probe that read its stdin would take the MCP stream's first bytes

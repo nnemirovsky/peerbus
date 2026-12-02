@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -375,6 +376,34 @@ func TestInstallEnvironmentDirAndReplace(t *testing.T) {
 	noScratch(t, e.dir)
 }
 
+// TestInstallRefusesARelativeEnvironmentDir: the launcher refuses a relative
+// PEERBUS_INSTALL_DIR, so the script refuses it too, with or without --dir,
+// before any request and with nothing installed.
+func TestInstallRefusesARelativeEnvironmentDir(t *testing.T) {
+	for _, withDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with --dir %v", withDir), func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			// inst, relative to the home, is e.dir
+			e.cwd = e.home
+			rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+			var args []string
+			if withDir {
+				args = []string{"--dir", e.dir}
+			}
+			r := e.run(e.root("0.4.0"), []string{"PEERBUS_INSTALL_DIR=inst"}, append(args, "--version", "1.2.3", "--base-url", rel.srv.URL)...)
+			if r.code != 2 || !strings.Contains(r.stderr, "PEERBUS_INSTALL_DIR=inst is not an absolute path") {
+				t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+			}
+			if n := len(rel.requests()); n != 0 {
+				t.Errorf("%d requests made", n)
+			}
+			if _, ok := installed(t, e.dir); ok {
+				t.Error("a binary was installed")
+			}
+		})
+	}
+}
+
 func TestInstallDefaultDirIsHomeLocalBin(t *testing.T) {
 	e := newInstallEnv(t, "Linux", "x86_64")
 	rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
@@ -484,6 +513,17 @@ func TestInstallNotes(t *testing.T) {
 			func(e *installEnv) []string {
 				return []string{"PEERBUS_BIN is set: the plugin runs " + filepath.Join(e.home, "mine") + ", not " +
 					filepath.Join(e.home, ".local", "bin", "peerbus")}
+			},
+		},
+		{
+			"a relative PEERBUS_BIN",
+			func(e *installEnv) setup {
+				e.path = filepath.Join(e.home, ".local", "bin") + string(os.PathListSeparator) + e.path
+				return setup{env: []string{"PEERBUS_BIN=mine"}}
+			},
+			func(e *installEnv) []string {
+				return []string{"PEERBUS_BIN=mine is not an absolute path, which the plugin refuses: set PEERBUS_BIN=" +
+					filepath.Join(e.home, ".local", "bin", "peerbus") + " or unset it where Claude Code is launched"}
 			},
 		},
 		{
