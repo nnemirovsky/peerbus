@@ -25,6 +25,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/cli"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/trust"
+	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 	"golang.org/x/crypto/ssh"
 )
@@ -430,6 +431,46 @@ func TestAdapterCCPushOff(t *testing.T) {
 	}
 	if want := "push is off for this session"; !strings.Contains(errb.String(), want) || !strings.Contains(errb.String(), "PEERBUS_PUSH=0") {
 		t.Errorf("stderr = %q, want one line that says %q and why", errb.String(), want)
+	}
+}
+
+// TestAdapterStartLogPluginVersion: the push line of the start log carries
+// plugin_version when the launcher set the variable, and no such attribute
+// without it.
+func TestAdapterStartLogPluginVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  string
+		want bool
+	}{
+		{"set by the launcher", "0.4.0", true},
+		{"unset", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), adapter.EnvPush: "0"}
+			if tc.set != "" {
+				vars[version.EnvPluginVersion] = tc.set
+			}
+			inR, inW := io.Pipe()
+			env, _, errb := adapterEnv(t, vars, inR)
+			_ = inW.Close()
+			if code := adapterRun(context.Background(), []string{"--adapter=cc"}, env); code != 0 {
+				t.Fatalf("exit %d, want 0 (stderr=%q)", code, errb.String())
+			}
+			line := ""
+			for _, l := range strings.Split(errb.String(), "\n") {
+				if strings.Contains(l, "push is off for this session") {
+					line = l
+				}
+			}
+			if line == "" {
+				t.Fatalf("stderr = %q, want the push line", errb.String())
+			}
+			if got := strings.Contains(line, "plugin_version="+tc.set); tc.want && !got || !tc.want && strings.Contains(line, "plugin_version") {
+				t.Fatalf("push line = %q, plugin_version expected: %v", line, tc.want)
+			}
+		})
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // The push mode of the cc adapter. A session that did not load the server as
@@ -101,7 +102,10 @@ func TestPushOffWithoutChannelFlag(t *testing.T) {
 		reason string
 	}{
 		{"no flag", []string{"--model", "opus"}, "no channel flag on Claude Code"},
-		{"a flag for another server", []string{"--channels", "plugin:other@example-org"}, "does not name the server"},
+		{"a flag for another server", []string{"--dangerously-load-development-channels", "server:other"}, "does not name the server"},
+		{"channels names the server, plugin entry", []string{"--channels", "plugin:peerbus@example-org"}, "only --dangerously-load-development-channels turns push on"},
+		{"channels names the server, server entry", []string{"--channels", "server:peerbus"}, "only --dangerously-load-development-channels turns push on"},
+		{"a plugin entry outside the plugin", []string{"--dangerously-load-development-channels", "plugin:peerbus@example-org"}, "names a plugin; this adapter runs from .mcp.json"},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -172,9 +176,9 @@ func TestPushDetectedFromChannelFlag(t *testing.T) {
 		parent []string
 	}{
 		{"development flag, server entry", nil, []string{"--dangerously-load-development-channels", "server:peerbus"}},
-		{"channels flag, plugin entry, equals form", nil, []string{"--channels=plugin:peerbus@example-org"}},
-		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--channels", "server:other", "server:notes"}},
-		{"through a wrapper", nil, []string{"--channels", "server:peerbus", "--exec", wrapperBin, "--profile", "work"}},
+		{"development flag, plugin entry under the plugin, equals form", []string{version.EnvPluginVersion + "=0.4.0"}, []string{"--dangerously-load-development-channels=plugin:peerbus@example-org"}},
+		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--dangerously-load-development-channels", "server:other", "server:notes"}},
+		{"through a wrapper", nil, []string{"--dangerously-load-development-channels", "server:peerbus", "--exec", wrapperBin, "--profile", "work"}},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -5,21 +5,31 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strings"
+
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // Whether the cc adapter pushes.
 //
 // Claude Code drops a notifications/claude/channel notification without a word
 // when the session did not load the server as a channel: it was started
-// without --dangerously-load-development-channels server:<name> (or
-// --channels plugin:<name>@<marketplace>), in print mode, through the Agent
-// SDK, or with channels off by policy. The adapter is started from .mcp.json
-// in every one of those cases, and a push that nobody sees is a message that
-// was acked and lost. So push is opt-in: it is on only when the user said so
-// (PEERBUS_PUSH) or when the nearest Claude Code process above the adapter
-// carries the channel flag for this server. Otherwise the adapter attaches
-// nothing, acks nothing and serves bus_drain like the generic adapter does.
+// without --dangerously-load-development-channels naming it, in print mode,
+// through the Agent SDK, or with channels off by policy. The adapter is
+// started from .mcp.json (or by the plugin) in every one of those cases, and
+// a push that nobody sees is a message that was acked and lost. So push is
+// opt-in: it is on only when the user said so (PEERBUS_PUSH) or when the
+// nearest Claude Code process above the adapter carries the development
+// channel flag for this server, in the entry kind that matches the launch:
+// plugin:<name>@<marketplace> when the plugin's launcher started the adapter
+// (it sets version.EnvPluginVersion), server:<name> otherwise. Claude Code
+// registers a server: entry only for a .mcp.json server and a plugin: entry
+// only for a plugin, so the adapter pushes exactly when Claude Code listens.
+// --channels alone never turns push on: it registers only what the
+// organization's allowlist lists, and peerbus is not on it. Otherwise the
+// adapter attaches nothing, acks nothing and serves bus_drain like the
+// generic adapter does.
 //
 // The nearest Claude Code process is the one that started the adapter from
 // its .mcp.json. A Claude Code run started from
@@ -45,8 +55,13 @@ const (
 // adapter may be started through a wrapper (an env or a secret launcher).
 const maxAncestors = 5
 
-// channelFlags are the options of Claude Code that load a server as a channel.
-var channelFlags = []string{"--dangerously-load-development-channels", "--channels"}
+// channelFlags are the options of Claude Code that turn push on: the
+// development flag alone.
+var channelFlags = []string{"--dangerously-load-development-channels"}
+
+// allowlistFlag registers only what the organization's allowlist lists. It is
+// scanned for the reason of a decision and never turns push on.
+const allowlistFlag = "--channels"
 
 // claudeName is the name Claude Code is started as, and the name of the
 // script a JavaScript runtime runs for it.
@@ -95,7 +110,8 @@ func decidePush(getenv func(string) string, read procReader, ppid int) (PushDeci
 	if read == nil {
 		return PushDecision{Reason: "detection is not available on this platform"}, nil
 	}
-	return detectPush(read, ppid, name), nil
+	plugin := strings.TrimSpace(getenv(version.EnvPluginVersion)) != ""
+	return detectPush(read, ppid, name, plugin), nil
 }
 
 // parsePushEnv reads PEERBUS_PUSH. forced is false for an unset or empty
@@ -124,13 +140,14 @@ func validateServerName(name string) error {
 
 // detectPush walks up from pid, at most maxAncestors processes, to the
 // nearest Claude Code process (isClaudeCode) and reads its command line. Push
-// is on when it carries a channel flag that names server and the run is
-// interactive. The walk looks through the processes that are not Claude Code
-// and carry no channel flag. Everything else ends it with push off: Claude
+// is on when it carries the development flag with an entry that names server
+// in the kind that matches the launch (plugin: when plugin, server: when not)
+// and the run is interactive. The walk looks through the processes that are
+// not Claude Code and carry no development flag. Everything else ends it with push off: Claude
 // Code without the flag, a channel flag on a process that is not recognised
 // as Claude Code (its name is all there is to go by, and a guess is not
 // enough to push), an error, or no Claude Code within maxAncestors.
-func detectPush(read procReader, pid int, server string) PushDecision {
+func detectPush(read procReader, pid int, server string, plugin bool) PushDecision {
 	for range maxAncestors {
 		if pid <= 0 {
 			break
@@ -139,7 +156,7 @@ func detectPush(read procReader, pid int, server string) PushDecision {
 		if err != nil {
 			return PushDecision{Reason: fmt.Sprintf("no Claude Code process found (process %d could not be read)", pid)}
 		}
-		f := scanChannelFlags(argv, server)
+		f := scanChannelFlags(argv, server, plugin)
 		if !isClaudeCode(argv) {
 			if f.present {
 				return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d is on a process that is not recognised as Claude Code", pid)}
@@ -150,8 +167,15 @@ func detectPush(read procReader, pid int, server string) PushDecision {
 		switch {
 		case f.nonInteractive:
 			return PushDecision{Reason: fmt.Sprintf("Claude Code on pid %d is a non-interactive run (-p/--print)", pid)}
+		case !f.present && f.channelsOnly:
+			return PushDecision{Reason: fmt.Sprintf("--channels names the server %q on pid %d, but only --dangerously-load-development-channels turns push on; "+
+				"where an organization allowlist registers the plugin, start with %s=1", server, pid, EnvPush)}
 		case !f.present:
 			return PushDecision{Reason: fmt.Sprintf("no channel flag on Claude Code (pid %d)", pid)}
+		case !f.names && f.otherKind && plugin:
+			return PushDecision{Reason: fmt.Sprintf("server:%s names a .mcp.json server; this adapter runs under the plugin (pid %d)", server, pid)}
+		case !f.names && f.otherKind:
+			return PushDecision{Reason: fmt.Sprintf("plugin:%s names a plugin; this adapter runs from .mcp.json (pid %d)", server, pid)}
 		case !f.names:
 			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the server %q", pid, server)}
 		}
@@ -194,48 +218,67 @@ func baseName(p string) string {
 
 // flagScan is what a command line says about channels.
 type flagScan struct {
-	present        bool // a channel flag, naming anything
-	names          bool // an entry of it names the server
+	present        bool // the development flag, naming anything
+	names          bool // an entry of it names the server in the kind of the launch
+	otherKind      bool // an entry of it names the server in the other kind
+	channelsOnly   bool // --channels names the server (either kind)
 	nonInteractive bool // -p or --print is an argument of its own
 }
 
 // scanChannelFlags reads an argument vector for the channel flags in both of
 // their forms, `--flag value [value...]` (entries run to the next argument
-// that starts with a dash) and `--flag=value`.
-func scanChannelFlags(argv []string, server string) flagScan {
+// that starts with a dash) and `--flag=value`. plugin is the kind of the
+// launch: plugin: entries match when true, server: entries when false.
+func scanChannelFlags(argv []string, server string, plugin bool) flagScan {
 	var s flagScan
+	entry := func(flag, e string) {
+		kind := entryKind(e, server)
+		if flag == allowlistFlag {
+			s.channelsOnly = s.channelsOnly || kind != ""
+			return
+		}
+		switch {
+		case kind == "":
+		case (kind == "plugin") == plugin:
+			s.names = true
+		default:
+			s.otherKind = true
+		}
+	}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "-p" || arg == "--print" {
 			s.nonInteractive = true
 			continue
 		}
-		for _, flag := range channelFlags {
+		for _, flag := range append(slices.Clone(channelFlags), allowlistFlag) {
 			switch {
 			case arg == flag:
-				s.present = true
+				s.present = s.present || flag != allowlistFlag
 				for i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "-") {
 					i++
-					s.names = s.names || namesServer(argv[i], server)
+					entry(flag, argv[i])
 				}
 			case strings.HasPrefix(arg, flag+"="):
-				s.present = true
-				s.names = s.names || namesServer(strings.TrimPrefix(arg, flag+"="), server)
+				s.present = s.present || flag != allowlistFlag
+				entry(flag, strings.TrimPrefix(arg, flag+"="))
 			}
 		}
 	}
 	return s
 }
 
-// namesServer reports whether one entry of the channel flag is server:<name>
-// or plugin:<name>@<marketplace> for this server.
-func namesServer(entry, server string) bool {
-	if n, ok := strings.CutPrefix(entry, "server:"); ok {
-		return n == server
+// entryKind is "server" or "plugin" when one entry of a channel flag is
+// server:<name> or plugin:<name>@<marketplace> for this server, "" otherwise.
+func entryKind(entry, server string) string {
+	if n, ok := strings.CutPrefix(entry, "server:"); ok && n == server {
+		return "server"
 	}
 	if rest, ok := strings.CutPrefix(entry, "plugin:"); ok {
 		n, market, found := strings.Cut(rest, "@")
-		return found && market != "" && n == server
+		if found && market != "" && n == server {
+			return "plugin"
+		}
 	}
-	return false
+	return ""
 }

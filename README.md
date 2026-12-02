@@ -306,6 +306,9 @@ secret.
 claude --dangerously-load-development-channels server:peerbus
 ```
 
+(Under the Claude Code plugin the entry is
+`plugin:peerbus@<marketplace>` instead.)
+
 Without a session name the adapter makes up a friendly one such as
 `wild-wasp-3kx` and announces `connected as alice/wild-wasp-3kx`. A made-up
 session lives as long as that run of the adapter: every launch gets a new
@@ -324,10 +327,18 @@ every one of those cases, so it decides once, at start, whether to push:
 | --- | --- |
 | `1`, `true`, `on` | pushes |
 | `0`, `false`, `off` | does not push |
-| unset or empty | pushes when the nearest Claude Code process above it (up to five levels, so a wrapper such as an env or secret launcher is fine) was started with `--dangerously-load-development-channels` or `--channels` naming this server (`server:peerbus`, or `plugin:peerbus@<marketplace>`), and not in print mode (`-p`, `--print`); otherwise it does not push |
+| unset or empty | pushes when the nearest Claude Code process above it (up to five levels, so a wrapper such as an env or secret launcher is fine) was started with `--dangerously-load-development-channels` naming this server in the entry kind that matches the launch (`server:peerbus` for a `.mcp.json` adapter; `plugin:peerbus@<marketplace>` when the Claude Code plugin's launcher started it, which sets `PEERBUS_PLUGIN_VERSION`), and not in print mode (`-p`, `--print`); otherwise it does not push |
 | anything else | exits 2 |
 
-An explicit value always wins over detection. Detection reads the argument
+An explicit value always wins over detection. `--channels` alone never turns
+push on: Claude Code registers only the entries an organization allowlist
+lists, and peerbus is not on it, so the adapter drains and acks nothing (where
+an allowlist does register it, start with `PEERBUS_PUSH=1`). The entry kind
+has to match the launch: Claude Code registers a `server:` entry only for a
+`.mcp.json` server and a `plugin:` entry only for a plugin, so
+`--dangerously-load-development-channels server:peerbus` leaves a plugin
+adapter draining, and a `plugin:` entry leaves a `.mcp.json` adapter draining.
+Detection reads the argument
 vectors of the processes above the adapter (`/proc` on Linux, `sysctl` on
 macOS; there is none on Windows and the other systems) and stops at the first
 one that is Claude Code, whether or not it carries the flag. A Claude Code

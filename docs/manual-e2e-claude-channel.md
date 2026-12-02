@@ -13,7 +13,10 @@
 > policy). The adapter is started from `.mcp.json` in all of those cases, so
 > it pushes only when `PEERBUS_PUSH` is `1`, `true` or `on`, or when
 > `PEERBUS_PUSH` is unset and the nearest Claude Code process above it was
-> started with the channel flag for this server (`PEERBUS_SERVER_NAME`,
+> started with `--dangerously-load-development-channels` for this server, in
+> the entry kind that matches the launch (`server:<name>` for a `.mcp.json`
+> adapter, `plugin:<name>@<marketplace>` under the plugin; `--channels` alone
+> never turns push on) (`PEERBUS_SERVER_NAME`,
 > default `peerbus`). A Claude Code run started from inside a channel session
 > is the nearest one for its own adapter, so it does not inherit push.
 > Otherwise it attaches nothing, acks nothing and serves `bus_drain`. Steps 3
@@ -83,6 +86,9 @@ claude --dangerously-load-development-channels server:peerbus
 ```
 
 - [ ] Claude Code loads the channel with no capability error.
+- [ ] Control: `claude --channels server:peerbus` (no development flag) starts
+      the adapter with `push is off for this session`, and its reason says
+      that only `--dangerously-load-development-channels` turns push on.
 - [ ] The session shows a notice `connected as alice/<session>`. Note the peer
       name. The tools `bus_send`, `bus_broadcast`, `bus_publish`,
       `bus_subscribe`, `bus_unsubscribe`, `bus_topics` and `bus_peers` are

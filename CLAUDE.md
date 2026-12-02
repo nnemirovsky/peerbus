@@ -124,7 +124,7 @@ Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
 `mcp`, `framing`, `trust`, `webhook`, `version` ← `broker`; `framing`, `wire`,
-`version` ← `mcp`;
+`version` ← `mcp`; `version` ← `adapter`;
 `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
 `broker` ← `cmd/peerbus`. `sshsig` imports no package of this module.
@@ -389,9 +389,12 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   A stale stored login would drop every direct message as addressed to
   somebody else, and ack it.
 - **The cc adapter attaches and acks only when push is on.** Push is on only
-  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected channel
-  flag naming this server on the nearest ancestor that is Claude Code, when
-  that one is not a `-p`/`--print` run (`adapter.DecidePush`, decided once in
+  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected development channel
+  flag (`--dangerously-load-development-channels`) naming this server in the
+  entry form that matches the launch (`plugin:<name>@<marketplace>` under the
+  plugin, `server:<name>` otherwise; `--channels` never turns push on) on the
+  nearest ancestor that is Claude Code, when that one is not a `-p`/`--print`
+  run (`adapter.DecidePush`, decided once in
   `cmd/peerbus/adapter.go` and passed as `Config.Push`). The walk ends at the
   first Claude Code process (`isClaudeCode`: argv[0] named `claude`, or a
   `node`/`bun`/`deno` running a `claude` script or a file of the npm package)

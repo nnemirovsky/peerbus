@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // fakeProcs is a process tree: the argument vectors of a chain of ancestors,
@@ -31,6 +33,7 @@ func argv(s string) []string { return strings.Fields(s) }
 
 func TestDecidePush_Detection(t *testing.T) {
 	plain := argv("bash -l")
+	plug := map[string]string{version.EnvPluginVersion: "0.4.0"}
 	tests := []struct {
 		name   string
 		env    map[string]string
@@ -44,8 +47,13 @@ func TestDecidePush_Detection(t *testing.T) {
 			true, "channel flag found on pid 100",
 		},
 		{
-			"channels flag, plugin entry", nil,
-			[][]string{argv("claude --channels plugin:peerbus@example-org")},
+			"development flag, plugin entry under the plugin", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@example-org")},
+			true, "channel flag found on pid 100",
+		},
+		{
+			"development flag, plugin entry from the inline marketplace", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@inline")},
 			true, "channel flag found on pid 100",
 		},
 		{
@@ -54,8 +62,8 @@ func TestDecidePush_Detection(t *testing.T) {
 			true, "channel flag found",
 		},
 		{
-			"channels flag, equals form", nil,
-			[][]string{argv("claude --channels=plugin:peerbus@example-org")},
+			"development flag, plugin entry, equals form", plug,
+			[][]string{argv("claude --dangerously-load-development-channels=plugin:peerbus@example-org")},
 			true, "channel flag found",
 		},
 		{
@@ -65,17 +73,86 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"several entries, ours first, then another flag", nil,
-			[][]string{argv("claude --channels plugin:peerbus@example-org server:other --verbose")},
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus server:other --verbose")},
 			true, "channel flag found",
 		},
 		{
 			"both flags, ours in the second", nil,
-			[][]string{argv("claude --channels plugin:other@example-org --dangerously-load-development-channels server:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels plugin:other@example-org --dangerously-load-development-channels server:peerbus")},
 			true, "channel flag found",
 		},
 		{
 			"a prompt after the entry", nil,
-			[][]string{{"claude", "--channels", "server:peerbus", "fix the build"}},
+			[][]string{{"claude", "--dangerously-load-development-channels", "server:peerbus", "fix the build"}},
+			true, "channel flag found",
+		},
+		// --channels registers only what an organization allowlist lists, so
+		// it never turns push on.
+		{
+			"channels flag, server entry", nil,
+			[][]string{argv("claude --channels server:peerbus")},
+			false, "only --dangerously-load-development-channels turns push on",
+		},
+		{
+			"channels flag, plugin entry", plug,
+			[][]string{argv("claude --channels plugin:peerbus@example-org")},
+			false, "start with PEERBUS_PUSH=1",
+		},
+		{
+			"channels flag, plugin entry, equals form", nil,
+			[][]string{argv("claude --channels=plugin:peerbus@example-org")},
+			false, "only --dangerously-load-development-channels turns push on",
+		},
+		{
+			"channels flag for another server", nil,
+			[][]string{argv("claude --channels plugin:other@example-org")},
+			false, "no channel flag on Claude Code",
+		},
+		{
+			"channels names us, the development flag another server", nil,
+			[][]string{argv("claude --channels server:peerbus --dangerously-load-development-channels server:other")},
+			false, "does not name",
+		},
+		{
+			"channels alone on a process that is not Claude Code is looked through", nil,
+			[][]string{argv("launcher --channels server:peerbus"), argv("claude --dangerously-load-development-channels server:peerbus")},
+			true, "pid 101",
+		},
+		// The entry kind has to match the launch.
+		{
+			"server entry under the plugin", plug,
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus")},
+			false, "names a .mcp.json server; this adapter runs under the plugin",
+		},
+		{
+			"plugin entry outside the plugin", nil,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@example-org")},
+			false, "names a plugin; this adapter runs from .mcp.json",
+		},
+		{
+			"both kinds under the plugin: the plugin entry pushes", plug,
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus plugin:peerbus@peerbus")},
+			true, "channel flag found",
+		},
+		{
+			"both kinds outside the plugin: the server entry pushes", nil,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus server:peerbus")},
+			true, "channel flag found",
+		},
+		{
+			"plugin entry without a marketplace under the plugin", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus")},
+			false, "does not name",
+		},
+		{
+			"another plugin under the plugin", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:other@peerbus")},
+			false, "does not name",
+		},
+		{
+			"an empty plugin version is no plugin",
+			map[string]string{version.EnvPluginVersion: " "},
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus")},
 			true, "channel flag found",
 		},
 		{
@@ -85,37 +162,37 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"another plugin only", nil,
-			[][]string{argv("claude --channels plugin:other@example-org")},
+			[][]string{argv("claude --dangerously-load-development-channels plugin:other@example-org")},
 			false, "does not name",
 		},
 		{
 			"a name that only starts like ours", nil,
-			[][]string{argv("claude --channels server:peerbus-two plugin:peerbus2@example-org")},
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus-two plugin:peerbus2@example-org")},
 			false, "does not name",
 		},
 		{
 			"plugin entry without a marketplace", nil,
-			[][]string{argv("claude --channels plugin:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus")},
 			false, "does not name",
 		},
 		{
 			"an entry of another kind", nil,
-			[][]string{argv("claude --channels other:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels other:peerbus")},
 			false, "does not name",
 		},
 		{
 			"empty equals form", nil,
-			[][]string{argv("claude --channels=")},
+			[][]string{argv("claude --dangerously-load-development-channels=")},
 			false, "does not name",
 		},
 		{
 			"a flag without an entry", nil,
-			[][]string{argv("claude --channels --verbose server:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels --verbose server:peerbus")},
 			false, "does not name",
 		},
 		{
 			"entries stop at the next option", nil,
-			[][]string{argv("claude --channels server:other --model server:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels server:other --model server:peerbus")},
 			false, "does not name",
 		},
 		{
@@ -137,23 +214,23 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"print mode, long, after the flag", nil,
-			[][]string{argv("claude --channels server:peerbus --print")},
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus --print")},
 			false, "non-interactive",
 		},
 		{
 			"print mode ends the entries", nil,
-			[][]string{{"claude", "--channels", "server:peerbus", "-p", "say hi"}},
+			[][]string{{"claude", "--dangerously-load-development-channels", "server:peerbus", "-p", "say hi"}},
 			false, "non-interactive",
 		},
 		{"no Claude Code at all", nil, [][]string{plain, plain}, false, "no Claude Code process found"},
 		{
 			"no Claude Code in five levels, one above", nil,
-			[][]string{plain, plain, plain, plain, plain, argv("claude --channels server:peerbus")},
+			[][]string{plain, plain, plain, plain, plain, argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "no Claude Code process found",
 		},
 		{
 			"flag on the fifth level", nil,
-			[][]string{plain, plain, plain, plain, argv("claude --channels server:peerbus")},
+			[][]string{plain, plain, plain, plain, argv("claude --dangerously-load-development-channels server:peerbus")},
 			true, "pid 104",
 		},
 		{
@@ -163,17 +240,17 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"the first flagged process is Claude Code, whatever it names", nil,
-			[][]string{argv("claude --channels server:other"), argv("claude --channels server:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels server:other"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "does not name",
 		},
 		{
 			"print mode of the first flagged process is not undone above it", nil,
-			[][]string{argv("claude -p --channels server:peerbus"), argv("claude --channels server:peerbus")},
+			[][]string{argv("claude -p --dangerously-load-development-channels server:peerbus"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "non-interactive",
 		},
 		{
 			"a reader error at level 2", nil,
-			[][]string{plain, nil, argv("claude --channels server:peerbus")},
+			[][]string{plain, nil, argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "no Claude Code process found (process 101 could not be read)",
 		},
 		{
@@ -201,58 +278,58 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"claude --print under a channel session", nil,
-			[][]string{argv("claude --print"), argv("claude --channels server:peerbus")},
+			[][]string{argv("claude --print"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "non-interactive",
 		},
 		{
 			"a plain claude under a channel session", nil,
-			[][]string{argv("claude"), argv("bash -l"), argv("claude --channels server:peerbus")},
+			[][]string{argv("claude"), argv("bash -l"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "no channel flag on Claude Code (pid 100)",
 		},
 		{
 			"claude -p through node under a channel session", nil,
-			[][]string{argv("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js -p hi"), argv("claude --channels server:peerbus")},
+			[][]string{argv("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js -p hi"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "non-interactive",
 		},
 		{
 			"a nested channel session for another server", nil,
-			[][]string{argv("claude --channels server:other"), argv("zsh"), argv("claude --channels server:peerbus")},
+			[][]string{argv("claude --dangerously-load-development-channels server:other"), argv("zsh"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "does not name",
 		},
 		{
 			"a nested channel session for this server", nil,
-			[][]string{argv("claude --channels server:peerbus"), argv("zsh"), argv("claude --channels server:other")},
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus"), argv("zsh"), argv("claude --dangerously-load-development-channels server:other")},
 			true, "pid 100",
 		},
 		// A prompt is one argument, whatever it says.
 		{
 			"a prompt that holds the flag", nil,
-			[][]string{{"claude", "Explain --channels server:peerbus"}},
+			[][]string{{"claude", "Explain --dangerously-load-development-channels server:peerbus"}},
 			false, "no channel flag on Claude Code",
 		},
 		{
 			"the flag on a process that is not Claude Code", nil,
-			[][]string{argv("launcher --channels server:peerbus"), argv("claude --channels server:peerbus")},
+			[][]string{argv("launcher --dangerously-load-development-channels server:peerbus"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, "pid 100 is on a process that is not recognised as Claude Code",
 		},
 		{
 			"the full path of the native build", nil,
-			[][]string{argv("/home/alice/.local/bin/claude --channels server:peerbus")},
+			[][]string{argv("/home/alice/.local/bin/claude --dangerously-load-development-channels server:peerbus")},
 			true, "pid 100",
 		},
 		{
 			"node with options before the script", nil,
-			[][]string{argv("/usr/bin/node --max-old-space-size=4096 /usr/local/bin/claude --channels server:peerbus")},
+			[][]string{argv("/usr/bin/node --max-old-space-size=4096 /usr/local/bin/claude --dangerously-load-development-channels server:peerbus")},
 			true, "pid 100",
 		},
 		{
 			"bun running the npm package", nil,
-			[][]string{argv("bun /opt/node_modules/@anthropic-ai/claude-code/cli.js --channels server:peerbus")},
+			[][]string{argv("bun /opt/node_modules/@anthropic-ai/claude-code/cli.js --dangerously-load-development-channels server:peerbus")},
 			true, "pid 100",
 		},
 		{
 			"a runtime that runs another script is looked through", nil,
-			[][]string{argv("node /srv/app/server.js"), argv("claude --channels server:peerbus")},
+			[][]string{argv("node /srv/app/server.js"), argv("claude --dangerously-load-development-channels server:peerbus")},
 			true, "pid 101",
 		},
 	}
@@ -274,9 +351,10 @@ func TestDecidePush_Detection(t *testing.T) {
 // command line may carry anything.
 func TestDecidePush_ReasonHasNoCommandLine(t *testing.T) {
 	for _, line := range []string{
+		"claude --dangerously-load-development-channels server:peerbus --append-system-prompt hunter2-secret",
+		"claude --dangerously-load-development-channels server:other --append-system-prompt hunter2-secret",
+		"claude -p --dangerously-load-development-channels server:peerbus --append-system-prompt hunter2-secret",
 		"claude --channels server:peerbus --append-system-prompt hunter2-secret",
-		"claude --channels server:other --append-system-prompt hunter2-secret",
-		"claude -p --channels server:peerbus --append-system-prompt hunter2-secret",
 		"tool --append-system-prompt hunter2-secret",
 	} {
 		read, first := fakeProcs(argv(line))
@@ -291,7 +369,7 @@ func TestDecidePush_ReasonHasNoCommandLine(t *testing.T) {
 }
 
 func TestDecidePush_Env(t *testing.T) {
-	flagged, first := fakeProcs(argv("claude --channels server:peerbus"))
+	flagged, first := fakeProcs(argv("claude --dangerously-load-development-channels server:peerbus"))
 	unflagged, _ := fakeProcs(argv("bash"))
 	tests := []struct {
 		name    string
@@ -344,11 +422,11 @@ func TestDetectPush_StopsAtTheTop(t *testing.T) {
 		reads++
 		return 0, []string{"init"}, nil
 	}
-	if got := detectPush(read, 1, DefaultServerName); got.On || reads != 1 {
+	if got := detectPush(read, 1, DefaultServerName, false); got.On || reads != 1 {
 		t.Fatalf("decision = %+v after %d reads, want push off after one", got, reads)
 	}
 	reads = 0
-	if got := detectPush(read, 0, DefaultServerName); got.On || reads != 0 {
+	if got := detectPush(read, 0, DefaultServerName, false); got.On || reads != 0 {
 		t.Fatalf("decision = %+v after %d reads, want push off with none", got, reads)
 	}
 }
@@ -363,7 +441,7 @@ func TestIsClaudeCode(t *testing.T) {
 	}{
 		{argv("claude"), true},
 		{argv("claude -p hi"), true},
-		{argv("/usr/local/bin/claude --channels server:peerbus"), true},
+		{argv("/usr/local/bin/claude --dangerously-load-development-channels server:peerbus"), true},
 		{argv("node /usr/local/bin/claude"), true},
 		{argv("nodejs /usr/local/bin/claude"), true},
 		{argv("node --inspect=127.0.0.1:41000 -r ./hook.js /usr/local/bin/claude"), true},
@@ -404,5 +482,39 @@ func TestSystemProcReader_ReadsItself(t *testing.T) {
 	}
 	if !slices.Equal(args, os.Args) {
 		t.Errorf("argv = %q, want %q", args, os.Args)
+	}
+}
+
+// TestDecidePush_EnvWinsOverTheOffRows: an explicit PEERBUS_PUSH=1 turns push
+// on where the flags and entry kinds say off, and 0 turns it off where they
+// say on.
+func TestDecidePush_EnvWinsOverTheOffRows(t *testing.T) {
+	plug := map[string]string{version.EnvPluginVersion: "0.4.0"}
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		line string
+	}{
+		{"channels, server entry", nil, "claude --channels server:peerbus"},
+		{"channels, plugin entry", plug, "claude --channels plugin:peerbus@example-org"},
+		{"server entry under the plugin", plug, "claude --dangerously-load-development-channels server:peerbus"},
+		{"plugin entry outside the plugin", nil, "claude --dangerously-load-development-channels plugin:peerbus@example-org"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read, first := fakeProcs(argv(tc.line))
+			env := map[string]string{EnvPush: "1"}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			got, err := decidePush(func(k string) string { return env[k] }, read, first)
+			if err != nil || !got.On || !strings.Contains(got.Reason, "PEERBUS_PUSH=1") {
+				t.Fatalf("decision = %+v, %v, want push on because of PEERBUS_PUSH=1", got, err)
+			}
+		})
+	}
+	read, first := fakeProcs(argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus"))
+	got, err := decidePush(func(k string) string { return map[string]string{EnvPush: "0", version.EnvPluginVersion: "0.4.0"}[k] }, read, first)
+	if err != nil || got.On {
+		t.Fatalf("decision = %+v, %v, want push off for PEERBUS_PUSH=0", got, err)
 	}
 }
