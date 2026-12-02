@@ -236,11 +236,11 @@ func validPluginID(id string) bool {
 // is on when it carries the development flag with an entry that names this
 // adapter in the kind that matches the launch (launch.match: plugin:<id>
 // exactly under the plugin, server:<server> when not) and the run is
-// interactive. The walk looks through the processes that are
-// not Claude Code and carry no development flag. Everything else ends it with push off: Claude
-// Code without the flag, a channel flag on a process that is not recognised
-// as Claude Code (its name is all there is to go by, and a guess is not
-// enough to push), an error, or no Claude Code within maxAncestors.
+// interactive. The walk looks through the processes that are not Claude
+// Code and carry no development flag. Everything else ends it with push
+// off: Claude Code without the flag, a channel flag on a process that is not
+// recognised as Claude Code (its name is all there is to go by, and a guess
+// is not enough to push), an error, or no Claude Code within maxAncestors.
 func detectPush(read procReader, pid int, l launch) PushDecision {
 	for range maxAncestors {
 		if pid <= 0 {
@@ -261,21 +261,21 @@ func detectPush(read procReader, pid int, l launch) PushDecision {
 		switch {
 		case f.nonInteractive:
 			return PushDecision{Reason: fmt.Sprintf("Claude Code on pid %d is a non-interactive run (-p/--print)", pid)}
-		case !f.present && f.channelsOnly:
+		case !f.present && f.channels.named():
 			return PushDecision{Reason: fmt.Sprintf("--channels names the server %q on pid %d, but only --dangerously-load-development-channels turns push on; "+
 				"where an organization allowlist registers the plugin, start with %s=1", l.server, pid, EnvPush)}
 		case !f.present:
 			return PushDecision{Reason: fmt.Sprintf("no channel flag on Claude Code (pid %d)", pid)}
-		case !f.names && f.otherMarket:
+		case !f.dev.has(matchThis) && f.dev.has(matchOtherMarket):
 			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d names the plugin %s from another marketplace; this adapter is the plugin %s",
 				pid, l.pluginName(), l.pluginID)}
-		case !f.names && f.otherKind && l.plugin():
+		case !f.dev.has(matchThis) && f.dev.has(matchOtherKind) && l.plugin():
 			return PushDecision{Reason: fmt.Sprintf("server:%s names a .mcp.json server; this adapter runs under the plugin (pid %d)", l.server, pid)}
-		case !f.names && f.otherKind:
+		case !f.dev.has(matchThis) && f.dev.has(matchOtherKind):
 			return PushDecision{Reason: fmt.Sprintf("plugin:%s names a plugin; this adapter runs from .mcp.json (pid %d)", l.server, pid)}
-		case !f.names && l.plugin():
+		case !f.dev.has(matchThis) && l.plugin():
 			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the plugin %s", pid, l.pluginID)}
-		case !f.names:
+		case !f.dev.has(matchThis):
 			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the server %q", pid, l.server)}
 		}
 		return PushDecision{On: true, Reason: fmt.Sprintf("channel flag found on pid %d", pid)}
@@ -315,14 +315,25 @@ func baseName(p string) string {
 	return path.Base(p)
 }
 
+// matchSet is the set of entryMatch values the entries of one flag gave.
+type matchSet uint8
+
+// with returns the set with m in it.
+func (s matchSet) with(m entryMatch) matchSet { return s | 1<<m }
+
+// has reports whether an entry gave m.
+func (s matchSet) has(m entryMatch) bool { return s&(1<<m) != 0 }
+
+// named reports whether an entry named this server or plugin, in any kind and
+// from any marketplace.
+func (s matchSet) named() bool { return s&^(1<<matchNone) != 0 }
+
 // flagScan is what a command line says about channels.
 type flagScan struct {
-	present        bool // the development flag, naming anything
-	names          bool // an entry of it names this adapter in the kind of the launch
-	otherKind      bool // an entry of it names the server in the other kind
-	otherMarket    bool // under the plugin, an entry of it names this plugin from another marketplace
-	channelsOnly   bool // --channels names this adapter (any kind, any marketplace)
-	nonInteractive bool // -p or --print is an argument of its own
+	present        bool     // the development flag, naming anything
+	dev            matchSet // what the entries of the development flag say
+	channels       matchSet // what the entries of --channels say
+	nonInteractive bool     // -p or --print is an argument of its own
 }
 
 // scanChannelFlags reads an argument vector for the channel flags in both of
@@ -332,19 +343,11 @@ type flagScan struct {
 func scanChannelFlags(argv []string, l launch) flagScan {
 	var s flagScan
 	entry := func(flag, e string) {
-		m := l.match(e)
 		if flag == allowlistFlag {
-			s.channelsOnly = s.channelsOnly || m != matchNone
+			s.channels = s.channels.with(l.match(e))
 			return
 		}
-		switch m {
-		case matchThis:
-			s.names = true
-		case matchOtherKind:
-			s.otherKind = true
-		case matchOtherMarket:
-			s.otherMarket = true
-		}
+		s.dev = s.dev.with(l.match(e))
 	}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]

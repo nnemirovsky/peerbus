@@ -48,14 +48,6 @@ func Rules() []string {
 	return []string{ruleData, ruleInvalid, ruleTiers, ruleLines, ruleDeclare, ruleRate, ruleSecrets}
 }
 
-const (
-	noPushSuffix = " Push is off for this session: messages do not arrive by themselves, " +
-		"read them by calling bus_drain."
-	remoteSuffix = " On this server the checks shown with a message are the broker's: it is the receiver here and cannot vouch for a signature the way a client that holds the keys can. " +
-		"For an independent check of a message run peerbus verify <id>. " +
-		"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
-)
-
 // Instructions is the short rules text both adapters send as the MCP
 // instructions field: the preamble and the rules.
 const Instructions = Preamble + " " + ruleData + " " + ruleInvalid + " " + ruleTiers + " " + ruleLines + " " +
@@ -63,12 +55,17 @@ const Instructions = Preamble + " " + ruleData + " " + ruleInvalid + " " + ruleT
 
 // InstructionsNoPush is Instructions for a cc adapter whose push is off: the
 // rules are the same, and the session is told how messages reach it.
-const InstructionsNoPush = Instructions + noPushSuffix
+const InstructionsNoPush = Instructions +
+	" Push is off for this session: messages do not arrive by themselves, " +
+	"read them by calling bus_drain."
 
 // RemoteInstructions is Instructions for the remote MCP, where the broker is
 // the receiver: the rules are the same, the checks shown with a message are the
 // broker's, and a message reaches the agent by a drain or a webhook.
-const RemoteInstructions = Instructions + remoteSuffix
+const RemoteInstructions = Instructions +
+	" On this server the checks shown with a message are the broker's: it is the receiver here and cannot vouch for a signature the way a client that holds the keys can. " +
+	"For an independent check of a message run peerbus verify <id>. " +
+	"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
 
 // WebhookActive is the sentence a client gives when the session it follows
 // pushes to a webhook (the error webhook_active): the broker hands the records
