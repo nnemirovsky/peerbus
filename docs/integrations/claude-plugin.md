@@ -50,14 +50,15 @@ MCP channel. It does this, in order:
    `$PEERBUS_INSTALL_DIR/peerbus`, `~/.local/bin/peerbus` and `peerbus` on
    `PATH`. The install directories come before `PATH`, so a stale binary on
    `PATH` never shadows the one the install script just put in place.
-4. Runs `<binary> --version`, which must print `peerbus <plugin version>`, and
-   starts the adapter with `exec`.
+4. Runs `<binary> --version` with no stdin (the MCP stream stays for the
+   adapter), which must print `peerbus <plugin version>`, and starts the
+   adapter with `exec`.
 
 | Situation | stderr line (starts with `peerbus plugin: `) | Exit |
 | --- | --- | --- |
 | no version line in `plugin.json` | `cannot tell the plugin version: ... has no version line` | 1 |
 | `PEERBUS_BIN` is not an executable file | `PEERBUS_BIN=<path> is not an executable file: fix it or unset it, or run /peerbus:peerbus-setup` | 1 |
-| no binary found | `the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install <version>` | 1 |
+| no binary found | `the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install <version>`; with `PEERBUS_INSTALL_DIR` set, `(looked in <that dir>, ~/.local/bin and PATH)` | 1 |
 | `--version` fails or prints something else | `<path> does not report a peerbus version: run /peerbus:peerbus-setup to install <version>` | 1 |
 | binary version equals the plugin version | nothing | the adapter's |
 | binary is `0.0.0-dev` (`go install`, `make build`) | `note: <path> is a development build (0.0.0-dev); the plugin is <version>`, then it starts | the adapter's |
@@ -103,9 +104,19 @@ config file.
   was not yet pushed), its subscriptions and its cursors go with it, and a
   direct message sent to that name afterwards fails at the sender with
   `unknown_recipient`. If the delete is lost, the session stays up to its TTL.
-- The usage skill takes the session part of `self` from `bus_peers` and runs
-  every CLI command as `PEERBUS_SESSION=<session> sh "$CLAUDE_PLUGIN_ROOT/..."`,
-  so a `cd` in the Bash tool cannot point a command at another session.
+- The usage skill takes the session part of `self` from `bus_peers` and passes
+  it to every CLI command that uses one, so a `cd` in the Bash tool cannot
+  point a command at another session: `status` and `peers` as
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" <command> --session <session>`,
+  and `send`, `subscribe`, `unsubscribe` and `pull` with
+  `PEERBUS_SESSION=<session>` in front. Claude Code substitutes only the braced
+  `${CLAUDE_PLUGIN_ROOT}` in a skill; the Bash tool's environment has no such
+  variable.
+- Every command run through the launcher counts as under the plugin, the
+  skill's own `status` too, so `status` reports `cc-push` or `cc-drain`, never
+  `follow` or `pull`. With no `bus_*` tools in the session the adapter is not
+  running there, and the skill reads with a bounded
+  `pull --json --limit 5` instead of `bus_drain`.
 - A change of login, binding or keys takes effect at the adapter's next start:
   `/mcp`, Reconnect `plugin:peerbus:peerbus`, or restart Claude Code. A change
   of the environment Claude Code started with (`PEERBUS_PUSH`,
@@ -158,7 +169,7 @@ skill.
 
 | Skill | When | `allowed-tools` |
 | --- | --- | --- |
-| `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands: `status`, `peers`, `topic list`, `message get`, `verify`, each with the `PEERBUS_SESSION=` prefix (`status` also without it). Sends, subscriptions and pulls prompt for approval |
+| `peerbus` | sending and receiving, a `[peerbus]` message or channel event arrives | only the launcher's read-only commands in one form each, with nothing in front of `sh`: `status --json [--session *]`, `peers --session *`, `topic list *`, `message get *`, `verify *`. No rule starts with a variable assignment: a glob such as `PEERBUS_SESSION=*` would also match more assignments, `PEERBUS_BIN` among them. Sends, subscriptions and pulls prompt for approval |
 | `peerbus-setup` | install, login, sessions, keys, modes, webhooks | none: every command prompts |
 
 `allowed-tools` covers only the skill's own Bash calls. Loading the skill and
@@ -192,8 +203,10 @@ claude --plugin-dir /path/to/checkout
 ```
 
 A checkout has the version of its `plugin.json` and a `bin/peerbus` of
-`0.0.0-dev`. Put `bin/peerbus` in use with `PEERBUS_BIN=/path/to/checkout/bin/peerbus`;
-the launcher runs it with the development note. Claude Code also adds a plugin's
+`0.0.0-dev`. Put `bin/peerbus` in use with `PEERBUS_BIN=/path/to/checkout/bin/peerbus`
+(an absolute path) in the environment Claude Code is launched from; the
+launcher runs it with the development note, which the usage skill takes as a
+note and not as a failure. Claude Code also adds a plugin's
 `bin/` directory to the Bash tool's `PATH`, so the gitignored `bin/` of the
 checkout works as the plugin's `bin/` under `--plugin-dir`. For push, a plugin
 loaded this way has the id `peerbus@inline`:

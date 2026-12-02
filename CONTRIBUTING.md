@@ -96,9 +96,12 @@ Release tags are never moved. `claude plugin tag` is not used: its
 ## Developing the plugin
 
 `claude --plugin-dir <checkout>` loads the plugin from a working tree for one
-session, under the marketplace name `inline`. Run `make build` first: the
-gitignored `bin/` of the checkout is then on the Bash tool's `PATH`, and the
-launcher runs a `0.0.0-dev` binary with a note.
+session, under the marketplace name `inline`. Run `make build` first and
+launch Claude Code with `PEERBUS_BIN=<checkout>/bin/peerbus` (an absolute
+path): the plugin's MCP server starts through the launcher, which looks in
+`PEERBUS_INSTALL_DIR`, `~/.local/bin` and its own `PATH` and never in the
+gitignored `bin/`, and runs the `0.0.0-dev` binary with a note. The `bin/` is
+on the Bash tool's `PATH` only.
 
 ## License
 

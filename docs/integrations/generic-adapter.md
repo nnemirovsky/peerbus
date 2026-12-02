@@ -274,8 +274,11 @@ With push on, that variant is the MCP `claude/channel` server: each message
 becomes a `notifications/claude/channel` push that creates a turn in an idle
 session, so there is no `bus_drain`. The tools are the same, minus
 `bus_drain`. Push is on only when the session loaded the server as a channel:
-`PEERBUS_PUSH=1`, or the channel flag for the server (`peerbus`, or
-`PEERBUS_SERVER_NAME`) on the nearest Claude Code process above the adapter. In any
+`PEERBUS_PUSH=1`, or `--dangerously-load-development-channels` on the nearest
+Claude Code process above the adapter, naming this adapter's entry:
+`server:peerbus` (or `server:<PEERBUS_SERVER_NAME>`) for a `.mcp.json` server,
+`plugin:<plugin>@<marketplace>` of the installed copy under the plugin.
+`--channels` never turns push on. In any
 other session (a plain `claude`, `claude -p`, the Agent SDK) the adapter has
 push off: it attaches nothing, sends no notification, and serves `bus_drain`
 exactly as the generic adapter does. Both variants share one broker, and peers

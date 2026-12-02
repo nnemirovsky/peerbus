@@ -156,7 +156,10 @@ development build, a `mismatch:` line follows the block, for example
 `mismatch: this binary is 0.4.0, the broker 0.5.0`.
 
 **Mode.** `status --json` carries one `mode` that says how messages reach this
-session. The first row that applies wins:
+session. "Under the plugin" means `versions.plugin.state` is not `none`, that
+is `PEERBUS_PLUGIN_VERSION` is set; the plugin's launcher sets it for every
+command it runs, the skills' own `status` included. The first row that
+applies wins:
 
 | `mode` | Meaning |
 | --- | --- |
@@ -171,13 +174,18 @@ session. The first row that applies wins:
 | `pull` | not under the plugin, and no sink: `pull` reads |
 
 The CLI cannot see the adapter, so `cc-push` and `cc-drain` are the broker's
-view. An inactive or disabled webhook is no sink: such a session reads
-`cc-drain` or `pull`, and `session.webhook.state` says why its push stopped.
-The remote MCP is invisible to the CLI.
+view. Through the launcher `follow` and `pull` never occur: a stream held by a
+`pull --follow` reads `cc-push`, and a session with no adapter running reads
+`cc-drain`. The usage skill tells these apart by the `bus_*` tools it has
+(none means the adapter is not running in that session). An inactive or
+disabled webhook is no sink: such a session reads `cc-drain` or `pull`, and
+`session.webhook.state` says why its push stopped. The remote MCP is invisible
+to the CLI.
 
 **The webhook line.** When the session has a webhook, the human form prints
-`webhook:  <url>, <state>: <failures> failures, last ok <time|never>, last error
-<class>, disabled <time> (<reason>)`, leaving out the parts that are empty.
+`webhook:  <url>, <state>: <inactive reason>, <failures> failures, last ok
+<time|never>, last error <class>, disabled <time> (<reason>)`, leaving out the
+parts that are empty.
 
 **`--json` contract.** `status --json` prints one JSON object. These names are
 the contract (the usage skill reads them, and a test fails when one is renamed
@@ -197,8 +205,11 @@ or dropped):
   `ssh_source`, `provider`, `github_api_url` and `key_warning`
 
 **An absent field means empty, false or zero.** Most fields are omitted when
-they have no value. Only `mode`, `version`, `versions.*.state` and
-`versions.binary.version` are always present.
+they have no value. These are always present: `mode`, `version`,
+`versions.*.state`, `versions.binary.version`, `broker.url`,
+`broker.reachable`, `identity.logged_in`, `session.exists`,
+`session.attached`, `session.sink`, `subscriptions` (an empty array),
+`signing.hmac`, `signing.accept`, `signing.sender_keys` and `signing.pins`.
 
 **Classified errors.** `status` records three failure classes as booleans, so
 a reader does not parse strings: `broker.incompatible` (another protocol, or a
@@ -540,9 +551,12 @@ the broker, and this command runs in a second process.
 same configuration as the commands above (stored login, `PEERBUS_URL`,
 `PEERBUS_TOKEN`, `PEERBUS_SESSION`, `PEERBUS_HMAC_SECRET`). The `cc` adapter
 also reads `PEERBUS_PUSH` (`1`/`true`/`on` push, `0`/`false`/`off` no push,
-unset: push when the nearest Claude Code process above it carries the channel flag
-for its server) and `PEERBUS_SERVER_NAME` (the key of the server in
-`.mcp.json`, default `peerbus`); with push off it serves `bus_drain`. It exits
+unset: push when the nearest Claude Code process above it is interactive and
+carries `--dangerously-load-development-channels` with this adapter's entry,
+`plugin:<PEERBUS_PLUGIN_ID>` under the plugin and `server:<name>` outside it;
+`--channels` never turns push on; see the README, "Wire an adapter") and
+`PEERBUS_SERVER_NAME` (the key of the server in `.mcp.json`, default
+`peerbus`); with push off it serves `bus_drain`. It exits
 2 for a
 missing `--adapter`, an unknown mode, no broker address, no token, an HMAC
 secret shorter than 32 bytes, a `PEERBUS_PUSH` that is none of the values

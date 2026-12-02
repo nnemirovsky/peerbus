@@ -133,7 +133,11 @@ the launcher and the first-run order are in
   for your OS and architecture, checks it against the `checksums.txt` of the
   same release and installs it as `~/.local/bin/peerbus` (`--dir DIR` or
   `PEERBUS_INSTALL_DIR` picks another directory, `--version X.Y.Z` another
-  release). It needs `curl` and `sha256sum` or `shasum`, never uses `sudo` and
+  release, `--base-url URL` a mirror: https only, http just for the loopback,
+  and never with credentials in it). The plugin looks in
+  `PEERBUS_INSTALL_DIR` and `~/.local/bin` before `PATH`; the script says
+  when the directory it installed to is not where the plugin or a shell will
+  look. It needs `curl` and `sha256sum` or `shasum`, never uses `sudo` and
   runs on linux and macOS.
 - **By hand.** Download `peerbus_<os>_<arch>` (`linux`, `darwin` or
   `windows`; `amd64` or `arm64`; `.exe` on windows) from the
@@ -152,8 +156,11 @@ the launcher and the first-run order are in
   `checksums.txt`, compare `(Get-FileHash peerbus_windows_amd64.exe -Algorithm
   SHA256).Hash` with the entry in `checksums.txt`, rename the file to
   `peerbus.exe` and put it in a directory on `PATH`. The plugin's launcher
-  needs `sh`, so on Windows set `PEERBUS_BIN` to the file or use a
-  hand-written server entry (`peerbus mcp-config claude`).
+  needs `sh` on `PATH` (Git for Windows has one); without it, use a
+  hand-written server entry (`peerbus mcp-config claude`) instead of the
+  plugin. `PEERBUS_BIN` points the launcher at a binary outside
+  `PEERBUS_INSTALL_DIR`, `~/.local/bin` and `PATH`; it does not replace
+  `sh`.
 - **With Go** (the version in `go.mod` or newer):
   `go install github.com/nnemirovsky/peerbus/cmd/peerbus@latest`. A binary
   built this way reports the version `0.0.0-dev`; the plugin's launcher runs
@@ -950,6 +957,9 @@ not `PEERBUS_DB`.
 | `PEERBUS_SESSION` | session name; beats the directory binding |
 | `PEERBUS_PUSH` | `cc` adapter only: `1`/`true`/`on` or `0`/`false`/`off` decides whether it pushes; unset detects the channel flag. Set it on the launch, never in `.mcp.json` |
 | `PEERBUS_SERVER_NAME` | `cc` adapter only: the key of the server in `.mcp.json`, which the channel flag names; default `peerbus` |
+| `PEERBUS_BIN` | the plugin's launcher only: the one binary it runs, an absolute path; no other place is looked at. Set it where Claude Code is launched |
+| `PEERBUS_INSTALL_DIR` | where the launcher looks first and `scripts/install.sh` installs; default `~/.local/bin` |
+| `PEERBUS_PLUGIN_VERSION`, `PEERBUS_PLUGIN_ID` | set by the plugin's launcher for the binary it starts (the plugin's version, and its `<plugin>@<marketplace>` when it can tell); never set them by hand |
 
 `credentials.json`, `sessions.json`, `pins.json` (keys pinned per broker and
 login) and `keys-cache.json` (fetched GitHub keys) live in the config

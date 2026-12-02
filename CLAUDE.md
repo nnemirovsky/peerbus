@@ -55,7 +55,8 @@ before changing behaviour. Do not duplicate the protocol here.
   (`KeyFP`, `KeySource`, `Unchecked`).
 - `internal/framing` — the delivery header, notice and prefixed body, channel
   content and meta (the `Meta*` keys), the MCP `Instructions` text (and
-  `RemoteInstructions`), `BrokerItem` (what the broker's own surfaces carry of
+  `InstructionsNoPush`, `RemoteInstructions`; constants built from `Preamble`
+  and the rules that `Rules()` lists), `BrokerItem` (what the broker's own surfaces carry of
   a record: the record, `broker_check` and the broker-framed `text`), and
   `framing.JSON`, the one encoder for JSON that leaves the process with a
   sender's string in it.
@@ -142,10 +143,13 @@ Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
 `mcp`, `framing`, `trust`, `webhook`, `version` ← `broker`; `framing`, `wire`,
-`version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin`;
+`version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
+`claudeplugin/gen`;
 `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
-`broker` ← `cmd/peerbus`. `sshsig` imports no package of this module.
+`broker` ← `cmd/peerbus`; the tests of `cmd/peerbus` (the skills drift test)
+also import `cli`, `mcp`, `adapter`, `version`, `webhook` and `wire`. `sshsig`
+imports no package of this module.
 `broker` never imports `client`. `mcp` never imports `broker`, so the broker
 can serve it. `mcptest` is imported by tests only.
 
@@ -446,6 +450,20 @@ installer only. The binary never reads the last two.
   once connected. An explicit `PEERBUS_PUSH` always beats detection; a value
   that is none of the above is exit 2. Do not change when the adapter attaches
   or acks without keeping this rule.
+- **The `status --json` names are a contract of the usage skill.** The paths
+  listed under "`--json` contract" in `docs/integrations/cli.md` and the `mode`
+  vocabulary are read by `skills/peerbus/SKILL.md`: a rename is a skill
+  change. `TestStatusJSONContract` pins them, and
+  `TestSkillsNameOnlyStatusPaths` checks every path a skill or the snippet
+  names against a filled report.
+- **The skills pre-approve only read-only launcher calls.** Every
+  `allowed-tools` rule of a skill starts with
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` and nothing in front (a rule
+  that starts with an assignment glob such as `PEERBUS_SESSION=*` also matches
+  `PEERBUS_BIN=...`, which the launcher runs), names `status`, `peers`,
+  `topic list`, `message get` or `verify`, and passes the session as
+  `--session`. Calls that change state carry `PEERBUS_SESSION=<session>` in
+  front and are never pre-approved. The skills drift test enforces it.
 - **One version.** The git tag `vX.Y.Z`, `version` in `.claude-plugin/plugin.json`
   and the `ref` of the marketplace entry are the same, checked by `go run
   ./internal/claudeplugin/gen -check-tag` before the release builds, and the
@@ -542,10 +560,19 @@ installer only. The binary never reads the last two.
   the source and run `go generate ./...`. Skills run the launcher through
   `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` and never a bare `peerbus`, and
   the values of their frontmatter are quoted. The skills drift test fails when
-  a skill names a command, flag, tool or variable that does not exist.
+  a skill names a command, flag, tool, variable (by its exact name) or status
+  path that does not exist, runs a pull that acks more than 5 messages, or
+  refers to `scripts/peerbus` in another form.
+- **Every command parses its flags before any side effect, and its usage
+  line names every flag.** `cli.Commands()` collects the flags by running each
+  command and verb with `-h` on a silent `app` (`probe`), and the verbs come
+  from the usage line itself (`command.verbs`). `TestUsageNamesEveryFlag`
+  fails when a flag set and its usage line differ.
 - **`bin/` is gitignored and doubles as the plugin's `bin/`** under
   `claude --plugin-dir <checkout>`: `make build` there puts a dev binary on the
-  Bash tool's `PATH`; the launcher takes it with `PEERBUS_BIN`.
+  Bash tool's `PATH` only. The plugin's MCP server starts through the launcher,
+  which never looks there: launch Claude Code with `PEERBUS_BIN` set to the
+  absolute path of `bin/peerbus`.
 - **A page is bounded by records and by bytes.** `store.Unread` takes a limit
   and a byte budget (`Config.pageBytes`, 1 MiB, unexported) and always returns
   the first unread message. Only `more` says whether a client has everything;
@@ -572,8 +599,9 @@ installer only. The binary never reads the last two.
   timeout, the wait and the jitter of a webhook worker), the stream hooks
   (`streamHooks`: among them `posting`, `webhookWaits`, `webhookStored`,
   `leaving`), `broker.WithDeliveryBackoff`, `broker.WithWebhookResolver`,
-  `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock` and
-  `cli.Env.Sleep`. A test never waits on real
+  `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock`,
+  `cli.Env.Sleep`, and `cli.Env.Executable` and `cli.Env.LookPath` (the
+  binary path `mcp-config` prints). A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.
