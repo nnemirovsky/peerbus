@@ -31,9 +31,15 @@ func fakeProcs(chain ...[]string) (read procReader, first int) {
 
 func argv(s string) []string { return strings.Fields(s) }
 
+// pluginEnv is the environment the launcher gives the plugin's adapter: the
+// plugin's version and its id.
+func pluginEnv(id string) map[string]string {
+	return map[string]string{version.EnvPluginVersion: "0.4.0", version.EnvPluginID: id}
+}
+
 func TestDecidePush_Detection(t *testing.T) {
 	plain := argv("bash -l")
-	plug := map[string]string{version.EnvPluginVersion: "0.4.0"}
+	plug := pluginEnv("peerbus@peerbus")
 	tests := []struct {
 		name   string
 		env    map[string]string
@@ -48,12 +54,22 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"development flag, plugin entry under the plugin", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			true, "channel flag found on pid 100",
+		},
+		{
+			"development flag, the plugin loaded with --plugin-dir", pluginEnv("peerbus@inline"),
+			[][]string{argv("claude --plugin-dir /src/peerbus --dangerously-load-development-channels plugin:peerbus@inline")},
+			true, "channel flag found on pid 100",
+		},
+		{
+			"development flag, the plugin from a fork's marketplace", pluginEnv("peerbus@example-org"),
 			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@example-org")},
 			true, "channel flag found on pid 100",
 		},
 		{
-			"development flag, plugin entry from the inline marketplace", plug,
-			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@inline")},
+			"development flag, a plugin of another name", pluginEnv("notes@example-org"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:notes@example-org")},
 			true, "channel flag found on pid 100",
 		},
 		{
@@ -63,7 +79,7 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"development flag, plugin entry, equals form", plug,
-			[][]string{argv("claude --dangerously-load-development-channels=plugin:peerbus@example-org")},
+			[][]string{argv("claude --dangerously-load-development-channels=plugin:peerbus@peerbus")},
 			true, "channel flag found",
 		},
 		{
@@ -142,12 +158,113 @@ func TestDecidePush_Detection(t *testing.T) {
 		{
 			"plugin entry without a marketplace under the plugin", plug,
 			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus")},
-			false, "does not name",
+			false, "does not name the plugin peerbus@peerbus",
 		},
 		{
 			"another plugin under the plugin", plug,
 			[][]string{argv("claude --dangerously-load-development-channels plugin:other@peerbus")},
-			false, "does not name",
+			false, "does not name the plugin peerbus@peerbus",
+		},
+		// Under the plugin the entry is the plugin's id exactly: Claude Code
+		// registers a channel only for the plugin of that id, and an entry of
+		// another marketplace names a plugin that is not this one.
+		{
+			"a typo in the marketplace", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbsu")},
+			false, "names the plugin peerbus from another marketplace; this adapter is the plugin peerbus@peerbus",
+		},
+		{
+			"a fork's marketplace, the plugin installed from this one", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@example-org")},
+			false, "from another marketplace",
+		},
+		{
+			"this marketplace, the plugin installed from a fork's", pluginEnv("peerbus@example-org"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "from another marketplace; this adapter is the plugin peerbus@example-org",
+		},
+		{
+			"the inline entry, the plugin installed", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@inline")},
+			false, "from another marketplace",
+		},
+		{
+			"the installed entry, the plugin loaded with --plugin-dir", pluginEnv("peerbus@inline"),
+			[][]string{argv("claude --plugin-dir /src/peerbus --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "from another marketplace; this adapter is the plugin peerbus@inline",
+		},
+		{
+			"a marketplace that only starts like ours", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus-dev")},
+			false, "from another marketplace",
+		},
+		{
+			"another marketplace and ours: ours pushes", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@example-org plugin:peerbus@peerbus")},
+			true, "channel flag found",
+		},
+		{
+			"the id's marketplace is matched as a whole", plug,
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus@x")},
+			false, "from another marketplace",
+		},
+		{
+			"another marketplace beats the other kind in the reason", plug,
+			[][]string{argv("claude --dangerously-load-development-channels server:peerbus plugin:peerbus@example-org")},
+			false, "from another marketplace",
+		},
+		{
+			"channels names the plugin from another marketplace", plug,
+			[][]string{argv("claude --channels plugin:peerbus@example-org")},
+			false, "only --dangerously-load-development-channels turns push on",
+		},
+		// Under the plugin without a usable id no entry is known to name it.
+		{
+			"under the plugin without an id",
+			map[string]string{version.EnvPluginVersion: "0.4.0"},
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "PEERBUS_PLUGIN_ID is unset",
+		},
+		{
+			"under the plugin with a blank id", pluginEnv("  "),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "PEERBUS_PLUGIN_ID is unset",
+		},
+		{
+			"an id without a marketplace", pluginEnv("peerbus"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "PEERBUS_PLUGIN_ID is not <plugin>@<marketplace>",
+		},
+		{
+			"an id with an empty marketplace", pluginEnv("peerbus@"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@")},
+			false, "PEERBUS_PLUGIN_ID is not",
+		},
+		{
+			"an id with an empty plugin name", pluginEnv("@peerbus"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:@peerbus")},
+			false, "PEERBUS_PLUGIN_ID is not",
+		},
+		{
+			"an id with two marketplaces", pluginEnv("peerbus@peerbus@x"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus@x")},
+			false, "PEERBUS_PLUGIN_ID is not",
+		},
+		{
+			"an id with a space", pluginEnv("peer bus@peerbus"),
+			[][]string{{"claude", "--dangerously-load-development-channels", "plugin:peer bus@peerbus"}},
+			false, "PEERBUS_PLUGIN_ID is not",
+		},
+		{
+			"an id with a comma", pluginEnv("peerbus@a,b"),
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@a,b")},
+			false, "PEERBUS_PLUGIN_ID is not",
+		},
+		{
+			"an id without the plugin version is no plugin",
+			map[string]string{version.EnvPluginID: "peerbus@peerbus"},
+			[][]string{argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus")},
+			false, "names a plugin; this adapter runs from .mcp.json",
 		},
 		{
 			"an empty plugin version is no plugin",
@@ -366,6 +483,29 @@ func TestDecidePush_ReasonHasNoCommandLine(t *testing.T) {
 			t.Errorf("reason %q carries part of the command line %q", got.Reason, line)
 		}
 	}
+	// Under the plugin an entry of another marketplace is named by the
+	// plugin's own id, never by what the command line says.
+	plug := pluginEnv("peerbus@peerbus")
+	for _, line := range []string{
+		"claude --dangerously-load-development-channels plugin:peerbus@hunter2-secret",
+		"claude --dangerously-load-development-channels plugin:hunter2-secret@peerbus",
+		"claude --dangerously-load-development-channels server:hunter2-secret",
+	} {
+		read, first := fakeProcs(argv(line))
+		got, err := decidePush(func(k string) string { return plug[k] }, read, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.On || strings.Contains(got.Reason, "hunter2") {
+			t.Errorf("decision %+v for %q: want push off and no part of the command line", got, line)
+		}
+	}
+	// An id that is not one is not repeated either.
+	read, first := fakeProcs(argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus"))
+	bad := pluginEnv("hunter2 secret")
+	if got, err := decidePush(func(k string) string { return bad[k] }, read, first); err != nil || strings.Contains(got.Reason, "hunter2") {
+		t.Errorf("decision %+v, %v: the reason repeats a bad plugin id", got, err)
+	}
 }
 
 func TestDecidePush_Env(t *testing.T) {
@@ -422,11 +562,11 @@ func TestDetectPush_StopsAtTheTop(t *testing.T) {
 		reads++
 		return 0, []string{"init"}, nil
 	}
-	if got := detectPush(read, 1, DefaultServerName, false); got.On || reads != 1 {
+	if got := detectPush(read, 1, launch{server: DefaultServerName}); got.On || reads != 1 {
 		t.Fatalf("decision = %+v after %d reads, want push off after one", got, reads)
 	}
 	reads = 0
-	if got := detectPush(read, 0, DefaultServerName, false); got.On || reads != 0 {
+	if got := detectPush(read, 0, launch{server: DefaultServerName}); got.On || reads != 0 {
 		t.Fatalf("decision = %+v after %d reads, want push off with none", got, reads)
 	}
 }
@@ -489,7 +629,7 @@ func TestSystemProcReader_ReadsItself(t *testing.T) {
 // on where the flags and entry kinds say off, and 0 turns it off where they
 // say on.
 func TestDecidePush_EnvWinsOverTheOffRows(t *testing.T) {
-	plug := map[string]string{version.EnvPluginVersion: "0.4.0"}
+	plug := pluginEnv("peerbus@peerbus")
 	for _, tc := range []struct {
 		name string
 		env  map[string]string
@@ -499,6 +639,9 @@ func TestDecidePush_EnvWinsOverTheOffRows(t *testing.T) {
 		{"channels, plugin entry", plug, "claude --channels plugin:peerbus@example-org"},
 		{"server entry under the plugin", plug, "claude --dangerously-load-development-channels server:peerbus"},
 		{"plugin entry outside the plugin", nil, "claude --dangerously-load-development-channels plugin:peerbus@example-org"},
+		{"another marketplace under the plugin", plug, "claude --dangerously-load-development-channels plugin:peerbus@example-org"},
+		{"under the plugin without an id", map[string]string{version.EnvPluginVersion: "0.4.0"}, "claude --dangerously-load-development-channels plugin:peerbus@peerbus"},
+		{"under the plugin with a bad id", pluginEnv("peerbus"), "claude --dangerously-load-development-channels plugin:peerbus@peerbus"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			read, first := fakeProcs(argv(tc.line))
@@ -513,7 +656,9 @@ func TestDecidePush_EnvWinsOverTheOffRows(t *testing.T) {
 		})
 	}
 	read, first := fakeProcs(argv("claude --dangerously-load-development-channels plugin:peerbus@peerbus"))
-	got, err := decidePush(func(k string) string { return map[string]string{EnvPush: "0", version.EnvPluginVersion: "0.4.0"}[k] }, read, first)
+	off := pluginEnv("peerbus@peerbus")
+	off[EnvPush] = "0"
+	got, err := decidePush(func(k string) string { return off[k] }, read, first)
 	if err != nil || got.On {
 		t.Fatalf("decision = %+v, %v, want push off for PEERBUS_PUSH=0", got, err)
 	}

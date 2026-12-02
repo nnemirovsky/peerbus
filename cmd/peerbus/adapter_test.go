@@ -435,22 +435,28 @@ func TestAdapterCCPushOff(t *testing.T) {
 }
 
 // TestAdapterStartLogPluginVersion: the push line of the start log carries
-// plugin_version when the launcher set the variable, and no such attribute
-// without it.
+// plugin_version and plugin_id when the launcher set the variables, and no
+// such attribute without them; plugin_id only under the plugin.
 func TestAdapterStartLogPluginVersion(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		set  string
-		want bool
+		name        string
+		version, id string
+		wantVersion bool
+		wantID      bool
 	}{
-		{"set by the launcher", "0.4.0", true},
-		{"unset", "", false},
+		{"set by the launcher", "0.4.0", "peerbus@peerbus", true, true},
+		{"the launcher could not tell the id", "0.4.0", "", true, false},
+		{"unset", "", "", false, false},
+		{"an id without the plugin version", "", "peerbus@peerbus", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := brokertest.New(t)
 			vars := map[string]string{cli.EnvURL: b.URL(), cli.EnvToken: b.Token("alice"), adapter.EnvPush: "0"}
-			if tc.set != "" {
-				vars[version.EnvPluginVersion] = tc.set
+			if tc.version != "" {
+				vars[version.EnvPluginVersion] = tc.version
+			}
+			if tc.id != "" {
+				vars[version.EnvPluginID] = tc.id
 			}
 			inR, inW := io.Pipe()
 			env, _, errb := adapterEnv(t, vars, inR)
@@ -467,8 +473,11 @@ func TestAdapterStartLogPluginVersion(t *testing.T) {
 			if line == "" {
 				t.Fatalf("stderr = %q, want the push line", errb.String())
 			}
-			if got := strings.Contains(line, "plugin_version="+tc.set); tc.want && !got || !tc.want && strings.Contains(line, "plugin_version") {
-				t.Fatalf("push line = %q, plugin_version expected: %v", line, tc.want)
+			if got := strings.Contains(line, "plugin_version="+tc.version); tc.wantVersion && !got || !tc.wantVersion && strings.Contains(line, "plugin_version") {
+				t.Fatalf("push line = %q, plugin_version expected: %v", line, tc.wantVersion)
+			}
+			if got := strings.Contains(line, "plugin_id="+tc.id); tc.wantID && !got || !tc.wantID && strings.Contains(line, "plugin_id") {
+				t.Fatalf("push line = %q, plugin_id expected: %v", line, tc.wantID)
 			}
 		})
 	}

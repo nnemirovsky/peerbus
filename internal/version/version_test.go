@@ -46,4 +46,7 @@ func TestDefaultVersionIsDev(t *testing.T) {
 	if EnvPluginVersion != "PEERBUS_PLUGIN_VERSION" {
 		t.Errorf("EnvPluginVersion = %q", EnvPluginVersion)
 	}
+	if EnvPluginID != "PEERBUS_PLUGIN_ID" {
+		t.Errorf("EnvPluginID = %q", EnvPluginID)
+	}
 }

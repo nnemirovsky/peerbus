@@ -15,8 +15,9 @@
 > `PEERBUS_PUSH` is unset and the nearest Claude Code process above it was
 > started with `--dangerously-load-development-channels` for this server, in
 > the entry kind that matches the launch (`server:<name>` for a `.mcp.json`
-> adapter, `plugin:<name>@<marketplace>` under the plugin; `--channels` alone
-> never turns push on) (`PEERBUS_SERVER_NAME`,
+> adapter, exactly `plugin:<plugin>@<marketplace>` of the installed plugin
+> under the plugin, which its launcher passes in `PEERBUS_PLUGIN_ID`;
+> `--channels` alone never turns push on) (`PEERBUS_SERVER_NAME`,
 > default `peerbus`). A Claude Code run started from inside a channel session
 > is the nearest one for its own adapter, so it does not inherit push.
 > Otherwise it attaches nothing, acks nothing and serves `bus_drain`. Steps 3

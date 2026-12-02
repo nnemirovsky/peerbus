@@ -22,10 +22,14 @@ import (
 // opt-in: it is on only when the user said so (PEERBUS_PUSH) or when the
 // nearest Claude Code process above the adapter carries the development
 // channel flag for this server, in the entry kind that matches the launch:
-// plugin:<name>@<marketplace> when the plugin's launcher started the adapter
-// (it sets version.EnvPluginVersion), server:<name> otherwise. Claude Code
-// registers a server: entry only for a .mcp.json server and a plugin: entry
-// only for a plugin, so the adapter pushes exactly when Claude Code listens.
+// exactly plugin:<plugin>@<marketplace> of this plugin when the plugin's
+// launcher started the adapter (it sets version.EnvPluginVersion, and
+// version.EnvPluginID to the plugin's own id), server:<name> otherwise.
+// Claude Code registers a server: entry only for a .mcp.json server and a
+// plugin: entry only for the plugin of that id, so the adapter pushes exactly
+// when Claude Code listens: an entry with another marketplace (a typo, a fork,
+// a second copy of the plugin) names a plugin that is not this one. Under the
+// plugin without a usable id push is off.
 // --channels alone never turns push on: it registers only what the
 // organization's allowlist lists, and peerbus is not on it. Otherwise the
 // adapter attaches nothing, acks nothing and serves bus_drain like the
@@ -110,8 +114,81 @@ func decidePush(getenv func(string) string, read procReader, ppid int) (PushDeci
 	if read == nil {
 		return PushDecision{Reason: "detection is not available on this platform"}, nil
 	}
-	plugin := strings.TrimSpace(getenv(version.EnvPluginVersion)) != ""
-	return detectPush(read, ppid, name, plugin), nil
+	l := launch{server: name, plugin: strings.TrimSpace(getenv(version.EnvPluginVersion)) != ""}
+	if l.plugin {
+		id := strings.TrimSpace(getenv(version.EnvPluginID))
+		switch {
+		case id == "":
+			return PushDecision{Reason: fmt.Sprintf("this adapter runs under the plugin, but %s is unset: the launcher could not tell "+
+				"which marketplace the plugin came from, so no channel entry is known to name it; start with %s=1 to push anyway",
+				version.EnvPluginID, EnvPush)}, nil
+		case !validPluginID(id):
+			return PushDecision{Reason: fmt.Sprintf("%s is not <plugin>@<marketplace>: no channel entry is known to name this plugin",
+				version.EnvPluginID)}, nil
+		}
+		l.pluginID = id
+	}
+	return detectPush(read, ppid, l), nil
+}
+
+// launch is how the adapter was started, as far as the channel entries go:
+// the server name a server: entry gives, whether the plugin's launcher started
+// it and, under the plugin, the plugin's own id (<plugin>@<marketplace>).
+type launch struct {
+	server   string
+	plugin   bool
+	pluginID string
+}
+
+// pluginName is the plugin part of the plugin's id.
+func (l launch) pluginName() string {
+	name, _, _ := strings.Cut(l.pluginID, "@")
+	return name
+}
+
+// entryMatch is what one entry of a channel flag says about this adapter.
+type entryMatch int
+
+const (
+	matchNone        entryMatch = iota
+	matchThis                   // names this adapter in the kind of its launch
+	matchOtherKind              // names this server in the other kind
+	matchOtherMarket            // under the plugin: this plugin's name from another marketplace
+)
+
+// match reads one entry of a channel flag. Outside the plugin server:<server>
+// is this adapter and plugin:<server>@<any marketplace> the other kind. Under
+// the plugin only plugin:<id> exactly is this adapter; the plugin's name with
+// another marketplace is another plugin (Claude Code registers no channel
+// for this one), and server:<server> the other kind.
+func (l launch) match(entry string) entryMatch {
+	if n, ok := strings.CutPrefix(entry, "server:"); ok {
+		switch {
+		case n != l.server:
+			return matchNone
+		case l.plugin:
+			return matchOtherKind
+		}
+		return matchThis
+	}
+	rest, ok := strings.CutPrefix(entry, "plugin:")
+	if !ok {
+		return matchNone
+	}
+	n, market, found := strings.Cut(rest, "@")
+	switch {
+	case !found || market == "":
+		return matchNone
+	case !l.plugin && n == l.server:
+		return matchOtherKind
+	case !l.plugin:
+		return matchNone
+	case rest == l.pluginID:
+		return matchThis
+	case n == l.pluginName():
+		return matchOtherMarket
+	}
+	return matchNone
 }
 
 // parsePushEnv reads PEERBUS_PUSH. forced is false for an unset or empty
@@ -132,22 +209,34 @@ func parsePushEnv(v string) (forced, on bool, err error) {
 // validateServerName rejects a name that could never be the key of a server in
 // .mcp.json or that would confuse the entries of the channel flag.
 func validateServerName(name string) error {
-	if strings.ContainsFunc(name, func(r rune) bool { return r <= ' ' || r == 0x7f || r == ':' || r == '@' || r == ',' }) {
+	if strings.ContainsFunc(name, badNameRune) {
 		return errors.New("must be the name of the server in .mcp.json: no whitespace, ':', '@' or ','")
 	}
 	return nil
 }
 
+// badNameRune is a rune that no server, plugin or marketplace name of a
+// channel entry holds.
+func badNameRune(r rune) bool { return r <= ' ' || r == 0x7f || r == ':' || r == '@' || r == ',' }
+
+// validPluginID reports whether id is <plugin>@<marketplace>, two names that
+// are not empty and hold no rune a channel entry could not carry.
+func validPluginID(id string) bool {
+	name, market, found := strings.Cut(id, "@")
+	return found && name != "" && market != "" && !strings.ContainsFunc(name, badNameRune) && !strings.ContainsFunc(market, badNameRune)
+}
+
 // detectPush walks up from pid, at most maxAncestors processes, to the
 // nearest Claude Code process (isClaudeCode) and reads its command line. Push
-// is on when it carries the development flag with an entry that names server
-// in the kind that matches the launch (plugin: when plugin, server: when not)
-// and the run is interactive. The walk looks through the processes that are
+// is on when it carries the development flag with an entry that names this
+// adapter in the kind that matches the launch (launch.match: plugin:<id>
+// exactly under the plugin, server:<server> when not) and the run is
+// interactive. The walk looks through the processes that are
 // not Claude Code and carry no development flag. Everything else ends it with push off: Claude
 // Code without the flag, a channel flag on a process that is not recognised
 // as Claude Code (its name is all there is to go by, and a guess is not
 // enough to push), an error, or no Claude Code within maxAncestors.
-func detectPush(read procReader, pid int, server string, plugin bool) PushDecision {
+func detectPush(read procReader, pid int, l launch) PushDecision {
 	for range maxAncestors {
 		if pid <= 0 {
 			break
@@ -156,7 +245,7 @@ func detectPush(read procReader, pid int, server string, plugin bool) PushDecisi
 		if err != nil {
 			return PushDecision{Reason: fmt.Sprintf("no Claude Code process found (process %d could not be read)", pid)}
 		}
-		f := scanChannelFlags(argv, server, plugin)
+		f := scanChannelFlags(argv, l)
 		if !isClaudeCode(argv) {
 			if f.present {
 				return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d is on a process that is not recognised as Claude Code", pid)}
@@ -169,15 +258,20 @@ func detectPush(read procReader, pid int, server string, plugin bool) PushDecisi
 			return PushDecision{Reason: fmt.Sprintf("Claude Code on pid %d is a non-interactive run (-p/--print)", pid)}
 		case !f.present && f.channelsOnly:
 			return PushDecision{Reason: fmt.Sprintf("--channels names the server %q on pid %d, but only --dangerously-load-development-channels turns push on; "+
-				"where an organization allowlist registers the plugin, start with %s=1", server, pid, EnvPush)}
+				"where an organization allowlist registers the plugin, start with %s=1", l.server, pid, EnvPush)}
 		case !f.present:
 			return PushDecision{Reason: fmt.Sprintf("no channel flag on Claude Code (pid %d)", pid)}
-		case !f.names && f.otherKind && plugin:
-			return PushDecision{Reason: fmt.Sprintf("server:%s names a .mcp.json server; this adapter runs under the plugin (pid %d)", server, pid)}
+		case !f.names && f.otherMarket:
+			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d names the plugin %s from another marketplace; this adapter is the plugin %s",
+				pid, l.pluginName(), l.pluginID)}
+		case !f.names && f.otherKind && l.plugin:
+			return PushDecision{Reason: fmt.Sprintf("server:%s names a .mcp.json server; this adapter runs under the plugin (pid %d)", l.server, pid)}
 		case !f.names && f.otherKind:
-			return PushDecision{Reason: fmt.Sprintf("plugin:%s names a plugin; this adapter runs from .mcp.json (pid %d)", server, pid)}
+			return PushDecision{Reason: fmt.Sprintf("plugin:%s names a plugin; this adapter runs from .mcp.json (pid %d)", l.server, pid)}
+		case !f.names && l.plugin:
+			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the plugin %s", pid, l.pluginID)}
 		case !f.names:
-			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the server %q", pid, server)}
+			return PushDecision{Reason: fmt.Sprintf("the channel flag on pid %d does not name the server %q", pid, l.server)}
 		}
 		return PushDecision{On: true, Reason: fmt.Sprintf("channel flag found on pid %d", pid)}
 	}
@@ -219,30 +313,32 @@ func baseName(p string) string {
 // flagScan is what a command line says about channels.
 type flagScan struct {
 	present        bool // the development flag, naming anything
-	names          bool // an entry of it names the server in the kind of the launch
+	names          bool // an entry of it names this adapter in the kind of the launch
 	otherKind      bool // an entry of it names the server in the other kind
-	channelsOnly   bool // --channels names the server (either kind)
+	otherMarket    bool // under the plugin, an entry of it names this plugin from another marketplace
+	channelsOnly   bool // --channels names this adapter (any kind, any marketplace)
 	nonInteractive bool // -p or --print is an argument of its own
 }
 
 // scanChannelFlags reads an argument vector for the channel flags in both of
 // their forms, `--flag value [value...]` (entries run to the next argument
-// that starts with a dash) and `--flag=value`. plugin is the kind of the
-// launch: plugin: entries match when true, server: entries when false.
-func scanChannelFlags(argv []string, server string, plugin bool) flagScan {
+// that starts with a dash) and `--flag=value`. Each entry is read by
+// launch.match.
+func scanChannelFlags(argv []string, l launch) flagScan {
 	var s flagScan
 	entry := func(flag, e string) {
-		kind := entryKind(e, server)
+		m := l.match(e)
 		if flag == allowlistFlag {
-			s.channelsOnly = s.channelsOnly || kind != ""
+			s.channelsOnly = s.channelsOnly || m != matchNone
 			return
 		}
-		switch {
-		case kind == "":
-		case (kind == "plugin") == plugin:
+		switch m {
+		case matchThis:
 			s.names = true
-		default:
+		case matchOtherKind:
 			s.otherKind = true
+		case matchOtherMarket:
+			s.otherMarket = true
 		}
 	}
 	for i := 0; i < len(argv); i++ {
@@ -266,19 +362,4 @@ func scanChannelFlags(argv []string, server string, plugin bool) flagScan {
 		}
 	}
 	return s
-}
-
-// entryKind is "server" or "plugin" when one entry of a channel flag is
-// server:<name> or plugin:<name>@<marketplace> for this server, "" otherwise.
-func entryKind(entry, server string) string {
-	if n, ok := strings.CutPrefix(entry, "server:"); ok && n == server {
-		return "server"
-	}
-	if rest, ok := strings.CutPrefix(entry, "plugin:"); ok {
-		n, market, found := strings.Cut(rest, "@")
-		if found && market != "" && n == server {
-			return "plugin"
-		}
-	}
-	return ""
 }

@@ -91,6 +91,9 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		attrs := []any{"because", push.Reason}
 		if v := strings.TrimSpace(getenv(version.EnvPluginVersion)); v != "" {
 			attrs = append(attrs, "plugin_version", v)
+			if id := strings.TrimSpace(getenv(version.EnvPluginID)); id != "" {
+				attrs = append(attrs, "plugin_id", id)
+			}
 		}
 		logger.Info("push is "+state+" for this session", attrs...)
 	}

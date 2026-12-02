@@ -391,8 +391,11 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 - **The cc adapter attaches and acks only when push is on.** Push is on only
   by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected development channel
   flag (`--dangerously-load-development-channels`) naming this server in the
-  entry form that matches the launch (`plugin:<name>@<marketplace>` under the
-  plugin, `server:<name>` otherwise; `--channels` never turns push on) on the
+  entry form that matches the launch (under the plugin exactly
+  `plugin:<id>`, the plugin's own `<plugin>@<marketplace>` from
+  `PEERBUS_PLUGIN_ID`, which the launcher derives from Claude Code's paths:
+  another marketplace is another plugin, and an unset or malformed id keeps
+  push off; `server:<name>` otherwise; `--channels` never turns push on) on the
   nearest ancestor that is Claude Code, when that one is not a `-p`/`--print`
   run (`adapter.DecidePush`, decided once in
   `cmd/peerbus/adapter.go` and passed as `Config.Push`). The walk ends at the
