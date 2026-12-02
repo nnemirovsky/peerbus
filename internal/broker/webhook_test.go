@@ -25,6 +25,10 @@ import (
 // scanner finds no 32-character literal.
 var webhookSecret = strings.Repeat("s", 20) + "-hook-secret"
 
+// webhookSecretStandard is a secret of the standard format: whsec_ and the
+// base64 of a 24-byte key.
+var webhookSecretStandard = "whsec_" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 24))
+
 // webhookKeyText returns a valid PEERBUS_WEBHOOK_KEY made of one repeated
 // byte.
 func webhookKeyText(b byte) string {
@@ -209,7 +213,7 @@ func TestWebhook_StandardFormat(t *testing.T) {
 	rcv := newReceiver(t)
 	tb.ensureSession(t, "alice", "laptop")
 	r := tb.setHook(t, tb.token(t, "alice"), "laptop", func(req *wire.WebhookSetRequest) {
-		req.URL, req.Format = rcv.URL+"/h", "standard"
+		req.URL, req.Format, req.Secret = rcv.URL+"/h", "standard", webhookSecretStandard
 	})
 	got := decodeReply[wire.WebhookReply](t, r).Webhook
 	if got.Format != "standard" || got.Header != "" || got.Prefix != "" || got.Encoding != "" {
@@ -236,6 +240,14 @@ func TestWebhook_Validation(t *testing.T) {
 		{"no host", func(r *wire.WebhookSetRequest) { r.URL = "http:///SECRETPATH" }, wire.CodeBadRequest},
 		{"short secret", func(r *wire.WebhookSetRequest) { r.URL, r.Secret = good, "short-secret" }, wire.CodeBadRequest},
 		{"long secret", func(r *wire.WebhookSetRequest) { r.URL, r.Secret = good, strings.Repeat("x", 513) }, wire.CodeBadRequest},
+		{"standard raw secret", func(r *wire.WebhookSetRequest) {
+			// a secret of the github format, which the standard one refuses
+			r.URL, r.Format = good, "standard"
+		}, wire.CodeBadRequest},
+		{"standard hex secret without whsec_", func(r *wire.WebhookSetRequest) {
+			// valid base64, so a Standard Webhooks receiver would decode it to another key
+			r.URL, r.Format, r.Secret = good, "standard", strings.Repeat("ab", 32)
+		}, wire.CodeBadRequest},
 		{"standard whsec bad base64", func(r *wire.WebhookSetRequest) {
 			r.URL, r.Format, r.Secret = good, "standard", "whsec_%%%%not-base64%%%%%%"
 		}, wire.CodeBadRequest},
@@ -281,6 +293,7 @@ func TestWebhook_Validation(t *testing.T) {
 		{func(r *wire.WebhookSetRequest) { r.URL = "ftp://127.0.0.1/SECRETPATH" }, "url: scheme must be http or https"},
 		{func(r *wire.WebhookSetRequest) { r.URL = "http:///SECRETPATH" }, "url: has no host"},
 		{func(r *wire.WebhookSetRequest) { r.URL, r.Header = good, "content-TYPE" }, "header: is a name the delivery sets itself"},
+		{func(r *wire.WebhookSetRequest) { r.URL, r.Format = good, "standard" }, "secret: the standard format takes a whsec_<base64> secret"},
 	} {
 		if got := errorOf(t, tb.setHook(t, token, "laptop", tc.edit), wire.CodeBadRequest).Message; got != tc.want {
 			t.Errorf("message = %q, want %q", got, tc.want)

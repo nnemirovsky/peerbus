@@ -383,7 +383,9 @@ peerbus webhook test
 These work on the session of the directory binding or `PEERBUS_SESSION`. `set`
 always reads the secret from stdin, one line, with surrounding whitespace
 removed (as `login` and `hmac set` do, so a secret cannot begin or end with a
-space); an empty secret is an error and the secret is never an argument:
+space); an empty secret is an error and the secret is never an argument. For
+`--format standard` the secret is `whsec_` followed by base64 (the Standard
+Webhooks form); the broker refuses one without the prefix:
 
 ```
 $ printf '%s' "$SECRET" | peerbus webhook set https://hooks.example/peerbus

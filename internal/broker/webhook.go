@@ -221,8 +221,9 @@ func (s *Service) checkWebhookRequest(req wire.WebhookSetRequest) (webhookSpec, 
 	if spec.sig, err = webhook.NewSignature(req.Format, req.Header, req.Prefix, req.Encoding); err != nil {
 		return spec, wire.BadRequest(err.Error())
 	}
-	// The size rule holds for the HMAC key too: a whsec_ secret is its base64
-	// part, decoded, which is shorter than the text.
+	// The size rule holds for the HMAC key too: a standard-format secret is
+	// whsec_ and base64, and its key is the base64 part, decoded, which is
+	// shorter than the text. A standard secret without the prefix is refused.
 	key, err := webhook.ParseSecret(spec.sig.Format, spec.secret)
 	if err != nil {
 		return spec, wire.BadRequest("secret: " + err.Error())

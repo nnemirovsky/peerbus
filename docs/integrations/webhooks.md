@@ -49,8 +49,10 @@ peerbus webhook clear
 
 The secret is 16 to 512 bytes; the command strips surrounding whitespace
 from it, so give the receiver the same trimmed value. For `--format standard`
-a `whsec_<base64>` secret is decoded, must be valid base64 and must decode to
-at least 16 bytes. The default signature is GitHub style: the
+the secret is `whsec_` followed by base64, as Standard Webhooks receivers
+expect it: the base64 part must decode to at least 16 bytes, and a secret
+without the prefix is refused (a receiver would decode it to another key).
+Make one with `printf 'whsec_%s' "$(head -c 32 /dev/urandom | base64)"`. The default signature is GitHub style: the
 header `X-Peerbus-Signature: sha256=<hex>`, an HMAC-SHA256 of the raw body.
 `--header`, `--prefix` and `--encoding hex|base64` change it to what the
 receiver expects (an empty prefix is the default `sha256=`; a bare digest

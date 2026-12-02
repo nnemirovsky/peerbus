@@ -498,14 +498,14 @@ func TestMCP_Tools(t *testing.T) {
 	if out := tb.callTool(t, "alice", "laptop", "bus_webhook_show", map[string]any{}); !out.isError || !strings.Contains(out.text, wire.CodeUnknownWebhook) {
 		t.Errorf("show without a webhook = %+v", out)
 	}
-	set := tb.okTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": rcv.hookURL(), "secret": webhookSecret, "format": "standard"})
-	assertNoSecret(t, "webhook_set result", set.text, webhookSecret, "TOKENINPATH", "TOKENINQUERY")
+	set := tb.okTool(t, "alice", "laptop", "bus_webhook_set", map[string]any{"url": rcv.hookURL(), "secret": webhookSecretStandard, "format": "standard"})
+	assertNoSecret(t, "webhook_set result", set.text, webhookSecretStandard, "TOKENINPATH", "TOKENINQUERY")
 	info, _ := set.structured["webhook"].(map[string]any)
 	if info["state"] != wire.WebhookStateActive || info["format"] != "standard" {
 		t.Errorf("webhook = %v", info)
 	}
 	show := tb.okTool(t, "alice", "laptop", "bus_webhook_show", map[string]any{})
-	assertNoSecret(t, "webhook_show result", show.text, webhookSecret, "TOKENINPATH")
+	assertNoSecret(t, "webhook_show result", show.text, webhookSecretStandard, "TOKENINPATH")
 	test := tb.okTool(t, "alice", "laptop", "bus_webhook_test", map[string]any{})
 	if test.structured["status"] != float64(200) || test.structured["error"] != nil {
 		t.Errorf("test = %v", test.structured)

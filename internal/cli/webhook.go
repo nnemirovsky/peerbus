@@ -49,7 +49,7 @@ func (a *app) webhookConn() (*conn, string, error) {
 
 func (a *app) webhookSet(ctx context.Context, args []string) error {
 	fs := a.flagSet("webhook set", "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] [--encoding hex|base64] (secret on stdin)")
-	format := fs.String("format", "", "signature format: github (default) or standard")
+	format := fs.String("format", "", "signature format: github (default) or standard (secret whsec_<base64>)")
 	header := fs.String("header", "", "name of the signature header (github format)")
 	prefix := fs.String("prefix", "", "text before the signature (github format)")
 	encoding := fs.String("encoding", "", "encoding of the signature: hex (default) or base64 (github format)")

@@ -96,8 +96,9 @@ const MaxAckEntryJSON = len(`{"log":{"kind":"broadcast","name":""},"seq":-922337
 const MaxAcksJSON = MaxPullLimit * MaxAckEntryJSON
 
 // MinWebhookSecretBytes and MaxWebhookSecretBytes bound the secret of a
-// webhook/set request, in bytes. The HMAC key of a whsec_ secret (its base64
-// part, decoded) must be at least MinWebhookSecretBytes too.
+// webhook/set request, in bytes. The HMAC key of a standard-format secret
+// (whsec_ and base64; the base64 part, decoded) must be at least
+// MinWebhookSecretBytes too.
 const (
 	MinWebhookSecretBytes = 16
 	MaxWebhookSecretBytes = 512
@@ -445,7 +446,8 @@ const (
 // WebhookSetRequest is the request of webhook/set. Session is the caller's
 // own session. Secret signs every delivery; it is never returned. Format is
 // "github" (the default) or "standard"; Header, Prefix and Encoding shape the
-// signature of the github format and are refused for the standard one.
+// signature of the github format and are refused for the standard one. A
+// standard-format secret is "whsec_" and base64.
 type WebhookSetRequest struct {
 	Session  string `json:"session"`
 	URL      string `json:"url"`
