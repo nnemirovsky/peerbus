@@ -513,11 +513,11 @@ Commit: `feat(cli): report the receive mode, push health and pins in status`
 - Modify: `internal/cli/status.go`, `internal/cli/status_test.go`
 - Create: `internal/cli/statusmode.go`, `internal/cli/statusmode_test.go`
 
-- [ ] the classified errors per "Classified errors": `broker.incompatible` in `statusBroker`, `identity.refused` in `statusIdentity`, `session.lookup_failed` in `statusSession` and `statusWebhook`
-- [ ] `modeOf(report) string` per the mode table; `mode` in the report; the plugin hint in `session.error`
-- [ ] the webhook health line; `signing.pins` from `pins.json` for the resolved broker and its human line
-- [ ] tests: the mode table row by row from constructed reports (each of the nine values, first match wins, a `WhoAmI` timeout and a failed `SessionList` read `broker-unreachable` not `setup-needed` or `no-session`, a refused token reads `setup-needed`, a protocol mismatch and an `info` 404 read `broker-incompatible`, an inactive and a disabled webhook read as no sink); `TestStatusJSONContract`: a filled report encodes every path of "The `--json` contract" (renaming one fails), and an empty report leaves out only allowed paths; the human webhook line with every part and with empty parts left out; pins none, one login, several, a corrupt `pins.json` as a problem; an end-to-end `status --json` against the package's test broker for `pull`, `follow` (a follower attached), `webhook`, `cc-drain` (`PEERBUS_PLUGIN_VERSION` through `Env.Getenv`) and `setup-needed` with a revoked token
-- [ ] run `go test -race -count=1 ./internal/cli/...` - must pass before task 5
+- [x] the classified errors per "Classified errors": `broker.incompatible` in `statusBroker`, `identity.refused` in `statusIdentity`, `session.lookup_failed` in `statusSession` and `statusWebhook`
+- [x] `modeOf(report) string` per the mode table; `mode` in the report; the plugin hint in `session.error`
+- [x] the webhook health line; `signing.pins` from `pins.json` for the resolved broker and its human line
+- [x] tests: the mode table row by row from constructed reports (each of the nine values, first match wins, a `WhoAmI` timeout and a failed `SessionList` read `broker-unreachable` not `setup-needed` or `no-session`, a refused token reads `setup-needed`, a protocol mismatch and an `info` 404 read `broker-incompatible`, an inactive and a disabled webhook read as no sink); `TestStatusJSONContract`: a filled report encodes every path of "The `--json` contract" (renaming one fails), and an empty report leaves out only allowed paths; the human webhook line with every part and with empty parts left out; pins none, one login, several, a corrupt `pins.json` as a problem; an end-to-end `status --json` against the package's test broker for `pull`, `follow` (a follower attached), `webhook`, `cc-drain` (`PEERBUS_PLUGIN_VERSION` through `Env.Getenv`) and `setup-needed` with a revoked token
+- [x] run `go test -race -count=1 ./internal/cli/...` - must pass before task 5
 
 ### Task 5: mcp-config
 
