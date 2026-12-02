@@ -1,0 +1,116 @@
+#!/bin/sh
+# peerbus plugin launcher: finds the peerbus binary, checks that it is the
+# version of this plugin and runs it with the arguments it was given. It never
+# downloads anything and writes nothing to stdout itself: stdout is the MCP
+# channel of the adapter it starts.
+set -eu
+
+die() {
+	printf 'peerbus plugin: %s\n' "$*" >&2
+	exit 1
+}
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || die "cannot find the plugin root"
+manifest=$root/.claude-plugin/plugin.json
+
+# 1. the plugin version, always read from plugin.json, never from the environment
+V=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$manifest" 2>/dev/null | sed -n 1p) || V=
+[ -n "$V" ] || die "cannot tell the plugin version: $manifest has no version line"
+PEERBUS_PLUGIN_VERSION=$V
+export PEERBUS_PLUGIN_VERSION
+
+# 1b. the plugin id <plugin>@<marketplace> that a channel entry names; only
+# when Claude Code passes this very root as CLAUDE_PLUGIN_ROOT
+id=
+name=$(sed -n 's/^  "name": "\([^"]*\)",$/\1/p' "$manifest" 2>/dev/null | sed -n 1p) || name=
+if [ -n "$name" ] && [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+	given=$(CDPATH= cd -- "$CLAUDE_PLUGIN_ROOT" 2>/dev/null && pwd -P) || given=
+	if [ "$given" = "$root" ]; then
+		r=${root%/*}
+		p=${r##*/}
+		r=${r%/*}
+		m=${r##*/}
+		r=${r%/*}
+		data=${CLAUDE_PLUGIN_DATA:-}
+		while [ "${data%/}" != "$data" ]; do
+			data=${data%/}
+		done
+		pl=
+		mk=
+		case $r in
+		*/plugins/cache)
+			if [ "$p" = "$name" ]; then
+				pl=$p
+				mk=$m
+			fi
+			;;
+		*)
+			if [ -n "$data" ] && [ "${data##*/}" = "$name-inline" ]; then
+				pl=$name
+				mk=inline
+			fi
+			;;
+		esac
+		case $pl in
+		"" | *[@:,[:space:]]*) ;;
+		*)
+			case $mk in
+			"" | *[@:,[:space:]]*) ;;
+			*) id=$pl@$mk ;;
+			esac
+			;;
+		esac
+	fi
+fi
+if [ -n "$id" ]; then
+	PEERBUS_PLUGIN_ID=$id
+	export PEERBUS_PLUGIN_ID
+else
+	unset PEERBUS_PLUGIN_ID
+fi
+
+# 2. the binary, the first candidate that exists
+bin=
+if [ -n "${PEERBUS_BIN:-}" ]; then
+	[ -f "$PEERBUS_BIN" ] && [ -x "$PEERBUS_BIN" ] ||
+		die "PEERBUS_BIN=$PEERBUS_BIN is not an executable file: fix it or unset it, or run /peerbus:peerbus-setup"
+	bin=$PEERBUS_BIN
+else
+	for dir in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
+		[ -n "$dir" ] || continue
+		for exe in peerbus peerbus.exe; do
+			if [ -f "$dir/$exe" ] && [ -x "$dir/$exe" ]; then
+				bin=$dir/$exe
+				break 2
+			fi
+		done
+	done
+	if [ -z "$bin" ]; then
+		found=$(command -v peerbus 2>/dev/null) || found=
+		case $found in
+		/*) [ -f "$found" ] && [ -x "$found" ] && bin=$found ;;
+		esac
+	fi
+	[ -n "$bin" ] ||
+		die "the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install $V"
+fi
+
+# 3. its version must be exactly "peerbus <v>"
+out=$("$bin" --version 2>/dev/null) || out=
+B=
+case $out in
+"peerbus "*) B=${out#peerbus } ;;
+esac
+case $B in
+"" | *[[:space:]]*) die "$bin does not report a peerbus version: run /peerbus:peerbus-setup to install $V" ;;
+esac
+
+# 4. act
+if [ "$B" = "$V" ]; then
+	exec "$bin" "$@"
+fi
+if [ "$B" = "0.0.0-dev" ]; then
+	printf 'peerbus plugin: note: %s is a development build (0.0.0-dev); the plugin is %s\n' "$bin" "$V" >&2
+	exec "$bin" "$@"
+fi
+die "$bin is peerbus $B, the plugin needs $V: run /peerbus:peerbus-setup to install $V"

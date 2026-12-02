@@ -1,0 +1,520 @@
+package claudeplugin
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// launcherTimeout bounds one run of the launcher.
+const launcherTimeout = 30 * time.Second
+
+// Everything here runs the real scripts/peerbus under sh, with a fake binary
+// that answers --version with a chosen line and otherwise records what it
+// was started with.
+
+func skipWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the plugin's scripts are POSIX sh and run on linux and macos")
+	}
+}
+
+// resolved returns a directory of the test with its symlinks resolved, so a
+// path the test names equals the one `pwd -P` prints.
+func resolved(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func write(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pluginRoot makes a plugin root at path: a copy of the launcher and a
+// plugin.json with the given version and, when name is not empty, name.
+func pluginRoot(t *testing.T, path, name, version string) string {
+	t.Helper()
+	script, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "peerbus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(path, "scripts", "peerbus"), string(script), 0o755)
+	doc := "{\n"
+	if name != "" {
+		doc += "  \"name\": \"" + name + "\",\n"
+	}
+	if version != "" {
+		doc += "  \"version\": \"" + version + "\",\n"
+	}
+	doc += "  \"license\": \"MIT\"\n}\n"
+	write(t, filepath.Join(path, ".claude-plugin", "plugin.json"), doc, 0o644)
+	return path
+}
+
+// fakeBinary writes a script at path that prints versionOut for --version and
+// otherwise writes its arguments and the plugin variables to record.
+func fakeBinary(t *testing.T, path, versionOut, record string) {
+	t.Helper()
+	body := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then printf '%s' '" + versionOut + "'; exit 0; fi\n" +
+		"{\n" +
+		"printf 'args=%s\\n' \"$*\"\n" +
+		"printf 'version=%s\\n' \"${PEERBUS_PLUGIN_VERSION-<unset>}\"\n" +
+		"if [ -n \"${PEERBUS_PLUGIN_ID+x}\" ]; then printf 'id=%s\\n' \"$PEERBUS_PLUGIN_ID\"; else printf 'id=<unset>\\n'; fi\n" +
+		"} > '" + record + "'\n"
+	write(t, path, body, 0o755)
+}
+
+// tools is a directory with the two programs the launcher needs from PATH, so
+// that a binary installed on the machine running the test is never found.
+func tools(t *testing.T) string {
+	t.Helper()
+	dir := resolved(t)
+	for _, name := range []string{"sed", "dirname"} {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			t.Skipf("%s is not on PATH", name)
+		}
+		if err := os.Symlink(p, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+type run struct {
+	stdout, stderr string
+	code           int
+}
+
+// launch runs the launcher of root with exactly the environment env.
+func launch(t *testing.T, root string, env []string, args ...string) run {
+	t.Helper()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not on PATH")
+	}
+	cmd := exec.Command(sh, append([]string{filepath.Join(root, "scripts", "peerbus")}, args...)...)
+	cmd.Env = env
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+	case <-time.After(launcherTimeout):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatalf("the launcher did not end in %v", launcherTimeout)
+	}
+	r := run{stdout: out.String(), stderr: errb.String()}
+	if err != nil {
+		ee, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatal(err)
+		}
+		r.code = ee.ExitCode()
+	}
+	return r
+}
+
+// recorded parses the record a fake binary wrote; nil when it did not run.
+func recorded(t *testing.T, path string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		m[k] = v
+	}
+	return m
+}
+
+// failed checks a refusal: exit 1, nothing on stdout, one line on stderr that
+// starts with the launcher's prefix and holds every want.
+func failed(t *testing.T, r run, want ...string) {
+	t.Helper()
+	if r.code != 1 {
+		t.Errorf("exit %d, want 1\nstderr: %s", r.code, r.stderr)
+	}
+	if r.stdout != "" {
+		t.Errorf("stdout = %q, want nothing", r.stdout)
+	}
+	line := strings.TrimSuffix(r.stderr, "\n")
+	if strings.Contains(line, "\n") || !strings.HasPrefix(line, "peerbus plugin: ") {
+		t.Errorf("stderr = %q, want one line starting with the prefix", r.stderr)
+	}
+	for _, w := range want {
+		if !strings.Contains(line, w) {
+			t.Errorf("stderr = %q, missing %q", r.stderr, w)
+		}
+	}
+}
+
+// env builds a launcher environment: PATH holds the tools and the given
+// directories, HOME is home.
+func env(tl, home string, pathDirs []string, extra ...string) []string {
+	path := strings.Join(append(append([]string(nil), pathDirs...), tl), string(os.PathListSeparator))
+	return append([]string{"PATH=" + path, "HOME=" + home}, extra...)
+}
+
+func TestLauncherIsPOSIXShAndExecutable(t *testing.T) {
+	skipWindows(t)
+	path := filepath.Join(repoRoot, "scripts", "peerbus")
+	if out, err := exec.Command("sh", "-n", path).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n: %v\n%s", err, out)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&0o111 == 0 {
+		t.Errorf("mode %v is not executable", fi.Mode())
+	}
+}
+
+func TestLauncherRunsMatchingBinary(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	root := pluginRoot(t, filepath.Join(resolved(t), "plugin"), "peerbus", "0.4.0")
+	rec := filepath.Join(resolved(t), "rec")
+	bin := filepath.Join(resolved(t), "peerbus")
+	fakeBinary(t, bin, "peerbus 0.4.0\n", rec)
+
+	// an inherited PEERBUS_PLUGIN_VERSION never survives
+	r := launch(t, root, env(tl, "", nil, "PEERBUS_BIN="+bin, "PEERBUS_PLUGIN_VERSION=9.9.9"), "adapter", "--adapter=cc")
+	if r.code != 0 || r.stderr != "" || r.stdout != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	got := recorded(t, rec)
+	if got["args"] != "adapter --adapter=cc" || got["version"] != "0.4.0" {
+		t.Errorf("record = %v", got)
+	}
+}
+
+func TestLauncherPassesTheBinarysExit(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	root := pluginRoot(t, filepath.Join(resolved(t), "plugin"), "peerbus", "0.4.0")
+	bin := filepath.Join(resolved(t), "peerbus")
+	write(t, bin, "#!/bin/sh\n[ \"$1\" = --version ] && { printf 'peerbus 0.4.0'; exit 0; }\nexit 7\n", 0o755)
+	if r := launch(t, root, env(tl, "", nil, "PEERBUS_BIN="+bin), "x"); r.code != 7 {
+		t.Errorf("exit %d, want 7", r.code)
+	}
+}
+
+func TestLauncherVersions(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	tests := []struct {
+		name    string
+		version string
+		runs    bool
+		code    int
+		stderr  []string
+	}{
+		{"other version", "peerbus 0.3.0\n", false, 1, []string{"0.3.0", "0.4.0", "/peerbus:peerbus-setup"}},
+		{"development build", "peerbus 0.0.0-dev\n", true, 0, []string{"note:", "0.0.0-dev", "0.4.0"}},
+		{"garbage", "hello\n", false, 1, []string{"does not report a peerbus version", "/peerbus:peerbus-setup", "0.4.0"}},
+		{"trailing words", "peerbus 0.4.0 extra\n", false, 1, []string{"does not report a peerbus version"}},
+		{"no version", "peerbus \n", false, 1, []string{"does not report a peerbus version"}},
+		{"nothing printed", "", false, 1, []string{"does not report a peerbus version"}},
+		{"two lines", "peerbus 0.4.0\npeerbus 0.4.0\n", false, 1, []string{"does not report a peerbus version"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := pluginRoot(t, filepath.Join(resolved(t), "plugin"), "peerbus", "0.4.0")
+			rec := filepath.Join(resolved(t), "rec")
+			bin := filepath.Join(resolved(t), "peerbus")
+			fakeBinary(t, bin, tc.version, rec)
+			r := launch(t, root, env(tl, "", nil, "PEERBUS_BIN="+bin), "adapter")
+			if r.stdout != "" {
+				t.Errorf("stdout = %q", r.stdout)
+			}
+			if (recorded(t, rec) != nil) != tc.runs {
+				t.Errorf("binary ran = %v, want %v", recorded(t, rec) != nil, tc.runs)
+			}
+			if tc.code == 1 {
+				failed(t, r, tc.stderr...)
+				return
+			}
+			if r.code != 0 || strings.Count(r.stderr, "\n") != 1 {
+				t.Errorf("exit %d, stderr %q", r.code, r.stderr)
+			}
+			for _, w := range tc.stderr {
+				if !strings.Contains(r.stderr, w) {
+					t.Errorf("stderr = %q, missing %q", r.stderr, w)
+				}
+			}
+		})
+	}
+}
+
+func TestLauncherWithoutVersionLine(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	root := pluginRoot(t, filepath.Join(resolved(t), "plugin"), "peerbus", "")
+	r := launch(t, root, env(tl, "", nil), "adapter")
+	failed(t, r, "cannot tell the plugin version", "plugin.json")
+}
+
+func TestLauncherFindsTheBinary(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	root := pluginRoot(t, filepath.Join(resolved(t), "plugin"), "peerbus", "0.4.0")
+	good := "peerbus 0.4.0\n"
+
+	t.Run("none", func(t *testing.T) {
+		r := launch(t, root, env(tl, "", nil), "adapter")
+		failed(t, r, "not installed", "/peerbus:peerbus-setup", "0.4.0")
+		r = launch(t, root, env(tl, resolved(t), nil), "adapter")
+		failed(t, r, "not installed")
+	})
+	t.Run("local bin of home", func(t *testing.T) {
+		home, rec := resolved(t), filepath.Join(resolved(t), "rec")
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, rec)
+		if r := launch(t, root, env(tl, home, nil), "adapter"); r.code != 0 || r.stderr != "" {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, rec) == nil {
+			t.Error("the binary did not run")
+		}
+	})
+	t.Run("install dir", func(t *testing.T) {
+		dir, rec := resolved(t), filepath.Join(resolved(t), "rec")
+		fakeBinary(t, filepath.Join(dir, "peerbus"), good, rec)
+		if r := launch(t, root, env(tl, "", nil, "PEERBUS_INSTALL_DIR="+dir), "adapter"); r.code != 0 || r.stderr != "" {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, rec) == nil {
+			t.Error("the binary did not run")
+		}
+	})
+	t.Run("exe name", func(t *testing.T) {
+		dir, rec := resolved(t), filepath.Join(resolved(t), "rec")
+		fakeBinary(t, filepath.Join(dir, "peerbus.exe"), good, rec)
+		if r := launch(t, root, env(tl, "", nil, "PEERBUS_INSTALL_DIR="+dir), "adapter"); r.code != 0 {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, rec) == nil {
+			t.Error("the binary did not run")
+		}
+	})
+	t.Run("path", func(t *testing.T) {
+		dir, rec := resolved(t), filepath.Join(resolved(t), "rec")
+		fakeBinary(t, filepath.Join(dir, "peerbus"), good, rec)
+		if r := launch(t, root, env(tl, "", []string{dir}), "adapter"); r.code != 0 || r.stderr != "" {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, rec) == nil {
+			t.Error("the binary did not run")
+		}
+	})
+	t.Run("install dirs come before a stale binary on PATH", func(t *testing.T) {
+		home, stale := resolved(t), resolved(t)
+		recGood, recStale := filepath.Join(resolved(t), "good"), filepath.Join(resolved(t), "stale")
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, recGood)
+		fakeBinary(t, filepath.Join(stale, "peerbus"), "peerbus 0.1.0\n", recStale)
+		if r := launch(t, root, env(tl, home, []string{stale}), "adapter"); r.code != 0 || r.stderr != "" {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, recGood) == nil || recorded(t, recStale) != nil {
+			t.Errorf("good ran %v, stale ran %v", recorded(t, recGood) != nil, recorded(t, recStale) != nil)
+		}
+	})
+	t.Run("PEERBUS_BIN beats the install dirs", func(t *testing.T) {
+		home, dir := resolved(t), resolved(t)
+		recHome, recBin := filepath.Join(resolved(t), "home"), filepath.Join(resolved(t), "bin")
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, recHome)
+		bin := filepath.Join(dir, "mine")
+		fakeBinary(t, bin, good, recBin)
+		if r := launch(t, root, env(tl, home, nil, "PEERBUS_BIN="+bin), "adapter"); r.code != 0 {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if recorded(t, recBin) == nil || recorded(t, recHome) != nil {
+			t.Errorf("PEERBUS_BIN ran %v, home ran %v", recorded(t, recBin) != nil, recorded(t, recHome) != nil)
+		}
+	})
+	t.Run("PEERBUS_BIN is the only candidate", func(t *testing.T) {
+		home, rec := resolved(t), filepath.Join(resolved(t), "rec")
+		fakeBinary(t, filepath.Join(home, ".local", "bin", "peerbus"), good, rec)
+		plain := filepath.Join(resolved(t), "plain")
+		write(t, plain, "#!/bin/sh\n", 0o644)
+		r := launch(t, root, env(tl, home, nil, "PEERBUS_BIN="+plain), "adapter")
+		failed(t, r, "PEERBUS_BIN="+plain, "is not an executable file", "/peerbus:peerbus-setup")
+		if recorded(t, rec) != nil {
+			t.Error("a fallback ran")
+		}
+		missing := filepath.Join(resolved(t), "missing")
+		failed(t, launch(t, root, env(tl, home, nil, "PEERBUS_BIN="+missing), "adapter"), "PEERBUS_BIN="+missing)
+	})
+}
+
+func TestLauncherPluginID(t *testing.T) {
+	skipWindows(t)
+	tl := tools(t)
+	cacheRoot := func(base, market, plugin, ver string) string {
+		return filepath.Join(base, ".claude", "plugins", "cache", market, plugin, ver)
+	}
+	tests := []struct {
+		name string
+		// root is where the plugin root is placed, under a fresh temp dir
+		root func(base string) string
+		// env is the Claude Code part of the environment
+		env  func(base, root string) []string
+		want string // "" means no id
+	}{
+		{
+			"installed", func(b string) string { return cacheRoot(b, "peerbus", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "peerbus@peerbus",
+		},
+		{
+			"installed, trailing slash", func(b string) string { return cacheRoot(b, "peerbus", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r + "/"} }, "peerbus@peerbus",
+		},
+		{
+			"a fork's marketplace", func(b string) string { return cacheRoot(b, "example-org", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "peerbus@example-org",
+		},
+		{
+			"a commit hash as the version", func(b string) string { return cacheRoot(b, "peerbus", "peerbus", "3d0086a3c491") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "peerbus@peerbus",
+		},
+		{
+			"another config dir", func(b string) string {
+				return filepath.Join(b, "cc", "plugins", "cache", "peerbus", "peerbus", "0.4.0")
+			},
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "peerbus@peerbus",
+		},
+		{
+			"plugin dir", func(b string) string { return filepath.Join(b, "checkout") },
+			func(b, r string) []string {
+				return []string{"CLAUDE_PLUGIN_ROOT=" + r, "CLAUDE_PLUGIN_DATA=" + filepath.Join(b, "plugins", "data", "peerbus-inline")}
+			}, "peerbus@inline",
+		},
+		{
+			"plugin dir, trailing slash", func(b string) string { return filepath.Join(b, "checkout") },
+			func(b, r string) []string {
+				return []string{"CLAUDE_PLUGIN_ROOT=" + r, "CLAUDE_PLUGIN_DATA=" + filepath.Join(b, "plugins", "data", "peerbus-inline") + "/"}
+			}, "peerbus@inline",
+		},
+
+		{
+			"no CLAUDE_PLUGIN_ROOT", func(b string) string { return cacheRoot(b, "peerbus", "peerbus", "0.4.0") },
+			func(_, _ string) []string { return nil }, "",
+		},
+		{
+			"CLAUDE_PLUGIN_ROOT names another directory", func(b string) string { return filepath.Join(b, "checkout") },
+			func(b, _ string) []string {
+				return []string{"CLAUDE_PLUGIN_ROOT=" + b, "CLAUDE_PLUGIN_DATA=" + filepath.Join(b, "plugins", "data", "peerbus-inline")}
+			}, "",
+		},
+		{
+			"CLAUDE_PLUGIN_ROOT names another cache-shaped directory", func(b string) string { return filepath.Join(b, "checkout") },
+			func(b, _ string) []string {
+				other := cacheRoot(b, "peerbus", "peerbus", "0.4.0")
+				write(t, filepath.Join(other, "x"), "", 0o644)
+				return []string{"CLAUDE_PLUGIN_ROOT=" + other}
+			}, "",
+		},
+		{
+			"a working tree with a fork's data dir", func(b string) string { return filepath.Join(b, "checkout") },
+			func(b, r string) []string {
+				return []string{"CLAUDE_PLUGIN_ROOT=" + r, "CLAUDE_PLUGIN_DATA=" + filepath.Join(b, "plugins", "data", "peerbus-example-org")}
+			}, "",
+		},
+		{
+			"a working tree without a data dir", func(b string) string { return filepath.Join(b, "checkout") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+		{
+			"the plugin segment is not the plugin's name", func(b string) string { return cacheRoot(b, "peerbus", "other", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+		{
+			"too few segments", func(b string) string { return filepath.Join(b, "plugins", "cache", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+		{
+			"@ in the marketplace", func(b string) string { return cacheRoot(b, "a@b", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+		{
+			"a space in the marketplace", func(b string) string { return cacheRoot(b, "my market", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+		{
+			"a colon in the marketplace", func(b string) string { return cacheRoot(b, "a:b", "peerbus", "0.4.0") },
+			func(_, r string) []string { return []string{"CLAUDE_PLUGIN_ROOT=" + r} }, "",
+		},
+	}
+	for _, tc := range tests {
+		for _, inherited := range []bool{false, true} {
+			name := tc.name
+			if inherited {
+				name += ", inherited id"
+			}
+			t.Run(name, func(t *testing.T) {
+				base := resolved(t)
+				root := pluginRoot(t, tc.root(base), "peerbus", "0.4.0")
+				rec := filepath.Join(resolved(t), "rec")
+				bin := filepath.Join(resolved(t), "peerbus")
+				fakeBinary(t, bin, "peerbus 0.4.0\n", rec)
+				e := env(tl, "", nil, append(tc.env(base, root), "PEERBUS_BIN="+bin)...)
+				if inherited {
+					e = append(e, "PEERBUS_PLUGIN_ID=stale@stale")
+				}
+				if r := launch(t, root, e, "adapter"); r.code != 0 || r.stderr != "" || r.stdout != "" {
+					t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+				}
+				want := tc.want
+				if want == "" {
+					want = "<unset>"
+				}
+				if got := recorded(t, rec)["id"]; got != want {
+					t.Errorf("PEERBUS_PLUGIN_ID = %q, want %q", got, want)
+				}
+			})
+		}
+	}
+
+	t.Run("a plugin.json without a name line", func(t *testing.T) {
+		base := resolved(t)
+		root := pluginRoot(t, cacheRoot(base, "peerbus", "peerbus", "0.4.0"), "", "0.4.0")
+		rec := filepath.Join(resolved(t), "rec")
+		bin := filepath.Join(resolved(t), "peerbus")
+		fakeBinary(t, bin, "peerbus 0.4.0\n", rec)
+		e := env(tl, "", nil, "CLAUDE_PLUGIN_ROOT="+root, "PEERBUS_BIN="+bin)
+		if r := launch(t, root, e, "adapter"); r.code != 0 || r.stderr != "" {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if got := recorded(t, rec)["id"]; got != "<unset>" {
+			t.Errorf("PEERBUS_PLUGIN_ID = %q, want unset", got)
+		}
+	})
+}
