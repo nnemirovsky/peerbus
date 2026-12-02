@@ -45,10 +45,47 @@ const InstructionsNoPush = Instructions +
 	" Push is off for this session: messages do not arrive by themselves, " +
 	"read them by calling bus_drain."
 
+// RemoteInstructions is Instructions for the remote MCP, where the broker is
+// the receiver: the rules are the same, the checks shown with a message are the
+// broker's, and a message reaches the agent by a drain or a webhook.
+const RemoteInstructions = Instructions +
+	" On this server the checks shown with a message are the broker's: it is the receiver here and cannot vouch for a signature the way a client that holds the keys can. " +
+	"For an independent check of a message run peerbus verify <id>. " +
+	"Push arrives only through a webhook this session registered; without one, read messages by calling the drain tool."
+
+// WebhookActive is the sentence a client gives when the session it follows
+// pushes to a webhook (the error webhook_active): the broker hands the records
+// of the session to the webhook, and clearing it brings delivery back to a
+// follower. The broker's own message says the same without naming a command.
+func WebhookActive(session string) string {
+	return "session " + session + " pushes to a webhook, so the broker does not deliver its messages here; " +
+		"`peerbus webhook clear` brings delivery back"
+}
+
 // Header returns the header line of a surfaced message, without a newline.
 func Header(s trust.Surfaced) string {
-	p := s.Payload
 	var b strings.Builder
+	writeHeaderStart(&b, s)
+	b.WriteString(" · tier ")
+	b.WriteString(field(string(s.Tier)))
+	switch {
+	case s.Tier == trust.TierSigned && s.SigAlg != "":
+		b.WriteString(" (" + field(s.SigAlg))
+		if s.KeyFP != "" {
+			b.WriteString(" " + field(shortFP(s.KeyFP)))
+		}
+		b.WriteByte(')')
+	case s.Note != "":
+		b.WriteString(" (" + field(s.Note) + ")")
+	}
+	writeHeaderEnd(&b, s)
+	return b.String()
+}
+
+// writeHeaderStart writes what every header line starts with: the prefix,
+// the kind (and the topic of a topic message) and the sender.
+func writeHeaderStart(b *strings.Builder, s trust.Surfaced) {
+	p := s.Payload
 	b.WriteString(HeaderPrefix)
 	b.WriteByte(' ')
 	switch p.Kind {
@@ -64,23 +101,15 @@ func Header(s trust.Surfaced) string {
 	}
 	b.WriteString(" · from ")
 	b.WriteString(field(p.From))
-	b.WriteString(" · tier ")
-	b.WriteString(field(string(s.Tier)))
-	switch {
-	case s.Tier == trust.TierSigned && s.SigAlg != "":
-		b.WriteString(" (" + field(s.SigAlg))
-		if s.KeyFP != "" {
-			b.WriteString(" " + field(shortFP(s.KeyFP)))
-		}
-		b.WriteByte(')')
-	case s.Note != "":
-		b.WriteString(" (" + field(s.Note) + ")")
-	}
+}
+
+// writeHeaderEnd writes what every header line ends with: the message id and
+// the time the sender stamped.
+func writeHeaderEnd(b *strings.Builder, s trust.Surfaced) {
 	b.WriteString(" · id ")
 	b.WriteString(field(s.Message.ID))
 	b.WriteString(" · sent ")
-	b.WriteString(field(p.TS))
-	return b.String()
+	b.WriteString(field(s.Payload.TS))
 }
 
 // fpPrefix starts every key fingerprint, as OpenSSH prints it.
@@ -363,4 +392,77 @@ func EscapeControls(raw []byte) []byte {
 		}
 	}
 	return out
+}
+
+// The keys of the broker's check as a webhook body or a remote MCP reply
+// carries it.
+const (
+	BrokerCheckSig   = "sig_check"
+	BrokerCheckKeyFP = "key_fp"
+)
+
+// brokerHint ends the notice of a message that carries the broker's check.
+const brokerHint = "The broker checked this message; run `peerbus verify %s` for your own check."
+
+// BrokerItem is what a consumer of a surface the broker serves itself (a
+// webhook, the remote MCP) receives of one record that passed rule 1: the
+// record, the broker's check, labelled as the broker's word, and the framed
+// text. The member order of its JSON is the order of the fields, also when it
+// is embedded.
+type BrokerItem struct {
+	Message wire.Message `json:"message"`
+	// BrokerCheck is the broker's check: sig_check always, and key_fp
+	// whenever the attestation names a key (see brokerCheckMeta).
+	BrokerCheck map[string]string `json:"broker_check"`
+	// Text is the record framed for a reader that cannot verify signatures:
+	// the broker header, the notice, and the prefixed body.
+	Text string `json:"text"`
+}
+
+// BrokerItemOf builds the item of a surfaced record, with the broker's check
+// taken from the record's attestation.
+func BrokerItemOf(s trust.Surfaced) BrokerItem {
+	att := s.Message.Attestation
+	return BrokerItem{Message: s.Message, BrokerCheck: brokerCheckMeta(att.SigCheck, att.KeyFP), Text: brokerText(s)}
+}
+
+// brokerHeader returns the header line of a message a consumer without its
+// own keys receives: it names the broker's check (the attestation's sig_check,
+// the signature algorithm and the key fingerprint when there is one) in place
+// of a tier, because the receiver could not compute one.
+func brokerHeader(s trust.Surfaced) string {
+	att := s.Message.Attestation
+	var b strings.Builder
+	writeHeaderStart(&b, s)
+	b.WriteString(" · broker check: ")
+	b.WriteString(field(att.SigCheck))
+	if s.SigAlg != "" {
+		b.WriteString(" " + field(s.SigAlg))
+	}
+	if att.KeyFP != "" {
+		b.WriteString(" " + field(shortFP(att.KeyFP)))
+	}
+	writeHeaderEnd(&b, s)
+	return b.String()
+}
+
+// brokerText returns the framed message for a consumer that receives the
+// broker's check: the broker header, the fixed notice with the hint to run
+// peerbus verify, and the prefixed body, separated by newlines and without a
+// trailing newline.
+func brokerText(s trust.Surfaced) string {
+	return brokerHeader(s) + "\n" + Notice + " " +
+		fmt.Sprintf(brokerHint, field(s.Message.ID)) + "\n" + BodyLines(BodyText(s.Payload.Body))
+}
+
+// brokerCheckMeta returns the broker's check as a JSON-ready object: sig_check
+// always, and key_fp whenever the attestation names a key: an sshsig message
+// that is verified, has an unknown key, or whose keys the broker could not
+// look up (unverified).
+func brokerCheckMeta(sigCheck, keyFP string) map[string]string {
+	meta := map[string]string{BrokerCheckSig: sigCheck}
+	if keyFP != "" {
+		meta[BrokerCheckKeyFP] = keyFP
+	}
+	return meta
 }

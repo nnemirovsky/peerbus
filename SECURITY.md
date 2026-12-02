@@ -39,6 +39,11 @@ peerbus moves messages between AI agents that act on what they receive, so who m
 - the broker storing a post as `sig_check: verified` for a key that is not one of the authenticated caller's keys, or binding the key to the payload's `from` instead of the caller
 - a receiver under `PEERBUS_ACCEPT=signed` acknowledging a message whose keys could not be fetched, or showing an `attested` one
 - a private key, or anything else put in `PEERBUS_SSH_KEY` that is neither a fingerprint nor the path of a file, printed by a command or an adapter
+- a webhook delivered to a destination the operator's `PEERBUS_WEBHOOK_ALLOW` does not allow, or to a non-public address of a host allowed by name (loopback, private, link-local, cloud metadata), including after a DNS change, through a redirect or through a proxy
+- a webhook URL, secret or receiver response body appearing in a reply, a log, an audit row or an error, or stored without encryption
+- a webhook delivery that carries a wrong signature, or the same `delivery_id` for a rewind or for a session deleted and created again under its name, or a webhook that keeps delivering after the token that set it was revoked, or after its login changed hands
+- a message that fails the broker's basic checks (an `invalid` record) delivered to a webhook or returned by the remote MCP
+- the remote MCP accepting a request without a valid bearer token, an `Origin` that is not allowed, or acting on a session or ack token of another login
 
 Out of scope:
 
@@ -51,6 +56,8 @@ Out of scope:
 - a FIDO key whose user-presence flag says a person touched it, not who.
 - a forged `attested` message from a compromised or malicious broker. `attested` means the broker vouches for the sender and nothing more.
 - plain HTTP traffic read on the network. The broker has no TLS: put it behind a TLS proxy, or on a private network, when it is reachable beyond one machine. Tokens and bodies are exposed otherwise.
+- what a webhook receiver or a remote MCP client does with a genuine message, and the broker's own `broker_check`, which is the broker's claim and no independent verification (a webhook signature proves the broker sent the request, not who wrote the message).
+- a webhook receiver that refuses a record for good blocking the later records of its session until the webhook is disabled (head of line, by design; the messages stay in the log).
 - message bodies being readable by the broker host and in the database. Bodies are signed, not encrypted.
 - an operator revocation (`peerbus token revoke`) missing from the audit log. It runs in a second process and the chain has one writer, the broker.
 - one user using up the global device-flow start limit (30 per minute) to block logins for a minute, and any other limit that the README lists under known limits. The rate limit is a loop backstop, not a quota.

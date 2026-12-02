@@ -276,8 +276,14 @@ func (m *ccMode) follow(ctx context.Context, srv *channel.Server) {
 			// it cannot be made again: that is why delivery ends
 		}
 		log.Error("the stream ended, no more messages are pushed", "err", err)
-		if err := srv.AnnounceStopped(self, err.Error()); err != nil {
-			log.Warn("could not announce the end of delivery", "err", err)
+		var announced error
+		if wire.IsCode(err, wire.CodeWebhookActive) {
+			announced = srv.AnnounceWebhookActive(self)
+		} else {
+			announced = srv.AnnounceStopped(self, err.Error())
+		}
+		if announced != nil {
+			log.Warn("could not announce the end of delivery", "err", announced)
 		}
 		return
 	}

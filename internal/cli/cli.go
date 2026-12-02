@@ -196,6 +196,12 @@ func commands() []command {
 			usage:   "send (--topic T | --to LOGIN/SESSION | --broadcast) [--json JSON | --file PATH | TEXT...]",
 			summary: "send a message", run: (*app).send,
 		},
+		{
+			name: "webhook", usage: "webhook set|show|clear|test",
+			detail: "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] " +
+				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
+			summary: "push the session's messages to a webhook", run: (*app).webhook,
+		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{
 			name: "verify", usage: "verify ID [--json]",
@@ -679,6 +685,22 @@ func jsonLine(v any) ([]byte, error) {
 		return nil, err
 	}
 	return append(raw, '\n'), nil
+}
+
+// fieldPrinter returns a Printf to w for the human form of a report whose
+// values came from outside (a broker's answers and error messages, a key
+// server's answer): every string argument goes through framing.Field, so
+// none may start a line of its own or act on a terminal. Write errors are
+// ignored, as for every other line a command prints.
+func fieldPrinter(w io.Writer) func(format string, args ...any) {
+	return func(format string, args ...any) {
+		for i, arg := range args {
+			if s, ok := arg.(string); ok {
+				args[i] = framing.Field(s)
+			}
+		}
+		_, _ = fmt.Fprintf(w, format, args...)
+	}
 }
 
 // errInterrupted is what readInput returns when the command was told to stop

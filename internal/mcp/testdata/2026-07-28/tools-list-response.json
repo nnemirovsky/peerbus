@@ -1,0 +1,4 @@
+{
+  "source": "https://modelcontextprotocol.io/specification/2026-07-28/server/tools",
+  "message": {"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","tools":[],"ttlMs":300000,"cacheScope":"public"}}
+}

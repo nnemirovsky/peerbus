@@ -7,60 +7,68 @@ import (
 
 // The error codes of the API.
 const (
-	CodeBadRequest           = "bad_request"
-	CodeInvalidName          = "invalid_name"
-	CodeInvalidPayload       = "invalid_payload"
-	CodeUnsupportedSig       = "unsupported_sig"
-	CodeUnsupported          = "unsupported"
-	CodeUnauthorized         = "unauthorized"
-	CodeForbidden            = "forbidden"
-	CodeSenderMismatch       = "sender_mismatch"
-	CodeNotAllowed           = "not_allowed"
-	CodeNotFound             = "not_found"
-	CodeUnknownSession       = "unknown_session"
-	CodeUnknownRecipient     = "unknown_recipient"
-	CodeUnknownTopic         = "unknown_topic"
-	CodeUnknownMessage       = "unknown_message"
-	CodeUnknownHandle        = "unknown_handle"
-	CodeMethodNotAllowed     = "method_not_allowed"
-	CodeIDConflict           = "id_conflict"
-	CodeSessionExists        = "session_exists"
-	CodeTooLarge             = "too_large"
-	CodeUnsupportedMediaType = "unsupported_media_type"
-	CodeRateLimited          = "rate_limited"
-	CodeInternal             = "internal"
-	CodeInvalidSignature     = "invalid_signature"
-	CodeSignatureRequired    = "signature_required"
-	CodeKeysUnavailable      = "keys_unavailable"
+	CodeBadRequest            = "bad_request"
+	CodeInvalidName           = "invalid_name"
+	CodeInvalidPayload        = "invalid_payload"
+	CodeUnsupportedSig        = "unsupported_sig"
+	CodeUnsupported           = "unsupported"
+	CodeUnauthorized          = "unauthorized"
+	CodeForbidden             = "forbidden"
+	CodeSenderMismatch        = "sender_mismatch"
+	CodeNotAllowed            = "not_allowed"
+	CodeNotFound              = "not_found"
+	CodeUnknownSession        = "unknown_session"
+	CodeUnknownRecipient      = "unknown_recipient"
+	CodeUnknownTopic          = "unknown_topic"
+	CodeUnknownMessage        = "unknown_message"
+	CodeUnknownHandle         = "unknown_handle"
+	CodeMethodNotAllowed      = "method_not_allowed"
+	CodeIDConflict            = "id_conflict"
+	CodeSessionExists         = "session_exists"
+	CodeTooLarge              = "too_large"
+	CodeUnsupportedMediaType  = "unsupported_media_type"
+	CodeRateLimited           = "rate_limited"
+	CodeInternal              = "internal"
+	CodeInvalidSignature      = "invalid_signature"
+	CodeSignatureRequired     = "signature_required"
+	CodeKeysUnavailable       = "keys_unavailable"
+	CodeWebhooksDisabled      = "webhooks_disabled"
+	CodeDestinationNotAllowed = "destination_not_allowed"
+	CodeUnknownWebhook        = "unknown_webhook"
+	CodeWebhookActive         = "webhook_active"
 )
 
 // statusByCode is the one place that ties an error code to its HTTP status.
 var statusByCode = map[string]int{
-	CodeBadRequest:           http.StatusBadRequest,
-	CodeInvalidName:          http.StatusBadRequest,
-	CodeInvalidPayload:       http.StatusBadRequest,
-	CodeUnsupportedSig:       http.StatusBadRequest,
-	CodeUnsupported:          http.StatusBadRequest,
-	CodeUnauthorized:         http.StatusUnauthorized,
-	CodeForbidden:            http.StatusForbidden,
-	CodeSenderMismatch:       http.StatusForbidden,
-	CodeNotAllowed:           http.StatusForbidden,
-	CodeNotFound:             http.StatusNotFound,
-	CodeUnknownSession:       http.StatusNotFound,
-	CodeUnknownRecipient:     http.StatusNotFound,
-	CodeUnknownTopic:         http.StatusNotFound,
-	CodeUnknownMessage:       http.StatusNotFound,
-	CodeUnknownHandle:        http.StatusNotFound,
-	CodeMethodNotAllowed:     http.StatusMethodNotAllowed,
-	CodeIDConflict:           http.StatusConflict,
-	CodeSessionExists:        http.StatusConflict,
-	CodeTooLarge:             http.StatusRequestEntityTooLarge,
-	CodeUnsupportedMediaType: http.StatusUnsupportedMediaType,
-	CodeRateLimited:          http.StatusTooManyRequests,
-	CodeInternal:             http.StatusInternalServerError,
-	CodeInvalidSignature:     http.StatusBadRequest,
-	CodeSignatureRequired:    http.StatusForbidden,
-	CodeKeysUnavailable:      http.StatusServiceUnavailable,
+	CodeBadRequest:            http.StatusBadRequest,
+	CodeInvalidName:           http.StatusBadRequest,
+	CodeInvalidPayload:        http.StatusBadRequest,
+	CodeUnsupportedSig:        http.StatusBadRequest,
+	CodeUnsupported:           http.StatusBadRequest,
+	CodeUnauthorized:          http.StatusUnauthorized,
+	CodeForbidden:             http.StatusForbidden,
+	CodeSenderMismatch:        http.StatusForbidden,
+	CodeNotAllowed:            http.StatusForbidden,
+	CodeNotFound:              http.StatusNotFound,
+	CodeUnknownSession:        http.StatusNotFound,
+	CodeUnknownRecipient:      http.StatusNotFound,
+	CodeUnknownTopic:          http.StatusNotFound,
+	CodeUnknownMessage:        http.StatusNotFound,
+	CodeUnknownHandle:         http.StatusNotFound,
+	CodeMethodNotAllowed:      http.StatusMethodNotAllowed,
+	CodeIDConflict:            http.StatusConflict,
+	CodeSessionExists:         http.StatusConflict,
+	CodeTooLarge:              http.StatusRequestEntityTooLarge,
+	CodeUnsupportedMediaType:  http.StatusUnsupportedMediaType,
+	CodeRateLimited:           http.StatusTooManyRequests,
+	CodeInternal:              http.StatusInternalServerError,
+	CodeInvalidSignature:      http.StatusBadRequest,
+	CodeSignatureRequired:     http.StatusForbidden,
+	CodeKeysUnavailable:       http.StatusServiceUnavailable,
+	CodeWebhooksDisabled:      http.StatusForbidden,
+	CodeDestinationNotAllowed: http.StatusForbidden,
+	CodeUnknownWebhook:        http.StatusNotFound,
+	CodeWebhookActive:         http.StatusConflict,
 }
 
 // StatusOf returns the HTTP status of an error code, and 500 for a code this
@@ -200,3 +208,20 @@ func SignatureRequired(message string) *Error { return newError(CodeSignatureReq
 // KeysUnavailable reports that the sender's keys could not be looked up. It
 // is a server error, so a client retries it.
 func KeysUnavailable(message string) *Error { return newError(CodeKeysUnavailable, message) }
+
+// WebhooksDisabled reports that this broker does not run webhooks: it has no
+// allowlist or no key, or its key cannot open the stored webhook.
+func WebhooksDisabled(message string) *Error { return newError(CodeWebhooksDisabled, message) }
+
+// DestinationNotAllowed reports a webhook URL the broker's allowlist refuses.
+func DestinationNotAllowed(message string) *Error {
+	return newError(CodeDestinationNotAllowed, message)
+}
+
+// UnknownWebhook reports that the session has no webhook.
+func UnknownWebhook(message string) *Error { return newError(CodeUnknownWebhook, message) }
+
+// WebhookActive reports that the session pushes to a webhook, so no event
+// stream may attach to it, and that a stream was ended because a webhook was
+// set. Pull works as always.
+func WebhookActive(message string) *Error { return newError(CodeWebhookActive, message) }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/mcp"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -68,6 +69,9 @@ func (a *api) limitBodyTime(w http.ResponseWriter, r *http.Request, size int) {
 type api struct {
 	s      *Service
 	routes map[string]http.Handler
+	// mcp is the protocol core of the remote MCP endpoint, nil when it is
+	// switched off.
+	mcp *mcp.Core
 }
 
 // Handler returns the HTTP API of the service: one route per operation under
@@ -114,6 +118,14 @@ func newAPI(s *Service) *api {
 		wire.PathAck:           operation(a, s.Ack),
 		wire.PathMessageGet:    operation(a, s.MessageGet),
 		wire.PathStream:        http.HandlerFunc(a.serveStream),
+		wire.PathWebhookSet:    operation(a, s.WebhookSet),
+		wire.PathWebhookShow:   operation(a, s.WebhookShow),
+		wire.PathWebhookClear:  operation(a, s.WebhookClear),
+		wire.PathWebhookTest:   http.HandlerFunc(a.serveWebhookTest),
+	}
+	if !s.cfg.DisableMCP {
+		a.mcp = newMCPCore()
+		a.routes[wire.PathMCP] = http.HandlerFunc(a.serveMCP)
 	}
 	return a
 }
@@ -189,8 +201,8 @@ func (a *api) info(w http.ResponseWriter, r *http.Request) {
 // the body strictly into a Req ("bad_request"), calls op and writes the Resp
 // as JSON, or the error op returned.
 //
-// The body of an authenticated operation may be as large as a message needs
-// (wire.BodyLimit). An operation without authentication gets the zero Caller
+// The body of an authenticated operation may be as large as a message or the
+// acks of a page need (apiBodyLimit). An operation without authentication gets the zero Caller
 // and a body of at most openBodyLimit bytes. Either way the body has to
 // arrive in time: see readBody.
 //
@@ -233,29 +245,8 @@ func serve[Req, Prep, Resp any](
 	op func(context.Context, Caller, Req, Prep) (Resp, error),
 ) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.allowMethod(w, r, http.MethodPost) {
-			return
-		}
-		if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
-			a.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
-			return
-		}
-		var caller Caller
-		if authenticated {
-			var err error
-			caller, err = a.s.Authenticate(r.Context(), bearerToken(r))
-			if err != nil {
-				a.writeError(w, r, err)
-				return
-			}
-		}
-		limit := openBodyLimit
-		if authenticated {
-			limit = wire.BodyLimit(a.s.cfg.MaxMessageBytes)
-		}
-		var req Req
-		if err := a.decodeBody(w, r, limit, &req); err != nil {
-			a.writeError(w, r, err)
+		caller, req, ok := readRequest[Req](a, w, r, authenticated)
+		if !ok {
 			return
 		}
 		prep, err := prepare(r.Context(), caller, req)
@@ -272,6 +263,68 @@ func serve[Req, Prep, Resp any](
 		}
 		a.writeJSON(w, http.StatusOK, resp)
 	})
+}
+
+// serveWebhookTest answers webhook/test, the one operation that has work to do
+// after its hold is released: the webhook is loaded and opened under the hold
+// of the caller, and the test delivery is posted once the hold has ended. A
+// network call to a destination the caller chose must not run under the
+// hold, which stops a hand-over of a login (Service.admit) and, through its
+// pending writer, every hold that comes after it.
+func (a *api) serveWebhookTest(w http.ResponseWriter, r *http.Request) {
+	caller, req, ok := readRequest[wire.SessionRequest](a, w, r, true)
+	if !ok {
+		return
+	}
+	target, err := run(a.s, true, caller, func() (webhookTarget, error) { return a.s.webhookTestPrepare(caller, req) })
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	reply, err := a.s.webhookTestPost(r.Context(), target)
+	if err != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	a.writeJSON(w, http.StatusOK, reply)
+}
+
+// apiBodyLimit returns the limit on the body of an operation that takes a
+// token, for a broker whose payload limit is maxMessage bytes: the body of a
+// send of the largest payload (wire.BodyLimit), plus the acks of the largest
+// page (wire.MaxAcksJSON), which do not grow with the payload limit. An ack of
+// a page the broker returned is never refused for its size.
+func apiBodyLimit(maxMessage int) int { return wire.BodyLimit(maxMessage) + wire.MaxAcksJSON }
+
+// readRequest does what every POST operation does before its work: it
+// enforces the method and the content type, with authenticated checks the
+// bearer token, and decodes the body into a Req. When it fails it has written
+// the reply, and ok is false.
+func readRequest[Req any](a *api, w http.ResponseWriter, r *http.Request, authenticated bool) (caller Caller, req Req, ok bool) {
+	if !a.allowMethod(w, r, http.MethodPost) {
+		return caller, req, false
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != wire.ContentTypeJSON {
+		a.writeError(w, r, wire.UnsupportedMediaType("the Content-Type must be "+wire.ContentTypeJSON))
+		return caller, req, false
+	}
+	if authenticated {
+		var err error
+		caller, err = a.s.Authenticate(r.Context(), bearerToken(r))
+		if err != nil {
+			a.writeError(w, r, err)
+			return caller, req, false
+		}
+	}
+	limit := openBodyLimit
+	if authenticated {
+		limit = apiBodyLimit(a.s.cfg.MaxMessageBytes)
+	}
+	if err := a.decodeBody(w, r, limit, &req); err != nil {
+		a.writeError(w, r, err)
+		return caller, req, false
+	}
+	return caller, req, true
 }
 
 // run calls op, for an authenticated operation under a hold of the caller: it
@@ -384,14 +437,20 @@ func (a *api) writeJSON(w http.ResponseWriter, status int, v any) {
 		buf.Reset()
 		buf.WriteString(`{"error":{"code":"` + wire.CodeInternal + `","message":"` + internalMessage + `"}}` + "\n")
 	}
+	a.writeBody(w, status, buf.Bytes())
+}
+
+// writeBody writes body, which is JSON, as the reply with the given status:
+// the headers of a JSON reply and the write deadline of writeJSON.
+func (a *api) writeBody(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", wire.ContentTypeJSON)
 	noStore(w.Header())
-	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	// A writer without deadlines (a test recorder) has no client that could
 	// stall.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, buf.Len())))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, len(body))))
 	w.WriteHeader(status)
-	if _, err := w.Write(buf.Bytes()); err != nil {
-		a.s.log.Debug("reply not written", "bytes", buf.Len(), "err", err)
+	if _, err := w.Write(body); err != nil {
+		a.s.log.Debug("reply not written", "bytes", len(body), "err", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/keys"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -35,6 +36,10 @@ const (
 	EnvRateLimit          = "PEERBUS_RATE_LIMIT"
 	EnvRateWindow         = "PEERBUS_RATE_WINDOW"
 	EnvMaxMessageBytes    = "PEERBUS_MAX_MESSAGE_BYTES"
+	EnvWebhookAllow       = "PEERBUS_WEBHOOK_ALLOW"
+	EnvWebhookKey         = "PEERBUS_WEBHOOK_KEY"
+	EnvMCP                = "PEERBUS_MCP"
+	EnvMCPAllowedOrigins  = "PEERBUS_MCP_ALLOWED_ORIGINS"
 )
 
 // EnvLegacyTokens is the v1 name of the static-token list. A broker that
@@ -141,6 +146,23 @@ type Config struct {
 	// MaxMessageBytes is the limit on the size of a payload.
 	MaxMessageBytes int
 
+	// WebhookAllow is the list of webhook destinations the broker may POST
+	// to: exact host names, "*.domain" patterns and CIDRs. Empty switches
+	// webhooks off.
+	WebhookAllow string
+	// WebhookKey is the 32-byte base64 key that seals webhook URLs and
+	// secrets at rest. It is required with WebhookAllow. It is a secret:
+	// never log it.
+	WebhookKey string
+
+	// DisableMCP switches the remote MCP endpoint (wire.PathMCP) off. It is
+	// on by default, so the zero Config serves it; PEERBUS_MCP=0 sets this.
+	DisableMCP bool
+	// MCPAllowedOrigins lists the Origin values the remote MCP accepts. A
+	// request without an Origin header is always fine; with this list empty,
+	// one that has an Origin is refused.
+	MCPAllowedOrigins []string
+
 	// keepAlive, sweepInterval, writeTimeout, readTimeout and pageBytes are
 	// knobs for tests, fixed in a real broker: the time between two
 	// keep-alive pings on an event stream, the time between two retention
@@ -173,6 +195,9 @@ func LoadConfig(base Config) (Config, error) {
 	if err := loadRequireSigned(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := loadMCP(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurations(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -185,6 +210,9 @@ func LoadConfig(base Config) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.checkProvider(); err != nil {
+		return Config{}, err
+	}
+	if _, _, err := cfg.webhookSetup(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -205,6 +233,8 @@ func loadText(c *Config) {
 		{EnvGitHubOrgToken, &c.GitHubOrgToken},
 		{EnvGitHubURL, &c.GitHubURL},
 		{EnvGitHubAPIURL, &c.GitHubAPIURL},
+		{EnvWebhookAllow, &c.WebhookAllow},
+		{EnvWebhookKey, &c.WebhookKey},
 	} {
 		if s := os.Getenv(v.env); s != "" {
 			*v.dst = s
@@ -217,6 +247,7 @@ func loadText(c *Config) {
 		{EnvGitHubAllowedOrgs, &c.GitHubAllowedOrgs},
 		{EnvGitHubAllowedUsers, &c.GitHubAllowedUsers},
 		{EnvGitHubDeniedUsers, &c.GitHubDeniedUsers},
+		{EnvMCPAllowedOrigins, &c.MCPAllowedOrigins},
 	} {
 		if s := os.Getenv(v.env); s != "" {
 			*v.dst = splitList(s)
@@ -236,6 +267,21 @@ func loadRequireSigned(c *Config) error {
 		return fmt.Errorf("broker config: %s: %w", EnvRequireSigned, err)
 	}
 	c.RequireSigned = on
+	return nil
+}
+
+// loadMCP replaces the remote MCP switch of c with its variable, when that is
+// set and not empty.
+func loadMCP(c *Config) error {
+	s := os.Getenv(EnvMCP)
+	if s == "" {
+		return nil
+	}
+	on, err := ParseSwitch(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvMCP, err)
+	}
+	c.DisableMCP = !on
 	return nil
 }
 
@@ -395,6 +441,29 @@ func (c Config) checkLimits() error {
 		return errors.New("broker config: the byte budget of a page must be positive")
 	}
 	return nil
+}
+
+// webhookSetup parses the webhook allowlist and key of the configuration. An
+// allowlist needs a key, because a webhook URL and secret are never stored in
+// the clear. The policy of an empty list allows nothing; the key is nil
+// without one. An error names the variable and never repeats a value.
+func (c Config) webhookSetup() (*webhook.Policy, *webhook.Key, error) {
+	policy, err := webhook.ParsePolicy(c.WebhookAllow)
+	if err != nil {
+		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookAllow, err)
+	}
+	if c.WebhookKey == "" {
+		if strings.TrimSpace(c.WebhookAllow) != "" {
+			return nil, nil, fmt.Errorf("broker config: %s needs %s, the key that seals webhook URLs and secrets",
+				EnvWebhookAllow, EnvWebhookKey)
+		}
+		return policy, nil, nil
+	}
+	key, err := webhook.ParseKey(c.WebhookKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookKey, err)
+	}
+	return policy, key, nil
 }
 
 // checkProvider refuses a configuration that does not select exactly one

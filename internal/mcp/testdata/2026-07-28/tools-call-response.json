@@ -1,0 +1,4 @@
+{
+  "source": "https://modelcontextprotocol.io/specification/2026-07-28/server/tools",
+  "message": {"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","content":[{"type":"text","text":"Current weather in New York"}],"isError":false}}
+}

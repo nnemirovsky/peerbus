@@ -5,6 +5,7 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -350,6 +351,15 @@ func withEnv(key, value string) brokerOption {
 // withDB makes the broker use an existing database path.
 func withDB(path string) brokerOption {
 	return func(c *brokerConfig) { c.db = path }
+}
+
+// withWebhooks turns on webhook delivery for destinations on loopback, with a
+// key built here so that no literal secret stands in the source.
+func withWebhooks() brokerOption {
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x17}, 32))
+	return func(c *brokerConfig) {
+		c.env = append(c.env, "PEERBUS_WEBHOOK_ALLOW=127.0.0.0/8", "PEERBUS_WEBHOOK_KEY="+key)
+	}
 }
 
 // freeAddr returns a loopback address that was free a moment ago.

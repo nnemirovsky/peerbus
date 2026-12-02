@@ -27,6 +27,32 @@ const (
 	PathAck           = "/v2/ack"
 	PathMessageGet    = "/v2/message/get"
 	PathStream        = "/v2/stream"
+	PathWebhookSet    = "/v2/webhook/set"
+	PathWebhookShow   = "/v2/webhook/show"
+	PathWebhookClear  = "/v2/webhook/clear"
+	PathWebhookTest   = "/v2/webhook/test"
+)
+
+// PathMCP is the path of the remote MCP endpoint of a broker. It is not part
+// of the /v2 API: it speaks JSON-RPC, as the Model Context Protocol asks.
+const PathMCP = "/mcp"
+
+// The HTTP names the remote MCP endpoint and the webhook deliveries share.
+// HeaderSession carries the session name of a remote MCP request and, on a
+// webhook delivery, the peer name of the session it is for. HeaderDelivery
+// carries the delivery_id of a webhook delivery. MCPSessionParam
+// is the query parameter that names the session when no header does.
+// HeaderMCPProtocolVersion is the header a Model Context Protocol client
+// sends on every request after initialize. HeaderMCPMethod and
+// HeaderMCPName mirror the method and the tool name of a request of the
+// 2026-07-28 revision.
+const (
+	HeaderSession            = "X-Peerbus-Session"
+	HeaderDelivery           = "X-Peerbus-Delivery"
+	MCPSessionParam          = "session"
+	HeaderMCPProtocolVersion = "MCP-Protocol-Version"
+	HeaderMCPMethod          = "Mcp-Method"
+	HeaderMCPName            = "Mcp-Name"
 )
 
 // The values of the HTTP headers the API uses: the media type of every
@@ -56,6 +82,34 @@ func BodyLimit(maxMessage int) int { return 6*maxMessage + 65536 }
 // MaxPullLimit is the most records one pull returns. A request that asks for
 // more gets this many, and More in the reply says that some are left.
 const MaxPullLimit = 500
+
+// MaxAckEntryJSON is the most one AckEntry takes in JSON, with the comma that
+// follows it in a list: the longest log kind, the longest log name (a topic:
+// a direct log is named by a peer name, which is shorter), the longest seq.
+// No character a name may hold is escaped by encoding/json.
+const MaxAckEntryJSON = len(`{"log":{"kind":"broadcast","name":""},"seq":-9223372036854775808},`) + MaxTopicLen
+
+// MaxAcksJSON is the most the acks of one page take in JSON: one entry per
+// record of the largest page. An ack request (or the ack token of a remote
+// drain) that acks a page the broker returned is at most this much plus its
+// frame, whatever the payload limit.
+const MaxAcksJSON = MaxPullLimit * MaxAckEntryJSON
+
+// MinWebhookSecretBytes and MaxWebhookSecretBytes bound the secret of a
+// webhook/set request, in bytes. The HMAC key of a whsec_ secret (its base64
+// part, decoded) must be at least MinWebhookSecretBytes too.
+const (
+	MinWebhookSecretBytes = 16
+	MaxWebhookSecretBytes = 512
+)
+
+// ActivePeersWindow is how recently a session must have been seen to be
+// listed as a peer by default (`peerbus peers`, the bus_peers tool of every
+// adapter and of the remote MCP): a client asks for it with
+// SessionListRequest.ActiveWithinSeconds. A session that nobody has used for
+// longer is still on the broker until its TTL runs out, and whoever read it in
+// a list would write to it and never get an answer.
+const ActivePeersWindow = 24 * time.Hour
 
 // DefaultSource is the payload `source` of a message whose sender names
 // none: the label the client library stamps, and the one the broker fills in
@@ -190,12 +244,15 @@ type SessionEnsureReply struct {
 }
 
 // SessionInfo describes one of the caller's sessions. Name is the session
-// name without the login. Attached says whether a stream is following it.
+// name without the login. Attached says whether a push sink follows it, an
+// event stream or an active webhook; Sink names which (SinkStream or
+// SinkWebhook), and is empty when the session has none.
 type SessionInfo struct {
 	Name       string    `json:"name"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 	Attached   bool      `json:"attached"`
+	Sink       string    `json:"sink,omitempty"`
 }
 
 // SessionListRequest is the request of session/list. A positive
@@ -214,6 +271,7 @@ type SessionListReply struct {
 type PeerInfo struct {
 	Name       string    `json:"name"`
 	Attached   bool      `json:"attached"`
+	Sink       string    `json:"sink,omitempty"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 }
 
@@ -375,4 +433,81 @@ type StreamHello struct {
 	Session          string `json:"session"`
 	ProtocolVersion  string `json:"protocol_version"`
 	KeepaliveSeconds int    `json:"keepalive_seconds"`
+}
+
+// The push sinks of a session, as SessionInfo.Sink and PeerInfo.Sink name
+// them. A session has at most one.
+const (
+	SinkStream  = "stream"
+	SinkWebhook = "webhook"
+)
+
+// WebhookSetRequest is the request of webhook/set. Session is the caller's
+// own session. Secret signs every delivery; it is never returned. Format is
+// "github" (the default) or "standard"; Header, Prefix and Encoding shape the
+// signature of the github format and are refused for the standard one.
+type WebhookSetRequest struct {
+	Session  string `json:"session"`
+	URL      string `json:"url"`
+	Secret   string `json:"secret"`
+	Format   string `json:"format,omitempty"`
+	Header   string `json:"header,omitempty"`
+	Prefix   string `json:"prefix,omitempty"`
+	Encoding string `json:"encoding,omitempty"`
+}
+
+// The states of a webhook, as WebhookInfo.State reports them.
+const (
+	// WebhookStateActive: deliveries are going out.
+	WebhookStateActive = "active"
+	// WebhookStateFailing: the latest deliveries failed; the broker keeps
+	// trying.
+	WebhookStateFailing = "failing"
+	// WebhookStateDisabled: the broker stopped delivering; set the webhook
+	// again.
+	WebhookStateDisabled = "disabled"
+	// WebhookStateInactive: the webhook is not disabled but this broker
+	// cannot run it now; InactiveReason says why.
+	WebhookStateInactive = "inactive"
+)
+
+// The reasons a webhook that is not disabled is inactive.
+const (
+	// InactiveWebhooksOff: the broker has no allowlist or no key.
+	InactiveWebhooksOff = "webhooks_off"
+	// InactiveKey: the broker's key cannot open the stored webhook.
+	InactiveKey = "key"
+	// InactiveDestination: the current allowlist refuses the URL.
+	InactiveDestination = "destination"
+)
+
+// WebhookInfo describes the webhook of a session. URL is shortened: its query
+// is replaced by "?…" and its path is cut after two segments, because the
+// token of a receiver often sits in it. The secret is never shown.
+type WebhookInfo struct {
+	URL            string     `json:"url"`
+	Format         string     `json:"format"`
+	Header         string     `json:"header,omitempty"`
+	Prefix         string     `json:"prefix,omitempty"`
+	Encoding       string     `json:"encoding,omitempty"`
+	State          string     `json:"state"`
+	InactiveReason string     `json:"inactive_reason,omitempty"`
+	Failures       int        `json:"failures"`
+	LastOKAt       *time.Time `json:"last_ok_at"`
+	LastError      string     `json:"last_error,omitempty"`
+	DisabledAt     *time.Time `json:"disabled_at"`
+	DisabledReason string     `json:"disabled_reason,omitempty"`
+}
+
+// WebhookReply is the reply of webhook/set and webhook/show.
+type WebhookReply struct {
+	Webhook WebhookInfo `json:"webhook"`
+}
+
+// WebhookTestReply is the reply of webhook/test: the HTTP status the receiver
+// answered, or 0 with the classified Error when no answer came. Error is empty
+// for a 2xx.
+type WebhookTestReply struct {
+	Status int    `json:"status"`
+	Error  string `json:"error,omitempty"`
 }

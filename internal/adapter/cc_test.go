@@ -648,6 +648,30 @@ func TestCC_RefusedLoginTellsTheSession(t *testing.T) {
 	b.WaitAttached("bob/work", false)
 }
 
+// TestCC_WebhookActiveTellsTheSession: when the session is given a webhook
+// while the adapter follows it, the stream ends and the Claude session is
+// told that its messages go to the webhook and how to bring them back here.
+func TestCC_WebhookActiveTellsTheSession(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithWebhooks())
+	h := startCC(t, b, "bob", "work")
+	h.nextSystem()
+	b.WaitAttached("bob/work", true)
+
+	b.SetWebhook("bob", "work", "http://127.0.0.1:9/hook")
+	s := h.nextSystem()
+	if s.Meta[channel.MetaEvent] != channel.EventStopped {
+		t.Fatalf("notice = %+v, want event %q", s, channel.EventStopped)
+	}
+	for _, want := range []string{"bob/work", "pushes to a webhook", "peerbus webhook clear"} {
+		if !strings.Contains(s.Content, want) {
+			t.Fatalf("notice %q does not say %q", s.Content, want)
+		}
+	}
+	if strings.Contains(s.Content, "peerbus login") {
+		t.Fatalf("notice %q tells to log in again, which does not help", s.Content)
+	}
+}
+
 // TestCC_RemovedSessionIsMadeAgainAndFollowed: a session that is removed on
 // the broker while the adapter follows it is made again, the Claude session
 // is told that its subscriptions are gone, and delivery goes on.

@@ -46,6 +46,11 @@ type Received struct {
 	// Framed is the text the consumer reads: header, notice and the
 	// prefixed body.
 	Framed string
+	// Check is the broker's check of the signature (sig_check) on a surface
+	// that has no keys of its own and shows the broker's word in place of a
+	// tier: the webhook and the remote MCP. It is empty everywhere else, and
+	// there KeyFP and KeySource are the receiver's own.
+	Check string
 	// escaped says that Framed holds a body escaped for the channel tag.
 	escaped bool
 }
@@ -571,6 +576,9 @@ type cliFollowDriver struct {
 	gathered *collector
 	b        *brokertest.Broker
 	done     chan int
+	// stderr is what the command wrote to stderr; it is set before its
+	// exit code is sent on done.
+	stderr string
 }
 
 func startCLIFollow(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
@@ -584,7 +592,8 @@ func startCLIFollow(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver
 	ctx, cancel := context.WithCancel(context.Background())
 	out := &lineWriter{fn: func(line []byte) { d.gathered.add(d.received(line)) }}
 	go func() {
-		_, code := d.run(ctx, out, "pull", "--follow", "--json")
+		stderr, code := d.run(ctx, out, "pull", "--follow", "--json")
+		d.stderr = stderr
 		d.done <- code
 	}()
 	t.Cleanup(func() {
@@ -816,7 +825,7 @@ type ccDriver struct {
 	b        *brokertest.Broker
 
 	mu      sync.Mutex
-	notices []map[string]string
+	notices []channel.PushParams
 	pushes  []channel.PushParams
 }
 
@@ -848,7 +857,7 @@ func (d *ccDriver) onNote(method string, params json.RawMessage) {
 	}
 	if p.Meta[framing.MetaKind] == channel.KindSystem {
 		d.mu.Lock()
-		d.notices = append(d.notices, p.Meta)
+		d.notices = append(d.notices, p)
 		d.mu.Unlock()
 		return
 	}
@@ -877,11 +886,12 @@ func (d *ccDriver) Receive(time.Duration) []Received {
 	return d.gathered.take()
 }
 
-// systemNotices returns the metadata of every notice of the adapter itself.
-func (d *ccDriver) systemNotices() []map[string]string {
+// systemNotices returns every notice of the adapter itself: its metadata and
+// its text.
+func (d *ccDriver) systemNotices() []channel.PushParams {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return append([]map[string]string(nil), d.notices...)
+	return append([]channel.PushParams(nil), d.notices...)
 }
 
 // rawPushes returns every message push so far, as the host saw it.

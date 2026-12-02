@@ -178,6 +178,9 @@ func placeCursor(tx *sql.Tx, key SessionKey, l Log, from From, now int64) (int64
 	if err != nil {
 		return 0, err
 	}
+	if err := notePlacement(tx, key, l, cursor, subscribed); err != nil {
+		return 0, err
+	}
 	return cursor, startReplay(tx, key, l, cursor)
 }
 
@@ -248,6 +251,52 @@ func (s *Store) Replays(key SessionKey) (map[int64]bool, error) {
 		set[id] = true
 	}
 	return set, nil
+}
+
+// Rewinds returns, per log id, how often the cursor of the session of key was
+// placed again below the head. A log without a row is not in the map, which
+// reads as 0.
+func (s *Store) Rewinds(key SessionKey) (map[int64]int64, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	type row struct{ log, n int64 }
+	rows, err := queryAll(s.db, func(r scanner) (row, error) {
+		var v row
+		return v, r.Scan(&v.log, &v.n)
+	}, `SELECT log_id, rewinds FROM placements WHERE login = ? AND session = ? AND rewinds > 0`,
+		key.Login, key.Name)
+	if err != nil {
+		return nil, fmt.Errorf("rewinds: %w", err)
+	}
+	out := make(map[int64]int64, len(rows))
+	for _, r := range rows {
+		out[r.log] = r.n
+	}
+	return out, nil
+}
+
+// notePlacement records that the cursor of key on the log was placed at
+// cursor, for Rewinds. subscribed says the session already had a cursor on
+// the log. The first cursor is no rewind (0); one that existed without a row,
+// from a database older than the table, counts as 1 when it is placed below
+// the head; a later placement below the head adds one; one at the head
+// changes nothing.
+func notePlacement(tx *sql.Tx, key SessionKey, l Log, cursor int64, subscribed bool) error {
+	below := cursor < l.Head
+	first := int64(0)
+	if subscribed && below {
+		first = 1
+	}
+	add := int64(0)
+	if below {
+		add = 1
+	}
+	_, err := tx.Exec(`
+		INSERT INTO placements (login, session, log_id, rewinds) VALUES (?, ?, ?, ?)
+		ON CONFLICT(login, session, log_id) DO UPDATE SET rewinds = rewinds + ?`,
+		key.Login, key.Name, l.ID, first, add)
+	return err
 }
 
 // Handed records that the messages first to last of the log are being handed

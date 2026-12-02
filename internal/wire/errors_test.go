@@ -41,6 +41,10 @@ func TestErrorConstructors(t *testing.T) {
 		{InvalidSignature("m"), "invalid_signature", 400},
 		{SignatureRequired("m"), "signature_required", 403},
 		{KeysUnavailable("m"), "keys_unavailable", 503},
+		{WebhooksDisabled("m"), "webhooks_disabled", 403},
+		{DestinationNotAllowed("m"), "destination_not_allowed", 403},
+		{UnknownWebhook("m"), "unknown_webhook", 404},
+		{WebhookActive("m"), "webhook_active", 409},
 	}
 	seen := map[string]bool{}
 	for _, tc := range cases {

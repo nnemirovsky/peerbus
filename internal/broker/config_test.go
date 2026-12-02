@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ var allEnv = []string{
 	EnvGitHubClientID, EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers,
 	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL, EnvStaticKeys, EnvRequireSigned,
 	EnvTokenTTL, EnvRetention, EnvSessionTTL, EnvRateLimit, EnvRateWindow, EnvMaxMessageBytes,
+	EnvWebhookAllow, EnvWebhookKey, EnvMCP, EnvMCPAllowedOrigins,
 }
 
 // setEnv clears every variable LoadConfig reads, so the environment of the
@@ -506,5 +508,46 @@ func TestLoadConfig_RequireSigned(t *testing.T) {
 				t.Errorf("RequireSigned = %v, want %v", cfg.RequireSigned, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadConfig_MCP(t *testing.T) {
+	base := map[string]string{EnvStaticTokens: configStaticTokens}
+	with := func(extra map[string]string) map[string]string {
+		env := map[string]string{}
+		for k, v := range base {
+			env[k] = v
+		}
+		for k, v := range extra {
+			env[k] = v
+		}
+		return env
+	}
+
+	setEnv(t, base)
+	cfg, err := LoadConfig(Config{})
+	if err != nil || cfg.DisableMCP || len(cfg.MCPAllowedOrigins) != 0 {
+		t.Fatalf("default = %+v, %v: the remote MCP is on and takes no origin", cfg, err)
+	}
+	for value, disabled := range map[string]bool{"0": true, "off": true, "false": true, "1": false, "ON": false, "true": false} {
+		setEnv(t, with(map[string]string{EnvMCP: value}))
+		if cfg, err := LoadConfig(Config{}); err != nil || cfg.DisableMCP != disabled {
+			t.Errorf("%s=%q: DisableMCP = %v, %v, want %v", EnvMCP, value, cfg.DisableMCP, err, disabled)
+		}
+	}
+	// The variable overrides the struct, both ways.
+	setEnv(t, with(map[string]string{EnvMCP: "1"}))
+	if cfg, err := LoadConfig(Config{DisableMCP: true}); err != nil || cfg.DisableMCP {
+		t.Errorf("%s=1 over a disabled struct: %v, %v", EnvMCP, cfg.DisableMCP, err)
+	}
+	setEnv(t, with(map[string]string{EnvMCP: "maybe"}))
+	if _, err := LoadConfig(Config{}); err == nil || !strings.Contains(err.Error(), EnvMCP) {
+		t.Errorf("a typo in %s: %v, want an error that names it", EnvMCP, err)
+	}
+
+	setEnv(t, with(map[string]string{EnvMCPAllowedOrigins: " https://app.example , ,https://tool.example"}))
+	cfg, err = LoadConfig(Config{})
+	if err != nil || !slices.Equal(cfg.MCPAllowedOrigins, []string{"https://app.example", "https://tool.example"}) {
+		t.Errorf("origins = %v, %v", cfg.MCPAllowedOrigins, err)
 	}
 }

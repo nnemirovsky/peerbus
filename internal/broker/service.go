@@ -22,6 +22,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
+	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -56,8 +57,15 @@ type Service struct {
 	sends *rateLimiter
 	// keyLookups is the lookup budget of each login (keyLookupBudget).
 	keyLookups *rateLimiter
-	// hub holds the event streams of the attached sessions.
+	// hub holds the push sinks of the attached sessions: event streams and
+	// active webhooks.
 	hub *hub
+	// webhooks is the webhook machinery of the broker: the allowlist, the key
+	// that seals URLs and secrets, the guarded HTTP client and the limits on
+	// setting and testing a webhook.
+	webhooks webhooks
+	// deliver is the timing of the webhook workers.
+	deliver deliverTiming
 	// holders orders the work of the callers against a login changing hands:
 	// see hold, which takes it shared, and admit, which takes it alone.
 	holders sync.RWMutex
@@ -128,6 +136,31 @@ func WithKeyResolver(r keys.Prober) Option {
 	}
 }
 
+// WithWebhookResolver replaces the resolver the webhook client looks host
+// names up with, which is the system resolver otherwise. Tests inject one so a
+// name resolves to an address of their choosing. A nil resolver changes
+// nothing.
+func WithWebhookResolver(r webhook.Resolver) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.webhooks.resolver = r
+		}
+	}
+}
+
+// WithDeliveryBackoff makes a webhook worker wait d, a fixed pause, after
+// every failed delivery, in place of the doubling backoff with full jitter
+// (1 second up to 5 minutes). A test that drives a webhook through many
+// failures uses it to keep them quick. A value that is not positive changes
+// nothing.
+func WithDeliveryBackoff(d time.Duration) Option {
+	return func(s *Service) {
+		if d > 0 {
+			s.deliver.jitter = func(time.Duration) time.Duration { return d }
+		}
+	}
+}
+
 // brokerKeyTTL is how long the broker serves an answer with keys: shorter than
 // a client's, so a key removed from GitHub stops verifying sooner.
 const brokerKeyTTL = 10 * time.Minute
@@ -175,6 +208,10 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	if err := cfg.checkLimits(); err != nil {
 		return nil, err
 	}
+	policy, key, err := cfg.webhookSetup()
+	if err != nil {
+		return nil, err
+	}
 	s := &Service{
 		store:    st,
 		provider: provider,
@@ -182,6 +219,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		cfg:      cfg,
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
+		deliver:  defaultDeliverTiming(),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -197,6 +235,11 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
+	s.hub.spawn = s.runDeliverer
+	s.webhooks.init(policy, key, s.now)
+	if err := s.loadWebhooks(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 

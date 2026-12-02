@@ -183,7 +183,7 @@ func TestUpsertIdentityHandover(t *testing.T) {
 			if handover == nil {
 				t.Fatal("UpsertIdentity reported no hand-over")
 			}
-			wantSessions := []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}
+			wantSessions := []DeletedSession{{SessionKey: SessionKey{Login: "alice", Name: "desk"}}, {SessionKey: SessionKey{Login: "alice", Name: "laptop"}}}
 			if handover.Previous != previous || handover.Tokens != len(hashes) || !slices.Equal(handover.Sessions, wantSessions) {
 				t.Fatalf("hand-over = %+v, want previous %+v, %d tokens, sessions %v", handover, previous, len(hashes), wantSessions)
 			}
@@ -329,7 +329,7 @@ func TestLoginHandover(t *testing.T) {
 		t.Fatalf("Login of the new holder: %v", err)
 	}
 	if handover == nil || handover.Previous.Subject != "1001" || handover.Tokens != 1 ||
-		!slices.Equal(handover.Sessions, []SessionKey{{Login: "alice", Name: "laptop"}}) {
+		!slices.Equal(handover.Sessions, []DeletedSession{{SessionKey: SessionKey{Login: "alice", Name: "laptop"}}}) {
 		t.Fatalf("hand-over = %+v, want the former holder with one token and one session", handover)
 	}
 	if id.Subject != "9009" || tok.Hash != "new" || tok.Login != "alice" {
@@ -991,7 +991,7 @@ func TestSyncStaticTokensProviderChange(t *testing.T) {
 
 	// alice had tokens and sessions, carol had neither, dave is new.
 	want := []Handover{
-		{Previous: alice, Tokens: 2, Sessions: []SessionKey{{Login: "alice", Name: "desk"}, {Login: "alice", Name: "laptop"}}},
+		{Previous: alice, Tokens: 2, Sessions: []DeletedSession{{SessionKey: SessionKey{Login: "alice", Name: "desk"}}, {SessionKey: SessionKey{Login: "alice", Name: "laptop"}}}},
 		{Previous: carol},
 	}
 	if len(handovers) != len(want) {

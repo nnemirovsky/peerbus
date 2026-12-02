@@ -206,68 +206,90 @@ func (s *Store) TouchSession(key SessionKey) error {
 	return nil
 }
 
+// DeletedSession is a session that was deleted, with the generation id of the
+// webhook row deleted with it, "" when it had none. A caller that tells the
+// broker's hub removes the sink of that generation only: a set of a webhook
+// for a new session of the same name, between the delete and the hub update,
+// has a generation of its own and keeps its sink.
+type DeletedSession struct {
+	SessionKey
+	Webhook string
+}
+
 // DeleteSession deletes the session of key together with everything that
-// belongs to it: its subscriptions and cursors, its inbox log and the
-// messages in that inbox. ErrUnknownSession when it does not exist.
-func (s *Store) DeleteSession(key SessionKey) error {
+// belongs to it: its subscriptions and cursors, its webhook, its inbox log and
+// the messages in that inbox. It returns the generation id of the webhook it
+// deleted, "" when the session had none. ErrUnknownSession when it does not
+// exist.
+func (s *Store) DeleteSession(key SessionKey) (webhook string, err error) {
 	if err := s.ready(); err != nil {
-		return err
+		return "", err
 	}
-	err := withTx(s.db, func(tx *sql.Tx) error {
+	err = withTx(s.db, func(tx *sql.Tx) error {
 		if _, err := lookupSession(tx, key); err != nil {
 			return err
 		}
-		return deleteSession(tx, key)
+		webhook, err = deleteSession(tx, key)
+		return err
 	})
 	if errors.Is(err, ErrUnknownSession) {
-		return ErrUnknownSession
+		return "", ErrUnknownSession
 	}
 	if err != nil {
-		return fmt.Errorf("delete session %q: %w", key.Peer(), err)
+		return "", fmt.Errorf("delete session %q: %w", key.Peer(), err)
 	}
-	return nil
+	return webhook, nil
 }
 
 // deleteSessionsOf deletes every session of login, each with the effect of
-// DeleteSession, inside the caller's transaction. It returns the keys of the
-// deleted sessions ordered by name.
-func deleteSessionsOf(tx *sql.Tx, login string) ([]SessionKey, error) {
+// DeleteSession, inside the caller's transaction. It returns the deleted
+// sessions ordered by name.
+func deleteSessionsOf(tx *sql.Tx, login string) ([]DeletedSession, error) {
 	names, err := queryStrings(tx, `SELECT name FROM sessions WHERE login = ? ORDER BY name ASC`, login)
 	if err != nil {
 		return nil, err
 	}
-	var keys []SessionKey
+	var deleted []DeletedSession
 	for _, name := range names {
 		key := SessionKey{Login: login, Name: name}
-		if err := deleteSession(tx, key); err != nil {
+		webhook, err := deleteSession(tx, key)
+		if err != nil {
 			return nil, fmt.Errorf("delete %q: %w", key.Peer(), err)
 		}
-		keys = append(keys, key)
+		deleted = append(deleted, DeletedSession{SessionKey: key, Webhook: webhook})
 	}
-	return keys, nil
+	return deleted, nil
 }
 
 // deleteSession removes the session of key, its subscriptions with the
-// replays that are under way, its inbox log and the messages in that inbox.
+// replays that are under way, its webhook, its placement counts, its inbox log
+// and the messages in that inbox, and returns the generation id of the webhook
+// it removed ("" for none).
 // The inbox leaves the seq it had reached behind (retireLog). Deleting a
 // session that does not exist changes nothing.
-func deleteSession(tx *sql.Tx, key SessionKey) error {
+func deleteSession(tx *sql.Tx, key SessionKey) (webhook string, err error) {
 	for _, stmt := range []string{
 		`DELETE FROM subscriptions WHERE login = ? AND session = ?`,
 		`DELETE FROM replays WHERE login = ? AND session = ?`,
+		`DELETE FROM placements WHERE login = ? AND session = ?`,
 	} {
 		if _, err := tx.Exec(stmt, key.Login, key.Name); err != nil {
-			return err
+			return "", err
 		}
+	}
+	err = tx.QueryRow(`DELETE FROM webhooks WHERE login = ? AND session = ? RETURNING id`,
+		key.Login, key.Name).Scan(&webhook)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
 	}
 	inbox, err := lookupLog(tx, wire.LogRef{Kind: wire.KindDirect, Name: key.Peer()})
 	switch {
 	case errors.Is(err, ErrUnknownLog):
 	case err != nil:
-		return err
+		return "", err
 	default:
 		if err := retireLog(tx, inbox); err != nil {
-			return err
+			return "", err
 		}
 		for _, stmt := range []string{
 			`DELETE FROM messages WHERE log_id = ?`,
@@ -276,10 +298,12 @@ func deleteSession(tx *sql.Tx, key SessionKey) error {
 			`DELETE FROM logs WHERE id = ?`,
 		} {
 			if _, err := tx.Exec(stmt, inbox.ID); err != nil {
-				return err
+				return "", err
 			}
 		}
 	}
-	_, err = tx.Exec(`DELETE FROM sessions WHERE login = ? AND name = ?`, key.Login, key.Name)
-	return err
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE login = ? AND name = ?`, key.Login, key.Name); err != nil {
+		return "", err
+	}
+	return webhook, nil
 }

@@ -71,7 +71,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 			t.Fatalf("unread = %v, want both messages", ids)
 		}
 
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		mustSession(t, s, "alice", "laptop")
@@ -96,7 +96,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 		}
 
 		// And once more: the head a name has reached is kept every time.
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("second DeleteSession: %v", err)
 		}
 		mustSession(t, s, "alice", "laptop")
@@ -176,7 +176,7 @@ func TestRecreatedLogContinuesItsNumbering(t *testing.T) {
 		if got := mustPruneTopics(t, s, clock.Now()); !slices.Equal(got, []string{"empty"}) {
 			t.Fatalf("PruneTopics = %v, want empty", got)
 		}
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		if n := countRows(t, s, "retired_logs"); n != 0 {
@@ -351,7 +351,7 @@ func TestStaleAck(t *testing.T) {
 			t.Fatalf("replays holds %d row(s) after the unsubscribe, want none", n)
 		}
 		mustSubscribe(t, s, "alice", "laptop", "notes", From{})
-		if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+		if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 			t.Fatalf("DeleteSession: %v", err)
 		}
 		if n := countRows(t, s, "replays"); n != 0 {
@@ -475,7 +475,7 @@ func TestOpenAddsTables(t *testing.T) {
 	mustSession(t, s, "alice", "laptop")
 	mustSession(t, s, "bob", "desk")
 	postN(t, s, "bob/desk", "notes", 2)
-	for _, table := range []string{"replays", "retired_logs"} {
+	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements"} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -489,7 +489,7 @@ func TestOpenAddsTables(t *testing.T) {
 		t.Fatalf("Open of the older database: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	for _, table := range []string{"replays", "retired_logs"} {
+	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements"} {
 		if n := countRows(t, s, table); n != 0 {
 			t.Fatalf("%s holds %d row(s) in a database that just got it", table, n)
 		}
@@ -499,7 +499,7 @@ func TestOpenAddsTables(t *testing.T) {
 	if ids, _ := mustUnread(t, s, "alice", "laptop", 10, nil); !slices.Equal(ids, []string{"notes-1", "notes-2"}) {
 		t.Fatalf("unread = %v, want the two messages", ids)
 	}
-	if err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
+	if _, err := s.DeleteSession(SessionKey{"alice", "laptop"}); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
 }

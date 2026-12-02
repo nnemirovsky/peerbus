@@ -203,6 +203,8 @@ func (c *conn) pullFollow(ctx context.Context, session string, rcv *client.Recei
 		return nil
 	case err == nil || errors.Is(err, context.Canceled):
 		return nil
+	case wire.IsCode(err, wire.CodeWebhookActive):
+		return failf("%s", framing.WebhookActive(session))
 	}
 	return apiFail(err, "cannot follow")
 }

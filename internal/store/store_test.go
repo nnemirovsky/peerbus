@@ -66,6 +66,39 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			_, _, err := s.UpsertIdentity(Identity{Login: "alice", Provider: "github"})
 			return err
 		},
+		"PutWebhook": func() error {
+			_, err := s.PutWebhook(Webhook{Login: "alice", Session: "laptop", ID: "w1"})
+			return err
+		},
+		"GetWebhook": func() error {
+			_, err := s.GetWebhook(SessionKey{"alice", "laptop"})
+			return err
+		},
+		"GetWebhookByID": func() error {
+			_, err := s.GetWebhookByID("w1")
+			return err
+		},
+		"DeleteWebhook": func() error {
+			_, err := s.DeleteWebhook(SessionKey{"alice", "laptop"})
+			return err
+		},
+		"ListWebhooks": func() error {
+			_, err := s.ListWebhooks()
+			return err
+		},
+		"RecordWebhookSuccess": func() error { return s.RecordWebhookSuccess("w1") },
+		"RecordWebhookFailure": func() error {
+			_, _, err := s.RecordWebhookFailure("w1", "timeout")
+			return err
+		},
+		"DisableWebhook": func() error {
+			_, err := s.DisableWebhook("w1", "timeout")
+			return err
+		},
+		"Rewinds": func() error {
+			_, err := s.Rewinds(SessionKey{"alice", "laptop"})
+			return err
+		},
 		"GetIdentity": func() error {
 			_, err := s.GetIdentity("alice")
 			return err
@@ -128,7 +161,8 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return s.TouchSession(SessionKey{"alice", "laptop"})
 		},
 		"DeleteSession": func() error {
-			return s.DeleteSession(SessionKey{"alice", "laptop"})
+			_, err := s.DeleteSession(SessionKey{"alice", "laptop"})
+			return err
 		},
 		"EnsureTopic": func() error {
 			_, _, err := s.EnsureTopic("notes", "alice/laptop")
@@ -312,6 +346,7 @@ func TestDatabaseErrors(t *testing.T) {
 	s := openTemp(t)
 	for _, table := range []string{
 		"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit", "replays", "retired_logs",
+		"webhooks", "placements",
 	} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
@@ -324,7 +359,7 @@ func TestDatabaseErrors(t *testing.T) {
 	sentinels := []error{
 		ErrClosed, ErrAuditOnly, ErrUnknownIdentity, ErrUnknownToken,
 		ErrUnknownSession, ErrSessionExists, ErrUnknownLog, ErrIDConflict, ErrUnknownMessage,
-		ErrBuiltinSubscription, ErrForeignInbox, ErrBadSeq,
+		ErrBuiltinSubscription, ErrForeignInbox, ErrBadSeq, ErrUnknownWebhook,
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {

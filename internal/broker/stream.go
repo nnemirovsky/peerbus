@@ -50,6 +50,25 @@ type streamHooks struct {
 	// detached runs when the handler of a stream has left the hub and is
 	// about to return.
 	detached func(store.SessionKey)
+	// posting runs when a webhook worker has prepared a delivery, handed its
+	// record and released its hold, and is about to post it.
+	posting func(store.SessionKey)
+	// webhookWaits runs when a webhook set or clear finds the change lock of
+	// its session taken (hub.holdWebhookChange) and is about to wait for it.
+	webhookWaits func(store.SessionKey)
+	// webhookStored runs when a webhook set or clear has written the store
+	// and has not told the hub yet.
+	webhookStored func(store.SessionKey)
+	// leaving runs when a webhook worker found no row for its generation and
+	// is about to retire it (worker.leave).
+	leaving func(store.SessionKey)
+	// settling runs when a webhook worker found the row of its generation
+	// after a POST and holds the session's webhook change lock, before it
+	// records the result (worker.settle).
+	settling func(store.SessionKey)
+	// sessionDeleted runs when the store has deleted a session and the hub
+	// has not been told yet (Service.closeSession).
+	sessionDeleted func(store.SessionKey)
 }
 
 // ending is why the hub ended a stream: the event the stream closes with.
@@ -61,97 +80,133 @@ type ending struct {
 	err *wire.Error
 }
 
-// stream is the hub's side of one event stream: what the rest of the broker
-// uses to reach the goroutine that writes to the client.
-type stream struct {
-	key store.SessionKey
+// pushState is what the hub keeps for any push sink of a session, an event
+// stream or a webhook worker: a pending wake-up and the cursor placements the
+// sink has not looked at yet.
+type pushState struct {
 	// wake holds at most one pending wake-up: there may be something new to
-	// send. A wake-up for a stream that is already woken is dropped, because
+	// send. A wake-up for a sink that is already woken is dropped, because
 	// one look at the store finds everything.
 	wake chan struct{}
-	// done is closed when the hub ends the stream. end is set before that
-	// and never changes afterwards.
-	done chan struct{}
-	end  ending
 
 	mu sync.Mutex
 	// resets holds, per log id, a cursor the session's subscription was
-	// placed at since the stream last looked: the stream forgets what it
-	// sent from that log and reads it again from the cursor.
+	// placed at since the sink last looked: the sink forgets what it sent
+	// from that log and reads it again from the cursor.
 	resets map[int64]int64
 }
 
-func newStream(key store.SessionKey) *stream {
-	return &stream{key: key, wake: make(chan struct{}, 1), done: make(chan struct{})}
-}
+func newPushState() pushState { return pushState{wake: make(chan struct{}, 1)} }
 
-// wakeUp tells the stream to look at the store again.
-func (st *stream) wakeUp() {
+// wakeUp tells the sink to look at the store again.
+func (p *pushState) wakeUp() {
 	select {
-	case st.wake <- struct{}{}:
+	case p.wake <- struct{}{}:
 	default:
 	}
 }
 
-// reset makes the stream read the log again from cursor, and wakes it.
-func (st *stream) reset(logID, cursor int64) {
-	st.mu.Lock()
-	if st.resets == nil {
-		st.resets = make(map[int64]int64)
+// reset makes the sink read the log again from cursor, and wakes it.
+func (p *pushState) reset(logID, cursor int64) {
+	p.mu.Lock()
+	if p.resets == nil {
+		p.resets = make(map[int64]int64)
 	}
-	st.resets[logID] = cursor
-	st.mu.Unlock()
-	st.wakeUp()
+	p.resets[logID] = cursor
+	p.mu.Unlock()
+	p.wakeUp()
 }
 
 // takeResets returns the resets that arrived since the last call.
-func (st *stream) takeResets() map[int64]int64 {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	resets := st.resets
-	st.resets = nil
+func (p *pushState) takeResets() map[int64]int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	resets := p.resets
+	p.resets = nil
 	return resets
 }
 
-// hub holds the event streams of the attached sessions. A session has at
-// most one stream, its push sink: a second stream for a session replaces the
-// first. The hub keeps nothing durable; after a restart every client
-// attaches again and reads on from its cursors.
+// stream is the hub's side of one event stream: what the rest of the broker
+// uses to reach the goroutine that writes to the client.
+type stream struct {
+	pushState
+	key store.SessionKey
+	// done is closed when the hub ends the stream. end is set before that
+	// and never changes afterwards.
+	done chan struct{}
+	end  ending
+}
+
+func newStream(key store.SessionKey) *stream {
+	return &stream{pushState: newPushState(), key: key, done: make(chan struct{})}
+}
+
+// hub holds the push sinks of the attached sessions: event streams and
+// active webhooks. A session has at most one sink, of one kind: a second
+// stream for a session replaces the first, a webhook ends the stream, and a
+// stream cannot attach to a session that has a webhook. The hub keeps nothing
+// durable; after a restart every client attaches again and reads on from its
+// cursors, and the webhooks are loaded from the store.
 //
 // A hub is safe for concurrent use.
 type hub struct {
 	store *store.Store
 	log   *slog.Logger
 
-	mu      sync.Mutex
-	streams map[store.SessionKey]*stream
-	// closed is set by shutdown: the hub takes no stream any more.
+	// mu guards streams, webhooks and closed. A key is in at most one of the
+	// two maps.
+	mu       sync.Mutex
+	streams  map[store.SessionKey]*stream
+	webhooks map[store.SessionKey]*webhookSink
+	// closed is set by shutdown: the hub takes no stream or webhook any more.
 	closed bool
+	// spawn is what the worker of a sink runs (Service.runDeliverer), set
+	// when the Service builds the hub. runCtx is set by run, once the
+	// broker's background work started: the context the webhook workers live
+	// in. A sink that arrives before gets its worker then.
+	spawn  func(context.Context, *webhookSink)
+	runCtx context.Context
+	// stopped is set by stop: no worker is started any more.
+	stopped bool
+	// workers counts the running webhook workers.
+	workers sync.WaitGroup
 
 	// placement orders the reads of a stream against the placement of a
 	// cursor; see placementLock.
 	placement [placementLocks]sync.Mutex
+	// changes orders the webhook sets and clears of a session; see
+	// holdWebhookChange.
+	changes [webhookChangeLocks]sync.Mutex
 }
 
 func newHub(st *store.Store, log *slog.Logger) *hub {
-	return &hub{store: st, log: log, streams: make(map[store.SessionKey]*stream)}
+	return &hub{
+		store:    st,
+		log:      log,
+		streams:  make(map[store.SessionKey]*stream),
+		webhooks: make(map[store.SessionKey]*webhookSink),
+	}
 }
 
 // attach registers a new stream for the session and returns it. A stream the
-// session had before is ended with the event "replaced". ok is false after a
-// shutdown.
-func (h *hub) attach(key store.SessionKey) (st *stream, ok bool) {
+// session had before is ended with the event "replaced". A session that has a
+// webhook sink refuses it with "webhook_active", and a hub that was shut down
+// with "internal".
+func (h *hub) attach(key store.SessionKey) (*stream, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return nil, false
+		return nil, wire.Internal("the broker is shutting down")
+	}
+	if h.webhooks[key] != nil {
+		return nil, errWebhookActive(key)
 	}
 	if old := h.streams[key]; old != nil {
 		h.end(old, ending{event: wire.EventReplaced})
 	}
-	st = newStream(key)
+	st := newStream(key)
 	h.streams[key] = st
-	return st, true
+	return st, nil
 }
 
 // detach takes a stream out of the hub when its handler returns. A stream
@@ -173,21 +228,28 @@ func (h *hub) end(st *stream, why ending) {
 	close(st.done)
 }
 
-// attached reports whether an event stream follows the session.
-func (h *hub) attached(key store.SessionKey) bool {
+// sink names the push sink of the session: wire.SinkStream, wire.SinkWebhook
+// or "".
+func (h *hub) sink(key store.SessionKey) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.streams[key] != nil
+	switch {
+	case h.streams[key] != nil:
+		return wire.SinkStream
+	case h.webhooks[key] != nil:
+		return wire.SinkWebhook
+	}
+	return ""
 }
 
-// idle reports whether no stream is attached at all.
+// idle reports whether no sink is attached at all.
 func (h *hub) idle() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return len(h.streams) == 0
+	return len(h.streams) == 0 && len(h.webhooks) == 0
 }
 
-// wake wakes the streams of the given sessions that are attached.
+// wake wakes the sinks of the given sessions that are attached.
 func (h *hub) wake(keys ...store.SessionKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -195,22 +257,28 @@ func (h *hub) wake(keys ...store.SessionKey) {
 		if st := h.streams[key]; st != nil {
 			st.wakeUp()
 		}
+		if w := h.webhooks[key]; w != nil {
+			w.wakeUp()
+		}
 	}
 }
 
-// wakeAll wakes every attached stream.
+// wakeAll wakes every attached sink.
 func (h *hub) wakeAll() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, st := range h.streams {
 		st.wakeUp()
 	}
+	for _, w := range h.webhooks {
+		w.wakeUp()
+	}
 }
 
 // notify wakes the attached sessions that read a log a message was just
 // appended to: every session for the broadcast log, the owner for an inbox,
 // the subscribers for a topic. The message is committed before notify runs,
-// so a stream that attaches or subscribes at the same moment finds it in the
+// so a sink that attaches or subscribes at the same moment finds it in the
 // store either way.
 func (h *hub) notify(ref wire.LogRef, logID int64) {
 	switch ref.Kind {
@@ -226,8 +294,8 @@ func (h *hub) notify(ref wire.LogRef, logID int64) {
 		}
 		readers, err := h.store.Subscribers(logID)
 		if err != nil {
-			// A stream that is woken for nothing finds nothing; a stream
-			// that is not woken waits for the next message.
+			// A sink that is woken for nothing finds nothing; one that is not
+			// woken waits for the next message.
 			h.log.Warn("subscribers of a log not read, waking every stream", "err", err)
 			h.wakeAll()
 			return
@@ -240,11 +308,17 @@ func (h *hub) notify(ref wire.LogRef, logID int64) {
 // and the placements of its cursors. A fixed set of locks serves every
 // session, so nothing has to be cleaned up when a session goes.
 func (h *hub) placementLock(key store.SessionKey) *sync.Mutex {
+	return &h.placement[lockHash(key)%placementLocks]
+}
+
+// lockHash returns the hash that picks the lock of a session in a fixed set of
+// locks, modulo the size of the set.
+func lockHash(key store.SessionKey) uint32 {
 	sum := fnv.New32a()
 	_, _ = sum.Write([]byte(key.Login))
 	_, _ = sum.Write([]byte{'/'})
 	_, _ = sum.Write([]byte(key.Name))
-	return &h.placement[sum.Sum32()%placementLocks]
+	return sum.Sum32()
 }
 
 // holdPlacement takes the placement lock of the session until the returned
@@ -269,30 +343,42 @@ func (h *hub) holdPlacement(key store.SessionKey) (release func()) {
 func (h *hub) subscriptionChanged(key store.SessionKey, logID, cursor int64) {
 	h.mu.Lock()
 	st := h.streams[key]
+	w := h.webhooks[key]
 	h.mu.Unlock()
 	if st != nil {
 		st.reset(logID, cursor)
 	}
+	if w != nil {
+		w.reset(logID, cursor)
+	}
 }
 
 // closeSession ends the stream of the session, if it has one, with an error
-// event that carries why.
-func (h *hub) closeSession(key store.SessionKey, why *wire.Error) {
+// event that carries why, and removes its webhook sink when it serves the
+// generation webhook, the one the store deleted with the session. An empty
+// webhook (the session had none) removes no sink. See Service.closeSession.
+func (h *hub) closeSession(key store.SessionKey, webhook string, why *wire.Error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if st := h.streams[key]; st != nil {
 		h.end(st, ending{event: wire.EventError, err: why})
 	}
+	if webhook != "" {
+		h.dropWebhook(key, webhook)
+	}
 }
 
-// shutdown ends every stream without a closing event and makes the hub
-// refuse new ones.
+// shutdown ends every stream without a closing event, removes every webhook
+// sink and makes the hub refuse new ones.
 func (h *hub) shutdown() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.closed = true
 	for _, st := range h.streams {
 		h.end(st, ending{})
+	}
+	for key := range h.webhooks {
+		h.dropWebhook(key, "")
 	}
 }
 
@@ -456,9 +542,9 @@ func (a *api) attach(r *http.Request) (Caller, *stream, error) {
 	if err != nil {
 		return Caller{}, nil, err
 	}
-	st, ok := s.hub.attach(key)
-	if !ok {
-		return Caller{}, nil, wire.Internal("the broker is shutting down")
+	st, err := s.hub.attach(key)
+	if err != nil {
+		return Caller{}, nil, err
 	}
 	return caller, st, nil
 }

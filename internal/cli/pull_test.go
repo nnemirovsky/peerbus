@@ -643,6 +643,25 @@ func TestFollowEndsWithAFailureWhenReplaced(t *testing.T) {
 	}
 }
 
+func TestFollowEndsWithAFailureWhenTheSessionPushesToAWebhook(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithWebhooks())
+	alice := userWithSession(t, b, "alice", "laptop")
+	bob := userWithSession(t, b, "bob", "desk")
+	sentID(t, alice, "--to", "bob/desk", "hello")
+
+	out := newFollowOutput()
+	_, done := runFollow(t, bob, out)
+	out.waitMessages(t, 1)
+
+	b.SetWebhook("bob", "desk", "http://127.0.0.1:9/hook")
+	r := waitDone(t, done).wantCode(t, 1)
+	for _, want := range []string{"session desk pushes to a webhook", "peerbus webhook clear"} {
+		if !strings.Contains(r.stderr, want) {
+			t.Fatalf("stderr = %q, want it to say %q", r.stderr, want)
+		}
+	}
+}
+
 func TestFollowEndsWhenStdoutIsGone(t *testing.T) {
 	b := brokertest.New(t)
 	alice := userWithSession(t, b, "alice", "laptop")

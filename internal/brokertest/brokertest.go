@@ -49,6 +49,9 @@ const (
 	// loginTimeout bounds the device-flow login Token runs for a login of
 	// the fake GitHub.
 	loginTimeout = 30 * time.Second
+	// requestTimeout bounds one API call a helper of the test broker makes
+	// as a login (SetWebhook, ClearWebhook).
+	requestTimeout = 30 * time.Second
 )
 
 // options is what the options of New fill in.
@@ -59,6 +62,7 @@ type options struct {
 	keepAlive     time.Duration
 	sweepInterval time.Duration
 	pageBytes     int
+	hookBackoff   time.Duration
 }
 
 // Option configures the broker New builds.
@@ -118,6 +122,13 @@ func WithSweepInterval(d time.Duration) Option {
 // messages.
 func WithPageBytes(n int) Option {
 	return func(o *options) { o.pageBytes = n }
+}
+
+// WithDeliveryBackoff sets the fixed pause a webhook worker takes after a
+// failed delivery, in place of the backoff that doubles from 1 second to 5
+// minutes. A test that takes a webhook through many failures needs it.
+func WithDeliveryBackoff(d time.Duration) Option {
+	return func(o *options) { o.hookBackoff = d }
 }
 
 // logBuffer collects the log of the broker.
@@ -250,7 +261,8 @@ func (b *Broker) start() {
 	svc, err := broker.NewService(b.opts.config, b.store, provider, b.appender,
 		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
 		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
-		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver))
+		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver),
+		broker.WithDeliveryBackoff(b.opts.hookBackoff))
 	if err != nil {
 		b.t.Fatalf("brokertest: the service: %v", err)
 	}
