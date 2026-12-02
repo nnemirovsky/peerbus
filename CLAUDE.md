@@ -247,7 +247,8 @@ the launcher (step 1b of its comment: the cache path of an installed plugin, or
 cannot tell; only the push decision reads it. `PEERBUS_BIN` (one explicit
 binary, no fallback) and `PEERBUS_INSTALL_DIR` (where the launcher looks and
 `install.sh` installs, default `~/.local/bin`) are read by the launcher and the
-installer only. The binary never reads the last two.
+installer only; both must be absolute paths, and the launcher refuses a
+relative one, which would name a file of the directory it runs in. The binary never reads the last two.
 
 ## Load-bearing invariants — do NOT break
 
@@ -563,10 +564,12 @@ installer only. The binary never reads the last two.
   `internal/framing` (and `internal/claudeplugin/agents-snippet.md.tmpl`): change
   the source and run `go generate ./...`. Skills run the launcher through
   `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` and never a bare `peerbus`, and
-  the values of their frontmatter are quoted. The skills drift test fails when
-  a skill names a command, flag, tool, variable (by its exact name) or status
-  path that does not exist, runs a pull that acks more than 5 messages, or
-  refers to `scripts/peerbus` in another form.
+  the values of their frontmatter are quoted. Every frontmatter line is a
+  one-line `key: value` (no indent, list, block scalar or empty value), and
+  `allowed-tools` holds its rules on its own line. The skills drift test fails
+  when a skill names a command, flag, tool, variable (by its exact name) or
+  status path that does not exist, runs a pull that acks more than 5 messages,
+  refers to `scripts/peerbus` in another form, or breaks the frontmatter form.
 - **Every command parses its flags before any side effect, and its usage
   line names every flag.** `cli.Commands()` collects the flags by running each
   command and verb with `-h` on a silent `app` (`probe`), and the verbs come

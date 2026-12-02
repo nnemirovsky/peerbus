@@ -33,7 +33,10 @@ var (
 	pluginPathRE  = regexp.MustCompile(`\$\{CLAUDE_PLUGIN_ROOT\}/([A-Za-z0-9_./-]+)`)
 	launcherRefRE = regexp.MustCompile(`scripts/peerbus(?:[^\w.-]|$)`)
 	ruleRE        = regexp.MustCompile(`Bash\(([^)]*)\)`)
-	scriptVarRE   = regexp.MustCompile(`\$\{?(PEERBUS_[A-Z0-9_]+)`)
+	// frontmatterLineRE is the one form a frontmatter line may take: a key
+	// at the start of the line, ": " and a value on the same line
+	frontmatterLineRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]*): (\S.*)$`)
+	scriptVarRE       = regexp.MustCompile(`\$\{?(PEERBUS_[A-Z0-9_]+)`)
 )
 
 // readOnly are the commands, with their verb, that a skill may pre-approve in
@@ -232,6 +235,9 @@ func checkLauncherRefs(path, text string) []string {
 // that exist, and is one of the read-only commands. A rule with a glob is
 // for a command whose every flag, taken from cli.Commands(), is in
 // globSafeFlags; any other command is pre-approved only as an exact line.
+// The rules stand on the allowed-tools line itself: an empty value and a
+// YAML list or block form are refused, because what follows on other lines
+// is never read here (checkFrontmatter refuses those lines too).
 func checkAllowedTools(path, text string, cmds []cli.Command) []string {
 	lines := strings.Split(text, "\n")
 	end := 0
@@ -245,6 +251,14 @@ func checkAllowedTools(path, text string, cmds []cli.Command) []string {
 			continue
 		}
 		where := fmt.Sprintf("%s:%d", path, i+1)
+		switch v := strings.TrimSpace(value); {
+		case v == "":
+			problems = append(problems, where+": allowed-tools is empty; write its rules on this line, a YAML list below it is not checked")
+			continue
+		case strings.ContainsAny(v[:1], "[{|>-"):
+			problems = append(problems, where+": allowed-tools must be one line of space-separated rules, not a YAML list or block")
+			continue
+		}
 		if rest := strings.TrimSpace(ruleRE.ReplaceAllString(value, "")); rest != "" {
 			problems = append(problems, fmt.Sprintf("%s: allowed-tools holds %q, which is no Bash rule of the launcher", where, rest))
 		}
@@ -383,11 +397,19 @@ func checkFrontmatter(path, dir, text string) []string {
 	var problems []string
 	values := map[string]string{}
 	for i, line := range lines[1 : end+1] {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || strings.HasPrefix(line, " ") {
+		// one-line key: value pairs only; an indented line, a list item, a
+		// block scalar or an empty value would carry a value the line checks
+		// (allowed-tools among them) never read
+		m := frontmatterLineRE.FindStringSubmatch(line)
+		if m == nil {
+			problems = append(problems, fmt.Sprintf("%s:%d: a frontmatter line must be key: value on one line, with no indent, list or empty value", path, i+2))
 			continue
 		}
-		value = strings.TrimSpace(value)
+		key, value := m[1], strings.TrimSpace(m[2])
+		if strings.ContainsAny(value[:1], "|>") {
+			problems = append(problems, fmt.Sprintf("%s:%d: %s is a block scalar; write its value on the line", path, i+2, key))
+			continue
+		}
 		values[key] = value
 		if key == "description" {
 			continue
@@ -586,6 +608,17 @@ func TestFrontmatterChecks(t *testing.T) {
 		{"unquoted value holding colon and space", strings.Replace(good, "Bash(x *)", "Bash(x: y)", 1), "unquoted value"},
 		{"description too long", strings.Replace(good, "a thing", strings.Repeat("x", 1600), 1), "limit"},
 		{"no description", "---\nname: demo\n---\n", "no description"},
+		// a value on the lines below its key is never seen by the line checks
+		{"a YAML list of allowed-tools", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools:\n  - Bash(x *)", 1), "f.md:4: a frontmatter line must be key: value"},
+		{"an indented list item", strings.Replace(good, "Bash(x *)", "Bash(x *)\n  - Bash(y *)", 1), "f.md:5: a frontmatter line must be key: value"},
+		{"a list item at the margin", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools:\n- Bash(x *)", 1), "f.md:5: a frontmatter line must be key: value"},
+		{"a continuation line", strings.Replace(good, "Bash(x *)", "Bash(x *)\n Bash(y *)", 1), "f.md:5: a frontmatter line must be key: value"},
+		{"a folded block scalar", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools: >\n  Bash(x *)", 1), "f.md:4: allowed-tools is a block scalar"},
+		{"a literal block scalar", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools: |-", 1), "block scalar"},
+		{"an empty value", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools:", 1), "f.md:4: a frontmatter line must be key: value"},
+		{"a space before the colon", strings.Replace(good, "allowed-tools: Bash(x *)", "allowed-tools : Bash(x *)", 1), "key: value"},
+		{"a blank line", strings.Replace(good, "name: demo\n", "name: demo\n\n", 1), "f.md:3: a frontmatter line"},
+		{"a comment", strings.Replace(good, "name: demo\n", "name: demo\n# note\n", 1), "f.md:3: a frontmatter line"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -648,6 +681,12 @@ func TestAllowedToolsCheck(t *testing.T) {
 		{"a glob in the middle", rule("status --json --session * --json"), "also matches --url of status"},
 		{"a glob inside a word", rule("status --json --session=x*"), "also matches --url of status"},
 		{"a glob on a verb with --url", rule("login *"), "also matches --url of login"},
+		// a YAML list below the key would pre-approve status * unchecked
+		{"empty, with a YAML list below", "\n  - " + rule("status *"), "allowed-tools is empty"},
+		{"empty", "", "allowed-tools is empty"},
+		{"a flow list", "[" + rule("status *") + "]", "not a YAML list or block"},
+		{"a block scalar", ">-", "not a YAML list or block"},
+		{"a list item on the line", "- " + rule("status *"), "not a YAML list or block"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
