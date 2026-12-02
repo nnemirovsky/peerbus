@@ -19,53 +19,37 @@ usage() {
 	exit 2
 }
 
+# need N FLAG: a flag with N arguments left, itself included, has its value
+need() {
+	[ "$1" -ge 2 ] || usage "$2 needs a value"
+}
+
 V=
 dir=${PEERBUS_INSTALL_DIR:-}
 base=https://github.com/nnemirovsky/peerbus/releases/download
-have_version=
 while [ $# -gt 0 ]; do
 	case $1 in
-	--version | --dir | --base-url)
-		[ $# -ge 2 ] || usage "$1 needs a value"
-		case $1 in
-		--version)
-			V=$2
-			have_version=1
-			;;
-		--dir) dir=$2 ;;
-		--base-url) base=$2 ;;
-		esac
-		shift 2
-		;;
+	--version) need $# "$1" && V=$2 ;;
+	--dir) need $# "$1" && dir=$2 ;;
+	--base-url) need $# "$1" && base=$2 ;;
 	*) usage "unknown argument: $1 (usage: install.sh [--version X.Y.Z] [--dir DIR] [--base-url URL])" ;;
 	esac
+	shift 2
 done
 
 # 1. the version: the plugin's own unless given, and nothing but three numbers
-if [ -z "$have_version" ]; then
+if [ -z "$V" ]; then
 	root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || usage "cannot find the plugin root"
 	V=$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$root/.claude-plugin/plugin.json" 2>/dev/null | sed -n 1p) || V=
 fi
 case $V in
 "" | 0.0.0-dev)
-	usage "a development checkout has no release: build with \`make build\` and set PEERBUS_BIN"
+	usage "a development checkout has no release: build with \`make build\` and set PEERBUS_BIN to the absolute path of bin/peerbus"
 	;;
+*[!0-9.]* | .* | *. | *..* | *.*.*.*) usage "version must look like 1.2.3, got: $V" ;;
+*.*.*) ;;
+*) usage "version must look like 1.2.3, got: $V" ;;
 esac
-valid=1
-case $V in
-*[!0-9.]* | .* | *. | *..*) valid= ;;
-*)
-	oldifs=$IFS
-	IFS=.
-	set -f
-	# shellcheck disable=SC2086
-	set -- $V
-	set +f
-	IFS=$oldifs
-	[ $# -eq 3 ] || valid=
-	;;
-esac
-[ -n "$valid" ] || usage "version must look like 1.2.3, got: $V"
 
 # 2. the base URL: https, or http only for the loopback
 base=${base%/}
@@ -113,14 +97,26 @@ fetch() {
 	curl -fsSL $proto_args -o "$2" "$1"
 }
 
-# 5. a scratch directory inside the target, removed on every exit
+# abs PATH: PATH made absolute without resolving symlinks, the way a PATH
+# entry or PEERBUS_INSTALL_DIR names a directory; empty when its directory
+# does not exist
+abs() {
+	absdir=$(CDPATH= cd -- "$(dirname -- "$1")" 2>/dev/null && pwd) || return 0
+	printf '%s/%s\n' "${absdir%/}" "${1##*/}"
+}
+
+# 5. the absolute target, and a scratch directory inside it removed on every
+# exit; a signal ends the run, so no later step reports a misleading failure
 if [ -z "$dir" ]; then
 	[ -n "${HOME:-}" ] || die "HOME is not set: pass --dir"
 	dir=$HOME/.local/bin
 fi
 mkdir -p "$dir" || die "cannot create $dir"
+dir=$(CDPATH= cd -- "$dir" && pwd) || die "cannot enter $dir"
+dir=${dir%/}
 tmp=$(mktemp -d "$dir/.peerbus-install.XXXXXX") || die "cannot create a scratch directory in $dir"
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 
 # 6. the expected sum
 fetch "$base/v$V/checksums.txt" "$tmp/checksums.txt" || die "release v$V has no checksums.txt (not published yet?)"
@@ -144,11 +140,37 @@ reported=$("$tmp/$asset" --version 2>/dev/null) || reported=
 mv -f "$tmp/$asset" "$dir/peerbus" || die "cannot install into $dir"
 printf 'installed peerbus %s to %s/peerbus\n' "$V" "$dir"
 
+# 10. which binary the plugin's launcher runs: PEERBUS_BIN, else the first of
+# its install directories that holds one (this environment's, which should be
+# the one Claude Code is launched from), else PATH
+target=$dir/peerbus
 first=$(command -v peerbus 2>/dev/null || true)
-if [ -n "$first" ] && [ "$first" != "$dir/peerbus" ]; then
-	printf 'a shell runs %s first; the plugin uses %s/peerbus\n' "$first" "$dir"
+[ -z "$first" ] || first=$(abs "$first")
+plugin=
+if [ -n "${PEERBUS_BIN:-}" ]; then
+	plugin=$(abs "$PEERBUS_BIN")
+	[ "$plugin" = "$target" ] ||
+		printf 'PEERBUS_BIN is set: the plugin runs %s, not %s\n' "$PEERBUS_BIN" "$target"
+else
+	for d in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
+		[ -n "$d" ] || continue
+		for exe in peerbus peerbus.exe; do
+			if [ -f "$d/$exe" ] && [ -x "$d/$exe" ]; then
+				plugin=$(abs "$d/$exe")
+				break 2
+			fi
+		done
+	done
+	if [ -z "$plugin" ] && [ "$first" != "$target" ]; then
+		printf 'the plugin does not look in %s: set PEERBUS_INSTALL_DIR=%s (or PEERBUS_BIN=%s) where Claude Code is launched\n' "$dir" "$dir" "$target"
+	elif [ -n "$plugin" ] && [ "$plugin" != "$target" ]; then
+		printf 'the plugin runs %s first, not %s: set PEERBUS_INSTALL_DIR=%s where Claude Code is launched\n' "$plugin" "$target" "$dir"
+	fi
 fi
-case ":${PATH:-}:" in
-*":$dir:"*) ;;
-*) printf '%s is not on PATH: add it there so a shell finds peerbus\n' "$dir" ;;
-esac
+
+# and a shell's
+if [ -z "$first" ]; then
+	printf '%s is not on PATH: add it there so a shell finds peerbus\n' "$dir"
+elif [ "$first" != "$target" ]; then
+	printf 'a shell runs %s first, not %s\n' "$first" "$target"
+fi

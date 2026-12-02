@@ -91,12 +91,17 @@ else
 		/*) [ -f "$found" ] && [ -x "$found" ] && bin=$found ;;
 		esac
 	fi
-	[ -n "$bin" ] ||
-		die "the peerbus binary is not installed (looked in ~/.local/bin and PATH): run /peerbus:peerbus-setup to install $V"
+	if [ -z "$bin" ]; then
+		# shellcheck disable=SC2088 # the words of the message, not a path to expand
+		where="~/.local/bin and PATH"
+		[ -z "${PEERBUS_INSTALL_DIR:-}" ] || where="$PEERBUS_INSTALL_DIR, $where"
+		die "the peerbus binary is not installed (looked in $where): run /peerbus:peerbus-setup to install $V"
+	fi
 fi
 
-# 3. its version must be exactly "peerbus <v>"
-out=$("$bin" --version 2>/dev/null) || out=
+# 3. its version must be exactly "peerbus <v>"; the probe gets no stdin,
+# which is the MCP stream the binary execed below reads
+out=$("$bin" --version </dev/null 2>/dev/null) || out=
 B=
 case $out in
 "peerbus "*) B=${out#peerbus } ;;

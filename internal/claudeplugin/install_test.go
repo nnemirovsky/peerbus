@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +30,14 @@ type release struct {
 func newRelease(t *testing.T, files map[string]string) *release {
 	t.Helper()
 	r := &release{files: files}
-	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.srv = httptest.NewServer(r.handler())
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+// handler serves the files of r and records every request path.
+func (r *release) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		r.seen = append(r.seen, req.URL.Path)
 		body, ok := r.files[req.URL.Path]
@@ -38,9 +47,7 @@ func newRelease(t *testing.T, files map[string]string) *release {
 			return
 		}
 		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(r.srv.Close)
-	return r
+	})
 }
 
 func (r *release) requests() []string {
@@ -64,23 +71,34 @@ type installEnv struct {
 	t      *testing.T
 	dir    string // the install directory
 	home   string
-	bin    string // fake uname first on PATH
+	bin    string // the only PATH entry: a fake uname and links to the tools
 	path   string
+	cwd    string // the working directory of the run; the test's when empty
 	script string
 }
 
-// newInstallEnv sets up a temp HOME, an install dir and a fake uname that
-// answers -s with osName and -m with machine.
+// installTools are the programs install.sh runs besides uname and the sum
+// tool, all of them linked into the fake bin directory.
+var installTools = []string{"sed", "dirname", "curl", "mkdir", "mktemp", "awk", "wc", "tr", "chmod", "mv", "rm"}
+
+// newInstallEnv sets up a temp HOME, an install dir and a bin directory, the
+// only PATH entry, with a fake uname that answers -s with osName and -m with
+// machine, links to the tools the script needs and to sumTools. The test
+// skips when one of them is not on its own PATH.
 func newInstallEnv(t *testing.T, osName, machine string) *installEnv {
 	t.Helper()
+	return newInstallEnvWith(t, osName, machine, []string{"sha256sum"})
+}
+
+// newInstallEnvWith is newInstallEnv with the given sum tools on PATH.
+func newInstallEnvWith(t *testing.T, osName, machine string, sumTools []string) *installEnv {
+	t.Helper()
 	skipWindows(t)
-	if _, err := exec.LookPath("curl"); err != nil {
-		t.Skip("curl is not on PATH")
-	}
 	home := resolved(t)
 	bin := resolved(t)
 	write(t, filepath.Join(bin, "uname"),
 		"#!/bin/sh\ncase \"$1\" in -s) echo '"+osName+"';; -m) echo '"+machine+"';; esac\n", 0o755)
+	linkTools(t, bin, append(slices.Clone(installTools), sumTools...)...)
 	script, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "install.sh"))
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +106,7 @@ func newInstallEnv(t *testing.T, osName, machine string) *installEnv {
 	return &installEnv{
 		t: t, home: home, bin: bin,
 		dir:    filepath.Join(home, "inst"),
-		path:   bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
+		path:   bin,
 		script: string(script),
 	}
 }
@@ -109,7 +127,12 @@ func (e *installEnv) run(script string, extraEnv []string, args ...string) run {
 		e.t.Skip("sh is not on PATH")
 	}
 	cmd := exec.Command(sh, append([]string{script}, args...)...)
-	cmd.Env = append([]string{"HOME=" + e.home, "PATH=" + e.path}, extraEnv...)
+	cmd.Dir = e.cwd
+	cmd.Env = []string{"PATH=" + e.path}
+	if e.home != "" {
+		cmd.Env = append(cmd.Env, "HOME="+e.home)
+	}
+	cmd.Env = append(cmd.Env, extraEnv...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Start(); err != nil {
@@ -283,8 +306,9 @@ func TestInstallUsageErrorsMakeNoRequest(t *testing.T) {
 		args []string
 	}{
 		{"dev", []string{"--version", "0.0.0-dev"}},
-		{"empty", []string{"--version", ""}},
 		{"two parts", []string{"--version", "1.2"}},
+		{"four parts", []string{"--version", "1.2.3.4"}},
+		{"a leading dot", []string{"--version", ".1.2"}},
 		{"path", []string{"--version", "1.2.3/../x"}},
 		{"trailing dot", []string{"--version", "1.2.3."}},
 		{"empty part", []string{"--version", "1..3"}},
@@ -364,49 +388,325 @@ func TestInstallDefaultDirIsHomeLocalBin(t *testing.T) {
 }
 
 func TestInstallDefaultVersionFromPluginJSON(t *testing.T) {
+	for _, extra := range [][]string{nil, {"--version", ""}} {
+		t.Run(strings.Join(extra, " "), func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			rel := goodRelease(t, "0.4.0", "peerbus_linux_amd64")
+			r := e.run(e.root("0.4.0"), nil, append(extra, "--dir", e.dir, "--base-url", rel.srv.URL)...)
+			if r.code != 0 {
+				t.Fatalf("exit %d: %s", r.code, r.stderr)
+			}
+			if got, _ := installed(t, e.dir); got != fakeAsset("0.4.0") {
+				t.Errorf("binary = %q", got)
+			}
+			if got := rel.requests(); len(got) == 0 || !strings.HasPrefix(got[0], "/v0.4.0/") {
+				t.Errorf("requests = %v", got)
+			}
+		})
+	}
+}
+
+// notes returns the lines the script printed after the installed line.
+func notes(t *testing.T, r run) []string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(r.stdout, "\n"), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "installed peerbus ") {
+		t.Fatalf("stdout = %q, want the installed line first", r.stdout)
+	}
+	return lines[1:]
+}
+
+// TestInstallNotes: after the install the script says which binary the
+// plugin's launcher and a shell run when it is not the one just installed,
+// and the launcher agrees.
+func TestInstallNotes(t *testing.T) {
+	const asset = "peerbus_linux_amd64"
+	type setup struct {
+		env, args []string
+		// launcherFinds: run the launcher with the same environment and
+		// expect it to run the installed binary (true) or to find none
+		// (false); nil skips it
+		launcherFinds *bool
+	}
+	yes, no := true, false
+	tests := []struct {
+		name  string
+		setup func(e *installEnv) setup
+		want  func(e *installEnv) []string
+	}{
+		{
+			"the default dir, first on PATH",
+			func(e *installEnv) setup {
+				e.path = filepath.Join(e.home, ".local", "bin") + string(os.PathListSeparator) + e.path
+				return setup{launcherFinds: &yes}
+			},
+			func(*installEnv) []string { return nil },
+		},
+		{
+			"a custom dir the launcher does not look in",
+			func(e *installEnv) setup { return setup{args: []string{"--dir", e.dir}, launcherFinds: &no} },
+			func(e *installEnv) []string {
+				return []string{
+					"the plugin does not look in " + e.dir + ": set PEERBUS_INSTALL_DIR=" + e.dir +
+						" (or PEERBUS_BIN=" + e.dir + "/peerbus) where Claude Code is launched",
+					e.dir + " is not on PATH: add it there so a shell finds peerbus",
+				}
+			},
+		},
+		{
+			"a custom dir named by PEERBUS_INSTALL_DIR",
+			func(e *installEnv) setup {
+				return setup{env: []string{"PEERBUS_INSTALL_DIR=" + e.dir}, args: []string{"--dir", e.dir}, launcherFinds: &yes}
+			},
+			func(e *installEnv) []string {
+				return []string{e.dir + " is not on PATH: add it there so a shell finds peerbus"}
+			},
+		},
+		{
+			"an older binary in PEERBUS_INSTALL_DIR",
+			func(e *installEnv) setup {
+				write(e.t, filepath.Join(e.dir, "peerbus"), "#!/bin/sh\n", 0o755)
+				e.path = filepath.Join(e.home, ".local", "bin") + string(os.PathListSeparator) + e.path
+				return setup{env: []string{"PEERBUS_INSTALL_DIR=" + e.dir}, args: []string{"--dir", filepath.Join(e.home, ".local", "bin")}}
+			},
+			func(e *installEnv) []string {
+				local := filepath.Join(e.home, ".local", "bin")
+				return []string{"the plugin runs " + e.dir + "/peerbus first, not " + local + "/peerbus: set PEERBUS_INSTALL_DIR=" +
+					local + " where Claude Code is launched"}
+			},
+		},
+		{
+			"PEERBUS_BIN names another binary",
+			func(e *installEnv) setup {
+				e.path = filepath.Join(e.home, ".local", "bin") + string(os.PathListSeparator) + e.path
+				return setup{env: []string{"PEERBUS_BIN=" + filepath.Join(e.home, "mine")}}
+			},
+			func(e *installEnv) []string {
+				return []string{"PEERBUS_BIN is set: the plugin runs " + filepath.Join(e.home, "mine") + ", not " +
+					filepath.Join(e.home, ".local", "bin", "peerbus")}
+			},
+		},
+		{
+			"a shell runs another binary first",
+			func(e *installEnv) setup {
+				other := filepath.Join(e.home, "other")
+				write(e.t, filepath.Join(other, "peerbus"), "#!/bin/sh\n", 0o755)
+				e.path = other + string(os.PathListSeparator) + filepath.Join(e.home, ".local", "bin") + string(os.PathListSeparator) + e.path
+				return setup{launcherFinds: &yes}
+			},
+			func(e *installEnv) []string {
+				return []string{"a shell runs " + filepath.Join(e.home, "other", "peerbus") + " first, not " +
+					filepath.Join(e.home, ".local", "bin", "peerbus")}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			rel := goodRelease(t, "1.2.3", asset)
+			root := filepath.Dir(filepath.Dir(e.root("1.2.3")))
+			st := tc.setup(e)
+			r := e.run(filepath.Join(root, "scripts", "install.sh"), st.env, append(st.args, "--base-url", rel.srv.URL)...)
+			if r.code != 0 {
+				t.Fatalf("exit %d: %s", r.code, r.stderr)
+			}
+			if got, want := notes(t, r), tc.want(e); strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("notes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if st.launcherFinds == nil {
+				return
+			}
+			lr := launch(t, root, append([]string{"PATH=" + e.path, "HOME=" + e.home}, st.env...), "status")
+			switch {
+			case *st.launcherFinds && (lr.code != 0 || lr.stdout != "peerbus 1.2.3\n"):
+				t.Errorf("the launcher did not run the installed binary: exit %d, stdout %q, stderr %q", lr.code, lr.stdout, lr.stderr)
+			case !*st.launcherFinds:
+				failed(t, lr, "not installed")
+			}
+		})
+	}
+}
+
+// TestInstallDirForms: a relative --dir, one with a trailing slash and one
+// with a space install to the absolute directory, and the notes compare the
+// same absolute paths, so a dir that is first on PATH gets none.
+func TestInstallDirForms(t *testing.T) {
+	tests := []struct {
+		name string
+		arg  func(e *installEnv) (arg, abs string)
+	}{
+		{"relative", func(e *installEnv) (string, string) {
+			e.cwd = e.home
+			return filepath.Join("rel", "bin"), filepath.Join(e.home, "rel", "bin")
+		}},
+		{"trailing slash", func(e *installEnv) (string, string) { return e.dir + "/", e.dir }},
+		{"a space", func(e *installEnv) (string, string) {
+			d := filepath.Join(e.home, "my tools")
+			return d, d
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+			arg, abs := tc.arg(e)
+			e.path = abs + string(os.PathListSeparator) + e.path
+			r := e.run(e.root("0.4.0"), []string{"PEERBUS_INSTALL_DIR=" + abs}, "--version", "1.2.3", "--dir", arg, "--base-url", rel.srv.URL)
+			if r.code != 0 {
+				t.Fatalf("exit %d: %s", r.code, r.stderr)
+			}
+			if want := "installed peerbus 1.2.3 to " + abs + "/peerbus\n"; r.stdout != want {
+				t.Errorf("stdout = %q, want only %q", r.stdout, want)
+			}
+			if got, ok := installed(t, abs); !ok || got != fakeAsset("1.2.3") {
+				t.Errorf("installed binary = %q, %v", got, ok)
+			}
+			noScratch(t, abs)
+		})
+	}
+}
+
+// TestInstallThenLaunch: the default install location and file name are
+// what the launcher finds and accepts.
+func TestInstallThenLaunch(t *testing.T) {
 	e := newInstallEnv(t, "Linux", "x86_64")
-	rel := goodRelease(t, "0.4.0", "peerbus_linux_amd64")
-	r := e.run(e.root("0.4.0"), nil, "--dir", e.dir, "--base-url", rel.srv.URL)
+	rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+	script := e.root("1.2.3")
+	if r := e.run(script, nil, "--base-url", rel.srv.URL); r.code != 0 {
+		t.Fatalf("install: exit %d: %s", r.code, r.stderr)
+	}
+	root := filepath.Dir(filepath.Dir(script))
+	r := launch(t, root, []string{"PATH=" + e.path, "HOME=" + e.home}, "status")
+	if r.code != 0 || r.stdout != "peerbus 1.2.3\n" || r.stderr != "" {
+		t.Fatalf("launcher: exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+// tlsRelease is a release server over https, with the CA bundle a curl run
+// needs to trust it.
+func tlsRelease(t *testing.T, handler http.Handler) (*httptest.Server, string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(handler)
+	t.Cleanup(srv.Close)
+	bundle := filepath.Join(t.TempDir(), "ca.pem")
+	write(t, bundle, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})), 0o644)
+	return srv, bundle
+}
+
+// redirector answers every request with a 302 to the same path under target.
+func redirector(target string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target+r.URL.Path, http.StatusFound)
+	})
+}
+
+// TestInstallOverHTTPSWithARedirect: the path of a real install, https and a
+// redirect to another host (GitHub sends release assets to its object store).
+func TestInstallOverHTTPSWithARedirect(t *testing.T) {
+	e := newInstallEnv(t, "Linux", "x86_64")
+	body := fakeAsset("1.2.3")
+	back := &release{files: map[string]string{
+		"/v1.2.3/checksums.txt":       sum(body) + "  peerbus_linux_amd64\n",
+		"/v1.2.3/peerbus_linux_amd64": body,
+	}}
+	backSrv, bundle := tlsRelease(t, back.handler())
+	front, _ := tlsRelease(t, redirector(backSrv.URL))
+	r := e.run(e.root("0.4.0"), []string{"CURL_CA_BUNDLE=" + bundle, "SSL_CERT_FILE=" + bundle},
+		"--version", "1.2.3", "--dir", e.dir, "--base-url", front.URL)
 	if r.code != 0 {
 		t.Fatalf("exit %d: %s", r.code, r.stderr)
 	}
-	if got, _ := installed(t, e.dir); got != fakeAsset("0.4.0") {
+	if got, ok := installed(t, e.dir); !ok || got != body {
+		t.Errorf("installed binary = %q, %v", got, ok)
+	}
+	if got := back.requests(); len(got) != 2 {
+		t.Errorf("requests after the redirect = %v, want both files", got)
+	}
+}
+
+// TestInstallRefusesARedirectToHTTP: an https base never follows a redirect
+// to plain http.
+func TestInstallRefusesARedirectToHTTP(t *testing.T) {
+	e := newInstallEnv(t, "Linux", "x86_64")
+	plain := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+	front, bundle := tlsRelease(t, redirector(plain.srv.URL))
+	r := e.run(e.root("0.4.0"), []string{"CURL_CA_BUNDLE=" + bundle, "SSL_CERT_FILE=" + bundle},
+		"--version", "1.2.3", "--dir", e.dir, "--base-url", front.URL)
+	if r.code != 1 || !strings.Contains(r.stderr, "no checksums.txt") {
+		t.Fatalf("exit %d, stderr %q, want the refusal", r.code, r.stderr)
+	}
+	if n := len(plain.requests()); n != 0 {
+		t.Errorf("the http server got %d requests", n)
+	}
+	if _, ok := installed(t, e.dir); ok {
+		t.Error("a binary was installed")
+	}
+	noScratch(t, e.dir)
+}
+
+// TestInstallSumTools: shasum alone does (the macOS path), and with neither
+// tool nothing is downloaded.
+func TestInstallSumTools(t *testing.T) {
+	t.Run("shasum only", func(t *testing.T) {
+		e := newInstallEnvWith(t, "Darwin", "arm64", []string{"shasum"})
+		rel := goodRelease(t, "1.2.3", "peerbus_darwin_arm64")
+		r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+		if r.code != 0 {
+			t.Fatalf("exit %d: %s", r.code, r.stderr)
+		}
+		if got, _ := installed(t, e.dir); got != fakeAsset("1.2.3") {
+			t.Errorf("binary = %q", got)
+		}
+	})
+	t.Run("neither", func(t *testing.T) {
+		e := newInstallEnvWith(t, "Linux", "x86_64", nil)
+		rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+		r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+		if r.code != 1 || !strings.Contains(r.stderr, "sha256sum or shasum is required") {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+		if n := len(rel.requests()); n != 0 {
+			t.Errorf("%d requests made", n)
+		}
+	})
+	t.Run("no curl", func(t *testing.T) {
+		e := newInstallEnv(t, "Linux", "x86_64")
+		if err := os.Remove(filepath.Join(e.bin, "curl")); err != nil {
+			t.Fatal(err)
+		}
+		r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir)
+		if r.code != 1 || !strings.Contains(r.stderr, "curl is required") {
+			t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+		}
+	})
+}
+
+func TestInstallWithoutHomeNeedsADir(t *testing.T) {
+	e := newInstallEnv(t, "Linux", "x86_64")
+	rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+	script := e.root("0.4.0")
+	e.home = ""
+	r := e.run(script, nil, "--version", "1.2.3", "--base-url", rel.srv.URL)
+	if r.code != 1 || !strings.Contains(r.stderr, "HOME is not set: pass --dir") {
+		t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+	}
+	if n := len(rel.requests()); n != 0 {
+		t.Errorf("%d requests made", n)
+	}
+}
+
+func TestInstallTakesAnUpperCaseSum(t *testing.T) {
+	e := newInstallEnv(t, "Linux", "x86_64")
+	body := fakeAsset("1.2.3")
+	rel := newRelease(t, map[string]string{
+		"/v1.2.3/checksums.txt":       strings.ToUpper(sum(body)) + "  peerbus_linux_amd64\n",
+		"/v1.2.3/peerbus_linux_amd64": body,
+	})
+	r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.stderr)
+	}
+	if got, _ := installed(t, e.dir); got != body {
 		t.Errorf("binary = %q", got)
-	}
-	if got := rel.requests(); len(got) == 0 || !strings.HasPrefix(got[0], "/v0.4.0/") {
-		t.Errorf("requests = %v", got)
-	}
-}
-
-func TestInstallNotesAShadowingBinary(t *testing.T) {
-	e := newInstallEnv(t, "Linux", "x86_64")
-	rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
-	other := resolved(t)
-	write(t, filepath.Join(other, "peerbus"), "#!/bin/sh\n", 0o755)
-	e.path = other + string(os.PathListSeparator) + e.path
-	r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
-	if r.code != 0 {
-		t.Fatalf("exit %d: %s", r.code, r.stderr)
-	}
-	want := "a shell runs " + filepath.Join(other, "peerbus") + " first; the plugin uses " + e.dir + "/peerbus"
-	if !strings.Contains(r.stdout, want) {
-		t.Errorf("stdout = %q, want the line %q", r.stdout, want)
-	}
-	if !strings.Contains(r.stdout, e.dir+" is not on PATH") {
-		t.Errorf("stdout = %q, want the not-on-PATH line", r.stdout)
-	}
-}
-
-func TestInstallNoNoteWhenItIsFirstOnPath(t *testing.T) {
-	e := newInstallEnv(t, "Linux", "x86_64")
-	rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
-	e.path = e.dir + string(os.PathListSeparator) + e.path
-	// the directory exists before the run so that command -v can find the binary
-	r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
-	if r.code != 0 {
-		t.Fatalf("exit %d: %s", r.code, r.stderr)
-	}
-	if strings.Contains(r.stdout, "a shell runs") || strings.Contains(r.stdout, "not on PATH") {
-		t.Errorf("stdout = %q, want only the installed line", r.stdout)
 	}
 }
