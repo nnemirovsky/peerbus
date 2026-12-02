@@ -43,16 +43,9 @@ import (
 // a secret launcher, a shell) is looked through. Whenever the answer is in
 // doubt push is off: off loses nothing, on acks what nobody saw.
 
-const (
-	// EnvPush forces the push mode of the cc adapter: 1, true or on for
-	// push, 0, false or off for none. Unset or empty means detect.
-	EnvPush = "PEERBUS_PUSH"
-	// EnvServerName is the name the user gave this server in .mcp.json, which
-	// the channel flag names. Default DefaultServerName.
-	EnvServerName = "PEERBUS_SERVER_NAME"
-	// DefaultServerName is the name of the server in the documented .mcp.json.
-	DefaultServerName = "peerbus"
-)
+// EnvPush forces the push mode of the cc adapter: 1, true or on for push, 0,
+// false or off for none. Unset or empty means detect.
+const EnvPush = "PEERBUS_PUSH"
 
 // maxAncestors is how many processes above the adapter are looked at: the
 // adapter may be started through a wrapper (an env or a secret launcher).
@@ -83,12 +76,19 @@ type procReader func(pid int) (ppid int, argv []string, err error)
 type PushDecision struct {
 	On     bool
 	Reason string
+	// PluginVersion is the version of the plugin whose launcher started the
+	// adapter, empty outside the plugin. PluginID is the plugin's id when it
+	// is a valid <plugin>@<marketplace>, empty otherwise: a malformed id is
+	// never repeated.
+	PluginVersion string
+	PluginID      string
 }
 
 // DecidePush decides, once, whether the cc adapter pushes. An explicit
 // PEERBUS_PUSH always wins; otherwise the processes above this one are
 // looked at. It fails only on a value of PEERBUS_PUSH or PEERBUS_SERVER_NAME
 // that cannot be understood: a process that cannot be read means push is off.
+// The plugin's variables are read once, here, and carried in the decision.
 func DecidePush(getenv func(string) string) (PushDecision, error) {
 	return decidePush(getenv, systemProcReader(), os.Getppid())
 }
@@ -100,34 +100,37 @@ func decidePush(getenv func(string) string, read procReader, ppid int) (PushDeci
 	if err != nil {
 		return PushDecision{}, err
 	}
-	if forced {
-		return PushDecision{On: on, Reason: EnvPush + "=" + strings.TrimSpace(getenv(EnvPush))}, nil
+	pluginVersion, id := version.Plugin(getenv)
+	d := PushDecision{PluginVersion: pluginVersion}
+	if pluginVersion != "" && validPluginID(id) {
+		d.PluginID = id
 	}
-	name := strings.TrimSpace(getenv(EnvServerName))
+	if forced {
+		d.On, d.Reason = on, EnvPush+"="+strings.TrimSpace(getenv(EnvPush))
+		return d, nil
+	}
+	name := strings.TrimSpace(getenv(version.EnvServerName))
 	if name == "" {
-		name = DefaultServerName
+		name = version.DefaultServerName
 	}
 	if err := validateServerName(name); err != nil {
-		return PushDecision{}, fmt.Errorf("%s: %w", EnvServerName, err)
+		return PushDecision{}, fmt.Errorf("%s: %w", version.EnvServerName, err)
 	}
-	if read == nil {
-		return PushDecision{Reason: "detection is not available on this platform"}, nil
+	switch {
+	case read == nil:
+		d.Reason = "detection is not available on this platform"
+	case pluginVersion != "" && id == "":
+		d.Reason = fmt.Sprintf("this adapter runs under the plugin, but %s is unset: the launcher could not tell "+
+			"which marketplace the plugin came from, so no channel entry is known to name it; start with %s=1 to push anyway",
+			version.EnvPluginID, EnvPush)
+	case pluginVersion != "" && d.PluginID == "":
+		d.Reason = fmt.Sprintf("%s is not <plugin>@<marketplace>: no channel entry is known to name this plugin",
+			version.EnvPluginID)
+	default:
+		found := detectPush(read, ppid, launch{server: name, pluginID: d.PluginID})
+		d.On, d.Reason = found.On, found.Reason
 	}
-	l := launch{server: name}
-	if strings.TrimSpace(getenv(version.EnvPluginVersion)) != "" {
-		id := strings.TrimSpace(getenv(version.EnvPluginID))
-		switch {
-		case id == "":
-			return PushDecision{Reason: fmt.Sprintf("this adapter runs under the plugin, but %s is unset: the launcher could not tell "+
-				"which marketplace the plugin came from, so no channel entry is known to name it; start with %s=1 to push anyway",
-				version.EnvPluginID, EnvPush)}, nil
-		case !validPluginID(id):
-			return PushDecision{Reason: fmt.Sprintf("%s is not <plugin>@<marketplace>: no channel entry is known to name this plugin",
-				version.EnvPluginID)}, nil
-		}
-		l.pluginID = id
-	}
-	return detectPush(read, ppid, l), nil
+	return d, nil
 }
 
 // launch is how the adapter was started, as far as the channel entries go:

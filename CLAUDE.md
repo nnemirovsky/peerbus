@@ -39,7 +39,11 @@ before changing behaviour. Do not duplicate the protocol here.
   paths, the header values, the limits, `DefaultSource`, the `from` words).
   A value the broker and a client must agree on is defined here, once.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
-  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile).
+  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
+  `Dev`, the version of an unstamped build) and the launch variables the CLI
+  and the cc adapter both read: `EnvPluginVersion` and `EnvPluginID` (set by
+  the plugin's launcher, read through `Plugin`, which trims them, so a blank
+  value is unset for both), `EnvServerName` and `DefaultServerName`.
 - `internal/hmac` — HMAC-SHA256 sign/verify over bytes; `MinSecretLen = 32`.
 - `internal/sshsig` — the OpenSSH `sshsig` blob with the namespace `peerbus`:
   `Sign`, `Parse`, `Sig.Verify`, `Fingerprint`, and the two refusal classes

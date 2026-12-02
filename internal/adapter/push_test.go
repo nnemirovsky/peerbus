@@ -314,13 +314,13 @@ func TestDecidePush_Detection(t *testing.T) {
 		},
 		{
 			"server name override",
-			map[string]string{EnvServerName: "notes"},
+			map[string]string{version.EnvServerName: "notes"},
 			[][]string{argv("claude --dangerously-load-development-channels server:notes")},
 			true, "channel flag found",
 		},
 		{
 			"server name override: the default name is another server",
-			map[string]string{EnvServerName: "notes"},
+			map[string]string{version.EnvServerName: "notes"},
 			[][]string{argv("claude --dangerously-load-development-channels server:peerbus")},
 			false, `does not name the server "notes"`,
 		},
@@ -531,9 +531,9 @@ func TestDecidePush_Env(t *testing.T) {
 		{"no detection on this platform", nil, nil, false, "detection is not available on this platform", ""},
 		{"a bad value", map[string]string{EnvPush: "maybe"}, flagged, false, "", `PEERBUS_PUSH must be`},
 		{"a bad value is not detected around", map[string]string{EnvPush: "2"}, nil, false, "", `got "2"`},
-		{"a bad server name", map[string]string{EnvServerName: "my server"}, flagged, false, "", "PEERBUS_SERVER_NAME"},
-		{"a server name with a colon", map[string]string{EnvServerName: "server:peerbus"}, flagged, false, "", "PEERBUS_SERVER_NAME"},
-		{"a bad server name does not matter when push is forced", map[string]string{EnvPush: "1", EnvServerName: "a b"}, flagged, true, "PEERBUS_PUSH=1", ""},
+		{"a bad server name", map[string]string{version.EnvServerName: "my server"}, flagged, false, "", "PEERBUS_SERVER_NAME"},
+		{"a server name with a colon", map[string]string{version.EnvServerName: "server:peerbus"}, flagged, false, "", "PEERBUS_SERVER_NAME"},
+		{"a bad server name does not matter when push is forced", map[string]string{EnvPush: "1", version.EnvServerName: "a b"}, flagged, true, "PEERBUS_PUSH=1", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -562,11 +562,11 @@ func TestDetectPush_StopsAtTheTop(t *testing.T) {
 		reads++
 		return 0, []string{"init"}, nil
 	}
-	if got := detectPush(read, 1, launch{server: DefaultServerName}); got.On || reads != 1 {
+	if got := detectPush(read, 1, launch{server: version.DefaultServerName}); got.On || reads != 1 {
 		t.Fatalf("decision = %+v after %d reads, want push off after one", got, reads)
 	}
 	reads = 0
-	if got := detectPush(read, 0, launch{server: DefaultServerName}); got.On || reads != 0 {
+	if got := detectPush(read, 0, launch{server: version.DefaultServerName}); got.On || reads != 0 {
 		t.Fatalf("decision = %+v after %d reads, want push off with none", got, reads)
 	}
 }

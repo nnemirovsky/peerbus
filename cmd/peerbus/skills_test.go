@@ -446,7 +446,7 @@ func knownVariables(t *testing.T, root string) map[string]bool {
 	for _, v := range []string{
 		cli.EnvConfigDir, cli.EnvURL, cli.EnvToken, cli.EnvHMACSecret, cli.EnvSession,
 		cli.EnvSSHKey, cli.EnvAccept, cli.EnvGitHubAPIURL,
-		adapter.EnvPush, adapter.EnvServerName, version.EnvPluginVersion, version.EnvPluginID,
+		adapter.EnvPush, version.EnvServerName, version.EnvPluginVersion, version.EnvPluginID,
 	} {
 		known[v] = true
 	}

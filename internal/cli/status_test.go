@@ -382,6 +382,23 @@ func TestStatusVersions(t *testing.T) {
 			},
 		},
 		{
+			// the adapter reads the variable the same way: blank is unset
+			name: "a blank plugin version under a dev binary reads as none", binary: version.Dev, plugin: " ", brokerVersion: "1.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"", "none", "not running under the plugin"},
+				Binary: statusVersion{version.Dev, "dev", ""},
+				Broker: statusVersion{"1.0.0", "dev", "a development build is involved"},
+			},
+		},
+		{
+			name: "a padded plugin version is trimmed", binary: "1.0.0", plugin: " 1.0.0\t", brokerVersion: "1.0.0",
+			want: statusVersions{
+				Plugin: statusVersion{"1.0.0", "ok", "matches the binary"},
+				Binary: statusVersion{"1.0.0", "ok", ""},
+				Broker: statusVersion{"1.0.0", "ok", "matches the binary"},
+			},
+		},
+		{
 			name: "dev broker", binary: "1.0.0", plugin: "1.0.0", brokerVersion: version.Dev,
 			want: statusVersions{
 				Plugin: statusVersion{"1.0.0", "ok", "matches the binary"},

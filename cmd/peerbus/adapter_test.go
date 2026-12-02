@@ -436,7 +436,9 @@ func TestAdapterCCPushOff(t *testing.T) {
 
 // TestAdapterStartLogPluginVersion: the push line of the start log carries
 // plugin_version and plugin_id when the launcher set the variables, and no
-// such attribute without them; plugin_id only under the plugin.
+// such attribute without them; plugin_id only under the plugin, and only an
+// id that is <plugin>@<marketplace>: the line logs what the push decision
+// parsed, never a malformed value.
 func TestAdapterStartLogPluginVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -448,6 +450,8 @@ func TestAdapterStartLogPluginVersion(t *testing.T) {
 		{"the launcher could not tell the id", "0.4.0", "", true, false},
 		{"unset", "", "", false, false},
 		{"an id without the plugin version", "", "peerbus@peerbus", false, false},
+		{"a malformed id is never repeated", "0.4.0", "peerbus-no-marketplace", true, false},
+		{"a blank plugin version is unset", " ", "peerbus@peerbus", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := brokertest.New(t)

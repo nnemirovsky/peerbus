@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -20,16 +21,6 @@ const (
 	hostStdio  = "stdio"
 	hostRemote = "remote"
 )
-
-// defaultServerName is the key of the server in the printed config. The cc
-// adapter's channel flag names it, so a different key must be told to the
-// adapter (envServerName).
-const defaultServerName = "peerbus"
-
-// envServerName is the variable that tells the cc adapter the key of its
-// server in the host's config (adapter.EnvServerName; cli does not import
-// adapter).
-const envServerName = "PEERBUS_SERVER_NAME"
 
 // serverNamePattern is what a server key may be: a bare TOML key, and a
 // subset of what the push detection takes.
@@ -60,7 +51,7 @@ type mcpServer struct {
 func (a *app) mcpConfig(_ context.Context, args []string) error {
 	fs := a.commandFlags("mcp-config")
 	session := fs.String("session", "", "session name (default: the resolved session)")
-	name := fs.String("name", defaultServerName, "key of the server in the config")
+	name := fs.String("name", version.DefaultServerName, "key of the server in the config")
 	pos, err := parseMixed(fs, args, 1)
 	if err != nil {
 		return err
@@ -101,8 +92,8 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 		}
 		if host == hostStdio {
 			adapterName = "generic"
-		} else if *name != defaultServerName {
-			env[envServerName] = *name
+		} else if *name != version.DefaultServerName {
+			env[version.EnvServerName] = *name
 		}
 		out, err = jsonServers(*name, mcpServer{Command: cmd, Args: []string{"adapter", "--adapter=" + adapterName}, Env: env})
 		if err != nil {
@@ -110,7 +101,7 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 		}
 		if host == hostClaude {
 			_, _ = fmt.Fprintf(a.stderr(), "%s: note: not needed with the plugin; two servers named %s would both run\n",
-				programName, defaultServerName)
+				programName, version.DefaultServerName)
 		}
 	case hostCodex:
 		cmd, err := a.binaryPath()

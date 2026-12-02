@@ -229,7 +229,7 @@ func (a *app) statusVersions(b statusBroker) statusVersions {
 		v.Binary.State = versionDev
 	}
 
-	plugin := a.getenv(version.EnvPluginVersion)
+	plugin, _ := version.Plugin(a.getenv)
 	switch {
 	case plugin == "" || (bin != version.Dev && plugin != bin):
 		v.Plugin = statusVersion{State: versionNone, Note: "not running under the plugin"}

@@ -12,11 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/adapter"
 	"github.com/nnemirovsky/peerbus/internal/cli"
-	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // envName is the variable of peerbus v1 that named the adapter. v2 names a
@@ -89,11 +87,11 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 			state = "on"
 		}
 		attrs := []any{"because", push.Reason}
-		if v := strings.TrimSpace(getenv(version.EnvPluginVersion)); v != "" {
-			attrs = append(attrs, "plugin_version", v)
-			if id := strings.TrimSpace(getenv(version.EnvPluginID)); id != "" {
-				attrs = append(attrs, "plugin_id", id)
-			}
+		if push.PluginVersion != "" {
+			attrs = append(attrs, "plugin_version", push.PluginVersion)
+		}
+		if push.PluginID != "" {
+			attrs = append(attrs, "plugin_id", push.PluginID)
 		}
 		logger.Info("push is "+state+" for this session", attrs...)
 	}
