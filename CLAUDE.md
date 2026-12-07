@@ -92,7 +92,9 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`
   (which treats `webhook_active` as final, like a refused token),
   `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
-  of every retry loop) and `BrokerLogin` (the login a client works as).
+  of every retry loop), `BrokerLogin` (the login a client works as) and
+  `Endpoint` (the URL of an API path under a broker address, which
+  `mcp-config remote` uses too).
 - `internal/cli` — the client commands, config files and the config lock;
   `cli.Dial`, the start-up every client process shares.
 - `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and

@@ -20,6 +20,9 @@ claude mcp add --transport http peerbus https://broker.example/mcp \
 `.mcp.json` block, with the address of the broker you are logged in to and the
 token as a `${PEERBUS_TOKEN}` reference that Claude Code expands from its
 environment; it needs a resolved broker address and prints no token. The
+`url` is `/mcp` under the broker address's own path, with its query and
+fragment dropped, as every other command builds a broker URL; an address that
+is no http or https URL with a host is exit 2. The
 `peerbus-setup` skill of the [Claude Code plugin](claude-plugin.md) runs it for
 you.
 

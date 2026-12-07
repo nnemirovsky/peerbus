@@ -90,17 +90,30 @@ func (c *Client) callTimeout() time.Duration {
 // endpoint returns the full URL of an API path, or an error for a BaseURL
 // that is not an http or https address.
 func (c *Client) endpoint(path string) (string, error) {
-	u, err := url.Parse(c.BaseURL)
+	target, err := Endpoint(c.BaseURL, path)
 	if err != nil {
-		return "", errors.New("client: the broker address is not a URL")
+		return "", fmt.Errorf("client: %w", err)
+	}
+	return target, nil
+}
+
+// Endpoint returns the URL of path under the broker address base: base must
+// be an http or https URL with a host, its query and fragment are dropped
+// and path goes after its own path, less any trailing slash. Every client
+// surface that names a broker URL builds it here, so an address that works
+// for one works the same for all.
+func Endpoint(base, path string) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", errors.New("the broker address is not a URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("client: the broker address %q must start with http:// or https://", c.BaseURL)
+		return "", fmt.Errorf("the broker address %q must start with http:// or https://", base)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("client: the broker address %q has no host", c.BaseURL)
+		return "", fmt.Errorf("the broker address %q has no host", base)
 	}
-	u.RawQuery, u.Fragment = "", ""
+	u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = "", "", "", false
 	u.Path = strings.TrimRight(u.Path, "/") + path
 	return u.String(), nil
 }

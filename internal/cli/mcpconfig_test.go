@@ -187,6 +187,10 @@ func TestMCPConfigRefusals(t *testing.T) {
 		{"empty name", nil, []string{"claude", "--name", ""}, "--name"},
 		{"name too long", nil, []string{"claude", "--name", strings.Repeat("a", 65)}, "--name"},
 		{"remote without a broker", func(e *cliEnv) { delete(e.vars, EnvURL) }, []string{"remote", "--session", "r"}, "no broker address"},
+		{"remote, broker without a scheme", func(e *cliEnv) { e.set(EnvURL, "broker.example") }, []string{"remote", "--session", "r"}, "must start with http:// or https://"},
+		{"remote, broker of another scheme", func(e *cliEnv) { e.set(EnvURL, "ftp://broker.example") }, []string{"remote", "--session", "r"}, "must start with http:// or https://"},
+		{"remote, broker without a host", func(e *cliEnv) { e.set(EnvURL, "https:///peerbus") }, []string{"remote", "--session", "r"}, "has no host"},
+		{"remote, broker that is no URL", func(e *cliEnv) { e.set(EnvURL, "https://broker.example/%zz") }, []string{"remote", "--session", "r"}, "not a URL"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -283,13 +287,19 @@ func TestForwardedEnvIsRead(t *testing.T) {
 }
 
 // TestMCPConfigRemoteURL: the /mcp path goes under the broker's own path,
-// with or without a trailing slash.
+// with or without a trailing slash, and the query and the fragment are
+// dropped, the way every other command builds a broker URL.
 func TestMCPConfigRemoteURL(t *testing.T) {
 	for _, tc := range []struct{ broker, want string }{
 		{"https://broker.example", "https://broker.example/mcp"},
 		{"https://broker.example/", "https://broker.example/mcp"},
+		{"http://127.0.0.1:47821", "http://127.0.0.1:47821/mcp"},
 		{"https://broker.example/peerbus", "https://broker.example/peerbus/mcp"},
 		{"https://broker.example/peerbus/", "https://broker.example/peerbus/mcp"},
+		{"https://broker.example/peerbus?view=1", "https://broker.example/peerbus/mcp"},
+		{"https://broker.example/peerbus#overview", "https://broker.example/peerbus/mcp"},
+		{"https://broker.example/peerbus?view=1#overview", "https://broker.example/peerbus/mcp"},
+		{"https://broker.example/peerbus/?", "https://broker.example/peerbus/mcp"},
 	} {
 		env := mcpEnv(t)
 		env.set(EnvURL, tc.broker)

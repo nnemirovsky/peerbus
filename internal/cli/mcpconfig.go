@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -113,9 +114,13 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 		if r.URL == "" {
 			return usagef("%s", hintNoBroker)
 		}
+		target, err := client.Endpoint(r.URL, wire.PathMCP)
+		if err != nil {
+			return usagef("%v", err)
+		}
 		out, err = jsonServers(*name, mcpServer{
 			Type: "http",
-			URL:  strings.TrimRight(r.URL, "/") + "/mcp",
+			URL:  target,
 			Headers: map[string]string{
 				"Authorization":    "Bearer ${" + EnvToken + "}",
 				wire.HeaderSession: r.Session,

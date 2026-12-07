@@ -372,7 +372,7 @@ env_vars = ["PEERBUS_CONFIG_DIR", "PEERBUS_URL", "PEERBUS_TOKEN", "PEERBUS_HMAC_
 ```
 
 - `stdio` (any MCP host that reads the `mcpServers` shape); session required; the `claude` shape with `--adapter=generic`, no stderr note.
-- `remote`; needs a resolved broker address (exit 2 otherwise) and a session; the token stays a `${PEERBUS_TOKEN}` reference that Claude Code expands from the environment:
+- `remote`; needs a resolved broker address (exit 2 otherwise) and a session; the token stays a `${PEERBUS_TOKEN}` reference that Claude Code expands from the environment. The `url` comes from `client.Endpoint(brokerURL, wire.PathMCP)`, the function `client.endpoint` uses for every API path: the address must be an http or https URL with a host (exit 2 otherwise), its query and fragment are dropped, and `/mcp` goes after its path less a trailing slash (`https://broker.example/peerbus/?view=1#top` gives `https://broker.example/peerbus/mcp`). (Review fix: the URL was the raw address plus `/mcp`, so a query or fragment swallowed the path and an address with no scheme was printed.)
 
 ```json
 {
@@ -389,7 +389,7 @@ env_vars = ["PEERBUS_CONFIG_DIR", "PEERBUS_URL", "PEERBUS_TOKEN", "PEERBUS_HMAC_
 }
 ```
 
-Exit 2 for an unknown host, a missing required session, an invalid session or name, a missing broker address (`remote`). It does not duplicate `session use` or `webhook set`: it changes nothing.
+Exit 2 for an unknown host, a missing required session, an invalid session or name, a missing broker address or one that is no http or https URL with a host (`remote`). It does not duplicate `session use` or `webhook set`: it changes nothing.
 
 ### Canonical instructions and the generator
 
@@ -548,6 +548,7 @@ Commit: `feat(cli): print the mcp server config for a host`
 - [x] `peerbus mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]` per "`peerbus mcp-config`": absolute command path with the `LookPath` same-file preference, session resolution and validation, `PEERBUS_SERVER_NAME` for another `--name` (claude), the stderr note (claude), TOML escaping and `env_vars` from `cli.forwardedEnv` (codex), `${PEERBUS_TOKEN}` reference and the resolved broker URL plus `/mcp` (remote), no token and no `PEERBUS_PUSH` ever
 - [x] tests: one golden per host with and without a session (bytes, LF); a windows-style path in the codex output; the `LookPath` result used only when it is the same file; the claude note on stderr and stdout clean; exit 2 for an unknown host, a missing session for codex/stdio/remote, an invalid session, a `--name` outside `[A-Za-z0-9_-]{1,64}`, remote without a broker; the outputs parse (JSON, and TOML by a minimal check of the four keys); every `PEERBUS_` name of `forwardedEnv` is a variable the client reads; no output contains the stored token or a value of a forwarded variable; `PEERBUS_PUSH` appears in none
 - [x] run `go test -race -count=1 ./internal/cli/...` - must pass before task 6
+- [x] ➕ review fix (phase 4): `remote` builds its `url` with `client.Endpoint` (shared with `client.endpoint`): `/mcp` under the broker's path, query and fragment dropped, exit 2 for an address that is no http or https URL with a host; `TestMCPConfigRemoteURL` rows with a query, a fragment and both, `TestMCPConfigRefusals` rows for no scheme, another scheme, no host and no URL, `TestEndpoint` in `internal/client`
 
 ### Task 6: Commands as data and honest usage lines (chunk A gate)
 

@@ -495,10 +495,11 @@ link survives an upgrade). `--name` is the server key (default `peerbus`,
 | `claude` | a project `.mcp.json` for the `cc` adapter, for Claude Code without the plugin (on Windows, say). Stderr adds "not needed with the plugin; two servers named peerbus would both run". A `--name` other than `peerbus` adds `PEERBUS_SERVER_NAME`, so the channel flag still matches | optional |
 | `codex` | a `[mcp_servers.peerbus]` block for `~/.codex/config.toml` with the `generic` adapter | required |
 | `stdio` | the `mcpServers` shape with the `generic` adapter, for any other MCP host | required |
-| `remote` | the `http` entry of the broker's remote MCP, with `Authorization: Bearer ${PEERBUS_TOKEN}` (a reference the host expands) and `X-Peerbus-Session` | required, and a broker address |
+| `remote` | the `http` entry of the broker's remote MCP, with `Authorization: Bearer ${PEERBUS_TOKEN}` (a reference the host expands) and `X-Peerbus-Session`. The `url` is built like every other broker URL of the client: `/mcp` goes under the broker address's own path (less a trailing slash), and its query and fragment are dropped | required, and a broker address |
 
 Exit 2 for an unknown host, a missing or invalid session or name, or (for
-`remote`) a missing broker address.
+`remote`) a missing broker address or one that is no http or https URL with a
+host.
 
 Codex passes a stdio server only an allowlist of variables, so the `codex`
 block forwards the client's by name with `env_vars` (names only, never
