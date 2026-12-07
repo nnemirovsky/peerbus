@@ -75,6 +75,29 @@ installed() {
 	return 1
 }
 
+# on_path prints the first peerbus binary of an absolute PATH entry. A
+# relative entry names a file of the directory the launcher runs in, and the
+# `command -v` of some shells (bash, the sh of macOS) reports such a binary
+# with an absolute path, so PATH is walked here and not asked.
+on_path() {
+	on_path_rest=${PATH:-}
+	while [ -n "$on_path_rest" ]; do
+		on_path_dir=${on_path_rest%%:*}
+		case $on_path_rest in
+		*:*) on_path_rest=${on_path_rest#*:} ;;
+		*) on_path_rest= ;;
+		esac
+		is_abs "$on_path_dir" || continue
+		for on_path_exe in peerbus peerbus.exe; do
+			if [ -f "$on_path_dir/$on_path_exe" ] && [ -x "$on_path_dir/$on_path_exe" ]; then
+				printf '%s\n' "$on_path_dir/$on_path_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
 # the plugin's launcher refuses a relative PEERBUS_INSTALL_DIR, so it is
 # refused here too, whether or not --dir is given
 [ -z "${PEERBUS_INSTALL_DIR:-}" ] || is_abs "$PEERBUS_INSTALL_DIR" ||
@@ -217,10 +240,10 @@ if [ -n "${PEERBUS_BIN:-}" ]; then
 		printf 'PEERBUS_BIN=%s is not an absolute path, which the plugin refuses: set PEERBUS_BIN=%s or unset it where Claude Code is launched\n' "$PEERBUS_BIN" "$target"
 	fi
 else
-	if found=$(installed); then
+	if found=$(installed) || found=$(on_path); then
 		plugin=$(abs "$found")
 	fi
-	if [ -z "$plugin" ] && [ "$first" != "$target" ]; then
+	if [ -z "$plugin" ]; then
 		printf 'the plugin does not look in %s: set PEERBUS_INSTALL_DIR=%s (or PEERBUS_BIN=%s) where Claude Code is launched\n' "$dir" "$dir" "$target"
 	elif [ -n "$plugin" ] && [ "$plugin" != "$target" ]; then
 		printf 'the plugin runs %s first, not %s: set PEERBUS_INSTALL_DIR=%s where Claude Code is launched\n' "$plugin" "$target" "$dir"

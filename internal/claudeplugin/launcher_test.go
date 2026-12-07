@@ -739,7 +739,7 @@ func shellFunc(t *testing.T, path, name string) string {
 // notes say what the launcher does; each copy must be the launcher's text, or
 // a change to the launcher would leave the notes stale without a word.
 func TestScriptsShareFunctions(t *testing.T) {
-	for _, name := range []string{"is_abs", "manifest_version", "installed"} {
+	for _, name := range []string{"is_abs", "manifest_version", "installed", "on_path"} {
 		fn := shellFunc(t, filepath.Join(repoRoot, "scripts", "peerbus"), name)
 		if other := shellFunc(t, filepath.Join(repoRoot, "scripts", "install.sh"), name); other != fn {
 			t.Errorf("install.sh has another %s:\n%s\nthe launcher's:\n%s", name, other, fn)

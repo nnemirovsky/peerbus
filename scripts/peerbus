@@ -107,6 +107,29 @@ installed() {
 	return 1
 }
 
+# on_path prints the first peerbus binary of an absolute PATH entry. A
+# relative entry names a file of the directory the launcher runs in, and the
+# `command -v` of some shells (bash, the sh of macOS) reports such a binary
+# with an absolute path, so PATH is walked here and not asked.
+on_path() {
+	on_path_rest=${PATH:-}
+	while [ -n "$on_path_rest" ]; do
+		on_path_dir=${on_path_rest%%:*}
+		case $on_path_rest in
+		*:*) on_path_rest=${on_path_rest#*:} ;;
+		*) on_path_rest= ;;
+		esac
+		is_abs "$on_path_dir" || continue
+		for on_path_exe in peerbus peerbus.exe; do
+			if [ -f "$on_path_dir/$on_path_exe" ] && [ -x "$on_path_dir/$on_path_exe" ]; then
+				printf '%s\n' "$on_path_dir/$on_path_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
 # 2. the binary, the first candidate that exists; a relative PEERBUS_BIN or
 # PEERBUS_INSTALL_DIR is refused, like a relative PATH result, because it
 # would name a file of whatever directory the launcher is started in
@@ -122,10 +145,7 @@ else
 		die "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it, or run /peerbus:peerbus-setup"
 	bin=$(installed) || bin=
 	if [ -z "$bin" ]; then
-		found=$(command -v peerbus 2>/dev/null) || found=
-		case $found in
-		/*) [ -f "$found" ] && [ -x "$found" ] && bin=$found ;;
-		esac
+		bin=$(on_path) || bin=
 	fi
 	if [ -z "$bin" ]; then
 		# shellcheck disable=SC2088 # the words of the message, not a path to expand
