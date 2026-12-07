@@ -309,15 +309,16 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 		}
 	}
 	if !s.Exists {
-		s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, r.Session)
+		s.gone(r.Session)
 		return
 	}
-	a.statusWebhook(ctx, s, c, r.Session)
+	if !a.statusWebhook(ctx, s, c, r.Session) {
+		return
+	}
 	subs, err := c.Subscriptions(ctx, wire.SessionRequest{Session: r.Session})
-	var we *wire.Error
 	switch {
-	case errors.As(err, &we) && we.Code == wire.CodeUnknownSession:
-		s.Exists, s.Error = false, we.Message
+	case wire.IsCode(err, wire.CodeUnknownSession):
+		s.gone(r.Session)
 	case err != nil:
 		s.Error, s.LookupFailed = err.Error(), true
 	default:
@@ -325,19 +326,35 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	}
 }
 
-// statusWebhook adds the webhook of the session to the session part. A
-// session without one is no problem, and neither is a broker older than
-// webhooks, which answers not_found for the path; a webhook the broker cannot
-// show is reported as an error of the part.
-func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) {
+// gone records that the session is not on the broker: the session list does
+// not name it, or a later call of the lookup answered unknown_session because
+// it was deleted in between. What an earlier call left (the list's sink, a
+// webhook read that failed) no longer describes anything, so it is dropped
+// and the mode reads no-session, not broker-unreachable.
+func (s *statusSession) gone(session string) {
+	s.Exists, s.Attached, s.Sink, s.Webhook, s.LookupFailed = false, false, "", nil, false
+	s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, session)
+}
+
+// statusWebhook adds the webhook of the session to the session part and says
+// whether the session is still there. A session without a webhook is no
+// problem, and neither is a broker older than webhooks, which answers
+// not_found for the path; unknown_session means the session was deleted since
+// the list; a webhook the broker cannot show for another reason is reported
+// as an error of the part.
+func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) bool {
 	reply, err := c.WebhookShow(ctx, wire.SessionRequest{Session: session})
 	switch {
 	case err == nil:
 		s.Webhook = &reply.Webhook
+	case wire.IsCode(err, wire.CodeUnknownSession):
+		s.gone(session)
+		return false
 	case wire.IsCode(err, wire.CodeUnknownWebhook), wire.IsCode(err, wire.CodeNotFound):
 	default:
 		s.Error, s.LookupFailed = "cannot read the webhook: "+err.Error(), true
 	}
+	return true
 }
 
 // statusPins counts the keys pinned for the resolved broker, as Dial reads

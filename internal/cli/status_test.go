@@ -478,6 +478,65 @@ func TestStatusOlderBroker(t *testing.T) {
 	}
 }
 
+// TestStatusSessionGoneDuringLookup: a session deleted after the session list
+// named it answers unknown_session to the calls that follow. That is the
+// session gone, not a lookup that may pass: the mode reads no-session, also
+// when an earlier call of the lookup failed for a reason that may pass.
+func TestStatusSessionGoneDuringLookup(t *testing.T) {
+	tests := []struct {
+		name string
+		// webhookFails makes the webhook read fail with internal, so the
+		// deletion is seen at the subscriptions
+		webhookFails bool
+	}{
+		{name: "seen at the webhook"},
+		{name: "seen at the subscriptions after a failed webhook read", webhookFails: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := brokertest.New(t)
+			target, err := url.Parse(b.URL())
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			alice := client.New(b.URL(), b.Token("alice"))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == wire.PathWebhookShow {
+					// deleted between the list and the webhook read
+					if err := alice.SessionDelete(r.Context(), wire.SessionRequest{Session: "laptop"}); err != nil {
+						http.Error(w, err.Error(), http.StatusBadGateway)
+						return
+					}
+					if tt.webhookFails {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusInternalServerError)
+						_ = json.NewEncoder(w).Encode(wire.ErrorReply{Error: &wire.Error{Code: wire.CodeInternal, Message: "try again"}})
+						return
+					}
+				}
+				proxy.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			env := newCLIEnv(t)
+			env.stdin = b.Token("alice")
+			runCLI(t, env, "login", "--url", srv.URL).wantCode(t, 0)
+			ensureSession(t, b, "laptop")
+			env.set(EnvSession, "laptop")
+
+			rep := statusJSON(t, env)
+			s := rep.Session
+			if s.Exists || s.LookupFailed || s.Webhook != nil || s.Sink != "" ||
+				!strings.Contains(s.Error, "alice/laptop does not exist on the broker") {
+				t.Fatalf("session deleted during the lookup = %+v", s)
+			}
+			if rep.Mode != modeNoSession {
+				t.Fatalf("mode = %q, want %q", rep.Mode, modeNoSession)
+			}
+		})
+	}
+}
+
 // TestStatusPrintsNoBrokerStringRaw: what a broker says (its version, its
 // provider) can start no line of its own and reach a terminal with no control
 // character in the human form.

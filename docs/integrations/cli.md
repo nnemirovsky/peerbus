@@ -216,7 +216,8 @@ a reader does not parse strings: `broker.incompatible` (another protocol, or a
 404 from `/v2/info`), `identity.refused` (`unauthorized` or `forbidden` from
 `whoami`), `identity.check_failed` (`whoami` failed for a reason that may pass)
 and `session.lookup_failed` (the session could not be looked up for a reason
-that may pass). `broker.reachable` is false only for a network error, a
+that may pass; an `unknown_session` answer at any step of the lookup is the
+session gone, `exists` false, never a lookup failure). `broker.reachable` is false only for a network error, a
 timeout or a status other than 404.
 
 The `ssh_key` setting is shown only when it is a fingerprint or names a file.
