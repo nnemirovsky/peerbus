@@ -758,7 +758,11 @@ func TestIsAbs(t *testing.T) {
 		t.Skip("sh is not on PATH")
 	}
 	// the stand-in uname is a function, so no program of PATH answers
-	script := "uname() { printf '%s\\n' \"$PB_UNAME\"; }\n" + fn + "is_abs \"$PB_PATH\"\n"
+	// The script goes in a file, as the launcher does: passed with -c, the
+	// command line of an MSYS or Cygwin sh would turn the pattern's "\\" into
+	// one backslash before the shell read it.
+	script := filepath.Join(t.TempDir(), "is_abs.sh")
+	write(t, script, "uname() { printf '%s\\n' \"$PB_UNAME\"; }\n"+fn+"is_abs \"$PB_PATH\"\n", 0o644)
 	unames := []string{"Linux", "Darwin", "MINGW64_NT-10.0-19045", "MSYS_NT-10.0-19045", "CYGWIN_NT-10.0-19045"}
 	for _, tc := range []struct {
 		path           string
@@ -781,7 +785,7 @@ func TestIsAbs(t *testing.T) {
 			if u != "Linux" && u != "Darwin" {
 				want = tc.windows
 			}
-			cmd := exec.Command(sh, "-c", script)
+			cmd := exec.Command(sh, script)
 			cmd.Env = append(os.Environ(), "PB_UNAME="+u, "PB_PATH="+tc.path)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError

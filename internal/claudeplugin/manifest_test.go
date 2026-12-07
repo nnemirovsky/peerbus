@@ -210,6 +210,8 @@ func TestGitattributesKeepsPluginFilesLF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// a windows checkout gives .gitattributes itself CRLF line ends
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	for _, rule := range []string{
 		"scripts/* text eol=lf",
 		"skills/** text eol=lf",
@@ -217,7 +219,7 @@ func TestGitattributesKeepsPluginFilesLF(t *testing.T) {
 		"docs/integrations/agents-snippet.md text eol=lf",
 		"internal/claudeplugin/*.tmpl text eol=lf",
 	} {
-		if !strings.Contains(string(raw), rule+"\n") {
+		if !strings.Contains(text, rule+"\n") {
 			t.Errorf(".gitattributes lacks %q", rule)
 		}
 	}
