@@ -1,2 +1,10 @@
 # Test data is compared byte for byte: never convert its line endings.
 **/testdata/** -text
+
+# The plugin's scripts run under sh and must stay LF; the rendered files are
+# compared byte for byte with what the embedded template makes, on windows too.
+scripts/* text eol=lf
+skills/** text eol=lf
+.claude-plugin/* text eol=lf
+docs/integrations/agents-snippet.md text eol=lf
+internal/claudeplugin/*.tmpl text eol=lf

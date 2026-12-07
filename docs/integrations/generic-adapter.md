@@ -26,6 +26,18 @@ The adapter needs a broker address, a token and a session name. It reads them
 from the environment, or else from the login that `peerbus login` stored and
 the directory binding that `peerbus session use` made.
 
+`peerbus mcp-config stdio --session NAME` prints this config with the absolute
+path of the binary. For Codex, `peerbus mcp-config codex --session NAME` prints
+a block for `~/.codex/config.toml`. Codex passes a stdio server only an
+allowlist of variables, so the block lists the client's settings by name in
+`env_vars` (`PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
+`PEERBUS_HMAC_SECRET`, `PEERBUS_SSH_KEY`, `PEERBUS_ACCEPT`,
+`PEERBUS_GITHUB_API_URL`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME`, `APPDATA`), never
+their values; put the token in the environment Codex runs in. Put the rules of
+[`agents-snippet.md`](agents-snippet.md) into the agent's `AGENTS.md`. Both
+configs are also offered by the `peerbus-setup` skill of the
+[Claude Code plugin](claude-plugin.md).
+
 ```json
 {
   "mcpServers": {
@@ -88,7 +100,7 @@ with the old session; the adapter logs that on stderr. Subscribe again.
 | `bus_unsubscribe` | `topic` | stop receiving a topic; a later subscribe starts over |
 | `bus_topics` | `prefix?` | list topics |
 | `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` (a push sink follows it: a connected stream or an active webhook, so not necessarily a live agent), `sink` (`stream`, `webhook`, or absent) and `last_seen_at`. Only sessions that are attached or were seen in the last 24 hours are listed, as `peerbus peers` lists them |
-| `bus_drain` | none | return the messages that arrived since the last drain |
+| `bus_drain` | `limit?` | return the messages that arrived since the last drain, at most `limit` of them |
 
 `body` is any JSON value. A tool failure is an MCP result with `isError: true`
 and the reason as text, so the model can react.
@@ -139,7 +151,12 @@ The server sends the peerbus rules text in the MCP `instructions` field.
 1. acknowledges what the previous drain returned (the host came back, so that
    batch counts as consumed);
 2. pulls unread records page by page, until the broker says nothing is left or
-   the drain has reached its limit: 500 records, or 1 MiB of payload;
+   the drain has reached its limit: 500 records (or the `limit` the host
+   passed, when that is smaller), or 1 MiB of payload. A negative `limit` is
+   an in-band tool error, and 0 or none is the adapter's own bound. A host
+   that cuts a long tool result short passes a small `limit`, such as 5, and
+   drains again while `more` is `true`: what it was given counts as consumed
+   at the next drain, whether or not it saw all of it;
 3. checks the tier of each record, drops `invalid` ones (they are acked and
    logged to stderr), and suppresses duplicates;
 4. returns `{"messages": [...], "more": <bool>}`. `more` is `true` when the
@@ -262,8 +279,11 @@ With push on, that variant is the MCP `claude/channel` server: each message
 becomes a `notifications/claude/channel` push that creates a turn in an idle
 session, so there is no `bus_drain`. The tools are the same, minus
 `bus_drain`. Push is on only when the session loaded the server as a channel:
-`PEERBUS_PUSH=1`, or the channel flag for the server (`peerbus`, or
-`PEERBUS_SERVER_NAME`) on the nearest Claude Code process above the adapter. In any
+`PEERBUS_PUSH=1`, or `--dangerously-load-development-channels` on the nearest
+Claude Code process above the adapter, naming this adapter's entry:
+`server:peerbus` (or `server:<PEERBUS_SERVER_NAME>`) for a `.mcp.json` server,
+`plugin:<plugin>@<marketplace>` of the installed copy under the plugin.
+`--channels` never turns push on. In any
 other session (a plain `claude`, `claude -p`, the Agent SDK) the adapter has
 push off: it attaches nothing, sends no notification, and serves `bus_drain`
 exactly as the generic adapter does. Both variants share one broker, and peers

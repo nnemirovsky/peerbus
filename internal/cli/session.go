@@ -229,10 +229,11 @@ func (a *app) sessionRm(ctx context.Context, args []string) error {
 func (a *app) peers(ctx context.Context, args []string) error {
 	fs := a.commandFlags("peers")
 	all := fs.Bool("all", false, "list every session, not only the attached or recently seen ones")
+	session := fs.String("session", "", "the session to mark as you (default: the resolved session)")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
-	c, err := a.connect()
+	c, err := a.connectWith(Flags{Session: *session})
 	if err != nil {
 		return err
 	}

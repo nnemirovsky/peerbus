@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
+	"github.com/nnemirovsky/peerbus/internal/version"
 )
 
 // The push mode of the cc adapter. A session that did not load the server as
@@ -95,20 +96,27 @@ func (h *mcpHost) noticeCount() int {
 // returns it, and a second bus_drain acks it.
 func TestPushOffWithoutChannelFlag(t *testing.T) {
 	detects(t)
+	plugin := []string{version.EnvPluginVersion + "=0.4.0", version.EnvPluginID + "=peerbus@peerbus"}
 	tests := []struct {
 		name   string
+		env    []string
 		parent []string
 		reason string
 	}{
-		{"no flag", []string{"--model", "opus"}, "no channel flag on Claude Code"},
-		{"a flag for another server", []string{"--channels", "plugin:other@example-org"}, "does not name the server"},
+		{"no flag", nil, []string{"--model", "opus"}, "no channel flag on Claude Code"},
+		{"a flag for another server", nil, []string{"--dangerously-load-development-channels", "server:other"}, "does not name the server"},
+		{"channels names the server, plugin entry", nil, []string{"--channels", "plugin:peerbus@example-org"}, "only --dangerously-load-development-channels turns push on"},
+		{"channels names the server, server entry", nil, []string{"--channels", "server:peerbus"}, "only --dangerously-load-development-channels turns push on"},
+		{"a plugin entry outside the plugin", nil, []string{"--dangerously-load-development-channels", "plugin:peerbus@example-org"}, "names a plugin; this adapter runs from .mcp.json"},
+		{"the plugin from another marketplace", plugin, []string{"--dangerously-load-development-channels", "plugin:peerbus@example-org"}, "from another marketplace; this adapter is the plugin peerbus@peerbus"},
+		{"under the plugin without an id", plugin[:1], []string{"--dangerously-load-development-channels", "plugin:peerbus@peerbus"}, "PEERBUS_PLUGIN_ID is unset"},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			b := startBroker(t, withStatic("alice", "bob"))
 			alice := staticUser(t, b, "alice", "sender")
 			bob := staticUser(t, b, "bob", fmt.Sprintf("plain-%d", i))
-			h := bob.startAdapterAs("cc", nil, tc.parent)
+			h := bob.startAdapterAs("cc", tc.env, tc.parent)
 			h.waitStderr("push is off for this session")
 			h.waitStderr(tc.reason)
 			requireDrainAdapter(t, alice, bob, h)
@@ -172,9 +180,9 @@ func TestPushDetectedFromChannelFlag(t *testing.T) {
 		parent []string
 	}{
 		{"development flag, server entry", nil, []string{"--dangerously-load-development-channels", "server:peerbus"}},
-		{"channels flag, plugin entry, equals form", nil, []string{"--channels=plugin:peerbus@example-org"}},
-		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--channels", "server:other", "server:notes"}},
-		{"through a wrapper", nil, []string{"--channels", "server:peerbus", "--exec", wrapperBin, "--profile", "work"}},
+		{"development flag, plugin entry under the plugin, equals form", []string{version.EnvPluginVersion + "=0.4.0", version.EnvPluginID + "=peerbus@example-org"}, []string{"--dangerously-load-development-channels=plugin:peerbus@example-org"}},
+		{"another server name", []string{"PEERBUS_SERVER_NAME=notes"}, []string{"--dangerously-load-development-channels", "server:other", "server:notes"}},
+		{"through a wrapper", nil, []string{"--dangerously-load-development-channels", "server:peerbus", "--exec", wrapperBin, "--profile", "work"}},
 	}
 	for i, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

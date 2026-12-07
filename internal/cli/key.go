@@ -160,7 +160,7 @@ func createExclusive(path string, data []byte, mode os.FileMode) error {
 
 // keyShow implements `peerbus key show`.
 func (a *app) keyShow(ctx context.Context, args []string) error {
-	fs := a.commandFlags("key")
+	fs := a.flagSet("key show", "key show")
 	if err := parse(fs, args); err != nil {
 		return err
 	}

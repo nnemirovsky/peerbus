@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "peerbus": {
+      "command": "/home/alice/.local/bin/peerbus",
+      "args": [
+        "adapter",
+        "--adapter=cc"
+      ],
+      "env": {
+        "PEERBUS_SESSION": "laptop"
+      }
+    }
+  }
+}

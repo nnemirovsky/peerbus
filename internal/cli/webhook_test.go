@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,10 @@ import (
 // hookSecret is a webhook secret of the tests, built so that no 32-character
 // literal stands in the source.
 var hookSecret = strings.Repeat("w", 18) + "-secret-value"
+
+// hookSecretStandard is a secret of the standard format: whsec_ and the
+// base64 of a 24-byte key.
+var hookSecretStandard = "whsec_" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, 24))
 
 // hookPath is the part of the test URL that stands for a receiver's token.
 const hookPath = "/hooks/x/TOKENINPATH"
@@ -89,7 +94,8 @@ func TestWebhookSetShowClear(t *testing.T) {
 func TestWebhookSetStandardFormat(t *testing.T) {
 	srv := receiverServer(t, http.StatusOK)
 	_, env := webhookUser(t, srv.URL)
-	r := setHook(t, env, srv.URL+"/h", "--format", "standard").wantCode(t, 0)
+	env.stdin = hookSecretStandard + "\n"
+	r := runCLI(t, env, "webhook", "set", srv.URL+"/h", "--format", "standard").wantCode(t, 0)
 	if !strings.Contains(r.stdout, "format:   standard") {
 		t.Errorf("set output = %s", r.stdout)
 	}
@@ -114,6 +120,7 @@ func TestWebhookSetRefusals(t *testing.T) {
 		{"no url", hookSecret, nil, 2, "usage"},
 		{"bad scheme", hookSecret, []string{"ftp://127.0.0.1/h"}, 1, "url"},
 		{"bad format", hookSecret, []string{srv.URL + "/h", "--format", "nope"}, 1, "format"},
+		{"standard without whsec_", hookSecret, []string{srv.URL + "/h", "--format", "standard"}, 1, "whsec_"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

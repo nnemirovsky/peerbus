@@ -29,8 +29,9 @@ before changing behaviour. Do not duplicate the protocol here.
   `audit verify`, `adapter --adapter=cc|generic`, and every client command
   (`login`, `logout`, `status`, `hmac`, `key init|show|fetch|pin|unpin|pins`,
   `session`, `peers`, `topic`, `subscribe`, `unsubscribe`, `send`,
-  `message get`, `verify`, `pull`, `webhook set|show|clear|test`), which dispatch to
-  `internal/cli`. `--version` works before subcommand parsing.
+  `message get`, `verify`, `pull`, `webhook set|show|clear|test`, `mcp-config
+  claude|codex|stdio|remote`), which dispatch to `internal/cli`. `--version`
+  works before subcommand parsing.
 - `internal/wire` — protocol types: names and their validators, the payload
   (`BuildPayload`, `ParsePayload`), the message record, request and reply
   types of every operation, the error codes and their HTTP statuses
@@ -38,7 +39,11 @@ before changing behaviour. Do not duplicate the protocol here.
   paths, the header values, the limits, `DefaultSource`, the `from` words).
   A value the broker and a client must agree on is defined here, once.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
-  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile).
+  -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
+  `Dev`, the version of an unstamped build) and the launch variables the CLI
+  and the cc adapter both read: `EnvPluginVersion` and `EnvPluginID` (set by
+  the plugin's launcher, read through `Plugin`, which trims them, so a blank
+  value is unset for both), `EnvServerName` and `DefaultServerName`.
 - `internal/hmac` — HMAC-SHA256 sign/verify over bytes; `MinSecretLen = 32`.
 - `internal/sshsig` — the OpenSSH `sshsig` blob with the namespace `peerbus`:
   `Sign`, `Parse`, `Sig.Verify`, `Fingerprint`, and the two refusal classes
@@ -54,7 +59,8 @@ before changing behaviour. Do not duplicate the protocol here.
   (`KeyFP`, `KeySource`, `Unchecked`).
 - `internal/framing` — the delivery header, notice and prefixed body, channel
   content and meta (the `Meta*` keys), the MCP `Instructions` text (and
-  `RemoteInstructions`), `BrokerItem` (what the broker's own surfaces carry of
+  `InstructionsNoPush`, `RemoteInstructions`; constants built from `Preamble`
+  and the rules that `Rules()` lists), `BrokerItem` (what the broker's own surfaces carry of
   a record: the record, `broker_check` and the broker-framed `text`), and
   `framing.JSON`, the one encoder for JSON that leaves the process with a
   sender's string in it.
@@ -86,7 +92,9 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`
   (which treats `webhook_active` as final, like a refused token),
   `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
-  of every retry loop) and `BrokerLogin` (the login a client works as).
+  of every retry loop), `BrokerLogin` (the login a client works as) and
+  `Endpoint` (the URL of an API path under a broker address, which
+  `mcp-config remote` uses too).
 - `internal/cli` — the client commands, config files and the config lock;
   `cli.Dial`, the start-up every client process shares.
 - `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and
@@ -118,16 +126,39 @@ before changing behaviour. Do not duplicate the protocol here.
   start-up both modes share (`connect.go`) and the push decision (`push.go`,
   `procread_*.go`).
 - `internal/integration` — in-process cross-surface parity tests.
+- `.claude-plugin/` — the Claude Code plugin: `plugin.json` (the one version),
+  `marketplace.json` (the `github` source with `ref` = `v<version>`) and
+  `mcp.json` (the cc adapter through the launcher). There is no root
+  `.mcp.json`: Claude Code would load it as a project server of the checkout
+  and start a second adapter next to the plugin's.
+- `skills/` — the plugin's skills, `peerbus` (send and receive) and
+  `peerbus-setup`. `scripts/` — `peerbus` (the launcher) and `install.sh`
+  (the checked download); both POSIX `sh`, tested from Go.
+- `internal/claudeplugin` — the manifests reader, the renderers of the files
+  made from `internal/framing` (the rules region of `skills/peerbus/SKILL.md`
+  and `docs/integrations/agents-snippet.md`), the drift check and the release
+  tag check; `internal/claudeplugin/gen` is the `go generate` and `-check-tag`
+  command. Its exported names are those used outside it: the path constants
+  of the files it reads and renders (tests use them instead of writing the
+  paths), the rules markers, `ReadManifests`, `Write` and `CheckTag`. `mcp.ToolNames` (every tool the package can offer) and
+  `cli.Commands` (the command table, with a check of every usage line against
+  its flags) are what the skills drift test compares the skills with. `status`
+  reports a `mode` (see `docs/integrations/cli.md`) that the usage skill
+  branches on.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
 Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
 `mcp`, `framing`, `trust`, `webhook`, `version` ← `broker`; `framing`, `wire`,
-`version` ← `mcp`;
+`version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
+`claudeplugin/gen`;
 `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
 `adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
-`broker` ← `cmd/peerbus`. `sshsig` imports no package of this module.
+`broker` ← `cmd/peerbus`; the tests of `cmd/peerbus` (the skills drift test)
+also import `cli`, `mcp`, `adapter`, `claudeplugin`, `version`, `webhook` and
+`wire`, and the tests of `cli` and `e2e` import `claudeplugin` (for its path
+constants and `ReadManifests`). `sshsig` imports no package of this module.
 `broker` never imports `client`. `mcp` never imports `broker`, so the broker
 can serve it. `mcptest` is imported by tests only.
 
@@ -141,6 +172,8 @@ make cross            # build and vet linux/darwin/windows x amd64/arm64, no cgo
 make lint             # golangci-lint if present, else gofmt -l + go vet
 make deploy-validate  # the s6 run script against a stand-in, and docker compose
                       # config -q (the latter skips and succeeds without docker)
+make generate         # go generate ./...: renders the files made from
+                      # internal/framing; TestRenderedFilesAreCurrent is the check
 gofumpt -l .          # prints nothing when formatted
 ```
 
@@ -213,6 +246,23 @@ unknown `--adapter`, and (cc) a `PEERBUS_PUSH` that is none of
 mode serves MCP at once and connects next to it, with retries, and exits 1
 only on an answer that will not change (a refused token). There is no token
 flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
+
+Plugin env (the launcher, `scripts/peerbus`, sets the first two; nothing else
+does): `PEERBUS_PLUGIN_VERSION` is the version of `plugin.json`, read by
+`status` and by the push decision, and its presence means "this adapter runs
+under the plugin". `PEERBUS_PLUGIN_ID` is `<plugin>@<marketplace>`, derived by
+the launcher (step 1b of its comment: the cache path of an installed plugin, or
+`peerbus@inline` from `CLAUDE_PLUGIN_DATA` under `--plugin-dir`), unset when it
+cannot tell; only the push decision reads it. `PEERBUS_BIN` (one explicit
+binary, no fallback) and `PEERBUS_INSTALL_DIR` (where the launcher looks and
+`install.sh` installs, default `~/.local/bin`) are read by the launcher and the
+installer only; both must be absolute paths, and the launcher refuses a
+relative one, which would name a file of the directory it runs in (`is_abs`:
+`/...`, and a drive-letter or UNC path only when `uname -s` names the sh of
+Git for Windows, MSYS2 or Cygwin). The binary never reads the last two.
+`is_abs`, `manifest_version` and `installed` are the same text in both
+scripts (`TestScriptsShareFunctions`), so the installer's notes say what the
+launcher does.
 
 ## Load-bearing invariants — do NOT break
 
@@ -389,9 +439,15 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   A stale stored login would drop every direct message as addressed to
   somebody else, and ack it.
 - **The cc adapter attaches and acks only when push is on.** Push is on only
-  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected channel
-  flag naming this server on the nearest ancestor that is Claude Code, when
-  that one is not a `-p`/`--print` run (`adapter.DecidePush`, decided once in
+  by `PEERBUS_PUSH` (`1`/`true`/`on`) or, with it unset, by a detected development channel
+  flag (`--dangerously-load-development-channels`) naming this server in the
+  entry form that matches the launch (under the plugin exactly
+  `plugin:<id>`, the plugin's own `<plugin>@<marketplace>` from
+  `PEERBUS_PLUGIN_ID`, which the launcher derives from Claude Code's paths:
+  another marketplace is another plugin, and an unset or malformed id keeps
+  push off; `server:<name>` otherwise; `--channels` never turns push on) on the
+  nearest ancestor that is Claude Code, when that one is not a `-p`/`--print`
+  run (`adapter.DecidePush`, decided once in
   `cmd/peerbus/adapter.go` and passed as `Config.Push`). The walk ends at the
   first Claude Code process (`isClaudeCode`: argv[0] named `claude`, or a
   `node`/`bun`/`deno` running a `claude` script or a file of the npm package)
@@ -409,6 +465,39 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   once connected. An explicit `PEERBUS_PUSH` always beats detection; a value
   that is none of the above is exit 2. Do not change when the adapter attaches
   or acks without keeping this rule.
+- **The `status --json` names are a contract of the usage skill.** The paths
+  listed under "`--json` contract" in `docs/integrations/cli.md` and the `mode`
+  vocabulary are read by `skills/peerbus/SKILL.md`: a rename is a skill
+  change. `TestStatusJSONContract` pins them, and
+  `TestSkillsNameOnlyStatusPaths` checks every path a skill or the snippet
+  names against a filled report.
+- **The skills pre-approve only read-only launcher calls.** Every
+  `allowed-tools` rule of a skill starts with
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` and nothing in front (a rule
+  that starts with an assignment glob such as `PEERBUS_SESSION=*` also matches
+  `PEERBUS_BIN=...`, which the launcher runs), names `status`, `peers`,
+  `topic list`, `message get` or `verify`, and passes the session as
+  `--session`. A glob also matches every flag after it, so a rule with one
+  is only for a command whose flags (`cli.Commands()`) are all `--json`,
+  `--all` or `--session`; any other command (`status`, which takes `--url`:
+  an env token goes to any address) is approved only as an exact line. Calls
+  that change state carry `PEERBUS_SESSION=<session>` in front and are never
+  pre-approved. Read-only means no state on the broker and no config:
+  `message get` and `verify` classify what they read, so they may ask the key
+  source and rewrite `keys-cache.json` (a local cache of public keys, changed
+  only through `cli.UpdateKeyCache` under the config lock), which keeps them
+  pre-approvable. The skills drift test enforces it.
+- **One version.** The git tag `vX.Y.Z`, `version` in `.claude-plugin/plugin.json`
+  and the `ref` of the marketplace entry are the same, checked by `go run
+  ./internal/claudeplugin/gen -check-tag` before the release builds, and the
+  tag is pushed right away and never moved. A `0.0.0-dev` binary is "dev"
+  everywhere: the launcher runs it with a note and `status` reports no problem.
+- **The launcher writes nothing to stdout** (it is the adapter's MCP channel)
+  and **the plugin never downloads**: `scripts/install.sh` is the only download
+  the plugin offers, run by the user's skill call, and it verifies the binary
+  against `checksums.txt` of the same release before installing it.
+  `.claude-plugin/mcp.json` starts the same cc adapter, so the push invariant
+  above covers it (a reference, not a second rule).
 - **A stored token is sent only to the broker that issued it** (`cli.sameBroker`).
   `logout` revokes the stored token only and never touches `PEERBUS_TOKEN`.
 - **`credentials.json` and `sessions.json` change only through
@@ -488,6 +577,31 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 
 ## Patterns and pitfalls
 
+- **A rendered file is never edited by hand.** The rules region of
+  `skills/peerbus/SKILL.md` and `docs/integrations/agents-snippet.md` come from
+  `internal/framing` (and `internal/claudeplugin/agents-snippet.md.tmpl`): change
+  the source and run `go generate ./...`. Skills run the launcher through
+  `sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus"` and never a bare `peerbus`, and
+  the values of their frontmatter are quoted. Every frontmatter line is a
+  one-line `key: value` (no indent, list, block scalar or empty value), and
+  `allowed-tools` holds its rules on its own line. The skills drift test fails
+  when a skill names a command, flag, tool, variable (by its exact name) or
+  status path that does not exist, runs a pull that acks more than 5 messages,
+  calls `bus_drain` without `{"limit": N}` (N from 1 to 5) in the same code
+  span, refers to `scripts/peerbus` in another form, or breaks the frontmatter
+  form; the usage skill and the snippet must each hold such a bounded call.
+  The stdio `bus_drain` takes an optional `limit` (`Drainer.Drain(ctx,
+  limit)`, 0 for the adapter's own bound of 500 records or 1 MiB).
+- **Every command parses its flags before any side effect, and its usage
+  line names every flag.** `cli.Commands()` collects the flags by running each
+  command and verb with `-h` on a silent `app` (`probe`), and the verbs come
+  from the usage line itself (`command.verbs`). `TestUsageNamesEveryFlag`
+  fails when a flag set and its usage line differ.
+- **`bin/` is gitignored and doubles as the plugin's `bin/`** under
+  `claude --plugin-dir <checkout>`: `make build` there puts a dev binary on the
+  Bash tool's `PATH` only. The plugin's MCP server starts through the launcher,
+  which never looks there: launch Claude Code with `PEERBUS_BIN` set to the
+  absolute path of `bin/peerbus`.
 - **A page is bounded by records and by bytes.** `store.Unread` takes a limit
   and a byte budget (`Config.pageBytes`, 1 MiB, unexported) and always returns
   the first unread message. Only `more` says whether a client has everything;
@@ -514,8 +628,9 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
   timeout, the wait and the jitter of a webhook worker), the stream hooks
   (`streamHooks`: among them `posting`, `webhookWaits`, `webhookStored`,
   `leaving`), `broker.WithDeliveryBackoff`, `broker.WithWebhookResolver`,
-  `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock` and
-  `cli.Env.Sleep`. A test never waits on real
+  `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock`,
+  `cli.Env.Sleep`, and `cli.Env.Executable` and `cli.Env.LookPath` (the
+  binary path `mcp-config` prints). A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.
@@ -559,6 +674,11 @@ flag: a token comes from `PEERBUS_TOKEN` or the credentials file.
 
 ## Testing conventions
 
+- The launcher and the install script are tested from Go in the unit suite
+  (`internal/claudeplugin`, with a fake release server on loopback and fake
+  binaries), and against a real adapter in the e2e plugin cases
+  (`e2e/plugin_test.go`). A script change keeps `sh -n` clean and works with
+  BSD and GNU tools.
 - Table-driven tests; every package has tests; all must pass including
   `go test -race ./...` before a change lands.
 - Broker-facing tests use `internal/brokertest` (a real broker, a SQLite file

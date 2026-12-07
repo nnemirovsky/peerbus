@@ -1,0 +1,177 @@
+#!/bin/sh
+# peerbus plugin launcher: finds the peerbus binary, checks that it is the
+# version of this plugin and runs it with the arguments it was given. It never
+# downloads anything and writes nothing to stdout itself: stdout is the MCP
+# channel of the adapter it starts.
+set -eu
+
+die() {
+	printf 'peerbus plugin: %s\n' "$*" >&2
+	exit 1
+}
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P) || die "cannot find the plugin root"
+manifest=$root/.claude-plugin/plugin.json
+
+# manifest_version prints the version that the version line of the
+# plugin.json at $1 holds, and nothing when it has no such line
+manifest_version() {
+	sed -n 's/^  "version": "\([^"]*\)",$/\1/p' "$1" 2>/dev/null | sed -n 1p
+}
+
+# 1. the plugin version, always read from plugin.json, never from the environment
+plugin_version=$(manifest_version "$manifest") || plugin_version=
+[ -n "$plugin_version" ] || die "cannot tell the plugin version: $manifest has no version line"
+PEERBUS_PLUGIN_VERSION=$plugin_version
+export PEERBUS_PLUGIN_VERSION
+
+# 1b. the plugin id <plugin>@<marketplace> that a channel entry names; only
+# when Claude Code passes this very root as CLAUDE_PLUGIN_ROOT
+id=
+name=$(sed -n 's/^  "name": "\([^"]*\)",$/\1/p' "$manifest" 2>/dev/null | sed -n 1p) || name=
+if [ -n "$name" ] && [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+	given=$(CDPATH= cd -- "$CLAUDE_PLUGIN_ROOT" 2>/dev/null && pwd -P) || given=
+	if [ "$given" = "$root" ]; then
+		r=${root%/*}
+		p=${r##*/}
+		r=${r%/*}
+		m=${r##*/}
+		r=${r%/*}
+		data=${CLAUDE_PLUGIN_DATA:-}
+		while [ "${data%/}" != "$data" ]; do
+			data=${data%/}
+		done
+		pl=
+		mk=
+		case $r in
+		*/plugins/cache)
+			if [ "$p" = "$name" ]; then
+				pl=$p
+				mk=$m
+			fi
+			;;
+		*)
+			if [ -n "$data" ] && [ "${data##*/}" = "$name-inline" ]; then
+				pl=$name
+				mk=inline
+			fi
+			;;
+		esac
+		case $pl in
+		"" | *[@:,[:space:]]*) ;;
+		*)
+			case $mk in
+			"" | *[@:,[:space:]]*) ;;
+			*) id=$pl@$mk ;;
+			esac
+			;;
+		esac
+	fi
+fi
+if [ -n "$id" ]; then
+	PEERBUS_PLUGIN_ID=$id
+	export PEERBUS_PLUGIN_ID
+else
+	unset PEERBUS_PLUGIN_ID
+fi
+
+# is_abs tells whether $1 is an absolute path: /..., and under the sh of Git
+# for Windows, MSYS2 or Cygwin also C:\... or C:/... (a drive letter) and
+# \\server\share\... (UNC), which that sh takes as written; anywhere else those
+# name a file of the current directory
+is_abs() {
+	case $1 in
+	/*) return 0 ;;
+	[A-Za-z]:[\\/]* | [\\/][\\/]*)
+		case $(uname -s 2>/dev/null) in
+		MINGW* | MSYS* | CYGWIN*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
+# installed prints the first peerbus binary of the plugin's install
+# directories, PEERBUS_INSTALL_DIR and then ~/.local/bin, and fails when
+# neither holds one
+installed() {
+	for installed_dir in "${PEERBUS_INSTALL_DIR:-}" "${HOME:+$HOME/.local/bin}"; do
+		[ -n "$installed_dir" ] || continue
+		for installed_exe in peerbus peerbus.exe; do
+			if [ -f "$installed_dir/$installed_exe" ] && [ -x "$installed_dir/$installed_exe" ]; then
+				printf '%s\n' "$installed_dir/$installed_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+# on_path prints the first peerbus binary of an absolute PATH entry. A
+# relative entry names a file of the directory the launcher runs in, and the
+# `command -v` of some shells (bash, the sh of macOS) reports such a binary
+# with an absolute path, so PATH is walked here and not asked.
+on_path() {
+	on_path_rest=${PATH:-}
+	while [ -n "$on_path_rest" ]; do
+		on_path_dir=${on_path_rest%%:*}
+		case $on_path_rest in
+		*:*) on_path_rest=${on_path_rest#*:} ;;
+		*) on_path_rest= ;;
+		esac
+		is_abs "$on_path_dir" || continue
+		for on_path_exe in peerbus peerbus.exe; do
+			if [ -f "$on_path_dir/$on_path_exe" ] && [ -x "$on_path_dir/$on_path_exe" ]; then
+				printf '%s\n' "$on_path_dir/$on_path_exe"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+# 2. the binary, the first candidate that exists; a relative PEERBUS_BIN or
+# PEERBUS_INSTALL_DIR is refused, like a relative PATH result, because it
+# would name a file of whatever directory the launcher is started in
+bin=
+if [ -n "${PEERBUS_BIN:-}" ]; then
+	is_abs "$PEERBUS_BIN" ||
+		die "PEERBUS_BIN=$PEERBUS_BIN is not an absolute path: set the absolute path of the binary or unset it, or run /peerbus:peerbus-setup"
+	[ -f "$PEERBUS_BIN" ] && [ -x "$PEERBUS_BIN" ] ||
+		die "PEERBUS_BIN=$PEERBUS_BIN is not an executable file: fix it or unset it, or run /peerbus:peerbus-setup"
+	bin=$PEERBUS_BIN
+else
+	[ -z "${PEERBUS_INSTALL_DIR:-}" ] || is_abs "$PEERBUS_INSTALL_DIR" ||
+		die "PEERBUS_INSTALL_DIR=$PEERBUS_INSTALL_DIR is not an absolute path: set the absolute path of the directory or unset it, or run /peerbus:peerbus-setup"
+	bin=$(installed) || bin=
+	if [ -z "$bin" ]; then
+		bin=$(on_path) || bin=
+	fi
+	if [ -z "$bin" ]; then
+		# shellcheck disable=SC2088 # the words of the message, not a path to expand
+		where="~/.local/bin and PATH"
+		[ -z "${PEERBUS_INSTALL_DIR:-}" ] || where="$PEERBUS_INSTALL_DIR, $where"
+		die "the peerbus binary is not installed (looked in $where): run /peerbus:peerbus-setup to install $plugin_version"
+	fi
+fi
+
+# 3. its version must be exactly "peerbus <v>"; the probe gets no stdin,
+# which is the MCP stream the binary execed below reads
+out=$("$bin" --version </dev/null 2>/dev/null) || out=
+binary_version=
+case $out in
+"peerbus "*) binary_version=${out#peerbus } ;;
+esac
+case $binary_version in
+"" | *[[:space:]]*) die "$bin does not report a peerbus version: run /peerbus:peerbus-setup to install $plugin_version" ;;
+esac
+
+# 4. act
+if [ "$binary_version" = "$plugin_version" ]; then
+	exec "$bin" "$@"
+fi
+if [ "$binary_version" = "0.0.0-dev" ]; then
+	printf 'peerbus plugin: note: %s is a development build (0.0.0-dev); the plugin is %s\n' "$bin" "$plugin_version" >&2
+	exec "$bin" "$@"
+fi
+die "$bin is peerbus $binary_version, the plugin needs $plugin_version: run /peerbus:peerbus-setup to install $plugin_version"

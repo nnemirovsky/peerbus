@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +43,13 @@ type Env struct {
 	// Sleep waits for d or until ctx ends. Nil means a real timer. A test
 	// replaces it so that a polling loop needs no real waiting.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Executable returns the path of the running binary. Nil means
+	// os.Executable. `mcp-config` prints it.
+	Executable func() (string, error)
+	// LookPath finds a program on PATH. Nil means exec.LookPath.
+	// `mcp-config` prefers its answer for peerbus when it is the same file
+	// as Executable.
+	LookPath func(file string) (string, error)
 }
 
 // exitError carries an exit code. An empty message prints nothing: the
@@ -93,6 +102,9 @@ var errSilentUsage = &exitError{code: ExitUsage}
 // shares.
 type app struct {
 	env Env
+	// flagHook, when set, sees every flag set flagSet builds. Commands uses
+	// it to learn the flags of each command and verb.
+	flagHook func(name, usage string, fs *flag.FlagSet)
 }
 
 func (a *app) now() time.Time {
@@ -152,7 +164,7 @@ func commands() []command {
 	return []command{
 		{
 			name:    "login",
-			usage:   "login [--url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
 			summary: "log in to a broker", run: (*app).login,
 		},
 		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
@@ -176,7 +188,7 @@ func commands() []command {
 				"pin LOGIN KEY|@FILE | unpin LOGIN [FINGERPRINT] | pins",
 			summary: "manage the ssh signing key and the pinned keys of senders", run: (*app).key,
 		},
-		{name: "peers", usage: "peers [--all]", summary: "list the sessions on the broker", run: (*app).peers},
+		{name: "peers", usage: "peers [--all] [--session NAME]", summary: "list the sessions on the broker", run: (*app).peers},
 		{
 			name: "topic", usage: "topic create|info|list",
 			detail:  "topic create NAME | info NAME | list [PREFIX]",
@@ -202,6 +214,11 @@ func commands() []command {
 				"[--encoding hex|base64] (secret on stdin) | show [--json] | clear | test",
 			summary: "push the session's messages to a webhook", run: (*app).webhook,
 		},
+		{
+			name:    "mcp-config",
+			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
+			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
+		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
 		{
 			name: "verify", usage: "verify ID [--json]",
@@ -215,6 +232,17 @@ func commands() []command {
 	}
 }
 
+// verbs returns the alternatives right after the command's name in its usage
+// line ("use|show|list|rm", or a single "get"); nil when the word after the
+// name is no verb (a flag, a placeholder).
+func (c command) verbs() []string {
+	words := strings.Fields(c.usage)
+	if len(words) < 2 || words[1][0] < 'a' || words[1][0] > 'z' {
+		return nil
+	}
+	return strings.Split(words[1], "|")
+}
+
 // usageOf returns the usage the command called name prints about itself.
 func usageOf(name string) string {
 	for _, c := range commands() {
@@ -226,6 +254,78 @@ func usageOf(name string) string {
 		}
 	}
 	return name
+}
+
+// Command is a client command as the table holds it, with the flags its
+// flag sets define. The skills' drift check reads it.
+type Command struct {
+	// Name is the word that starts the command.
+	Name string
+	// Flags are the flag names (without dashes) the command itself defines,
+	// sorted.
+	Flags []string
+	// Verbs are the alternatives after the name, in table order.
+	Verbs []Verb
+}
+
+// Verb is one alternative after a command's name.
+type Verb struct {
+	// Name is the verb.
+	Name string
+	// Flags are the flag names (without dashes) its flag set defines,
+	// sorted.
+	Flags []string
+}
+
+// flagSetInfo is one flag set a probe saw built.
+type flagSetInfo struct {
+	name, usage string
+	fs          *flag.FlagSet
+}
+
+// probe runs c with args on a silent app and returns every flag set it
+// built. Callers pass -h, so the run ends in the flag parse, before any
+// side effect.
+func probe(c command, args []string) []flagSetInfo {
+	var got []flagSetInfo
+	a := &app{
+		env: Env{Stdout: io.Discard, Stderr: io.Discard},
+		flagHook: func(name, usage string, fs *flag.FlagSet) {
+			got = append(got, flagSetInfo{name: name, usage: usage, fs: fs})
+		},
+	}
+	_ = c.run(a, context.Background(), args)
+	return got
+}
+
+// flagNames returns the sorted names of the flags every set defines.
+func flagNames(sets []flagSetInfo) []string {
+	seen := map[string]bool{}
+	for _, s := range sets {
+		s.fs.VisitAll(func(f *flag.Flag) { seen[f.Name] = true })
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// Commands returns every client command with its verbs and the flags its
+// flag sets define, in table order. The flags are collected by running each
+// command and verb with -h, so they cannot drift from the code.
+//
+// Its one caller is the skills' drift check in cmd/peerbus, which reads the
+// skills of the plugin root and cannot reach a test-only seam of this
+// package; so the hook it needs (app.flagHook, nil in every real run, where
+// it costs a nil check per flag set) and Command, Verb and probe are
+// production code.
+func Commands() []Command {
+	var out []Command
+	for _, c := range commands() {
+		cmd := Command{Name: c.name, Flags: flagNames(probe(c, []string{"-h"}))}
+		for _, v := range c.verbs() {
+			cmd.Verbs = append(cmd.Verbs, Verb{Name: v, Flags: flagNames(probe(c, []string{v, "-h"}))})
+		}
+		out = append(out, cmd)
+	}
+	return out
 }
 
 // Handles reports whether name is a command of this package.
@@ -310,6 +410,9 @@ func (a *app) flagSet(name, usage string) *flag.FlagSet {
 	fs := flag.NewFlagSet(programName+" "+name, flag.ContinueOnError)
 	fs.SetOutput(a.stderr())
 	fs.Usage = func() { _, _ = fmt.Fprintf(a.stderr(), "usage: %s %s\n", programName, usage) }
+	if a.flagHook != nil {
+		a.flagHook(name, usage, fs)
+	}
 	return fs
 }
 
@@ -373,6 +476,10 @@ func (a *app) resolve(flags Flags) (Resolved, error) {
 const (
 	hintNoBroker  = "no broker address: run `peerbus login --url URL` or set " + EnvURL
 	hintNoSession = "no session is set: run `peerbus session use NAME`"
+	// hintNoSessionPlugin is hintNoSession under the plugin, whose adapter
+	// names its own session.
+	hintNoSessionPlugin = "the plugin's adapter names its own session: pass --session (or " + EnvSession + ")" +
+		" with the session part of `self` from `bus_peers`, or bind one with `peerbus session use NAME`"
 )
 
 // Dialed is what a client process has before it talks to the broker: the
@@ -577,7 +684,13 @@ type conn struct {
 // connect resolves the configuration and builds a client. It needs a
 // broker address and a token and says how to get them when one is missing.
 func (a *app) connect() (*conn, error) {
-	d, err := Dial(Flags{}, a.getenv, a.env.Cwd, a.env.Clock)
+	return a.connectWith(Flags{})
+}
+
+// connectWith is connect with the flags of a command that takes some, such
+// as --session.
+func (a *app) connectWith(flags Flags) (*conn, error) {
+	d, err := Dial(flags, a.getenv, a.env.Cwd, a.env.Clock)
 	if err != nil {
 		return nil, err
 	}

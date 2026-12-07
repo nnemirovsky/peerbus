@@ -161,7 +161,17 @@ func (h *host) drain() []drained {
 // says more are waiting.
 func (h *host) drainMore() ([]drained, bool) {
 	h.t.Helper()
-	r := h.MustCall("bus_drain", map[string]any{})
+	return h.drainLimit(0)
+}
+
+// drainLimit is drainMore with the host's limit; 0 passes none.
+func (h *host) drainLimit(limit int) ([]drained, bool) {
+	h.t.Helper()
+	args := map[string]any{}
+	if limit != 0 {
+		args["limit"] = limit
+	}
+	r := h.MustCall("bus_drain", args)
 	var out struct {
 		Messages []drained
 		More     *bool

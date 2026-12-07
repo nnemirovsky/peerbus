@@ -21,6 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      # Refuses a tag that is not v<plugin version> before the image is built.
+      - name: Check the tag against the plugin version
+        run: go run ./internal/claudeplugin/gen -check-tag "$GITHUB_REF_NAME"
+
       - uses: docker/setup-qemu-action@v4
 
       - uses: docker/setup-buildx-action@v4

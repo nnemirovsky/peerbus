@@ -143,18 +143,20 @@ func BuildTest(session string, now time.Time) (raw []byte, deliveryID string, er
 	return raw, deliveryID, err
 }
 
-// ParseSecret returns the HMAC key of a webhook secret. For the standard
-// format a secret that starts with "whsec_" is the base64 after it, decoded,
-// and one whose base64 part does not decode is an error (a Standard Webhooks
-// receiver decodes it, so signing with the raw text would fail every check);
-// any other secret is its own bytes. The error never repeats the secret.
+// ParseSecret returns the HMAC key of a webhook secret. A github-format secret
+// is its own bytes. A standard-format secret is "whsec_" and base64, and the
+// key is the base64 part, decoded: the Standard Webhooks specification
+// serializes a secret that way and its reference libraries always decode the
+// part after an optional "whsec_", so a secret without the prefix, or one
+// whose base64 part does not decode, is an error (signing with the raw text
+// would fail every check at the receiver). The error never repeats the secret.
 func ParseSecret(format string, secret []byte) ([]byte, error) {
 	if format != FormatStandard {
 		return secret, nil
 	}
 	rest, ok := strings.CutPrefix(string(secret), secretPrefix)
 	if !ok {
-		return secret, nil
+		return nil, errors.New("the standard format takes a whsec_<base64> secret")
 	}
 	key, err := base64.StdEncoding.DecodeString(rest)
 	if err != nil {

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "peerbus": {
+      "type": "http",
+      "url": "https://broker.example/mcp",
+      "headers": {
+        "Authorization": "Bearer ${PEERBUS_TOKEN}",
+        "X-Peerbus-Session": "remote"
+      }
+    }
+  }
+}

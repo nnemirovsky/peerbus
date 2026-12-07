@@ -118,13 +118,17 @@ Exit 0 when the broker revoked the token, refused it as static, or no longer
 knew it. Exit 1 when the broker could not be reached; the token is removed
 locally anyway.
 
-`status` shows the broker, the identity, the session, the signing key and
-where the keys of senders come from (a static broker, after `key init`):
+`status` shows the broker, the versions, the identity, the session, how
+messages reach it, the signing key and where the keys of senders come from (a
+static broker, after `key init`, no plugin):
 
 ```
 $ peerbus status
 peerbus 0.0.0-dev
 broker:   http://127.0.0.1:47990 (credentials file), protocol v2, version 0.0.0-dev, static provider
+versions: plugin none (not running under the plugin)
+          binary 0.0.0-dev
+          broker 0.0.0-dev (a development build is involved)
 identity: alice (static, admitted via static; token from the credentials file, never expires)
 session:  no session is set: run `peerbus session use NAME`
 ssh key:  SHA256:ne0XGrVGZ/NCAy8Bu6SOtxxLjwxOpu3uz3b0QcubTzE (key file /home/alice/.config/peerbus/id_ed25519_peerbus); published: not checked: the broker uses the static provider, so receivers need a pin: `peerbus key pin LOGIN @FILE.pub`
@@ -133,19 +137,89 @@ require-signed (broker): no
 accept:   any (PEERBUS_ACCEPT)
 provider: static (recorded at login)
 sender keys: pins only (the static provider recorded at login has no key server: pin the keys of your senders with `peerbus key pin`)
+pins:     none
 ```
 
 On a `github` broker the `sender keys:` line reads `pins, then GitHub (URL)`,
 and a `warning:` line follows when that URL is github.com (see the login
-above). Without a recorded provider it says to run `peerbus login`.
+above). Without a recorded provider it says to run `peerbus login`. The
+`pins:` line reads `2 keys for alice, bob`, or `none`.
 
-`status --json` prints the same facts as one JSON object: `version`,
-`problems`, `broker` (`url`, `url_from`, `reachable`, `protocol_version`,
-`broker_version`, `provider`, `mismatch`, `error`, and `require_signed` when
-the broker answered), `identity`, `session`, the `subscriptions` of the
-session, and `signing`: `hmac`, `from`, `ssh_key`, `ssh_source`,
-`ssh_fingerprint`, `ssh_published`, `ssh_error`, `accept`, `provider`,
-`sender_keys`, `github_api_url` (for a `github` provider) and `key_warning`.
+**Versions.** The `versions:` block names the plugin (the version the plugin's
+launcher exported as `PEERBUS_PLUGIN_VERSION`; `none` when the binary does not
+run under the plugin), the binary and the broker, each with a state: `ok`,
+`dev` (a `0.0.0-dev` build, a note and no problem), `skew` (the broker's
+version differs; informational, the protocol check decides compatibility),
+`unknown` (the broker was not reached) or `none`. Whenever the broker and the
+binary disagree on the protocol, or on the version with neither being a
+development build, a `mismatch:` line follows the block, for example
+`mismatch: this binary is 0.4.0, the broker 0.5.0`.
+
+**Mode.** `status --json` carries one `mode` that says how messages reach this
+session. "Under the plugin" means `versions.plugin.state` is not `none`, that
+is `PEERBUS_PLUGIN_VERSION` is set; the plugin's launcher sets it for every
+command it runs, the skills' own `status` included. The first row that
+applies wins:
+
+| `mode` | Meaning |
+| --- | --- |
+| `setup-needed` | no broker address, no token, or the broker refused the token: install, log in |
+| `broker-unreachable` | `info` failed (network, timeout, a status other than 404), or the token or the session could not be checked for a reason that may pass |
+| `broker-incompatible` | the broker speaks another protocol version, or the address is no v2 broker (`GET /v2/info` answered 404) |
+| `no-session` | logged in, but no session is named, or the broker has none of that name |
+| `webhook` | the session's sink is a webhook (see `session.webhook.state` for its health) |
+| `cc-push` | under the plugin, and the session's stream is attached |
+| `cc-drain` | under the plugin, and no sink is attached: the agent calls `bus_drain` |
+| `follow` | not under the plugin, and a stream is attached (a `pull --follow`, or an adapter outside the plugin) |
+| `pull` | not under the plugin, and no sink: `pull` reads |
+
+The CLI cannot see the adapter, so `cc-push` and `cc-drain` are the broker's
+view. Through the launcher `follow` and `pull` never occur: a stream held by a
+`pull --follow` reads `cc-push`, and a session with no adapter running reads
+`cc-drain`. The usage skill tells these apart by the `bus_*` tools it has
+(none means the adapter is not running in that session). An inactive or
+disabled webhook is no sink: such a session reads `cc-drain` or `pull`, and
+`session.webhook.state` says why its push stopped. The remote MCP is invisible
+to the CLI.
+
+**The webhook line.** When the session has a webhook, the human form prints
+`webhook:  <url>, <state>: <inactive reason>, <failures> failures, last ok
+<time|never>, last error <class>, disabled <time> (<reason>)`, leaving out the
+parts that are empty.
+
+**`--json` contract.** `status --json` prints one JSON object. These names are
+the contract (the usage skill reads them, and a test fails when one is renamed
+or dropped):
+
+- `mode`, `problems[]`, `version`
+- `versions.plugin|binary|broker` with `version`, `state`, `note`
+- `broker.url`, `reachable`, `incompatible`, `error`, `mismatch`,
+  `require_signed`; also `url_from`, `protocol_version`, `broker_version` and
+  `provider`
+- `identity.logged_in`, `refused`, `check_failed`, `login`, `error`
+- `session.name`, `peer`, `exists`, `sink`, `lookup_failed`, `error` and
+  `session.webhook.state|url|failures|last_ok_at|last_error|disabled_at|disabled_reason|inactive_reason`
+- `subscriptions[].log`, `subscriptions[].unread`
+- `signing.ssh_fingerprint`, `ssh_published`, `ssh_error`, `accept`,
+  `sender_keys`, `pins.keys` and `pins.logins`; also `hmac`, `from`, `ssh_key`,
+  `ssh_source`, `provider`, `github_api_url` and `key_warning`
+
+**An absent field means empty, false or zero.** Most fields are omitted when
+they have no value. These are always present: `mode`, `version`,
+`versions.*.state`, `versions.binary.version`, `broker.url`,
+`broker.reachable`, `identity.logged_in`, `session.exists`,
+`session.attached`, `session.sink`, `subscriptions` (an empty array),
+`signing.hmac`, `signing.accept`, `signing.sender_keys` and `signing.pins`.
+
+**Classified errors.** `status` records four failure classes as booleans, so
+a reader does not parse strings: `broker.incompatible` (another protocol, or a
+404 from `/v2/info`), `identity.refused` (`unauthorized` or `forbidden` from
+`whoami`), `identity.check_failed` (`whoami` failed for a reason that may pass)
+and `session.lookup_failed` (the session could not be looked up for a reason
+that may pass; an `unknown_session` answer at any step of the lookup is the
+session gone, `exists` false, never a lookup failure). `broker.reachable` is false only for a network error, a
+timeout or a status other than 404.
+
 The `ssh_key` setting is shown only when it is a fingerprint or names a file.
 
 `hmac set` reads the shared secret from stdin and stores it. `hmac clear`
@@ -213,7 +287,7 @@ peerbus session use NAME [--dir DIR]
 peerbus session show
 peerbus session list
 peerbus session rm NAME
-peerbus peers [--all]
+peerbus peers [--all] [--session NAME]
 ```
 
 `session use NAME` creates the session on the broker if it is absent and binds
@@ -235,8 +309,8 @@ bound:   /work/widgets
 on the broker and every directory binding to it. `peers` lists the sessions
 of every identity that are attached or were seen in the last 24 hours;
 `--all` lists all of them. `peers` marks your own session, so it needs one:
-without a session (`PEERBUS_SESSION` or a directory binding) it exits 2 and
-tells you to run `peerbus session use NAME`.
+without a session (`--session`, `PEERBUS_SESSION` or a directory binding) it
+exits 2 and tells you to run `peerbus session use NAME`.
 
 ```
 $ peerbus peers --all
@@ -383,7 +457,9 @@ peerbus webhook test
 These work on the session of the directory binding or `PEERBUS_SESSION`. `set`
 always reads the secret from stdin, one line, with surrounding whitespace
 removed (as `login` and `hmac set` do, so a secret cannot begin or end with a
-space); an empty secret is an error and the secret is never an argument:
+space); an empty secret is an error and the secret is never an argument. For
+`--format standard` the secret is `whsec_` followed by base64 (the Standard
+Webhooks form); the broker refuses one without the prefix:
 
 ```
 $ printf '%s' "$SECRET" | peerbus webhook set https://hooks.example/peerbus
@@ -400,6 +476,38 @@ webhook is active, `pull --follow` and the `cc` adapter stop with
 (`PEERBUS_WEBHOOK_ALLOW` and `PEERBUS_WEBHOOK_KEY`) for `set` and `test`,
 which otherwise answer `webhooks_disabled`; `show` and `clear` work on any
 broker. See [`webhooks.md`](webhooks.md).
+
+## MCP config
+
+```
+peerbus mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]
+```
+
+Prints one MCP server config for a host to stdout and nothing else; it changes
+nothing. `command` is the absolute path of the binary (`os.Executable`, or the
+`peerbus` on `PATH` when that is the same file, so a package manager's stable
+link survives an upgrade). `--name` is the server key (default `peerbus`,
+`[A-Za-z0-9_-]{1,64}`). It never prints a token and never writes
+`PEERBUS_PUSH`. The session is `--session`, else the resolved one
+(`PEERBUS_SESSION`, the directory binding).
+
+| Host | Output | Session |
+| --- | --- | --- |
+| `claude` | a project `.mcp.json` for the `cc` adapter, for Claude Code without the plugin (on Windows, say). Stderr adds "not needed with the plugin; two servers named peerbus would both run". A `--name` other than `peerbus` adds `PEERBUS_SERVER_NAME`, so the channel flag still matches | optional |
+| `codex` | a `[mcp_servers.peerbus]` block for `~/.codex/config.toml` with the `generic` adapter | required |
+| `stdio` | the `mcpServers` shape with the `generic` adapter, for any other MCP host | required |
+| `remote` | the `http` entry of the broker's remote MCP, with `Authorization: Bearer ${PEERBUS_TOKEN}` (a reference the host expands) and `X-Peerbus-Session`. The `url` is built like every other broker URL of the client: `/mcp` goes under the broker address's own path (less a trailing slash), and its query and fragment are dropped | required, and a broker address |
+
+Exit 2 for an unknown host, a missing or invalid session or name, or (for
+`remote`) a missing broker address or one that is no http or https URL with a
+host.
+
+Codex passes a stdio server only an allowlist of variables, so the `codex`
+block forwards the client's by name with `env_vars` (names only, never
+values): `PEERBUS_CONFIG_DIR`, `PEERBUS_URL`, `PEERBUS_TOKEN`,
+`PEERBUS_HMAC_SECRET`, `PEERBUS_SSH_KEY`, `PEERBUS_ACCEPT`,
+`PEERBUS_GITHUB_API_URL`, `SSH_AUTH_SOCK`, `XDG_CONFIG_HOME` and `APPDATA`.
+Replace an existing `[mcp_servers.peerbus]` with the printed block.
 
 ## Operator commands
 
@@ -446,9 +554,12 @@ the broker, and this command runs in a second process.
 same configuration as the commands above (stored login, `PEERBUS_URL`,
 `PEERBUS_TOKEN`, `PEERBUS_SESSION`, `PEERBUS_HMAC_SECRET`). The `cc` adapter
 also reads `PEERBUS_PUSH` (`1`/`true`/`on` push, `0`/`false`/`off` no push,
-unset: push when the nearest Claude Code process above it carries the channel flag
-for its server) and `PEERBUS_SERVER_NAME` (the key of the server in
-`.mcp.json`, default `peerbus`); with push off it serves `bus_drain`. It exits
+unset: push when the nearest Claude Code process above it is interactive and
+carries `--dangerously-load-development-channels` with this adapter's entry,
+`plugin:<PEERBUS_PLUGIN_ID>` under the plugin and `server:<name>` outside it;
+`--channels` never turns push on; see the README, "Wire an adapter") and
+`PEERBUS_SERVER_NAME` (the key of the server in `.mcp.json`, default
+`peerbus`); with push off it serves `bus_drain`. It exits
 2 for a
 missing `--adapter`, an unknown mode, no broker address, no token, an HMAC
 secret shorter than 32 bytes, a `PEERBUS_PUSH` that is none of the values

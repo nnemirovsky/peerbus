@@ -22,6 +22,11 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Refuses a tag that is not v<plugin version>, a marketplace ref that
+      # differs, or stale rendered files, before anything is published.
+      - name: Check the tag against the plugin version
+        run: go run ./internal/claudeplugin/gen -check-tag "$GITHUB_REF_NAME"
+
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: latest

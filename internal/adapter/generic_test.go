@@ -245,7 +245,7 @@ func TestGeneric_CrashRedelivers(t *testing.T) {
 		t.Fatal(err)
 	}
 	postN(t, b, "t1", 2)
-	first, err := crashed.bus.Drain(ctx)
+	first, err := crashed.bus.Drain(ctx, 0)
 	if err != nil || len(first.Messages) != 2 {
 		t.Fatalf("drain = %d messages, %v; want 2", len(first.Messages), err)
 	}
@@ -471,20 +471,25 @@ func TestGeneric_StdinOpenEndsWhenContextIsCancelled(t *testing.T) {
 }
 
 // TestGeneric_DrainIsBounded: a drain stops at its limit of records or of
-// payload bytes and says that more is waiting, so a first drain after
-// subscribing to a busy topic does not return a whole retention window at
-// once. Draining on returns the rest, each message once, in order.
+// payload bytes, or at the limit the host passed when that is smaller, and
+// says that more is waiting, so a first drain after subscribing to a busy
+// topic does not return a whole retention window at once. Draining on
+// returns the rest, each message once, in order.
 func TestGeneric_DrainIsBounded(t *testing.T) {
 	const total = 12
 	tests := []struct {
 		name string
 		edit func(*Config)
 		opts []brokertest.Option
+		// limit is the limit argument of each bus_drain; 0 passes none
+		limit int
 		// perDrain is how many messages a drain that is cut short holds; 0
 		// leaves it to the page size of the broker
 		perDrain int
 	}{
 		{name: "records", edit: func(c *Config) { c.drainRecords = 5 }, perDrain: 5},
+		{name: "the host's limit", edit: func(*Config) {}, limit: 5, perDrain: 5},
+		{name: "a host limit above the adapter's", edit: func(c *Config) { c.drainRecords = 3 }, limit: 5, perDrain: 3},
 		{
 			// a page of the broker holds a few of these messages, and one
 			// page is past the byte limit of the drain
@@ -509,7 +514,7 @@ func TestGeneric_DrainIsBounded(t *testing.T) {
 					t.Fatal("the drains never came to an end")
 				}
 				var got []drained
-				got, more = bob.drainMore()
+				got, more = bob.drainLimit(tc.limit)
 				if len(got) == 0 || (more && tc.perDrain > 0 && len(got) != tc.perDrain) {
 					t.Fatalf("drain %d returned %d messages (more %v), want %d", drains+1, len(got), more, tc.perDrain)
 				}
@@ -526,7 +531,7 @@ func TestGeneric_DrainIsBounded(t *testing.T) {
 			if drains < 3 {
 				t.Fatalf("%d messages came in %d drain(s), want the limit to cut them into at least 3", total, drains)
 			}
-			if got, more := bob.drainMore(); len(got) != 0 || more {
+			if got, more := bob.drainLimit(tc.limit); len(got) != 0 || more {
 				t.Fatalf("a drain after the last = %d messages, more %v; want nothing", len(got), more)
 			}
 			if c := b.Cursor("bob", "work", topicLog("t1")); c != total {

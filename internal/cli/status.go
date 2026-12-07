@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
@@ -15,8 +17,12 @@ import (
 // statusReport is what `peerbus status` shows. Every part reports its own
 // problem in Error, so one missing piece never hides the others.
 type statusReport struct {
-	Version       string              `json:"version"`
+	Version string `json:"version"`
+	// Mode is how this session receives messages, or what stops it: see
+	// modeOf.
+	Mode          string              `json:"mode"`
 	Problems      []string            `json:"problems,omitempty"`
+	Versions      statusVersions      `json:"versions"`
 	Broker        statusBroker        `json:"broker"`
 	Identity      statusIdentity      `json:"identity"`
 	Session       statusSession       `json:"session"`
@@ -24,10 +30,39 @@ type statusReport struct {
 	Signing       statusSigning       `json:"signing"`
 }
 
+// The states of a part of statusVersions.
+const (
+	versionNone    = "none"
+	versionOK      = "ok"
+	versionDev     = "dev"
+	versionUnknown = "unknown"
+	versionSkew    = "skew"
+)
+
+// statusVersion is one of the three versions a report names. Note is the text
+// of the human line's parenthesis.
+type statusVersion struct {
+	Version string `json:"version,omitempty"`
+	State   string `json:"state"`
+	Note    string `json:"note,omitempty"`
+}
+
+// statusVersions holds the version of the plugin that launched this binary,
+// of the binary and of the broker. None of them is a problem by itself: the
+// protocol check decides whether the broker is compatible.
+type statusVersions struct {
+	Plugin statusVersion `json:"plugin"`
+	Binary statusVersion `json:"binary"`
+	Broker statusVersion `json:"broker"`
+}
+
 type statusBroker struct {
-	URL             string `json:"url"`
-	URLFrom         string `json:"url_from,omitempty"`
-	Reachable       bool   `json:"reachable"`
+	URL       string `json:"url"`
+	URLFrom   string `json:"url_from,omitempty"`
+	Reachable bool   `json:"reachable"`
+	// Incompatible says the broker answered, but as another protocol version
+	// or as no peerbus v2 broker at all (HTTP 404 for info).
+	Incompatible    bool   `json:"incompatible,omitempty"`
 	ProtocolVersion string `json:"protocol_version,omitempty"`
 	BrokerVersion   string `json:"broker_version,omitempty"`
 	Provider        string `json:"provider,omitempty"`
@@ -39,13 +74,19 @@ type statusBroker struct {
 }
 
 type statusIdentity struct {
-	LoggedIn  bool       `json:"logged_in"`
-	Login     string     `json:"login,omitempty"`
-	Provider  string     `json:"provider,omitempty"`
-	Via       string     `json:"via,omitempty"`
-	TokenFrom string     `json:"token_from,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	LoggedIn bool `json:"logged_in"`
+	// Refused says the broker refused the token: it is revoked, expired or
+	// not this broker's.
+	Refused bool `json:"refused,omitempty"`
+	// CheckFailed says the token could not be checked for a reason that may
+	// pass (a timeout, a broker error): whether it works is unknown.
+	CheckFailed bool       `json:"check_failed,omitempty"`
+	Login       string     `json:"login,omitempty"`
+	Provider    string     `json:"provider,omitempty"`
+	Via         string     `json:"via,omitempty"`
+	TokenFrom   string     `json:"token_from,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	Error       string     `json:"error,omitempty"`
 }
 
 type statusSession struct {
@@ -54,7 +95,10 @@ type statusSession struct {
 	From     string `json:"from,omitempty"`
 	BoundDir string `json:"bound_dir,omitempty"`
 	Exists   bool   `json:"exists"`
-	Attached bool   `json:"attached"`
+	// LookupFailed says the session could not be looked up for a reason that
+	// may pass (a timeout, a broker error): its state is unknown, not absent.
+	LookupFailed bool `json:"lookup_failed,omitempty"`
+	Attached     bool `json:"attached"`
 	// Sink is what pushes the session's messages: "stream", "webhook" or
 	// empty for none.
 	Sink string `json:"sink"`
@@ -85,6 +129,14 @@ type statusSigning struct {
 	SenderKeys   string `json:"sender_keys"`
 	GitHubAPIURL string `json:"github_api_url,omitempty"`
 	KeyWarning   string `json:"key_warning,omitempty"`
+	// Pins counts the keys pinned for the resolved broker.
+	Pins statusPins `json:"pins"`
+}
+
+// statusPins is what pins.json holds for the resolved broker.
+type statusPins struct {
+	Keys   int      `json:"keys,omitempty"`
+	Logins []string `json:"logins,omitempty"`
 }
 
 // status implements `peerbus status`. It reports what it can and exits 0
@@ -113,10 +165,16 @@ func (a *app) status(ctx context.Context, args []string) error {
 	}
 
 	c := client.New(r.URL, r.Token)
-	reachable := a.statusBroker(ctx, &rep, r, c)
-	a.statusIdentity(ctx, &rep, r, c, reachable)
+	infoOK := a.statusBroker(ctx, &rep, r, c)
+	rep.Versions = a.statusVersions(rep.Broker)
+	if rep.Broker.Mismatch == "" && rep.Versions.Broker.State == versionSkew {
+		rep.Broker.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, rep.Broker.BrokerVersion)
+	}
+	a.statusIdentity(ctx, &rep, r, c, infoOK)
 	a.statusSession(ctx, &rep, r, c)
 	a.statusSSH(ctx, &rep, r)
+	a.statusPins(&rep, r)
+	rep.Mode = modeOf(rep)
 
 	if *asJSON {
 		out, err := jsonLine(rep)
@@ -130,8 +188,10 @@ func (a *app) status(ctx context.Context, args []string) error {
 	return nil
 }
 
-// statusBroker fills the broker part and reports whether the broker
-// answered.
+// statusBroker fills the broker part and reports whether info succeeded. A
+// broker that answered info with 404 is reachable (it answered) but did not
+// give info. A protocol mismatch is set here; a version skew is set from the
+// versions part, which decides it.
 func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c *client.Client) bool {
 	b := &rep.Broker
 	b.URL, b.URLFrom = r.URL, r.URLFrom
@@ -142,34 +202,80 @@ func (a *app) statusBroker(ctx context.Context, rep *statusReport, r Resolved, c
 	info, err := c.Info(ctx)
 	if err != nil {
 		b.Error = err.Error()
+		// A 404 for info is a v1 broker, or no peerbus v2 broker at this
+		// address: it answered, and will not be compatible.
+		var we *wire.Error
+		if errors.As(err, &we) && we.Status == http.StatusNotFound {
+			b.Reachable, b.Incompatible = true, true
+		}
 		return false
 	}
 	b.Reachable = true
 	b.ProtocolVersion, b.BrokerVersion, b.Provider = info.ProtocolVersion, info.BrokerVersion, info.Auth.Provider
 	b.RequireSigned = &info.Signing.RequireSigned
-	switch {
-	case info.ProtocolVersion != wire.ProtocolVersion:
+	if info.ProtocolVersion != wire.ProtocolVersion {
+		b.Incompatible = true
 		b.Mismatch = fmt.Sprintf("this binary speaks protocol %s, the broker %s", wire.ProtocolVersion, info.ProtocolVersion)
-	case info.BrokerVersion != version.Version:
-		b.Mismatch = fmt.Sprintf("this binary is %s, the broker %s", version.Version, info.BrokerVersion)
 	}
 	return true
 }
 
-func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, reachable bool) {
+// statusVersions works out the three versions of the report. The plugin is
+// "none" when the launcher did not set its variable, or set it to a version
+// other than that of a binary that is not dev (only possible by hand: the
+// launcher never starts such a binary).
+func (a *app) statusVersions(b statusBroker) statusVersions {
+	bin := version.Version
+	v := statusVersions{Binary: statusVersion{Version: bin, State: versionOK}}
+	if bin == version.Dev {
+		v.Binary.State = versionDev
+	}
+
+	plugin, _ := version.Plugin(a.getenv)
+	switch {
+	case plugin == "" || (bin != version.Dev && plugin != bin):
+		v.Plugin = statusVersion{State: versionNone, Note: "not running under the plugin"}
+	case bin == version.Dev:
+		v.Plugin = statusVersion{Version: plugin, State: versionDev, Note: "the binary is a development build"}
+	default:
+		v.Plugin = statusVersion{Version: plugin, State: versionOK, Note: "matches the binary"}
+	}
+
+	switch {
+	case !b.Reachable || b.BrokerVersion == "":
+		v.Broker = statusVersion{State: versionUnknown, Note: "not reached"}
+	case bin == version.Dev || b.BrokerVersion == version.Dev:
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionDev, Note: "a development build is involved"}
+	case b.BrokerVersion == bin:
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionOK, Note: "matches the binary"}
+	default:
+		v.Broker = statusVersion{Version: b.BrokerVersion, State: versionSkew, Note: "differs from the binary " + bin}
+	}
+	return v
+}
+
+// statusIdentity fills the identity part. infoOK is what statusBroker
+// returned: whoami is asked only of a broker that gave info.
+func (a *app) statusIdentity(ctx context.Context, rep *statusReport, r Resolved, c *client.Client, infoOK bool) {
 	id := &rep.Identity
 	if r.Token == "" {
 		id.Error = r.NoTokenHint()
 		return
 	}
 	id.TokenFrom = r.TokenFrom
-	if !reachable {
+	switch {
+	case rep.Broker.Incompatible && !infoOK:
+		id.Error = "cannot check the token: the broker is not a peerbus v2 broker"
+		return
+	case !infoOK:
 		id.Error = "cannot check the token: the broker is not reachable"
 		return
 	}
 	who, err := c.WhoAmI(ctx)
 	if err != nil {
 		id.Error = err.Error()
+		id.Refused = wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden)
+		id.CheckFailed = !id.Refused
 		return
 	}
 	id.LoggedIn = true
@@ -180,6 +286,9 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	s := &rep.Session
 	if r.Session == "" {
 		s.Error = hintNoSession
+		if rep.Versions.Plugin.State != versionNone {
+			s.Error = hintNoSessionPlugin
+		}
 		return
 	}
 	s.Name, s.From, s.BoundDir = r.Session, r.SessionFrom, r.BoundDir
@@ -191,6 +300,7 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 	list, err := c.SessionList(ctx, wire.SessionListRequest{})
 	if err != nil {
 		s.Error = err.Error()
+		s.LookupFailed = !wire.IsCode(err, wire.CodeUnknownSession)
 		return
 	}
 	for _, p := range list.Sessions {
@@ -199,34 +309,69 @@ func (a *app) statusSession(ctx context.Context, rep *statusReport, r Resolved, 
 		}
 	}
 	if !s.Exists {
-		s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, r.Session)
+		s.gone(r.Session)
 		return
 	}
-	a.statusWebhook(ctx, s, c, r.Session)
+	if !a.statusWebhook(ctx, s, c, r.Session) {
+		return
+	}
 	subs, err := c.Subscriptions(ctx, wire.SessionRequest{Session: r.Session})
-	var we *wire.Error
 	switch {
-	case errors.As(err, &we) && we.Code == wire.CodeUnknownSession:
-		s.Exists, s.Error = false, we.Message
+	case wire.IsCode(err, wire.CodeUnknownSession):
+		s.gone(r.Session)
 	case err != nil:
-		s.Error = err.Error()
+		s.Error, s.LookupFailed = err.Error(), true
 	default:
 		rep.Subscriptions = append(rep.Subscriptions, subs.Subscriptions...)
 	}
 }
 
-// statusWebhook adds the webhook of the session to the session part. A
-// session without one is no problem, and neither is a broker older than
-// webhooks, which answers not_found for the path; a webhook the broker cannot
-// show is reported as an error of the part.
-func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) {
+// gone records that the session is not on the broker: the session list does
+// not name it, or a later call of the lookup answered unknown_session because
+// it was deleted in between. What an earlier call left (the list's sink, a
+// webhook read that failed) no longer describes anything, so it is dropped
+// and the mode reads no-session, not broker-unreachable.
+func (s *statusSession) gone(session string) {
+	s.Exists, s.Attached, s.Sink, s.Webhook, s.LookupFailed = false, false, "", nil, false
+	s.Error = fmt.Sprintf("the session %s does not exist on the broker: run `peerbus session use %s`", s.Peer, session)
+}
+
+// statusWebhook adds the webhook of the session to the session part and says
+// whether the session is still there. A session without a webhook is no
+// problem, and neither is a broker older than webhooks, which answers
+// not_found for the path; unknown_session means the session was deleted since
+// the list; a webhook the broker cannot show for another reason is reported
+// as an error of the part.
+func (a *app) statusWebhook(ctx context.Context, s *statusSession, c *client.Client, session string) bool {
 	reply, err := c.WebhookShow(ctx, wire.SessionRequest{Session: session})
 	switch {
 	case err == nil:
 		s.Webhook = &reply.Webhook
+	case wire.IsCode(err, wire.CodeUnknownSession):
+		s.gone(session)
+		return false
 	case wire.IsCode(err, wire.CodeUnknownWebhook), wire.IsCode(err, wire.CodeNotFound):
 	default:
-		s.Error = "cannot read the webhook: " + err.Error()
+		s.Error, s.LookupFailed = "cannot read the webhook: "+err.Error(), true
+	}
+	return true
+}
+
+// statusPins counts the keys pinned for the resolved broker, as Dial reads
+// them. A pins file that cannot be read is a problem of the report.
+func (a *app) statusPins(rep *statusReport, r Resolved) {
+	if r.URL == "" || r.ConfigDir == "" {
+		return
+	}
+	p, err := LoadPins(r.ConfigDir)
+	if err != nil {
+		rep.Problems = append(rep.Problems, err.Error())
+		return
+	}
+	broker := brokerKey(r.URL)
+	rep.Signing.Pins.Logins = p.Logins(broker)
+	for _, login := range rep.Signing.Pins.Logins {
+		rep.Signing.Pins.Keys += len(p.Keys(broker, login))
 	}
 }
 
@@ -267,6 +412,8 @@ func (a *app) printStatus(rep statusReport) {
 
 	b := rep.Broker
 	switch {
+	case b.Incompatible && b.ProtocolVersion == "":
+		p("broker:   %s (%s) answered, but is not a peerbus %s broker: %s\n", b.URL, b.URLFrom, wire.ProtocolVersion, b.Error)
 	case b.Error != "" && !b.Reachable && b.URL == "":
 		p("broker:   %s\n", b.Error)
 	case !b.Reachable:
@@ -274,9 +421,10 @@ func (a *app) printStatus(rep statusReport) {
 	default:
 		p("broker:   %s (%s), protocol %s, version %s, %s provider\n",
 			b.URL, b.URLFrom, b.ProtocolVersion, b.BrokerVersion, b.Provider)
-		if b.Mismatch != "" {
-			p("          version mismatch: %s\n", b.Mismatch)
-		}
+	}
+	printVersions(p, rep.Versions)
+	if b.Mismatch != "" {
+		p("mismatch: %s\n", b.Mismatch)
 	}
 
 	id := rep.Identity
@@ -306,7 +454,7 @@ func (a *app) printStatus(rep statusReport) {
 		}
 		p("session:  %s (%s), %s\n", s.Peer, s.From, sink)
 		if s.Webhook != nil {
-			p("webhook:  %s, %s\n", s.Webhook.URL, webhookState(*s.Webhook))
+			p("webhook:  %s\n", webhookHealth(*s.Webhook))
 		}
 	}
 	if len(rep.Subscriptions) > 0 {
@@ -352,9 +500,28 @@ func (a *app) printStatus(rep statusReport) {
 		p("provider: %s (recorded at login)\n", g.Provider)
 	}
 	p("sender keys: %s\n", g.SenderKeys)
+	p("pins:     %s\n", pinsText(g.Pins))
 	if g.KeyWarning != "" {
 		p("warning:  %s\n", g.KeyWarning)
 	}
+}
+
+// printVersions writes the three versions lines, aligned under the first.
+func printVersions(p func(string, ...any), v statusVersions) {
+	line := func(label string, part statusVersion) {
+		shown := part.Version
+		if shown == "" {
+			shown = part.State
+		}
+		if part.Note != "" {
+			p("%s %s (%s)\n", label, shown, part.Note)
+			return
+		}
+		p("%s %s\n", label, shown)
+	}
+	line("versions: plugin", v.Plugin)
+	line("          binary", v.Binary)
+	line("          broker", v.Broker)
 }
 
 // logLabel names a log for a human.
@@ -368,4 +535,42 @@ func logLabel(l wire.LogRef) string {
 		return "broadcast"
 	}
 	return string(l.Kind) + " " + l.Name
+}
+
+// webhookHealth is the text of the human webhook line after its label: the
+// shortened URL and state, then what is known of the deliveries. Parts that
+// are empty are left out.
+func webhookHealth(h wire.WebhookInfo) string {
+	out := h.URL + ", " + h.State
+	var parts []string
+	if h.InactiveReason != "" {
+		parts = append(parts, inactiveText(h.InactiveReason))
+	}
+	if h.Failures > 0 {
+		parts = append(parts, fmt.Sprintf("%d failures", h.Failures))
+	}
+	ok := "never"
+	if h.LastOKAt != nil {
+		ok = h.LastOKAt.UTC().Format(time.RFC3339)
+	}
+	parts = append(parts, "last ok "+ok)
+	if h.LastError != "" {
+		parts = append(parts, "last error "+h.LastError)
+	}
+	if d, ok := webhookDisabled(h); ok {
+		parts = append(parts, "disabled "+d)
+	}
+	return out + ": " + strings.Join(parts, ", ")
+}
+
+// pinsText is the human form of the pins of the resolved broker.
+func pinsText(p statusPins) string {
+	if p.Keys == 0 {
+		return "none"
+	}
+	noun := "keys"
+	if p.Keys == 1 {
+		noun = "key"
+	}
+	return fmt.Sprintf("%d %s for %s", p.Keys, noun, strings.Join(p.Logins, ", "))
 }

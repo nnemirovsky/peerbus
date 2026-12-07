@@ -49,7 +49,7 @@ func (a *app) webhookConn() (*conn, string, error) {
 
 func (a *app) webhookSet(ctx context.Context, args []string) error {
 	fs := a.flagSet("webhook set", "webhook set URL [--format github|standard] [--header NAME] [--prefix TEXT] [--encoding hex|base64] (secret on stdin)")
-	format := fs.String("format", "", "signature format: github (default) or standard")
+	format := fs.String("format", "", "signature format: github (default) or standard (secret whsec_<base64>)")
 	header := fs.String("header", "", "name of the signature header (github format)")
 	prefix := fs.String("prefix", "", "text before the signature (github format)")
 	encoding := fs.String("encoding", "", "encoding of the signature: hex (default) or base64 (github format)")
@@ -169,13 +169,23 @@ func (a *app) printWebhook(h wire.WebhookInfo) {
 	if h.LastError != "" {
 		p("last error: %s\n", h.LastError)
 	}
-	if h.State == wire.WebhookStateDisabled {
-		p("disabled: %s", orUnknown(h.DisabledAt))
-		if h.DisabledReason != "" {
-			p(" (%s)", h.DisabledReason)
-		}
-		p("; run `peerbus webhook set` again to enable it\n")
+	if d, ok := webhookDisabled(h); ok {
+		p("disabled: %s; run `peerbus webhook set` again to enable it\n", d)
 	}
+}
+
+// webhookDisabled words when and why the broker disabled h, and reports
+// whether it did. The state decides, for `webhook show` and the webhook line
+// of `status` alike.
+func webhookDisabled(h wire.WebhookInfo) (string, bool) {
+	if h.State != wire.WebhookStateDisabled {
+		return "", false
+	}
+	d := orUnknown(h.DisabledAt)
+	if h.DisabledReason != "" {
+		d += " (" + h.DisabledReason + ")"
+	}
+	return d, true
 }
 
 func orUnknown(t *time.Time) string {

@@ -59,6 +59,17 @@ func (u *user) startAdapter(mode string) *mcpHost {
 // runs the adapter as its direct child.
 func (u *user) startAdapterAs(mode string, env, parent []string) *mcpHost {
 	u.t.Helper()
+	return u.startAdapterVia(nil, mode, env, parent)
+}
+
+// startAdapterVia is startAdapterAs through a program of its own: exe is the
+// program and its leading arguments (the plugin's launcher is sh and the
+// script) in place of the suite's binary; empty means the binary.
+func (u *user) startAdapterVia(exe []string, mode string, env, parent []string) *mcpHost {
+	u.t.Helper()
+	if len(exe) == 0 {
+		exe = []string{peerbusBin}
+	}
 	h := &mcpHost{t: u.t, name: "adapter " + mode + " (" + u.login + ")"}
 	// The host is there before the process is, so that the goroutine which
 	// reads the adapter's stdout finds it; it reaches the process through h.p.
@@ -73,8 +84,11 @@ func (u *user) startAdapterAs(mode string, env, parent []string) *mcpHost {
 	s := u.spec("adapter", "--adapter="+mode)
 	s.env = append(s.env, env...)
 	if len(parent) > 0 {
-		s.args = append(append(append([]string(nil), parent...), "--exec", peerbusBin), s.args...)
+		s.args = append(append(append(append([]string(nil), parent...), "--exec"), exe...), s.args...)
 		s.bin = claudeBin
+	} else if exe[0] != peerbusBin {
+		s.args = append(append([]string(nil), exe[1:]...), s.args...)
+		s.bin = exe[0]
 	}
 	s.openStdin = true
 	s.onStdout = func(line string) { h.Line([]byte(line)) }

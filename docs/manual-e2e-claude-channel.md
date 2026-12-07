@@ -13,7 +13,11 @@
 > policy). The adapter is started from `.mcp.json` in all of those cases, so
 > it pushes only when `PEERBUS_PUSH` is `1`, `true` or `on`, or when
 > `PEERBUS_PUSH` is unset and the nearest Claude Code process above it was
-> started with the channel flag for this server (`PEERBUS_SERVER_NAME`,
+> started with `--dangerously-load-development-channels` for this server, in
+> the entry kind that matches the launch (`server:<name>` for a `.mcp.json`
+> adapter, exactly `plugin:<plugin>@<marketplace>` of the installed plugin
+> under the plugin, which its launcher passes in `PEERBUS_PLUGIN_ID`;
+> `--channels` alone never turns push on) (`PEERBUS_SERVER_NAME`,
 > default `peerbus`). A Claude Code run started from inside a channel session
 > is the nearest one for its own adapter, so it does not inherit push.
 > Otherwise it attaches nothing, acks nothing and serves `bus_drain`. Steps 3
@@ -83,6 +87,9 @@ claude --dangerously-load-development-channels server:peerbus
 ```
 
 - [ ] Claude Code loads the channel with no capability error.
+- [ ] Control: `claude --channels server:peerbus` (no development flag) starts
+      the adapter with `push is off for this session`, and its reason says
+      that only `--dangerously-load-development-channels` turns push on.
 - [ ] The session shows a notice `connected as alice/<session>`. Note the peer
       name. The tools `bus_send`, `bus_broadcast`, `bus_publish`,
       `bus_subscribe`, `bus_unsubscribe`, `bus_topics` and `bus_peers` are
@@ -93,6 +100,32 @@ claude --dangerously-load-development-channels server:peerbus
       `PEERBUS_PUSH=1 claude --dangerously-load-development-channels server:peerbus`
       and see `PEERBUS_PUSH=1` there instead. `PEERBUS_PUSH` belongs on the
       launch, never in the `env` block of `.mcp.json`.
+
+### 3b. The same under the plugin
+
+Repeat sections 3 to 13 with the plugin in place of the `.mcp.json` entry
+(remove the entry first: two servers would both run). Install the plugin from
+the marketplace (`claude plugin marketplace add nnemirovsky/peerbus`, `claude
+plugin install peerbus@peerbus`) or load a checkout with `claude --plugin-dir
+CHECKOUT`, make sure the binary matches (`/peerbus:peerbus-setup`, or `make
+build` and `PEERBUS_BIN`), and launch with the plugin entry:
+
+```sh
+claude --dangerously-load-development-channels plugin:peerbus@peerbus
+# a checkout loaded with --plugin-dir:
+claude --plugin-dir CHECKOUT --dangerously-load-development-channels plugin:peerbus@inline
+```
+
+- [ ] The server is `plugin:peerbus:peerbus` in `/mcp`, and the adapter's log
+      line says `push is on for this session` with `plugin_id=peerbus@peerbus`
+      (`peerbus@inline` under `--plugin-dir`).
+- [ ] Control: `claude --channels plugin:peerbus@peerbus` (peerbus is not on
+      the allowlist) starts the server without registering a channel, and the
+      adapter drains: `bus_drain` exists and nothing is acked by itself.
+- [ ] Control: `--dangerously-load-development-channels server:peerbus` leaves
+      the plugin's adapter draining (that entry names a `.mcp.json` server),
+      and an entry with another marketplace (`plugin:peerbus@example-org`)
+      does too.
 
 ## 4. Subscribe, then let the session go idle
 

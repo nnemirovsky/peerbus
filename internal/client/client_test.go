@@ -607,3 +607,41 @@ func TestBrokerLogin(t *testing.T) {
 		t.Fatalf("BrokerLogin with a token the broker does not know = %v, want unauthorized", err)
 	}
 }
+
+// TestEndpoint: a path goes under the broker's own path, the query and the
+// fragment are dropped, and an address that is no http or https URL with a
+// host is refused.
+func TestEndpoint(t *testing.T) {
+	for _, tc := range []struct{ base, want, err string }{
+		{base: "https://broker.example", want: "https://broker.example/mcp"},
+		{base: "https://broker.example/", want: "https://broker.example/mcp"},
+		{base: "http://127.0.0.1:47821", want: "http://127.0.0.1:47821/mcp"},
+		{base: "https://broker.example/peerbus", want: "https://broker.example/peerbus/mcp"},
+		{base: "https://broker.example/peerbus//", want: "https://broker.example/peerbus/mcp"},
+		{base: "https://broker.example/peerbus?view=1", want: "https://broker.example/peerbus/mcp"},
+		{base: "https://broker.example/peerbus#overview", want: "https://broker.example/peerbus/mcp"},
+		{base: "https://broker.example/peerbus?view=1#overview", want: "https://broker.example/peerbus/mcp"},
+		{base: "https://broker.example/peerbus?", want: "https://broker.example/peerbus/mcp"},
+		{base: "broker.example", err: "must start with http:// or https://"},
+		{base: "ftp://broker.example", err: "must start with http:// or https://"},
+		{base: "https:///peerbus", err: "has no host"},
+		{base: "https://broker.example/%zz", err: "not a URL"},
+	} {
+		got, err := client.Endpoint(tc.base, wire.PathMCP)
+		switch {
+		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
+			t.Errorf("Endpoint(%q) = %q, %v, want an error with %q", tc.base, got, err, tc.err)
+		case tc.err == "" && (err != nil || got != tc.want):
+			t.Errorf("Endpoint(%q) = %q, %v, want %q", tc.base, got, err, tc.want)
+		}
+	}
+}
+
+// A client with an address that is no http or https URL fails before any
+// request, and says it is the client's error.
+func TestClientRefusesABadAddress(t *testing.T) {
+	_, err := (&client.Client{BaseURL: "broker.example"}).Info(testContext(t))
+	if err == nil || !strings.HasPrefix(err.Error(), "client: the broker address") {
+		t.Fatalf("err = %v, want the client's address error", err)
+	}
+}

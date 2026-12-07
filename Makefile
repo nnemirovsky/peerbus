@@ -1,4 +1,4 @@
-.PHONY: build run install test test-coverage e2e lint fmt vet tidy \
+.PHONY: build run install generate test test-coverage e2e lint fmt vet tidy \
         release release-snapshot deploy-validate cross clean help
 
 GO       ?= go
@@ -22,6 +22,12 @@ run:
 # Install the single command to GOPATH/bin.
 install:
 	$(GO) install ./cmd/peerbus
+
+# generate renders the files made from internal/framing (the rules region of
+# skills/peerbus/SKILL.md and docs/integrations/agents-snippet.md). Run it
+# before a PR; TestRenderedFilesAreCurrent fails when it was not.
+generate:
+	$(GO) generate ./...
 
 test:
 	$(GO) test ./... -race -count=1
@@ -110,6 +116,7 @@ help:
 	@echo "  make build                    Build the single peerbus binary into $(BINDIR)/"
 	@echo "  make run ARGS='...'           Run peerbus (e.g. ARGS='serve' or ARGS='adapter --adapter=cc')"
 	@echo "  make install                  Install peerbus to GOPATH/bin"
+	@echo "  make generate                 Render the files made from internal/framing"
 	@echo ""
 	@echo "Test & Lint"
 	@echo "  make test                     Run all tests (-race -count=1)"

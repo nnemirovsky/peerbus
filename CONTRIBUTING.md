@@ -27,7 +27,14 @@ go vet ./...          # must be clean
 make lint             # golangci-lint (or gofmt + go vet without it)
 make cross            # builds and vets all six release targets
 make deploy-validate  # if you touched deploy/
+make generate         # go generate ./...; after a change to internal/framing
 ```
+
+Some files are rendered from `internal/framing` (the rules region of
+`skills/peerbus/SKILL.md` and `docs/integrations/agents-snippet.md`). Never
+edit them by hand: change `internal/framing`, run `make generate` (or
+`go generate ./...`) and commit the result. `TestRenderedFilesAreCurrent`
+in the unit suite fails when a rendered file is stale.
 
 `go build ./...` must succeed. CI runs the unit suite on ubuntu, macOS and
 windows, a cross-build of every release target, the e2e suite, gofumpt and
@@ -64,6 +71,37 @@ existing history: `feat(scope): ...`, `fix: ...`, `refactor: ...`,
   implement the documented HTTP API against
   [`docs/wire-protocol.md`](docs/wire-protocol.md). Adapter integration
   guides live in [`docs/integrations/`](docs/integrations/).
+
+## Releasing
+
+The plugin version, the marketplace `ref` and the release tag are one version.
+
+1. On a branch, set `version` in `.claude-plugin/plugin.json` and the `ref` of
+   the `peerbus` entry in `.claude-plugin/marketplace.json` to the same
+   release (`ref` is `v` plus the version), run `go generate ./...`, commit
+   `chore(release): X.Y.Z` and merge.
+2. Tag that commit `vX.Y.Z` right away and push the tag. Until then a new
+   install cannot fetch the `ref`, and a user who updates gets a launcher that
+   refuses until the release assets exist.
+3. The release and Docker workflows run
+   `go run ./internal/claudeplugin/gen -check-tag "$GITHUB_REF_NAME"` first: a
+   tag that differs from the plugin version, a marketplace `ref` that differs,
+   or stale rendered files publish nothing. Run it locally before tagging.
+4. Users then run `claude plugin marketplace update peerbus`,
+   `claude plugin update peerbus@peerbus` and `/peerbus:peerbus-setup`.
+
+Release tags are never moved. `claude plugin tag` is not used: its
+`peerbus--vX.Y.Z` tags do not start the release.
+
+## Developing the plugin
+
+`claude --plugin-dir <checkout>` loads the plugin from a working tree for one
+session, under the marketplace name `inline`. Run `make build` first and
+launch Claude Code with `PEERBUS_BIN=<checkout>/bin/peerbus` (an absolute
+path): the plugin's MCP server starts through the launcher, which looks in
+`PEERBUS_INSTALL_DIR`, `~/.local/bin` and its own `PATH` and never in the
+gitignored `bin/`, and runs the `0.0.0-dev` binary with a note. The `bin/` is
+on the Bash tool's `PATH` only.
 
 ## License
 

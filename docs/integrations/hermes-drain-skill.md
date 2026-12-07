@@ -7,6 +7,11 @@ describes what *the consuming agent's own prompt/skill* should do. If you are
 looking for a peerbus snippet to copy into the bus, there isn't one, and
 that is the design.
 
+Setting up the generic adapter for such an agent is the `peerbus-setup` skill
+of the [Claude Code plugin](claude-plugin.md) (`peerbus mcp-config stdio` or
+`codex`); the rules block to put into its prompt is
+[`agents-snippet.md`](agents-snippet.md).
+
 ## Why the policy lives in Hermes, not in peerbus
 
 peerbus is a role-neutral transport. The broker routes bytes; adapters sign,

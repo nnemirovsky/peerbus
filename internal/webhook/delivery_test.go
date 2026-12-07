@@ -204,7 +204,11 @@ func TestParseSecret(t *testing.T) {
 		wantErr bool
 	}{
 		{"standard whsec decodes", FormatStandard, whsec, string(raw), false},
-		{"standard raw bytes", FormatStandard, raw, string(raw), false},
+		{"standard raw bytes are refused", FormatStandard, raw, "", true},
+		// 64 hex characters are valid base64, so a receiver would decode them
+		// to another key: without the prefix the broker refuses them.
+		{"standard hex text without the prefix is refused", FormatStandard, []byte(strings.Repeat("ab", 32)), "", true},
+		{"standard bare base64 without the prefix is refused", FormatStandard, whsec[len("whsec_"):], "", true},
 		{"standard whsec with bad base64 is refused", FormatStandard, []byte("whsec_%%%not-base64%%%"), "", true},
 		{"github never decodes", FormatGitHub, whsec, string(whsec), false},
 		{"github takes whsec text with bad base64 as it is", FormatGitHub, []byte("whsec_%%%"), "whsec_%%%", false},
@@ -225,13 +229,6 @@ func TestParseSecret(t *testing.T) {
 				t.Fatalf("ParseSecret = %q, %v, want %q", got, err, tt.want)
 			}
 		})
-	}
-	// Both secret forms sign alike.
-	std := Signature{Format: FormatStandard}
-	a := sign(t, std, whsec, []byte("b"), "id", 5)
-	b := sign(t, std, raw, []byte("b"), "id", 5)
-	if a.Get("webhook-signature") != b.Get("webhook-signature") {
-		t.Fatal("whsec_ form and raw form of one key sign differently")
 	}
 }
 

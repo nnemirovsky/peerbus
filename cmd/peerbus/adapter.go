@@ -86,7 +86,14 @@ func adapterRun(ctx context.Context, args []string, env cli.Env) int {
 		if push.On {
 			state = "on"
 		}
-		logger.Info("push is "+state+" for this session", "because", push.Reason)
+		attrs := []any{"because", push.Reason}
+		if push.PluginVersion != "" {
+			attrs = append(attrs, "plugin_version", push.PluginVersion)
+		}
+		if push.PluginID != "" {
+			attrs = append(attrs, "plugin_id", push.PluginID)
+		}
+		logger.Info("push is "+state+" for this session", attrs...)
 	}
 	m, err := ctor(adapter.Config{
 		Client:    d.Client,

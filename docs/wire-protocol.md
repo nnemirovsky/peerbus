@@ -1386,12 +1386,15 @@ All four calls are authenticated and name the caller's own session.
   `sha256=`, encoding `hex`. An empty `prefix` is the default `sha256=`, so a
   signature without a prefix (a bare digest) cannot be configured.
 - Limits: the URL is at most 2048 bytes, scheme `http` or `https`, with no
-  userinfo and no fragment. The secret is 16 to 512 bytes; for `standard`, a
-  value `whsec_` followed by base64 is accepted and the base64 part, decoded,
-  is the key (it must decode, and the key must be at least 16 bytes too),
-  otherwise the raw bytes are. The header name matches `[A-Za-z0-9-]{1,64}`
-  and may not be (compared without case) `Content-Type`, `Content-Length`,
-  `Content-Encoding`, `Host`, `User-Agent`, `Transfer-Encoding`,
+  userinfo and no fragment. The secret is 16 to 512 bytes. For `github` its
+  bytes are the key. For `standard` it is `whsec_` followed by base64, as the
+  Standard Webhooks specification serializes a secret, and the base64 part,
+  decoded, is the key: a secret without the prefix, one whose base64 part does
+  not decode, or one whose key is shorter than 16 bytes is refused with
+  `bad_request` (a receiver decodes whatever follows an optional `whsec_`, so
+  signing with the raw text would fail every check). The header name matches
+  `[A-Za-z0-9-]{1,64}` and may not be (compared without case) `Content-Type`,
+  `Content-Length`, `Content-Encoding`, `Host`, `User-Agent`, `Transfer-Encoding`,
   `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`,
   `Proxy-Authorization`, `TE`, `Trailer`, `Upgrade`, `Expect`, `webhook-id`,
   `webhook-timestamp`, `webhook-signature` or an `X-Peerbus-*` name other
@@ -1515,9 +1518,9 @@ $ printf '%s' "$BODY" | openssl dgst -sha256 -hmac 'example-webhook-secret'
 **`standard`** ([Standard Webhooks](https://www.standardwebhooks.com/)):
 headers `webhook-id: <delivery_id>`, `webhook-timestamp: <unix seconds>` and
 `webhook-signature: v1,<base64>`, where the base64 is the HMAC of
-`id + "." + timestamp + "." + body`. The key is the secret's bytes, or for a
-`whsec_` secret the base64-decoded part. A receiver should refuse a timestamp
-far from its own clock. The vector of the Standard Webhooks Go library, which
+`id + "." + timestamp + "." + body`. The key is the base64-decoded part of
+the `whsec_` secret. A receiver should refuse a timestamp far from its own
+clock. The vector of the Standard Webhooks Go library, which
 the broker's tests pin:
 
 | | |

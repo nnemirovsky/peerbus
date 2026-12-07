@@ -290,7 +290,7 @@ func TestInitializedSignal(t *testing.T) {
 // drainingBus is a bus that can drain, as the one of the generic adapter.
 type drainingBus struct{ *fakeBus }
 
-func (drainingBus) Drain(context.Context) (mcp.Drained, error) {
+func (drainingBus) Drain(context.Context, int) (mcp.Drained, error) {
 	return mcp.Drained{Messages: []mcp.InboundMessage{{ID: "drained"}}}, nil
 }
 
