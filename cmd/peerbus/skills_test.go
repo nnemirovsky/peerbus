@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,10 +39,22 @@ var (
 	// at the start of the line, ": " and a value on the same line
 	frontmatterLineRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]*): (\S.*)$`)
 	scriptVarRE       = regexp.MustCompile(`\$\{?(PEERBUS_[A-Z0-9_]+)`)
+	// drainCallRE is an instruction to call bus_drain; drainArgsRE is
+	// bus_drain written with its arguments in a code span, and drainRestRE
+	// those arguments right after a call.
+	drainCallRE = regexp.MustCompile("(?i)\\b(?:call|calls|calling|called)\\s+(?:the\\s+)?`?bus_drain\\b")
+	drainArgsRE = regexp.MustCompile("`bus_drain\\s*(\\{[^`]*\\})`")
+	drainRestRE = regexp.MustCompile("^\\s*\\{[^`]*\\}`")
 )
 
 // readOnly are the commands, with their verb, that a skill may pre-approve in
-// allowed-tools: they change nothing on the broker or on disk.
+// allowed-tools: they change no state on the broker and write no config.
+// message get and verify classify what they read, so a lookup of a sender's
+// keys may ask the key source (GitHub, or the client's own
+// PEERBUS_GITHUB_API_URL) and rewrite keys-cache.json, a local cache that
+// changes only through cli.UpdateKeyCache under the config lock. That keeps
+// them pre-approvable: the cache holds only public keys and decides nothing a
+// fresh lookup would not.
 var readOnly = []string{"status", "peers", "topic list", "message get", "verify"}
 
 // globSafeFlags are the flags a command may define and still be pre-approved
@@ -300,9 +313,10 @@ func commandFlags(cmd *cli.Command, verb string) []string {
 	return flags
 }
 
-// maxPull is the largest --limit of a pull a document may tell an agent to
-// run.
-const maxPull = 5
+// maxRead is the most messages a document may tell an agent to read at once:
+// the largest --limit of a pull and limit of a bus_drain. It counts messages,
+// not bytes; each message is at most the broker's message size.
+const maxRead = 5
 
 // checkBoundedPulls reports every pull of text that acks without a --limit
 // of 1 to maxPull. pull acks everything it prints and an agent reads it from
@@ -334,11 +348,55 @@ func checkBoundedPulls(path, text string) []string {
 		if cmd != "pull" || flags["follow"] || flags["no-ack"] {
 			continue
 		}
-		if n, err := strconv.Atoi(limit); err != nil || n < 1 || n > maxPull {
-			problems = append(problems, fmt.Sprintf("%s:%d: a pull that acks needs --limit 1 to %d, so the agent sees all it acks", path, inv.line, maxPull))
+		if n, err := strconv.Atoi(limit); err != nil || n < 1 || n > maxRead {
+			problems = append(problems, fmt.Sprintf("%s:%d: a pull that acks needs --limit 1 to %d, so the agent sees all it acks", path, inv.line, maxRead))
 		}
 	}
 	return problems
+}
+
+// checkBoundedDrains reports every instruction to call bus_drain that does
+// not pass its arguments in the same code span, and every bus_drain written
+// with arguments that are not exactly {"limit": N} with N from 1 to maxRead.
+// What a stdio drain returns counts as received once the next drain runs,
+// and an agent reads it from a tool result that is cut short when it is
+// long, so a drain without a small limit could ack messages the agent never
+// saw. bus_drain named without a call verb (the tool exists, the list of
+// tools) is left alone.
+func checkBoundedDrains(path, text string) []string {
+	var problems []string
+	for i, line := range strings.Split(text, "\n") {
+		where := fmt.Sprintf("%s:%d", path, i+1)
+		for _, loc := range drainCallRE.FindAllStringIndex(line, -1) {
+			if !drainRestRE.MatchString(line[loc[1]:]) {
+				problems = append(problems, fmt.Sprintf("%s: a call of bus_drain needs its limit in the same code span: `bus_drain {\"limit\": %d}`", where, maxRead))
+			}
+		}
+		for _, m := range drainArgsRE.FindAllStringSubmatch(line, -1) {
+			if err := drainArgsOK(m[1]); err != nil {
+				problems = append(problems, fmt.Sprintf("%s: bus_drain %s: %v", where, m[1], err))
+			}
+		}
+	}
+	return problems
+}
+
+// drainArgsOK checks the arguments of a bus_drain call a document writes:
+// a JSON object with the one member limit, an integer from 1 to maxRead.
+func drainArgsOK(args string) error {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &members); err != nil {
+		return fmt.Errorf("not a JSON object: %v", err)
+	}
+	var limit int
+	raw, ok := members["limit"]
+	if !ok || len(members) != 1 {
+		return fmt.Errorf("want only a limit")
+	}
+	if err := json.Unmarshal(raw, &limit); err != nil || limit < 1 || limit > maxRead {
+		return fmt.Errorf("the limit must be an integer from 1 to %d", maxRead)
+	}
+	return nil
 }
 
 // checkTools reports every bus_ tool name of text that is not in names.
@@ -579,6 +637,38 @@ func TestBoundedPullCheck(t *testing.T) {
 	}
 }
 
+// TestBoundedDrainCheck: an instruction to call bus_drain must pass a small
+// limit in the same code span; naming the tool without a call verb needs none.
+func TestBoundedDrainCheck(t *testing.T) {
+	tests := []struct {
+		name, text string
+		want       bool // a problem
+	}{
+		{"a bare call", "call `bus_drain` at the start of a task", true},
+		{"a call of the tool", "Call the `bus_drain` tool before finishing", true},
+		{"a call without a code span", "the agent calls bus_drain", true},
+		{"a call with empty arguments", "call `bus_drain {}`", true},
+		{"a bounded call", "call `bus_drain {\"limit\": 5}` at the start of a task", false},
+		{"a bounded call of the tool", "calling the `bus_drain {\"limit\": 1}` tool", false},
+		{"a limit too large", "call `bus_drain {\"limit\": 6}`", true},
+		{"a zero limit", "`bus_drain {\"limit\": 0}`", true},
+		{"a limit as a string", "`bus_drain {\"limit\": \"5\"}`", true},
+		{"another member", "`bus_drain {\"limit\": 5, \"ack\": \"x\"}`", true},
+		{"not JSON", "`bus_drain {limit: 5}`", true},
+		{"the tool exists", "If a `bus_drain` tool exists, this adapter drains", false},
+		{"a list of tools", "The tools are `bus_peers` and `bus_drain`.", false},
+		{"a word that holds call", "recall `bus_drain` later", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkBoundedDrains("f.md", tc.text)
+			if (len(got) > 0) != tc.want {
+				t.Errorf("problems = %v, want a problem: %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestToolVariableAndFileChecks: an unknown tool, variable or file fails, and
 // a known one passes.
 func TestToolVariableAndFileChecks(t *testing.T) {
@@ -743,6 +833,7 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 		t.Fatalf("no skills found under %s: %v", root, err)
 	}
 	snippet := filepath.Join(root, filepath.FromSlash(claudeplugin.AgentsSnippet))
+	usage := filepath.Join(root, filepath.FromSlash(claudeplugin.UsageSkill))
 
 	vars := knownVariables(t, root)
 	known := func(v string) bool { return vars[v] }
@@ -755,6 +846,10 @@ func TestSkillsNameOnlyWhatExists(t *testing.T) {
 		isSkill := p != snippet
 		problems = append(problems, checkInvocations(p, text, cmds, !isSkill)...)
 		problems = append(problems, checkBoundedPulls(p, text)...)
+		problems = append(problems, checkBoundedDrains(p, text)...)
+		if (p == snippet || p == usage) && !drainArgsRE.MatchString(text) {
+			problems = append(problems, fmt.Sprintf("%s: names no bounded `bus_drain {\"limit\": %d}` call", p, maxRead))
+		}
 		problems = append(problems, checkTools(p, text, names)...)
 		problems = append(problems, checkVariables(p, text, known)...)
 		problems = append(problems, checkFiles(p, text, root)...)

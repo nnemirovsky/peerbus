@@ -43,12 +43,13 @@ type Bus interface {
 // tool; for any other bus bus_drain is an unknown tool.
 type Drainer interface {
 	// Drain returns the messages that arrived since the last drain, already
-	// classified, with invalid ones dropped and duplicates suppressed.
+	// classified, with invalid ones dropped and duplicates suppressed: at
+	// most limit of them (0: the bus's own bound).
 	//
 	// The server calls it again only after the reply of the drain before
 	// was handed to the writer, or was given up (Drained.Undelivered): a
 	// bus may take the call as the host coming back for more.
-	Drain(ctx context.Context) (Drained, error)
+	Drain(ctx context.Context, limit int) (Drained, error)
 }
 
 // MessageGetter is the optional part of a Bus that can look a message up by
@@ -149,6 +150,9 @@ type InboundMessage struct {
 var errDrainTwiceInBatch = errors.New("bus_drain was called twice in one batch. " +
 	"The messages of the first call are in the reply of this batch, which has not been sent yet. " +
 	"Call bus_drain again after that reply to get what is still waiting")
+
+// errNegativeLimit is the tool error of a bus_drain whose limit is below zero.
+var errNegativeLimit = errors.New("limit must not be negative")
 
 // errUnknownTool is returned by callTool for a tools/call naming a tool
 // this server does not expose (mapped to a JSON-RPC method-not-found).
@@ -312,11 +316,14 @@ var tools = []tool{
 		call:        callWebhookTest,
 	},
 	{
-		name:        toolDrain,
-		description: "Return {messages, more}: the messages received since the last drain. They are acknowledged by the next drain, so drain again once they are handled; 'more' is true when further messages are waiting for that next drain." + dataNote,
-		props:       map[string]any{},
-		needs:       isStdioDrainer,
-		call:        callDrain,
+		name: toolDrain,
+		description: "Return {messages, more}: the messages received since the last drain. They are acknowledged by the next drain, so drain again once they are handled; 'more' is true when further messages are waiting for that next drain. " +
+			"A host that cuts a long tool result short passes a small 'limit': what a drain returns counts as received once the next drain runs." + dataNote,
+		props: map[string]any{
+			"limit": map[string]any{"type": "integer", "description": "the most messages to return; the adapter's own bound when left out"},
+		},
+		needs: isStdioDrainer,
+		call:  callDrain,
 	},
 	{
 		name: toolDrain,
@@ -627,12 +634,21 @@ func callWebhookTest(ctx context.Context, bus Bus, _ json.RawMessage) (map[strin
 // reply of the first bus_drain goes out with the reply of the whole batch,
 // after the second one ran. So a batch drains once, and a further bus_drain
 // in it is refused without the bus hearing of it.
-func callDrain(ctx context.Context, bus Bus, _ json.RawMessage) (map[string]any, error) {
+func callDrain(ctx context.Context, bus Bus, args json.RawMessage) (map[string]any, error) {
 	batch, _ := ctx.Value(batchKey{}).(*batchState)
 	if batch != nil && batch.drained {
 		return nil, errDrainTwiceInBatch
 	}
-	d, err := bus.(Drainer).Drain(ctx)
+	var a struct {
+		Limit int `json:"limit"`
+	}
+	if err := unmarshalArgs(args, &a); err != nil {
+		return nil, err
+	}
+	if a.Limit < 0 {
+		return nil, errNegativeLimit
+	}
+	d, err := bus.(Drainer).Drain(ctx, a.Limit)
 	if err != nil {
 		return nil, err
 	}

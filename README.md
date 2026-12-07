@@ -484,7 +484,7 @@ MCP tools (underscore names):
 | `bus_unsubscribe` | `topic` | both | stop receiving a topic |
 | `bus_topics` | `prefix?` | both | list topics |
 | `bus_peers` | none | both | `{self, peers}`: the other sessions that are attached or were seen in the last 24 hours, each with `attached` (a push sink follows it: a stream or an active webhook), `sink` (`stream`, `webhook`, or absent) and `last_seen_at` |
-| `bus_drain` | none | generic, and cc with push off | `{messages, more}`: messages since the last drain |
+| `bus_drain` | `limit?` | generic, and cc with push off | `{messages, more}`: messages since the last drain, at most `limit` of them |
 
 `bus_drain` returns each message with its tier and its framed text, and
 acknowledges them on the next drain and at no other time. A host that
@@ -493,9 +493,12 @@ so that batch is delivered again to the next adapter on the session: a
 duplicate is possible, a loss is not. The same holds for a drain whose result
 did not reach the host (the call was withdrawn with `notifications/cancelled`,
 or the reply could not be written): the adapter takes that batch back and the
-next drain returns it again. One drain returns at most 500 messages
-and reads no further once it holds 1 MiB of payload; `more` says that further
-ones are waiting. Guides: [`docs/integrations/generic-adapter.md`](docs/integrations/generic-adapter.md),
+next drain returns it again. One drain returns at most 500 messages, or the
+`limit` the host passes when that is smaller, and reads no further once it
+holds 1 MiB of payload; `more` says that further ones are waiting. A host that
+cuts a long tool result short passes a small `limit` (the plugin's skill and
+the agents snippet pass 5): what a drain returned counts as received once the
+next drain runs. Guides: [`docs/integrations/generic-adapter.md`](docs/integrations/generic-adapter.md),
 [`docs/integrations/hermes-drain-skill.md`](docs/integrations/hermes-drain-skill.md).
 
 ## Delivery model

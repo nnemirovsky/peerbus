@@ -100,7 +100,7 @@ with the old session; the adapter logs that on stderr. Subscribe again.
 | `bus_unsubscribe` | `topic` | stop receiving a topic; a later subscribe starts over |
 | `bus_topics` | `prefix?` | list topics |
 | `bus_peers` | none | `{self, peers}`; each peer has `name`, `attached` (a push sink follows it: a connected stream or an active webhook, so not necessarily a live agent), `sink` (`stream`, `webhook`, or absent) and `last_seen_at`. Only sessions that are attached or were seen in the last 24 hours are listed, as `peerbus peers` lists them |
-| `bus_drain` | none | return the messages that arrived since the last drain |
+| `bus_drain` | `limit?` | return the messages that arrived since the last drain, at most `limit` of them |
 
 `body` is any JSON value. A tool failure is an MCP result with `isError: true`
 and the reason as text, so the model can react.
@@ -151,7 +151,12 @@ The server sends the peerbus rules text in the MCP `instructions` field.
 1. acknowledges what the previous drain returned (the host came back, so that
    batch counts as consumed);
 2. pulls unread records page by page, until the broker says nothing is left or
-   the drain has reached its limit: 500 records, or 1 MiB of payload;
+   the drain has reached its limit: 500 records (or the `limit` the host
+   passed, when that is smaller), or 1 MiB of payload. A negative `limit` is
+   an in-band tool error, and 0 or none is the adapter's own bound. A host
+   that cuts a long tool result short passes a small `limit`, such as 5, and
+   drains again while `more` is `true`: what it was given counts as consumed
+   at the next drain, whether or not it saw all of it;
 3. checks the tier of each record, drops `invalid` ones (they are acked and
    logged to stderr), and suppresses duplicates;
 4. returns `{"messages": [...], "more": <bool>}`. `more` is `true` when the

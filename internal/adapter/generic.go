@@ -181,23 +181,29 @@ func (b *genericBus) flushLocked(ctx context.Context, session string) error {
 // records again and the seen-id cache drops them as duplicates.
 //
 // A drain is bounded: it stops reading pages once it has examined maxRecords
-// records or maxBytes of payload, and More then says that further messages
-// wait for the next drain. So a first drain after subscribing to a busy topic
-// does not put a whole retention window into the host's memory and context.
+// records (or limit, when the host passed a smaller one) or maxBytes of
+// payload, and More then says that further messages wait for the next drain.
+// So a first drain after subscribing to a busy topic does not put a whole
+// retention window into the host's memory and context, and a host that cuts
+// a long tool result short can keep each result small.
 //
 // What a drain returns is pending from then on, and the next drain acks it.
 // That is right only when the host got the result, which the bus cannot see:
 // the caller says when it did not (Undelivered of the result), and the batch
 // is taken back.
-func (b *genericBus) Drain(ctx context.Context) (out mcp.Drained, err error) {
+func (b *genericBus) Drain(ctx context.Context, limit int) (out mcp.Drained, err error) {
+	maxRecords := b.maxRecords
+	if limit > 0 && limit < maxRecords {
+		maxRecords = limit
+	}
 	err = b.withSession(ctx, func(session string) error {
-		out, err = b.drain(ctx, session)
+		out, err = b.drain(ctx, session, maxRecords)
 		return err
 	})
 	return out, err
 }
 
-func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, error) {
+func (b *genericBus) drain(ctx context.Context, session string, maxRecords int) (mcp.Drained, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.dropMoved()
@@ -221,7 +227,7 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 	for {
 		reply, err := b.client.Pull(ctx, wire.PullRequest{
 			Session: session,
-			Limit:   min(b.maxRecords-records, wire.MaxPullLimit),
+			Limit:   min(maxRecords-records, wire.MaxPullLimit),
 			After:   held.Floors(client.Floors(read)),
 		})
 		if err != nil {
@@ -259,7 +265,7 @@ func (b *genericBus) drain(ctx context.Context, session string) (mcp.Drained, er
 		if !reply.More || len(reply.Messages) == 0 {
 			break
 		}
-		if records >= b.maxRecords || bytes >= b.maxBytes {
+		if records >= maxRecords || bytes >= b.maxBytes {
 			return handOver(out, true), nil
 		}
 	}

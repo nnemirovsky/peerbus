@@ -67,7 +67,7 @@ Open `/mcp` and reconnect `plugin:peerbus:peerbus`, or restart Claude Code. Afte
 ## 6. Modes
 
 - Channel push: relaunch with `claude --dangerously-load-development-channels plugin:peerbus@peerbus` (interactive only; accept the dialog). Run `webhook clear` first when a webhook is set. An organization that allowlists `peerbus@peerbus` for `--channels` adds `PEERBUS_PUSH=1` on the launch; that variable then reaches every `claude -p` started inside.
-- Drain: plain `claude`, the default. The agent calls `bus_drain`.
+- Drain: plain `claude`, the default. The agent reads its messages with `bus_drain`, a few at a time.
 - CLI follow: `pull --follow [--json]` in a terminal or a background watcher.
 
 ## 7. Webhook

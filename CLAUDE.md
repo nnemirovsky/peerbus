@@ -482,7 +482,11 @@ launcher does.
   `--all` or `--session`; any other command (`status`, which takes `--url`:
   an env token goes to any address) is approved only as an exact line. Calls
   that change state carry `PEERBUS_SESSION=<session>` in front and are never
-  pre-approved. The skills drift test enforces it.
+  pre-approved. Read-only means no state on the broker and no config:
+  `message get` and `verify` classify what they read, so they may ask the key
+  source and rewrite `keys-cache.json` (a local cache of public keys, changed
+  only through `cli.UpdateKeyCache` under the config lock), which keeps them
+  pre-approvable. The skills drift test enforces it.
 - **One version.** The git tag `vX.Y.Z`, `version` in `.claude-plugin/plugin.json`
   and the `ref` of the marketplace entry are the same, checked by `go run
   ./internal/claudeplugin/gen -check-tag` before the release builds, and the
@@ -583,7 +587,11 @@ launcher does.
   `allowed-tools` holds its rules on its own line. The skills drift test fails
   when a skill names a command, flag, tool, variable (by its exact name) or
   status path that does not exist, runs a pull that acks more than 5 messages,
-  refers to `scripts/peerbus` in another form, or breaks the frontmatter form.
+  calls `bus_drain` without `{"limit": N}` (N from 1 to 5) in the same code
+  span, refers to `scripts/peerbus` in another form, or breaks the frontmatter
+  form; the usage skill and the snippet must each hold such a bounded call.
+  The stdio `bus_drain` takes an optional `limit` (`Drainer.Drain(ctx,
+  limit)`, 0 for the adapter's own bound of 500 records or 1 MiB).
 - **Every command parses its flags before any side effect, and its usage
   line names every flag.** `cli.Commands()` collects the flags by running each
   command and verb with `-h` on a silent `app` (`probe`), and the verbs come

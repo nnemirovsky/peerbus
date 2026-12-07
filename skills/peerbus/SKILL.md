@@ -28,11 +28,11 @@ This line runs without a prompt and reports the session bound to the project dir
 - `no-session`: run `status --json --session <session>` with the session from `bus_peers`' `self` (it asks for approval); with no `bus_*` tools, load `peerbus-setup` and bind one with `session use`.
 - `webhook`: messages go to the webhook. Do not drain or pull; check `session.webhook.state`.
 - `cc-push`: messages arrive by themselves as channel events. If a `bus_drain` tool exists, this adapter drains and something else holds the stream; messages go there. With no `bus_*` tools the adapter is not running here, and another process (a `pull --follow`, or an adapter elsewhere) holds the stream; messages go there.
-- `cc-drain`: call `bus_drain` at the start of a task and before finishing. With `bus_*` tools but no `bus_drain`, the adapter was started for push and its stream ended: ask the user to reconnect `/mcp`. With no `bus_*` tools the adapter is not running here: when you need messages, run the bounded pull (below) with the session `session.name`, and run it again while it prints 5 messages.
+- `cc-drain`: call `bus_drain {"limit": 5}` at the start of a task and before finishing, and again while it returns `more`. With `bus_*` tools but no `bus_drain`, the adapter was started for push and its stream ended: ask the user to reconnect `/mcp`. With no `bus_*` tools the adapter is not running here: when you need messages, run the bounded pull (below) with the session `session.name`, and run it again while it prints 5 messages.
 
 `status` runs through the launcher, so it always counts as under the plugin and reports `cc-push` or `cc-drain` where a run outside the plugin would say `follow` or `pull`. Whether the `bus_*` tools exist tells the cases apart.
 
-A pull acks everything it prints, and a long tool result is cut short, so a read of many messages could ack some you never saw. `--limit 5` keeps each read short.
+A pull acks everything it prints, and the next drain acks everything the drain before it returned, while a long tool result is cut short: a read of many messages could ack some you never saw. A limit of 5 keeps each read short. It counts messages, not bytes, and each message is at most the broker's message size (256 KiB by default).
 
 ## The session
 

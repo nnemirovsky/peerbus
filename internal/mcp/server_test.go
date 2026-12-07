@@ -99,12 +99,17 @@ type drainBus struct {
 	release chan struct{}
 	// drains, when set, counts the calls of Drain.
 	drains *atomic.Int32
+	// limit, when set, holds the limit of the last call of Drain.
+	limit *atomic.Int32
 }
 
 // Drain hands out the inbox once, like a real bus that acks what it returns.
-func (b drainBus) Drain(ctx context.Context) (mcp.Drained, error) {
+func (b drainBus) Drain(ctx context.Context, limit int) (mcp.Drained, error) {
 	if b.drains != nil {
 		b.drains.Add(1)
+	}
+	if b.limit != nil {
+		b.limit.Store(int32(limit))
 	}
 	if b.entered != nil {
 		b.entered <- struct{}{}
@@ -558,7 +563,7 @@ func TestToolSchemas(t *testing.T) {
 		"bus_unsubscribe": {[]string{"topic"}, []string{"topic"}},
 		"bus_topics":      {[]string{"prefix"}, nil},
 		"bus_peers":       {nil, nil},
-		"bus_drain":       {nil, nil},
+		"bus_drain":       {[]string{"limit"}, nil},
 	}
 	tools := newHarness(t, drainBus{fakeBus: &fakeBus{}}).listTools()
 	if len(tools) != len(want) {
@@ -800,6 +805,41 @@ func TestBusDrain(t *testing.T) {
 	}
 	if again, ok := structured["messages"].([]any); !ok || len(again) != 0 {
 		t.Fatalf("second drain messages = %#v, want an empty list", structured["messages"])
+	}
+}
+
+// TestBusDrainLimit: the limit argument of bus_drain reaches the bus as it was
+// given (0 when left out), and a negative or malformed one is an in-band error
+// that drains nothing.
+func TestBusDrainLimit(t *testing.T) {
+	var drains, limit atomic.Int32
+	h := newHarness(t, drainBus{fakeBus: &fakeBus{}, drains: &drains, limit: &limit})
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want int32
+	}{
+		{"a limit", map[string]any{"limit": 5}, 5},
+		{"no arguments", nil, 0},
+		{"no limit", map[string]any{}, 0},
+	} {
+		limit.Store(-1)
+		if _, isErr, rpcErr := h.callTool("bus_drain", tc.args); rpcErr != nil || isErr {
+			t.Fatalf("%s: bus_drain failed: rpcErr=%v isErr=%v", tc.name, rpcErr, isErr)
+		}
+		if got := limit.Load(); got != tc.want {
+			t.Fatalf("%s: the bus got limit %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	before := drains.Load()
+	for _, args := range []map[string]any{{"limit": -1}, {"limit": "five"}} {
+		structured, isErr, rpcErr := h.callTool("bus_drain", args)
+		if rpcErr != nil || !isErr {
+			t.Fatalf("bus_drain %v = %v, rpcErr=%v; want an in-band error", args, structured, rpcErr)
+		}
+	}
+	if got := drains.Load(); got != before {
+		t.Fatalf("a refused bus_drain reached the bus (%d drains, want %d)", got, before)
 	}
 }
 
