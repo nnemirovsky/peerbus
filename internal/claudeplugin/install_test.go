@@ -413,6 +413,143 @@ func TestInstallEnvironmentDirAndReplace(t *testing.T) {
 	noScratch(t, e.dir)
 }
 
+// TestInstallRefusesANonRegularDestination: mv puts the download inside a
+// directory named peerbus, or inside the directory a symlink of that name
+// points to, and succeeds, so either is refused before the move, with nothing
+// moved into it and no scratch left.
+func TestInstallRefusesANonRegularDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T, dest, elsewhere string)
+	}{
+		{"directory", func(t *testing.T, dest, _ string) {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to a directory", func(t *testing.T, dest, elsewhere string) {
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, dest); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+			dest := filepath.Join(e.dir, "peerbus")
+			elsewhere := filepath.Join(e.home, "elsewhere")
+			if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.make(t, dest, elsewhere)
+			r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+			if r.code != 1 || !strings.Contains(r.stderr, dest+" exists and is not a regular file") {
+				t.Fatalf("exit %d, want 1 and the refusal: %s", r.code, r.stderr)
+			}
+			if strings.Contains(r.stdout, "installed peerbus") {
+				t.Errorf("stdout claims an install: %q", r.stdout)
+			}
+			for _, d := range []string{dest, elsewhere} {
+				if entries, err := os.ReadDir(d); err != nil || len(entries) != 0 {
+					t.Errorf("%s holds %v (%v), want it empty", d, entries, err)
+				}
+			}
+			noScratch(t, e.dir)
+		})
+	}
+}
+
+// TestInstallReplacesASymlink: a symlink named peerbus, to a regular file or
+// to nothing, is replaced by the binary itself, and what it pointed to is
+// left alone.
+func TestInstallReplacesASymlink(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target bool
+	}{
+		{"to a regular file", true},
+		{"dangling", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+			dest := filepath.Join(e.dir, "peerbus")
+			target := filepath.Join(e.home, "other-peerbus")
+			if tc.target {
+				write(t, target, "other", 0o755)
+			}
+			if err := os.MkdirAll(e.dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, dest); err != nil {
+				t.Fatal(err)
+			}
+			r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+			if r.code != 0 {
+				t.Fatalf("exit %d: %s", r.code, r.stderr)
+			}
+			if fi, err := os.Lstat(dest); err != nil || !fi.Mode().IsRegular() {
+				t.Fatalf("%s after the install: %v, %v", dest, fi, err)
+			}
+			if got, _ := installed(t, e.dir); got != fakeAsset("1.2.3") {
+				t.Errorf("binary = %q, want the new one", got)
+			}
+			if tc.target {
+				if b, err := os.ReadFile(target); err != nil || string(b) != "other" {
+					t.Errorf("the symlink's target changed: %q, %v", b, err)
+				}
+			}
+		})
+	}
+}
+
+// TestInstallChecksTheDestinationAfterTheMove: a move that succeeds without
+// putting the binary at the name (a stand-in mv) is a loud failure, not a
+// report of an install.
+func TestInstallChecksTheDestinationAfterTheMove(t *testing.T) {
+	realMV, err := exec.LookPath("mv")
+	if err != nil {
+		t.Skip("mv is not on PATH")
+	}
+	for _, tc := range []struct {
+		name, mv, old, want string
+	}{
+		// mv -f SRC DEST: the file goes to another name
+		{
+			"nothing at the name", "#!/bin/sh\nexec '" + realMV + "' -f \"$2\" \"$3.misplaced\"\n", "",
+			"is not an executable regular file after the move",
+		},
+		// the old binary stays
+		{
+			"the old binary at the name", "#!/bin/sh\nexit 0\n", fakeAsset("1.2.2"),
+			"does not report peerbus 1.2.3 after the move",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newInstallEnv(t, "Linux", "x86_64")
+			if err := os.Remove(filepath.Join(e.bin, "mv")); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(e.bin, "mv"), tc.mv, 0o755)
+			if tc.old != "" {
+				write(t, filepath.Join(e.dir, "peerbus"), tc.old, 0o755)
+			}
+			rel := goodRelease(t, "1.2.3", "peerbus_linux_amd64")
+			r := e.run(e.root("0.4.0"), nil, "--version", "1.2.3", "--dir", e.dir, "--base-url", rel.srv.URL)
+			if r.code != 1 || !strings.Contains(r.stderr, tc.want) {
+				t.Fatalf("exit %d, want 1 and %q: %s", r.code, tc.want, r.stderr)
+			}
+			if strings.Contains(r.stdout, "installed peerbus") {
+				t.Errorf("stdout claims an install: %q", r.stdout)
+			}
+			noScratch(t, e.dir)
+		})
+	}
+}
+
 // TestInstallRefusesARelativeEnvironmentDir: the launcher refuses a relative
 // PEERBUS_INSTALL_DIR, so the script refuses it too, with or without --dir,
 // before any request and with nothing installed.

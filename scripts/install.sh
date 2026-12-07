@@ -185,8 +185,20 @@ chmod 0755 "$tmp/$asset"
 reported=$("$tmp/$asset" --version </dev/null 2>/dev/null) || reported=
 [ "$reported" = "peerbus $version" ] || die "the downloaded binary does not report peerbus $version: refusing to install"
 
-# 9. same directory, so the replacement is atomic
+# 9. same directory, so the replacement is atomic. mv puts the file inside a
+# directory of that name, or inside the directory a symlink of that name
+# points to, and succeeds, so anything there that is not a regular file (or a
+# symlink to one, or a dangling one, which mv replaces) is refused before it
+# runs; what the name holds after it is checked like the download
+if [ -e "$dir/peerbus" ] && [ ! -f "$dir/peerbus" ]; then
+	die "$dir/peerbus exists and is not a regular file (a directory?): remove it or pass another --dir"
+fi
 mv -f "$tmp/$asset" "$dir/peerbus" || die "cannot install into $dir"
+if [ -L "$dir/peerbus" ] || [ ! -f "$dir/peerbus" ] || [ ! -x "$dir/peerbus" ]; then
+	die "$dir/peerbus is not an executable regular file after the move: the install failed"
+fi
+reported=$("$dir/peerbus" --version </dev/null 2>/dev/null) || reported=
+[ "$reported" = "peerbus $version" ] || die "$dir/peerbus does not report peerbus $version after the move: the install failed"
 printf 'installed peerbus %s to %s/peerbus\n' "$version" "$dir"
 
 # 10. which binary the plugin's launcher runs: PEERBUS_BIN, else the first of
