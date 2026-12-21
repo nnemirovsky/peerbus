@@ -119,7 +119,12 @@ func (s *Service) loadWebhooks() error {
 			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactive)
 			continue
 		}
-		s.hub.setWebhook(row.Key(), row.ID, Caller{Login: row.Login, TokenHash: row.TokenHash})
+		owner := ownerOf(row)
+		if owner.Grant != "" && !s.oauthOn() {
+			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", "oauth_off")
+			continue
+		}
+		s.hub.setWebhook(row.Key(), row.ID, owner)
 	}
 	return nil
 }
@@ -295,11 +300,12 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	row, err := s.putWebhook(key, store.Webhook{
-		Login: key.Login, Session: key.Name, ID: id, TokenHash: caller.TokenHash,
+	fresh := store.Webhook{
+		Login: key.Login, Session: key.Name, ID: id, TokenHash: ownerHash(caller),
 		URLEnc: urlEnc, SecretEnc: secretEnc,
 		Format: spec.sig.Format, Header: spec.sig.Header, Prefix: spec.sig.Prefix, Encoding: spec.sig.Encoding,
-	}, caller)
+	}
+	row, err := s.putWebhook(key, fresh, ownerOf(fresh))
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.WebhookReply{}, unknownSession(key.Name)
 	}

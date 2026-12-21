@@ -47,13 +47,22 @@ func (s *Service) Authenticate(ctx context.Context, bearer string) (Caller, erro
 	if bearer == "" {
 		return Caller{}, wire.Unauthorized("a bearer token is required")
 	}
-	return s.authenticate(identity.HashToken(bearer))
+	hash := identity.HashToken(bearer)
+	caller, err := s.authenticate(hash)
+	if err != nil && wire.IsCode(err, wire.CodeUnauthorized) && s.isFacadeToken(hash) {
+		// The token was issued for /mcp only (see authenticateMCP).
+		return Caller{}, errFacadeOnly()
+	}
+	return caller, err
 }
 
 // recheck runs the checks of Authenticate again for a caller that passed
 // them before. An event stream calls it on every keep-alive, with the hash
 // of its token: the token itself is not kept for the life of the stream.
 func (s *Service) recheck(caller Caller) error {
+	if caller.Grant != "" {
+		return s.recheckGrant(caller)
+	}
 	again, err := s.authenticate(caller.TokenHash)
 	if err != nil {
 		return err

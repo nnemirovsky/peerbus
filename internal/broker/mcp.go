@@ -99,7 +99,7 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 			"this endpoint accepts in "+EnvMCPAllowedOrigins+" (browser pages cannot call it: it answers no CORS preflight)"))
 		return
 	}
-	caller, err := a.s.Authenticate(r.Context(), bearerToken(r))
+	caller, err := a.s.authenticateMCP(r.Context(), bearerToken(r))
 	if err != nil {
 		a.writeError(w, r, err)
 		return

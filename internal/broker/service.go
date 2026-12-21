@@ -302,6 +302,9 @@ type Caller struct {
 	Login string
 	// TokenHash is the hash of the token the caller presented.
 	TokenHash string
+	// Grant is the id of the OAuth grant behind the token, "" for a login
+	// token. A grant's webhook owner has a TokenHash of "oauth:<Grant>".
+	Grant string
 }
 
 // Info describes the broker to a client that has no token yet.
