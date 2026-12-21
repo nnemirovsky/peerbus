@@ -309,6 +309,21 @@ func markApproved(p *pendingAuth, login, code string, expires time.Time) {
 	p.Notice, p.Device = "", pendingDevice{}
 }
 
+// markUsed moves the approved entry whose code is code to used and drops the
+// plain code, and reports whether there was one. The token endpoint calls it
+// after an exchange, so the done page stops showing a code that is spent.
+func (m *pendingMap) markUsed(code string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.entries {
+		if p.Status == statusApproved && equalSecret(p.Code, code) {
+			p.Status, p.Code = statusUsed, ""
+			return true
+		}
+	}
+	return false
+}
+
 // pasteFailed counts a failed token paste of an entry in status choose with
 // notice, and moves the entry to failed at pasteFailureLimit. It returns the status
 // the entry is in afterwards, and whether the entry could take the failure.

@@ -644,10 +644,12 @@ func TestGrantCapRevokesTheOldest(t *testing.T) {
 	f := newOAuthFixture(t)
 	f.account("alice")
 	f.account("bob")
+	var superseded []Grant
 	exchange := func(login, id string) {
 		f.issue(login, "code-"+id, "")
 		ex := testExchange("code-"+id, id)
 		ex.MaxGrants = 2
+		ex.Superseded = &superseded
 		if _, err := f.s.ExchangeCode(ex, nil); err != nil {
 			t.Fatalf("ExchangeCode(%s): %v", id, err)
 		}
@@ -656,7 +658,13 @@ func TestGrantCapRevokesTheOldest(t *testing.T) {
 	exchange("bob", "b1")
 	exchange("alice", "g1")
 	exchange("alice", "g2")
+	if len(superseded) != 0 {
+		t.Fatalf("superseded = %+v before the cap", superseded)
+	}
 	exchange("alice", "g3")
+	if len(superseded) != 1 || superseded[0].ID != "g1" || superseded[0].RevokedReason != RevokedSuperseded {
+		t.Fatalf("superseded = %+v, want g1 as revoked", superseded)
+	}
 	if got := f.getGrant("g1"); got.RevokedReason != RevokedSuperseded || got.Revoked.IsZero() {
 		t.Fatalf("g1 = %+v, want superseded", got)
 	}

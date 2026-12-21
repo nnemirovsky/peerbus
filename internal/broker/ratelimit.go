@@ -19,6 +19,11 @@ const (
 	// fresh cached document costs nothing.
 	cimdFetchLimit  = 30
 	cimdFetchWindow = time.Minute
+	// tokenFailureLimit bounds the failed requests to POST /oauth/token. A
+	// successful request gives its token back, so only failures use the
+	// budget up.
+	tokenFailureLimit  = 300
+	tokenFailureWindow = time.Minute
 )
 
 // limitKey names one bucket of the send limit: the messages one peer posts

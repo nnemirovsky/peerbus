@@ -24,6 +24,9 @@ const (
 	auditWebhookSet     = "webhook_set"
 	auditWebhookClear   = "webhook_clear"
 	auditWebhookDisable = "webhook_disable"
+
+	auditOAuthGrant  = "oauth_grant"
+	auditOAuthRevoke = "oauth_revoke"
 )
 
 // The ways a message reaches a session, as a deliver event names them.
@@ -195,6 +198,36 @@ type webhookDisableEvent struct {
 }
 
 func (webhookDisableEvent) kind() string { return auditWebhookDisable }
+
+// oauthGrantEvent records that an authorization code was exchanged for a new
+// grant of the MCP facade. Method is how the sign-in was proved ("github" or
+// "token"). It holds no token and no code.
+type oauthGrantEvent struct {
+	Login    string `json:"login"`
+	ClientID string `json:"client_id"`
+	Grant    string `json:"grant"`
+	Method   string `json:"method"`
+}
+
+func (oauthGrantEvent) kind() string { return auditOAuthGrant }
+
+// oauthRevokeEvent records that facade grants of a login stopped working
+// for good: one grant (Grant and ClientID) or several (Grants, a count).
+type oauthRevokeEvent struct {
+	Login    string `json:"login"`
+	Reason   string `json:"reason"`
+	Grant    string `json:"grant,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	Grants   int    `json:"grants,omitempty"`
+}
+
+func (oauthRevokeEvent) kind() string { return auditOAuthRevoke }
+
+// auditGrantRevoked records the permanent revocation of one grant.
+func (s *Service) auditGrantRevoked(g store.Grant, reason string) {
+	s.auditEvent(oauthRevokeEvent{Login: g.Login, Reason: reason, Grant: g.ID, ClientID: g.ClientID})
+	s.log.Info("oauth grant revoked", "login", g.Login, "grant", g.ID, "client_id", g.ClientID, "reason", reason)
+}
 
 // auditEvent appends one event to the audit log through the broker's single
 // appender. The event is a compact JSON object: the member "event" with the

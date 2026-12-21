@@ -24,11 +24,12 @@ func (s *Service) publicPath() string {
 }
 
 // addOAuthRoutes adds the routes of the facade that exist so far: the two
-// metadata documents, the registration endpoint and the authorize pages. The broker sees request paths without the proxy's
-// prefix, so the routes are the public paths without it, except the two
-// well-known ones that sit on the host root of the public URL (RFC 8414 for an
-// issuer with a path, and the RFC 9728 path form). The facade being off, no
-// route is added and each of these paths is "not_found" like any other.
+// metadata documents, the registration endpoint, the authorize pages and the
+// token endpoint. The broker sees request paths without the proxy's prefix,
+// so the routes are the public paths without it, except the two well-known
+// ones that sit on the host root of the public URL (RFC 8414 for an issuer
+// with a path, and the RFC 9728 path form). The facade being off, no route is
+// added and each of these paths is "not_found" like any other.
 func (a *api) addOAuthRoutes() {
 	if !a.s.oauthOn() {
 		return
@@ -48,6 +49,7 @@ func (a *api) addOAuthRoutes() {
 	a.routes[wire.PathOAuthAuthorizeCancel] = http.HandlerFunc(a.serveAuthorizeCancel)
 	a.routes[wire.PathOAuthAuthorizeWait] = http.HandlerFunc(a.serveAuthorizeWait)
 	a.routes[wire.PathOAuthAuthorizeReturn] = http.HandlerFunc(a.serveAuthorizeReturn)
+	a.routes[wire.PathOAuthToken] = http.HandlerFunc(a.serveToken)
 }
 
 // metadataHandler serves one metadata document, which is built once: GET

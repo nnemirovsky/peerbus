@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -120,6 +121,54 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 		return Caller{}, fmt.Errorf("authenticate: %w", err)
 	}
 	return Caller{Login: id.Login, TokenHash: hash}, nil
+}
+
+// checkAccount is the part of grantUsable that needs the broker and not the
+// store: the identity row a grant or a code belongs to was admitted by the
+// provider this broker runs ("unauthorized" otherwise, as for a login token),
+// and that provider's policy still serves it ("forbidden" otherwise). It
+// asks nobody. The token endpoint passes it to the store as the check of a
+// transaction.
+func (s *Service) checkAccount(id store.Identity) error {
+	if id.Provider != s.provider.Name() {
+		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
+	}
+	err := s.provider.Allowed(providerIdentity(id))
+	if errors.Is(err, identity.ErrNotAllowed) {
+		return wire.Forbidden("this login is not allowed on this broker")
+	}
+	if err != nil {
+		return fmt.Errorf("check account: %w", err)
+	}
+	return nil
+}
+
+// grantUsable is the one check of whether a grant of the MCP facade may be
+// used: the facade is on, the grant is not revoked and not expired, its
+// resource is the current "<public URL>/mcp", the identity row of its login
+// is held by the grant's account, the parent token (when it has one) is
+// alive, the identity row's provider is the broker's and the provider's
+// policy admits the login. It reads the store and makes no call. The errors
+// are the ones a login token's check gives: "unauthorized" for what is gone
+// or lasting, "forbidden" for a policy that denies the login.
+func (s *Service) grantUsable(g store.Grant) error {
+	if !s.oauthOn() {
+		return wire.Unauthorized("unknown token")
+	}
+	if !g.Live(s.now()) {
+		return wire.Unauthorized("the grant was revoked or has expired")
+	}
+	if g.Resource != oauth.Resource(s.cfg.PublicURL) {
+		return wire.Unauthorized("the grant was issued for another resource: sign in again")
+	}
+	id, err := s.store.GrantAccount(g)
+	if errors.Is(err, store.ErrGrantRefused) {
+		return wire.Unauthorized("the account of the grant changed: sign in again")
+	}
+	if err != nil {
+		return fmt.Errorf("grant usable: %w", err)
+	}
+	return s.checkAccount(id)
 }
 
 // providerIdentity returns a stored identity as the identity provider takes

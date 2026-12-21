@@ -615,6 +615,9 @@ type CodeExchange struct {
 	TokenTTL time.Duration
 	// MaxGrants is the number of live grants a login keeps, 0 for no cap.
 	MaxGrants int
+	// Superseded, when not nil, receives the grants the exchange revoked
+	// (RevokedSuperseded) to stay within MaxGrants, as stored.
+	Superseded *[]Grant
 }
 
 // ExchangeCode exchanges an authorization code for a new grant with one
@@ -643,8 +646,9 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 	}
 	now := toNanos(s.now())
 	var (
-		grant   Grant
-		outcome error
+		grant      Grant
+		superseded []Grant
+		outcome    error
 	)
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		code, err := scanCode(tx.QueryRow(`SELECT `+codeColumns+` FROM oauth_codes WHERE hash = ?`, ex.CodeHash))
@@ -719,13 +723,17 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 		if err := insertGrantToken(tx, ex.RefreshHash, ex.GrantID, KindRefresh, now, expires); err != nil {
 			return err
 		}
-		return capGrants(tx, code.Login, ex.MaxGrants, now)
+		superseded, err = capGrants(tx, code.Login, ex.MaxGrants, now)
+		return err
 	})
 	if err != nil {
 		return Grant{}, fmt.Errorf("exchange code: %w", err)
 	}
 	if outcome != nil {
 		return grant, outcome
+	}
+	if ex.Superseded != nil {
+		*ex.Superseded = superseded
 	}
 	return grant, nil
 }
@@ -744,24 +752,31 @@ func checkBindings(code Code, ex CodeExchange) error {
 	return nil
 }
 
-// capGrants revokes the oldest live grants of login beyond limit.
-func capGrants(tx *sql.Tx, login string, limit int, now int64) error {
+// capGrants revokes the oldest live grants of login beyond limit and returns
+// them as revoked.
+func capGrants(tx *sql.Tx, login string, limit int, now int64) ([]Grant, error) {
 	if limit <= 0 {
-		return nil
+		return nil, nil
 	}
 	ids, err := queryStrings(tx, `
 		SELECT id FROM oauth_grants WHERE login = ? AND revoked = 0 AND expires > ?
 		ORDER BY created ASC, rowid ASC`, login, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var out []Grant
 	for len(ids) > limit {
 		if _, err := revokeGrant(tx, ids[0], RevokedSuperseded, now); err != nil {
-			return err
+			return nil, err
 		}
+		g, err := getGrant(tx, ids[0])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
 		ids = ids[1:]
 	}
-	return nil
+	return out, nil
 }
 
 // RefreshExchange is the token endpoint's refresh request to Refresh, with
