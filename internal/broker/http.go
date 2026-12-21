@@ -126,6 +126,7 @@ func newAPI(s *Service) *api {
 	if !s.cfg.DisableMCP {
 		a.mcp = newMCPCore()
 		a.routes[wire.PathMCP] = http.HandlerFunc(a.serveMCP)
+		a.addOAuthRoutes()
 	}
 	return a
 }
@@ -410,7 +411,7 @@ func (a *api) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	switch status {
 	case http.StatusUnauthorized:
-		w.Header().Set("WWW-Authenticate", wire.AuthScheme)
+		w.Header().Set("WWW-Authenticate", a.challenge(r))
 	case http.StatusTooManyRequests:
 		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfterSeconds))
 	}

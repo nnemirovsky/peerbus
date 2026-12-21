@@ -593,13 +593,13 @@ Commit: `feat(broker): serve the oauth metadata and challenge at /mcp`
 - Create: `internal/broker/oauth.go`, `internal/broker/oauth_test.go`
 - Modify: `internal/broker/config.go`, `config_test.go`, `http.go` (routes, `writeError` challenge per route), `mcp.go`, `service.go` (options), `internal/broker/testutil_test.go` (`withOAuth`), `internal/brokertest/brokertest.go` (`WithOAuth`), `cmd/peerbus/broker.go` (the start log), `cmd/peerbus/broker_test.go`
 
-- [ ] `PEERBUS_PUBLIC_URL` and `PEERBUS_OAUTH_CIMD` per "Configuration" (`Config.PublicURL`, `Config.DisableOAuthCIMD`, the facade on when the URL is set and `DisableMCP` is false), the fatal values, the start log line with its reason
-- [ ] the PRM and AS metadata routes (both PRM forms for a prefixed public URL), `no-store`, `405` for other methods
-- [ ] the `/mcp` `401` challenge (`resource_metadata`, `scope`, `error="invalid_token"` for a presented token) when the facade is on; `/v2` unchanged
-- [ ] `withOAuth(publicURL)` in `testutil_test.go`: an empty URL makes `newTestBroker` create `httptest.NewUnstartedServer`, take `http://<listener address>` as `PublicURL`, build the service, set the handler and start the server
-- [ ] `brokertest.WithOAuth()`: `start` listens first when the option is set (`net.Listen` before `broker.NewService`, the address kept for restarts as today) and builds the config from the listener's address
-- [ ] tests: config table (unset, URL alone, URL with `PEERBUS_MCP=off` (facade off, not fatal), `PEERBUS_OAUTH_CIMD` values and bad values, an http non-loopback URL, a URL with a query); metadata served byte for byte at each route for a root and a prefixed public URL, absent with the facade off (`not_found`); the challenge with no token, an unknown token and the facade off; `/v2` `401` still plain `Bearer`; a `brokertest` broker with `WithOAuth` serves its metadata at its own address before and after a restart
-- [ ] run `go test -race -count=1 ./internal/broker/... ./internal/brokertest/... ./cmd/peerbus/...` - must pass before task 4
+- [x] `PEERBUS_PUBLIC_URL` and `PEERBUS_OAUTH_CIMD` per "Configuration" (`Config.PublicURL`, `Config.DisableOAuthCIMD`, the facade on when the URL is set and `DisableMCP` is false), the fatal values, the start log line with its reason
+- [x] the PRM and AS metadata routes (both PRM forms for a prefixed public URL), `no-store`, `405` for other methods
+- [x] the `/mcp` `401` challenge (`resource_metadata`, `scope`, `error="invalid_token"` for a presented token) when the facade is on; `/v2` unchanged
+- [x] `withOAuth(publicURL)` in `testutil_test.go`: an empty URL makes `newTestBroker` create `httptest.NewUnstartedServer`, take `http://<listener address>` as `PublicURL`, build the service, set the handler and start the server
+- [x] `brokertest.WithOAuth()`: `start` listens first when the option is set (`net.Listen` before `broker.NewService`, the address kept for restarts as today) and builds the config from the listener's address
+- [x] tests: config table (unset, URL alone, URL with `PEERBUS_MCP=off` (facade off, not fatal), `PEERBUS_OAUTH_CIMD` values and bad values, an http non-loopback URL, a URL with a query); metadata served byte for byte at each route for a root and a prefixed public URL, absent with the facade off (`not_found`); the challenge with no token, an unknown token and the facade off; `/v2` `401` still plain `Bearer`; a `brokertest` broker with `WithOAuth` serves its metadata at its own address before and after a restart
+- [x] run `go test -race -count=1 ./internal/broker/... ./internal/brokertest/... ./cmd/peerbus/...` - must pass before task 4
 
 ### Task 4: Registration and client metadata documents (chunk A gate)
 

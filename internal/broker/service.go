@@ -208,6 +208,10 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	if err := cfg.checkLimits(); err != nil {
 		return nil, err
 	}
+	cfg, err := cfg.withPublicURL()
+	if err != nil {
+		return nil, err
+	}
 	policy, key, err := cfg.webhookSetup()
 	if err != nil {
 		return nil, err

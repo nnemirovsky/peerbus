@@ -150,6 +150,11 @@ func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, erro
 	}
 	svc.AuditHandovers(handovers)
 	log.Info("broker ready", "database", cfg.DBPath, "provider", provider.Name())
+	if cfg.OAuthEnabled() {
+		log.Info("oauth on", "issuer", cfg.PublicURL)
+	} else {
+		log.Info("oauth off", "reason", cfg.OAuthOffReason())
+	}
 	return &assembledBroker{store: st, svc: svc}, nil
 }
 
