@@ -129,6 +129,12 @@ before changing behaviour. Do not duplicate the protocol here.
   (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). No network
   call of its own besides the client it builds.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
+- `internal/oauthtest` — the one OAuth client for tests of the MCP facade:
+  `Client` (`Discover` from a 401, `Register` or `UseCIMD`, `Authorize` with a
+  `How` of `GitHub`, `Paste` or `Cancel`, `Exchange`, `Refresh`, `Revoke`,
+  `CallMCP`), the options that make a request wrong in one way, and
+  `DocumentServer` for CIMD. It imports `oauth` and `wire` and no broker
+  package; tests only.
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
   the adapter's own notices.
 - `internal/adapter` — the cc and generic modes, the mode registry, the
@@ -706,6 +712,9 @@ launcher does.
   never with a loop of its own.
 - MCP hosts in tests are `internal/mcptest` (handshake in two steps, every
   wait bounded, a write to a server that has ended fails instead of hanging).
+- OAuth clients in tests are `internal/oauthtest` (every wait bounded by
+  `Client.Timeout`; it drives the authorize pages as a browser does and
+  checks `state` and `iss`). Its errors never hold a code or a token.
 - The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`). With
   `-race` its `TestMain` builds the binary with the race detector too.
 - A test must be able to fail: when you fix or add one for a behaviour, break
