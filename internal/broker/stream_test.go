@@ -684,7 +684,7 @@ func TestStream_ClosedOnKeepAlive(t *testing.T) {
 		{
 			name: "the token is revoked in the store",
 			after: func(t *testing.T, tb *testBroker, token string) {
-				if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+				if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 					t.Fatalf("RevokeToken: %v", err)
 				}
 			},
@@ -693,8 +693,8 @@ func TestStream_ClosedOnKeepAlive(t *testing.T) {
 		{
 			name: "every token of the login is revoked",
 			after: func(t *testing.T, tb *testBroker, _ string) {
-				if n, _, err := tb.store.RevokeTokensFor("alice"); err != nil || n != 1 {
-					t.Fatalf("RevokeTokensFor = %d, %v", n, err)
+				if n, err := tb.store.RevokeTokensFor("alice"); err != nil || n.Tokens != 1 {
+					t.Fatalf("RevokeTokensFor = %+v, %v", n, err)
 				}
 			},
 			code: wire.CodeUnauthorized,
@@ -1262,7 +1262,7 @@ func TestStream_KeepAliveDuringBacklog(t *testing.T) {
 	s := tb.attach(t, token, "laptop")
 	s.expect(t, wire.EventHello)
 	waitPaused(t, paused)
-	if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+	if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	// The keep-alive is due once its interval has passed on the wall clock,

@@ -130,7 +130,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		}
 	}
 	for _, id := range revoke {
-		revoked, err := s.store.RevokeTokensOf(storeIdentity(id))
+		result, err := s.store.RevokeTokensOf(storeIdentity(id))
 		if errors.Is(err, store.ErrUnknownIdentity) {
 			continue
 		}
@@ -141,7 +141,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		// The login stays in the list until it logs in again, so it comes
 		// back on every re-check; only the one that revoked something is an
 		// event.
-		if revoked > 0 {
+		if revoked := result.Tokens; revoked > 0 {
 			s.auditEvent(tokenRevokeEvent{Login: id.Login, Reason: reasonLeftOrg})
 			s.log.Info("tokens revoked", "login", id.Login, "reason", reasonLeftOrg, "tokens", revoked)
 		}

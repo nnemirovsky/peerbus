@@ -166,7 +166,7 @@ func TestMCP_Auth(t *testing.T) {
 		if r := tb.mcpSend(t, mcpHeaders(token, "desk", nil), init); r.status != http.StatusOK {
 			t.Fatalf("before the revocation: status %d: %s", r.status, r.body)
 		}
-		if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+		if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 			t.Fatalf("RevokeToken: %v", err)
 		}
 		wantError(t, tb.mcpSend(t, mcpHeaders(token, "desk", nil), init), wire.CodeUnauthorized)

@@ -258,7 +258,7 @@ func TestSweep_Tokens(t *testing.T) {
 	}
 	revoke := func(hash string) {
 		t.Helper()
-		if err := tb.store.RevokeToken(hash); err != nil {
+		if _, err := tb.store.RevokeToken(hash); err != nil {
 			t.Fatalf("RevokeToken: %v", err)
 		}
 	}

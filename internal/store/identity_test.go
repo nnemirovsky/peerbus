@@ -127,8 +127,8 @@ func TestUpsertIdentityHandover(t *testing.T) {
 			seed: func(t *testing.T, s *Store) []string {
 				mustSync(t, s, map[string]string{"alice": "alice-static", "bob": "bob-token"})
 				// The only by-login revoker leaves the static token alone.
-				if revoked, skipped, err := s.RevokeTokensFor("alice"); err != nil || revoked != 0 || skipped != 1 {
-					t.Fatalf("RevokeTokensFor = (%d, %d, %v), want (0, 1, nil)", revoked, skipped, err)
+				if got, err := s.RevokeTokensFor("alice"); err != nil || got.Tokens != 0 || got.SkippedStatic != 1 {
+					t.Fatalf("RevokeTokensFor = (%+v, %v), want 0 revoked and 1 skipped", got, err)
 				}
 				return []string{"alice-static"}
 			},
@@ -145,7 +145,7 @@ func TestUpsertIdentityHandover(t *testing.T) {
 				mustToken(t, s, Token{Hash: "alice-revoked", Login: "alice"})
 				mustToken(t, s, Token{Hash: "alice-static", Login: "alice", Label: Static})
 				mustToken(t, s, Token{Hash: "bob-token", Login: "bob", Label: "device"})
-				if err := s.RevokeToken("alice-revoked"); err != nil {
+				if _, err := s.RevokeToken("alice-revoked"); err != nil {
 					t.Fatalf("RevokeToken: %v", err)
 				}
 				return []string{"alice-device", "alice-revoked", "alice-static"}
@@ -554,7 +554,7 @@ func TestLookupToken(t *testing.T) {
 	mustToken(t, s, Token{Hash: "forever", Login: "alice"})
 	mustToken(t, s, Token{Hash: "short", Login: "alice", Expires: testEpoch.Add(time.Hour)})
 	mustToken(t, s, Token{Hash: "revoked", Login: "alice"})
-	if err := s.RevokeToken("revoked"); err != nil {
+	if _, err := s.RevokeToken("revoked"); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
@@ -595,7 +595,7 @@ func TestRevokeToken(t *testing.T) {
 	mustToken(t, s, Token{Hash: "hs", Login: "alice", Label: Static})
 
 	clock.Advance(time.Hour)
-	if err := s.RevokeToken("h1"); err != nil {
+	if _, err := s.RevokeToken("h1"); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	first := testEpoch.Add(time.Hour)
@@ -605,7 +605,7 @@ func TestRevokeToken(t *testing.T) {
 
 	// A second revocation keeps the time of the first.
 	clock.Advance(time.Hour)
-	if err := s.RevokeToken("h1"); err != nil {
+	if _, err := s.RevokeToken("h1"); err != nil {
 		t.Fatalf("second RevokeToken: %v", err)
 	}
 	if got := mustLookup(t, s, "h1"); !got.RevokedAt.Equal(first) {
@@ -617,14 +617,14 @@ func TestRevokeToken(t *testing.T) {
 	}
 
 	// RevokeToken works on a hash, whatever its label.
-	if err := s.RevokeToken("hs"); err != nil {
+	if _, err := s.RevokeToken("hs"); err != nil {
 		t.Fatalf("RevokeToken(static): %v", err)
 	}
 	if got := mustLookup(t, s, "hs"); !got.Revoked() {
 		t.Fatalf("static token not revoked: %+v", got)
 	}
 
-	if err := s.RevokeToken("nope"); !errors.Is(err, ErrUnknownToken) {
+	if _, err := s.RevokeToken("nope"); !errors.Is(err, ErrUnknownToken) {
 		t.Fatalf("RevokeToken(unknown): got %v, want ErrUnknownToken", err)
 	}
 }
@@ -638,7 +638,7 @@ func TestRevokeTokensFor(t *testing.T) {
 	mustToken(t, s, Token{Hash: "a-old", Login: "alice"})
 	mustToken(t, s, Token{Hash: "a-static", Login: "alice", Label: Static})
 	mustToken(t, s, Token{Hash: "b1", Login: "bob"})
-	if err := s.RevokeToken("a-old"); err != nil {
+	if _, err := s.RevokeToken("a-old"); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
@@ -655,12 +655,12 @@ func TestRevokeTokensFor(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			revoked, skipped, err := s.RevokeTokensFor(tc.login)
+			got, err := s.RevokeTokensFor(tc.login)
 			if err != nil {
 				t.Fatalf("RevokeTokensFor: %v", err)
 			}
-			if revoked != tc.wantRevoked || skipped != tc.wantSkipped {
-				t.Fatalf("RevokeTokensFor = (%d, %d), want (%d, %d)", revoked, skipped, tc.wantRevoked, tc.wantSkipped)
+			if got.Tokens != tc.wantRevoked || got.SkippedStatic != tc.wantSkipped {
+				t.Fatalf("RevokeTokensFor = (%d, %d), want (%d, %d)", got.Tokens, got.SkippedStatic, tc.wantRevoked, tc.wantSkipped)
 			}
 		})
 	}
@@ -703,8 +703,8 @@ func TestRevokeTokensOf(t *testing.T) {
 		{"a login without a row", Identity{Login: "carol", Provider: "github", Subject: "id-carol"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if n, err := s.RevokeTokensOf(tc.id); !errors.Is(err, ErrUnknownIdentity) || n != 0 {
-				t.Fatalf("RevokeTokensOf = %d, %v, want 0 and ErrUnknownIdentity", n, err)
+			if n, err := s.RevokeTokensOf(tc.id); !errors.Is(err, ErrUnknownIdentity) || n != (Revocation{}) {
+				t.Fatalf("RevokeTokensOf = %+v, %v, want nothing and ErrUnknownIdentity", n, err)
 			}
 			if got := mustLookup(t, s, "a1"); got.Revoked() {
 				t.Fatalf("the token of the holder was revoked: %+v", got)
@@ -712,8 +712,8 @@ func TestRevokeTokensOf(t *testing.T) {
 		})
 	}
 
-	if n, err := s.RevokeTokensOf(alice); err != nil || n != 1 {
-		t.Fatalf("RevokeTokensOf(holder) = %d, %v, want 1 revoked", n, err)
+	if n, err := s.RevokeTokensOf(alice); err != nil || n.Tokens != 1 {
+		t.Fatalf("RevokeTokensOf(holder) = %+v, %v, want 1 revoked", n, err)
 	}
 	if got := mustLookup(t, s, "a1"); !got.RevokedAt.Equal(testEpoch.Add(time.Hour)) {
 		t.Fatalf("a1 RevokedAt = %v, want %v", got.RevokedAt, testEpoch.Add(time.Hour))
@@ -723,8 +723,8 @@ func TestRevokeTokensOf(t *testing.T) {
 			t.Fatalf("%s was revoked: %+v", hash, got)
 		}
 	}
-	if n, err := s.RevokeTokensOf(alice); err != nil || n != 0 {
-		t.Fatalf("RevokeTokensOf(holder) again = %d, %v, want 0 revoked", n, err)
+	if n, err := s.RevokeTokensOf(alice); err != nil || n.Tokens != 0 {
+		t.Fatalf("RevokeTokensOf(holder) again = %+v, %v, want 0 revoked", n, err)
 	}
 }
 
@@ -737,7 +737,7 @@ func TestListTokens(t *testing.T) {
 	mustToken(t, s, Token{Hash: "b-second", Login: "alice", Label: "device"})
 	mustToken(t, s, Token{Hash: "a-second", Login: "alice", Expires: testEpoch.Add(time.Hour)})
 	mustToken(t, s, Token{Hash: "bob-1", Login: "bob"})
-	if err := s.RevokeToken("z-first"); err != nil {
+	if _, err := s.RevokeToken("z-first"); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
@@ -779,7 +779,7 @@ func TestPruneTokens(t *testing.T) {
 	for hash, ago := range revokedAgo {
 		mustToken(t, s, Token{Hash: hash, Login: "alice"})
 		clock.Set(now.Add(-ago))
-		if err := s.RevokeToken(hash); err != nil {
+		if _, err := s.RevokeToken(hash); err != nil {
 			t.Fatalf("RevokeToken(%s): %v", hash, err)
 		}
 	}
@@ -905,7 +905,7 @@ func TestSyncStaticTokens(t *testing.T) {
 	})
 
 	t.Run("un-revoke a configured hash", func(t *testing.T) {
-		if err := s.RevokeToken("hash-c"); err != nil {
+		if _, err := s.RevokeToken("hash-c"); err != nil {
 			t.Fatalf("RevokeToken: %v", err)
 		}
 		mustSync(t, s, map[string]string{"alice": "hash-a2", "carol": "hash-c"})

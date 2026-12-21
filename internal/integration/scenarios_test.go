@@ -613,9 +613,9 @@ func TestScenarioRevokedToken(t *testing.T) {
 	}
 	revoke := func(t *testing.T, f *fixture) {
 		t.Helper()
-		revoked, _, err := f.b.Store().RevokeTokensFor("alice")
-		if err != nil || revoked == 0 {
-			t.Fatalf("revoke the tokens of alice: revoked %d, %v", revoked, err)
+		revoked, err := f.b.Store().RevokeTokensFor("alice")
+		if err != nil || revoked.Tokens == 0 {
+			t.Fatalf("revoke the tokens of alice: revoked %+v, %v", revoked, err)
 		}
 	}
 	t.Run("next call", func(t *testing.T) {

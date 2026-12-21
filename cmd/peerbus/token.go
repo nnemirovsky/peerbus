@@ -151,10 +151,11 @@ func shortHash(hash string) string {
 // back. When they are all the login has, the command revokes nothing and
 // exits 1.
 func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) int {
-	revoked, static, err := st.RevokeTokensFor(id.Login)
+	result, err := st.RevokeTokensFor(id.Login)
 	if err != nil {
 		return tokenFailed(stderr, err)
 	}
+	revoked, static := result.Tokens, result.SkippedStatic
 	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", revoked, id.Login)
 	if revoked > 0 {
 		_, _ = fmt.Fprintln(stdout, "a running broker refuses them from the next request on "+

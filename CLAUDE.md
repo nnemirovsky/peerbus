@@ -629,7 +629,8 @@ launcher does.
   before the store write until `subscriptionChanged` has told the stream, or
   the stream resends records that were already acked.
 - **A table that joins schema version 2 goes into `schema_added.sql`**, as
-  `CREATE TABLE IF NOT EXISTS`, and starts empty: `store.Open` runs that file
+  `CREATE TABLE IF NOT EXISTS` (or `CREATE INDEX IF NOT EXISTS` on a table of
+  that file), and starts empty: `store.Open` runs that file
   on every database at version 2. A change to an existing table is a
   migration and needs a schema version.
 - **Test knobs are unexported or injected, never environment variables.**

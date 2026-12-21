@@ -329,7 +329,7 @@ func (s *Service) Logout(caller Caller) error {
 		return wire.Unsupported("a static token cannot be revoked by a logout: " +
 			"it stays valid until it is removed from " + EnvStaticTokens)
 	}
-	if err := s.store.RevokeToken(caller.TokenHash); err != nil {
+	if _, err := s.store.RevokeToken(caller.TokenHash); err != nil {
 		if errors.Is(err, store.ErrUnknownToken) {
 			return wire.Unauthorized("unknown token")
 		}

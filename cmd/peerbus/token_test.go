@@ -65,7 +65,7 @@ func tokenDB(t *testing.T) (path string, live, revoked, expired string) {
 			t.Fatalf("CreateToken: %v", err)
 		}
 	}
-	if err := st.RevokeToken(revoked); err != nil {
+	if _, err := st.RevokeToken(revoked); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	return path, live, revoked, expired

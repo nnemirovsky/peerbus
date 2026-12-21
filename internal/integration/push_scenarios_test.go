@@ -271,8 +271,8 @@ func TestPushScenarioWebhookStopsWhenTheTokenStops(t *testing.T) {
 			}
 		}},
 		{"tokens revoked", func(t *testing.T, f *fixture) {
-			if revoked, _, err := f.b.Store().RevokeTokensFor("bob"); err != nil || revoked == 0 {
-				t.Fatalf("revoke the tokens of bob: revoked %d, %v", revoked, err)
+			if revoked, err := f.b.Store().RevokeTokensFor("bob"); err != nil || revoked.Tokens == 0 {
+				t.Fatalf("revoke the tokens of bob: revoked %+v, %v", revoked, err)
 			}
 		}},
 	}
@@ -505,7 +505,7 @@ func TestPushScenarioRemoteMCPStopsWithTheToken(t *testing.T) {
 			if err := d.Post(scenarioTopic, text("before")); err != nil {
 				t.Fatalf("a post before the revocation: %v", err)
 			}
-			if err := f.b.Store().RevokeToken(identity.HashToken(f.b.Token("alice"))); err != nil {
+			if _, err := f.b.Store().RevokeToken(identity.HashToken(f.b.Token("alice"))); err != nil {
 				t.Fatal(err)
 			}
 			for name, call := range map[string]func() error{
