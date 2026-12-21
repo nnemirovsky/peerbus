@@ -53,6 +53,12 @@ type Service struct {
 	// deviceStarts limits how many device-flow logins are started, over all
 	// callers.
 	deviceStarts *bucket
+	// registrations limits POST /oauth/register, over all callers.
+	registrations *bucket
+	// maxClients is the cap of the clients registered by DCR.
+	maxClients int
+	// cimd is the client metadata document machinery of the OAuth facade.
+	cimd cimdClients
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
 	// keyLookups is the lookup budget of each login (keyLookupBudget).
@@ -161,6 +167,18 @@ func WithDeliveryBackoff(d time.Duration) Option {
 	}
 }
 
+// WithCIMDClient replaces the client that fetches client metadata documents,
+// which is otherwise a webhook.Client that dials public addresses only (with
+// the resolver of WithWebhookResolver). Tests inject one that reaches a
+// loopback document server. A nil client changes nothing.
+func WithCIMDClient(f DocumentFetcher) Option {
+	return func(s *Service) {
+		if f != nil {
+			s.cimd.fetcher = f
+		}
+	}
+}
+
 // brokerKeyTTL is how long the broker serves an answer with keys: shorter than
 // a client's, so a key removed from GitHub stops verifying sooner.
 const brokerKeyTTL = 10 * time.Minute
@@ -224,6 +242,8 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
 		deliver:  defaultDeliverTiming(),
+
+		maxClients: maxDCRClients,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -236,6 +256,8 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		s.keys = r
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.registrations = newBucket(registerLimit, registerWindow, s.now())
+	s.cimd.init(s.now(), s.webhooks.resolver)
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)

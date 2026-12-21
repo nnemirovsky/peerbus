@@ -322,3 +322,81 @@ func TestPostRefusesBadURLsWithoutQuotingThem(t *testing.T) {
 		}
 	}
 }
+
+func TestGet(t *testing.T) {
+	var gotAccept, gotCookie, gotAuth string
+	srv, _ := receiver(t, func(w http.ResponseWriter, r *http.Request) {
+		gotAccept, gotCookie, gotAuth = r.Header.Get("Accept"), r.Header.Get("Cookie"), r.Header.Get("Authorization")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = io.WriteString(w, `{"a":1}`)
+	})
+	c := NewClient(mustPolicy(t, "127.0.0.0/8"), &fakeResolver{})
+	resp, err := c.Get(ctx5(t), srv.URL+"/doc", 100)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if resp.Status != 200 || string(resp.Body) != `{"a":1}` || resp.Header.Get("Cache-Control") != "max-age=60" {
+		t.Errorf("Get = %d %q %v", resp.Status, resp.Body, resp.Header)
+	}
+	if gotAccept != "application/json" || gotCookie != "" || gotAuth != "" {
+		t.Errorf("request carried Accept=%q Cookie=%q Authorization=%q", gotAccept, gotCookie, gotAuth)
+	}
+	// Exactly the limit is allowed, one more byte is not.
+	if _, err := c.Get(ctx5(t), srv.URL+"/doc", 7); err != nil {
+		t.Errorf("Get at the limit: %v", err)
+	}
+	_, err = c.Get(ctx5(t), srv.URL+"/doc", 6)
+	if !errors.Is(err, ErrResponseTooLarge) || ErrorClass(err, 0) != "response too large" {
+		t.Errorf("Get over the limit = %v (%q)", err, ErrorClass(err, 0))
+	}
+}
+
+func TestGetDoesNotFollowRedirects(t *testing.T) {
+	var hits atomic.Int32
+	srv, _ := receiver(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/target" {
+			_, _ = io.WriteString(w, "{}")
+			return
+		}
+		http.Redirect(w, r, "/target", http.StatusFound)
+	})
+	c := NewClient(mustPolicy(t, "127.0.0.0/8"), &fakeResolver{})
+	resp, err := c.Get(ctx5(t), srv.URL+"/start", 100)
+	if err != nil || resp.Status != http.StatusFound {
+		t.Fatalf("Get = %v, %v, want the 302 itself", resp, err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("the server saw %d requests, want 1", hits.Load())
+	}
+}
+
+func TestGetPublicOnlyRefusesNonPublicAddresses(t *testing.T) {
+	srv, port := receiver(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") })
+	res := &fakeResolver{}
+	res.set("loop.example", "127.0.0.1")
+	res.set("private.example", "10.0.0.1")
+	res.set("mixed.example", "10.0.0.1", "127.0.0.1")
+	c := NewClient(PublicOnly(), res)
+	for _, raw := range []string{
+		srv.URL + "/x",
+		"http://loop.example:" + port + "/x",
+		"http://private.example:" + port + "/x",
+		"http://mixed.example:" + port + "/x",
+	} {
+		_, err := c.Get(ctx5(t), raw, 100)
+		if got := ErrorClass(err, 0); err == nil || got != "destination not allowed" {
+			t.Errorf("Get(%s) = %v (%q), want destination not allowed", raw, err, got)
+		}
+	}
+}
+
+func TestGetInvalidURL(t *testing.T) {
+	c := NewClient(PublicOnly(), &fakeResolver{})
+	if _, err := c.Get(ctx5(t), "http://[::1", 10); err == nil {
+		t.Error("Get of an unparsable URL succeeded")
+	}
+	if _, err := c.Get(ctx5(t), "ftp://client.example/x", 10); err == nil {
+		t.Error("Get of an ftp URL succeeded")
+	}
+}

@@ -21,6 +21,18 @@ const (
 	MaxResponseBytes = 4 << 10
 )
 
+// ErrResponseTooLarge is the error of a Get whose answer is longer than the
+// limit it was given.
+var ErrResponseTooLarge = errors.New("response too large")
+
+// Response is what Get returns: the status, the headers and the body, which
+// is at most the limit given to Get.
+type Response struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
 // Resolver turns a host name into addresses. *net.Resolver satisfies it.
 type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -83,6 +95,39 @@ func (c *Client) Post(ctx context.Context, rawURL string, header http.Header, bo
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, MaxResponseBytes))
 	return resp.StatusCode, nil
+}
+
+// Get fetches rawURL with a GET that asks for JSON, sends no cookie and no
+// credential, and returns the status, the headers and at most maxBytes of the
+// body. A 3xx status is returned as it came, not followed. An answer longer
+// than maxBytes is ErrResponseTooLarge. The error, when any, is for
+// ErrorClass and must not be formatted.
+func (c *Client) Get(ctx context.Context, rawURL string, maxBytes int) (*Response, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("fetch url is not valid")
+	}
+	if err := c.policy.AllowURL(u); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, errors.New("fetch request could not be built")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxBytes {
+		return nil, ErrResponseTooLarge
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header.Clone(), Body: body}, nil
 }
 
 func (c *Client) dialContext(resolver Resolver) func(ctx context.Context, network, addr string) (net.Conn, error) {

@@ -24,7 +24,7 @@ func (s *Service) publicPath() string {
 }
 
 // addOAuthRoutes adds the routes of the facade that exist so far: the two
-// metadata documents. The broker sees request paths without the proxy's
+// metadata documents and the registration endpoint. The broker sees request paths without the proxy's
 // prefix, so the routes are the public paths without it, except the two
 // well-known ones that sit on the host root of the public URL (RFC 8414 for an
 // issuer with a path, and the RFC 9728 path form). The facade being off, no
@@ -41,6 +41,7 @@ func (a *api) addOAuthRoutes() {
 		a.routes[wire.PathPRMPrefix+prefix+wire.PathMCP] = prm
 	}
 	a.routes[wire.PathASMetadataPrefix+prefix] = as
+	a.routes[wire.PathOAuthRegister] = http.HandlerFunc(a.serveRegister)
 }
 
 // metadataHandler serves one metadata document, which is built once: GET

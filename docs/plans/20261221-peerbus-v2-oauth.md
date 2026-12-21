@@ -609,11 +609,11 @@ Commit: `feat(broker): register oauth clients and read client metadata documents
 - Create: `internal/broker/oauthclients.go`, `internal/broker/oauthclients_test.go`
 - Modify: `internal/webhook/dial.go`, `policy.go` (`PublicOnly`, `Client.Get`), their tests, `internal/broker/service.go` (`WithCIMDClient`, an injected client for tests), `internal/broker/ratelimit.go` (the new limits)
 
-- [ ] `POST /oauth/register` per "Client registration": parsing, the answer, eviction at the cap (`503` when nothing can go), the rate limit, the log line
-- [ ] the CIMD lookup: the in-memory LRU (256, freshness from the cache headers), else the guarded fetch, the client id and document rules, the fetch limit; `PEERBUS_OAUTH_CIMD=off`
-- [ ] `webhook.PublicOnly()` and `Client.Get(ctx, url, maxBytes)` (no redirect, the size cap, the dialed-address check)
-- [ ] tests: registration happy path and each refusal (a `client_name` with U+202E refused), `token_endpoint_auth_method` answered `none`, unknown members not echoed, eviction at the cap, the limit (`429` with `Retry-After`); CIMD against a loopback document server through `WithCIMDClient` (fresh, cached, expired and refetched, `max-age` clamped, `no-store`, `client_id` mismatch, a `302`, over 16 KiB, a slow server, invalid JSON, the LRU evicting the least recently used of 257 documents); the default client refuses a loopback and a private address (a resolver that maps a name to `10.0.0.1` and to `127.0.0.1`); `PublicOnly` and `Get` unit tests in `webhook`
-- [ ] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 5
+- [x] `POST /oauth/register` per "Client registration": parsing, the answer, eviction at the cap (`503` when nothing can go), the rate limit, the log line
+- [x] the CIMD lookup: the in-memory LRU (256, freshness from the cache headers), else the guarded fetch, the client id and document rules, the fetch limit; `PEERBUS_OAUTH_CIMD=off`
+- [x] `webhook.PublicOnly()` and `Client.Get(ctx, url, maxBytes)` (no redirect, the size cap, the dialed-address check)
+- [x] tests: registration happy path and each refusal (a `client_name` with U+202E refused), `token_endpoint_auth_method` answered `none`, unknown members not echoed, eviction at the cap, the limit (`429` with `Retry-After`); CIMD against a loopback document server through `WithCIMDClient` (fresh, cached, expired and refetched, `max-age` clamped, `no-store`, `client_id` mismatch, a `302`, over 16 KiB, a slow server, invalid JSON, the LRU evicting the least recently used of 257 documents); the default client refuses a loopback and a private address (a resolver that maps a name to `10.0.0.1` and to `127.0.0.1`); `PublicOnly` and `Get` unit tests in `webhook`
+- [x] **chunk A gate**: `gofumpt -l .`, `go vet -tags e2e ./...`, `GOTOOLCHAIN=go1.26.0 golangci-lint run ./...`, `go test -race -count=1 ./...`, `make e2e`, `make cross` - must pass before task 5
 
 ### Task 5: The authorize request and the pages
 
