@@ -420,7 +420,7 @@ func TestPushScenarioWebhookStandardFormatAndTest(t *testing.T) {
 // on the webhook and the remote MCP, so it drops a record that fails rule 1
 // (a record no API call could have made) before it shows it, and acks it.
 func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
-	for _, rf := range []factory{webhookFactory, mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range append([]factory{webhookFactory}, remoteFactories...) {
 		t.Run(rf.name, func(t *testing.T) {
 			f := hookFixture(t)
 			alice := sender(t, f)
@@ -456,7 +456,7 @@ func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
 // returns the same messages again, and the one that passes it moves on, in
 // both protocol shapes.
 func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
-	for _, rf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
 			f := hookFixture(t)
 			alice := sender(t, f)
@@ -478,7 +478,7 @@ func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
 // TestPushScenarioRemoteMCPSendsUnsigned: what the remote MCP sends is
 // unsigned, and every other surface shows it as attested.
 func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
-	for _, sf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, sf := range remoteFactories {
 		t.Run(sf.name, func(t *testing.T) {
 			f := hookFixture(t)
 			s := sf.start(t, f.b, driverConfig{login: "alice", session: "send"})
@@ -498,7 +498,7 @@ func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
 // TestPushScenarioRemoteMCPStopsWithTheToken: a revoked token is refused on
 // the next call to the remote MCP, in both protocol shapes.
 func TestPushScenarioRemoteMCPStopsWithTheToken(t *testing.T) {
-	for _, rf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
 			f := hookFixture(t)
 			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
@@ -548,5 +548,25 @@ func quietFor(t *testing.T, window time.Duration, what string, count func() int)
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestPushScenarioOAuthDriverRefreshesAnExpiredToken: the OAuth drivers of
+// the remote MCP refresh on a 401 invalid_token and retry, as a host does, so
+// a fixture that moves the clock by hours keeps working in both shapes.
+func TestPushScenarioOAuthDriverRefreshesAnExpiredToken(t *testing.T) {
+	for _, rf := range []factory{mcpOAuthClassicFactory, mcpOAuthStatelessFactory} {
+		t.Run(rf.name, func(t *testing.T) {
+			f := hookFixture(t)
+			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
+			before := d.oc.Tokens().AccessToken
+			f.b.Advance(2 * time.Hour)
+			if err := d.Post(scenarioTopic, text("after the expiry")); err != nil {
+				t.Fatalf("a post after the access token expired: %v", err)
+			}
+			if after := d.oc.Tokens().AccessToken; after == before || after == "" {
+				t.Fatalf("the access token was not refreshed")
+			}
+		})
 	}
 }

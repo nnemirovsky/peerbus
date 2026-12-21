@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/framing"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
+	"github.com/nnemirovsky/peerbus/internal/oauthtest"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -297,35 +300,95 @@ const (
 )
 
 // mcpDriver is a session on the remote MCP of the broker, over HTTP with the
-// bearer token. It sends unsigned messages and receives through the
-// stateless bus_drain, passing the ack of the last page with the next drain.
+// bearer token, or with the access token of an OAuth sign-in (oc is set). It
+// sends unsigned messages and receives through the stateless bus_drain,
+// passing the ack of the last page with the next drain.
 type mcpDriver struct {
 	t         testing.TB
 	b         *brokertest.Broker
 	cfg       driverConfig
+	name      string
 	token     string
 	stateless bool
+	// oc holds the facade tokens of an OAuth driver; the driver refreshes them
+	// on a 401 invalid_token before it retries, as a host does.
+	oc *oauthtest.Client
 
 	nextID int
 	ack    string
 }
 
 // mcpFactory is the remote MCP in the classic shape (initialize) or the
-// stateless one (per-request _meta).
-func mcpFactory(name string, stateless bool) factory {
+// stateless one (per-request _meta), with the login token or, when facade is
+// set, with the tokens of an OAuth sign-in (the broker must run with
+// WithOAuth).
+func mcpFactory(name string, stateless, facade bool) factory {
 	return factory{name: name, start: func(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
-		return startMCP(t, b, cfg, stateless)
+		return startMCP(t, b, cfg, name, stateless, facade)
 	}}
 }
 
 var (
-	mcpClassicFactory   = mcpFactory("mcp", false)
-	mcpStatelessFactory = mcpFactory("mcp-stateless", true)
+	mcpClassicFactory        = mcpFactory("mcp", false, false)
+	mcpStatelessFactory      = mcpFactory("mcp-stateless", true, false)
+	mcpOAuthClassicFactory   = mcpFactory("mcp-oauth", false, true)
+	mcpOAuthStatelessFactory = mcpFactory("mcp-oauth-stateless", true, true)
+	remoteFactories          = []factory{mcpClassicFactory, mcpStatelessFactory, mcpOAuthClassicFactory, mcpOAuthStatelessFactory}
 )
 
-func startMCP(t testing.TB, b *brokertest.Broker, cfg driverConfig, stateless bool) *mcpDriver {
+// isRemote reports whether f is a surface of the remote MCP, whatever its
+// shape and its way to sign in.
+func isRemote(f factory) bool {
+	return slices.ContainsFunc(remoteFactories, func(r factory) bool { return r.name == f.name })
+}
+
+// remoteSendsUnsigned reports whether f sends only unsigned messages: every
+// remote MCP builds the payload on the broker, which holds no key of the
+// caller.
+func remoteSendsUnsigned(f factory) bool { return isRemote(f) }
+
+// brokerChecked reports whether f shows the broker's check of a signature in
+// place of a tier: the surfaces the broker itself serves.
+func brokerChecked(f factory) bool { return isRemote(f) || f.name == webhookFactory.name }
+
+// signInOAuth signs the driver's login in on the facade by pasting its login
+// token, with PKCE, and keeps the tokens in d.oc.
+func (d *mcpDriver) signInOAuth() {
+	d.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	oc := oauthtest.New(nil)
+	oc.MCPHeader.Set(wire.HeaderSession, d.cfg.session)
+	if _, err := oc.Discover(ctx, d.b.URL()+wire.PathMCP); err != nil {
+		d.t.Fatalf("discover the facade of %s: %v", d.cfg.self(), err)
+	}
+	if _, err := oc.Register(ctx, oauthtest.RegisterOptions{Name: "Parity Host"}); err != nil {
+		d.t.Fatalf("register the oauth client of %s: %v", d.cfg.self(), err)
+	}
+	a, err := oc.Authorize(ctx, oauthtest.Paste(d.b.Token(d.cfg.login)))
+	if err != nil || a.Code == "" {
+		d.t.Fatalf("authorize %s: %v %+v", d.cfg.self(), err, a)
+	}
+	if _, err := oc.Exchange(ctx, a, oauthtest.ExchangeOptions{}); err != nil {
+		d.t.Fatalf("exchange the code of %s: %v", d.cfg.self(), err)
+	}
+	d.oc = oc
+}
+
+// refreshOAuth refreshes the facade tokens and reports whether it worked.
+func (d *mcpDriver) refreshOAuth() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	_, err := d.oc.Refresh(ctx, d.oc.Tokens().RefreshToken, oauthtest.RefreshOptions{})
+	return err == nil
+}
+
+func startMCP(t testing.TB, b *brokertest.Broker, cfg driverConfig, name string, stateless, facade bool) *mcpDriver {
 	t.Helper()
-	d := &mcpDriver{t: t, b: b, cfg: cfg, token: b.Token(cfg.login), stateless: stateless}
+	d := &mcpDriver{t: t, b: b, cfg: cfg, name: name, token: b.Token(cfg.login), stateless: stateless}
+	if facade {
+		d.signInOAuth()
+	}
 	if !stateless {
 		if _, err := d.post("initialize", map[string]any{
 			"protocolVersion": mcpClassicVersion,
@@ -343,12 +406,7 @@ func startMCP(t testing.TB, b *brokertest.Broker, cfg driverConfig, stateless bo
 	return d
 }
 
-func (d *mcpDriver) Name() string {
-	if d.stateless {
-		return "mcp-stateless"
-	}
-	return "mcp"
-}
+func (d *mcpDriver) Name() string { return d.name }
 
 func (d *mcpDriver) Self() string { return d.cfg.self() }
 
@@ -358,15 +416,33 @@ func (d *mcpDriver) request(msg map[string]any, method, name string) (int, []byt
 	if err != nil {
 		return 0, nil, err
 	}
+	status, header, body, err := d.send(raw, method, name)
+	if err == nil && d.oc != nil && status == http.StatusUnauthorized &&
+		strings.Contains(header.Get("WWW-Authenticate"), `error="`+oauth.CodeInvalidToken+`"`) && d.refreshOAuth() {
+		status, _, body, err = d.send(raw, method, name)
+	}
+	return status, body, err
+}
+
+// bearer is the token the next request carries.
+func (d *mcpDriver) bearer() string {
+	if d.oc != nil {
+		return d.oc.Tokens().AccessToken
+	}
+	return d.token
+}
+
+// send posts one encoded JSON-RPC message once.
+func (d *mcpDriver) send(raw []byte, method, name string) (int, http.Header, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.b.URL()+wire.PathMCP, bytes.NewReader(raw))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+d.token)
+	req.Header.Set("Authorization", "Bearer "+d.bearer())
 	req.Header.Set(wire.HeaderSession, d.cfg.session)
 	if d.stateless {
 		req.Header.Set(wire.HeaderMCPProtocolVersion, mcpStatelessVersion)
@@ -379,11 +455,11 @@ func (d *mcpDriver) request(msg map[string]any, method, name string) (int, []byt
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, body, err
+	return resp.StatusCode, resp.Header, body, err
 }
 
 // post sends a request and returns the result of its JSON-RPC response. A

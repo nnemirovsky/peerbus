@@ -454,6 +454,11 @@ type AuthorizeOptions struct {
 	State string
 	// Query adds raw parameters (a duplicate, an unknown one).
 	Query url.Values
+	// Deliver, when set, hands a final redirect URL on a loopback address to
+	// the listener in place of the client's own GET: the way a user does with
+	// the address the done page shows (for example through peerbus login
+	// --paste). The listener must still receive the request.
+	Deliver func(ctx context.Context, target string) error
 }
 
 // How says how the user signs in on the pages.
@@ -656,7 +661,7 @@ func (c *Client) AuthorizeWith(ctx context.Context, how How, o AuthorizeOptions)
 		return nil, err
 	}
 	a.Target = target
-	return c.receive(ctx, a, target, cb)
+	return c.receive(ctx, a, target, cb, o.Deliver)
 }
 
 // drive moves through the pages until the browser leaves for the client, and
@@ -757,25 +762,31 @@ func pageError(p *reply) *PageError {
 
 // receive delivers the target to the listener when it is a loopback address,
 // then checks what arrived.
-func (c *Client) receive(ctx context.Context, a *Authorization, target string, cb *callback) (*Authorization, error) {
+func (c *Client) receive(ctx context.Context, a *Authorization, target string, cb *callback, deliver func(context.Context, string) error) (*Authorization, error) {
 	u, err := url.Parse(target)
 	if err != nil {
 		return nil, errors.New("oauthtest: the redirect target does not parse")
 	}
 	got := u.Query()
 	if oauth.IsLoopbackHost(u.Hostname()) {
-		req, err := http.NewRequest(http.MethodGet, target, nil)
-		if err != nil {
-			return nil, errors.New("oauthtest: bad redirect target")
-		}
-		plain := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		dctx, cancel := context.WithTimeout(ctx, c.Timeout)
 		defer cancel()
-		resp, err := plain.Do(req.WithContext(dctx))
-		if err != nil {
-			return nil, fmt.Errorf("oauthtest: deliver to the listener: %w", urlErr(err))
+		if deliver != nil {
+			if err := deliver(dctx, target); err != nil {
+				return nil, fmt.Errorf("oauthtest: deliver to the listener: %w", err)
+			}
+		} else {
+			req, err := http.NewRequest(http.MethodGet, target, nil)
+			if err != nil {
+				return nil, errors.New("oauthtest: bad redirect target")
+			}
+			plain := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			resp, err := plain.Do(req.WithContext(dctx))
+			if err != nil {
+				return nil, fmt.Errorf("oauthtest: deliver to the listener: %w", urlErr(err))
+			}
+			_ = resp.Body.Close()
 		}
-		_ = resp.Body.Close()
 		select {
 		case got = <-cb.got:
 		case <-dctx.Done():

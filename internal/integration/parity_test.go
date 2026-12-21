@@ -96,8 +96,8 @@ func mustSubscribe(t testing.TB, d Driver, topic, from string) {
 // the remote MCP sends unsigned messages only (it builds the payload on the
 // broker, which holds no key of the caller).
 var (
-	matrixReceivers = append(slices.Clone(receivers), mcpClassicFactory, mcpStatelessFactory, webhookFactory)
-	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory)
+	matrixReceivers = append(slices.Clone(receivers), append(slices.Clone(remoteFactories), webhookFactory)...)
+	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory, mcpOAuthClassicFactory)
 )
 
 // TestParityMatrix sends every kind of message from every surface that sends
@@ -122,7 +122,7 @@ func TestParityMatrix(t *testing.T) {
 	for _, sf := range matrixSenders {
 		for _, rf := range matrixReceivers {
 			for _, sg := range signings {
-				if sf.name == mcpClassicFactory.name && sg.name != "unsigned" {
+				if remoteSendsUnsigned(sf) && sg.name != "unsigned" {
 					continue
 				}
 				for _, k := range matrixKinds {
@@ -163,8 +163,7 @@ func TestParityMatrix(t *testing.T) {
 						if m.Topic != k.topic {
 							t.Errorf("topic = %q, want %q", m.Topic, k.topic)
 						}
-						brokerChecked := rf.name == mcpClassicFactory.name || rf.name == mcpStatelessFactory.name ||
-							rf.name == webhookFactory.name
+						brokerChecked := brokerChecked(rf)
 						if brokerChecked {
 							// the broker's word, shown as such in place of a
 							// tier: the receiver has no keys

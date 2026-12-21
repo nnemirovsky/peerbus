@@ -44,9 +44,11 @@ type fixture struct {
 }
 
 // newFixture starts a broker with the static logins alice and bob, or what
-// the options say.
+// the options say. The OAuth facade is on, for the remote MCP drivers that
+// sign in through it.
 func newFixture(t testing.TB, opts ...brokertest.Option) *fixture {
 	t.Helper()
+	opts = append([]brokertest.Option{brokertest.WithOAuth()}, opts...)
 	f := &fixture{t: t, b: brokertest.New(t, opts...)}
 	// The default transport parks a connection it dialed for a request that
 	// found another one free. The server counts such a connection as new
