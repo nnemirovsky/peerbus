@@ -15,6 +15,11 @@ const (
 	// pendingMaxLife is the longest a pending authorization lives, however
 	// far a device code or an approved code pushes its expiry.
 	pendingMaxLife = 30 * time.Minute
+	// pendingIDBytes is the number of random bytes of the id of a pending
+	// authorization, bindingBytes that of its cookie value and of its CSRF
+	// field.
+	pendingIDBytes = 16
+	bindingBytes   = 32
 )
 
 // pendingStatus is where a pending authorization stands.
@@ -31,7 +36,7 @@ const (
 	statusCancelled pendingStatus = "cancelled"
 )
 
-var errPendingFull = errors.New("oauth: too many pending authorizations")
+var errPendingFull = errors.New("broker: too many pending authorizations")
 
 // pendingDevice is the device flow of a pending authorization in status
 // device.
@@ -109,15 +114,15 @@ func equalSecret(a, b string) bool {
 // snapshot of it. Expired entries go first, and a map that is still full
 // refuses with errPendingFull.
 func (m *pendingMap) create(now time.Time, req pendingRequest) (pendingAuth, error) {
-	id, err := randomID("", 16)
+	id, err := randomID("", pendingIDBytes)
 	if err != nil {
 		return pendingAuth{}, err
 	}
-	binding, err := randomID("", 32)
+	binding, err := randomID("", bindingBytes)
 	if err != nil {
 		return pendingAuth{}, err
 	}
-	csrf, err := randomID("", 32)
+	csrf, err := randomID("", bindingBytes)
 	if err != nil {
 		return pendingAuth{}, err
 	}
@@ -309,11 +314,10 @@ func (m *pendingMap) markUsed(code string) bool {
 }
 
 // pasteFailed counts a failed token paste of an entry in status choose with
-// notice, and moves the entry to failed at pasteFailureLimit. It returns the status
-// the entry is in afterwards, and whether the entry could take the failure.
-func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) (pendingStatus, bool) {
-	var status pendingStatus
-	ok := m.update(id, now, func(p *pendingAuth) bool {
+// notice, and moves the entry to failed at pasteFailureLimit. It reports
+// whether the entry could take the failure.
+func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
 		if p.Status != statusChoose {
 			return false
 		}
@@ -322,10 +326,8 @@ func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) (pendi
 		if p.PasteFailures >= pasteFailureLimit {
 			p.Status, p.Notice = statusFailed, ""
 		}
-		status = p.Status
 		return true
 	})
-	return status, ok
 }
 
 // sweep drops the expired entries.

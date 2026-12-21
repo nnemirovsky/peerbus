@@ -3,10 +3,8 @@ package broker
 import (
 	"context"
 	"errors"
-	"mime"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +72,10 @@ const (
 	msgInternal = "The broker could not complete the request: try again."
 )
 
+// descStartsBusy is the description of the temporarily_unavailable error
+// response of an authorization request the broker cannot take now.
+const descStartsBusy = "the broker is busy: try again in a minute"
+
 // writePage writes an HTML page with the headers every page has.
 func (a *api) writePage(w http.ResponseWriter, status int, page oauth.Page, d oauth.PageData) {
 	body, err := oauth.Render(page, d)
@@ -84,12 +86,7 @@ func (a *api) writePage(w http.ResponseWriter, status int, page oauth.Page, d oa
 	} else {
 		oauth.SetPageHeaders(w.Header())
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(transferTimeout(a.s.cfg.writeTimeout, len(body))))
-	w.WriteHeader(status)
-	if _, err := w.Write(body); err != nil {
-		a.s.log.Debug("page not written", "bytes", len(body), "err", err)
-	}
+	a.writeReply(w, status, body)
 }
 
 // writeErrorPage writes the error page with a fixed message.
@@ -182,7 +179,7 @@ func (a *api) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	e := req.Validate(oauth.Resource(s.cfg.PublicURL))
 	if e == nil {
 		if ok, _ := s.authorizes.take(s.now()); !ok {
-			e = oauth.NewError(oauth.CodeTemporarilyUnavailable, "the broker is busy: try again in a minute")
+			e = oauth.NewError(oauth.CodeTemporarilyUnavailable, descStartsBusy)
 		}
 	}
 	var p pendingAuth
@@ -193,7 +190,7 @@ func (a *api) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 			Resource: oauth.Resource(s.cfg.PublicURL), Scope: oauth.ScopeBus,
 		})
 		if errors.Is(err, errPendingFull) {
-			e = oauth.NewError(oauth.CodeTemporarilyUnavailable, "the broker is busy: try again in a minute")
+			e = oauth.NewError(oauth.CodeTemporarilyUnavailable, descStartsBusy)
 		} else if err != nil {
 			s.log.Error("oauth pending authorization failed", "err", err)
 			e = oauth.NewError(oauth.CodeServerError, "the sign-in could not be started")
@@ -257,7 +254,7 @@ func (a *api) writeAuthorizeError(w http.ResponseWriter, client oauthClient, red
 	}
 	host, loopback := redirectHost(redirect)
 	if loopback {
-		w.Header().Set("Cache-Control", "no-store")
+		noStore(w.Header())
 		w.Header().Set("Location", target)
 		w.WriteHeader(http.StatusFound)
 		return
@@ -290,16 +287,11 @@ func (a *api) formRequest(w http.ResponseWriter, r *http.Request) (url.Values, b
 		a.writeErrorPage(w, http.StatusForbidden, msgForeign)
 		return nil, false
 	}
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
+	if !isForm(r) {
 		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
 		return nil, false
 	}
-	body, err := a.readBody(w, r, formBodyLimit)
-	if err != nil {
-		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
-		return nil, false
-	}
-	form, err := url.ParseQuery(string(body))
+	form, err := a.readForm(w, r)
 	if err != nil {
 		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
 		return nil, false
@@ -317,7 +309,7 @@ func (a *api) formEntry(w http.ResponseWriter, r *http.Request, form url.Values)
 		a.writeErrorPage(w, http.StatusForbidden, msgForeign)
 		return pendingAuth{}, false
 	}
-	return a.entryOr(w, id, cookie.Value, form.Get("csrf"), true)
+	return a.lookupEntry(w, id, cookie.Value, form.Get("csrf"), true)
 }
 
 // pageEntry finds the pending authorization a page load is for: the cookie
@@ -329,10 +321,14 @@ func (a *api) pageEntry(w http.ResponseWriter, r *http.Request) (pendingAuth, bo
 		a.writeErrorPage(w, http.StatusForbidden, msgForeign)
 		return pendingAuth{}, false
 	}
-	return a.entryOr(w, id, cookie.Value, "", false)
+	return a.lookupEntry(w, id, cookie.Value, "", false)
 }
 
-func (a *api) entryOr(w http.ResponseWriter, id, binding, csrf string, check bool) (pendingAuth, bool) {
+// lookupEntry looks up the pending authorization id for the browser whose
+// cookie holds binding, and, when check is set, for a form whose CSRF field
+// is csrf. It answers the error page itself when the entry is not found for
+// them: expired, or foreign (unknown, another browser's, a wrong CSRF field).
+func (a *api) lookupEntry(w http.ResponseWriter, id, binding, csrf string, check bool) (pendingAuth, bool) {
 	p, res := a.s.pending.lookup(id, binding, csrf, check, a.s.now())
 	switch res {
 	case pendingFound:
@@ -347,7 +343,7 @@ func (a *api) entryOr(w http.ResponseWriter, id, binding, csrf string, check boo
 
 // seeOther answers a form post with a 303 to a path of this broker.
 func seeOther(w http.ResponseWriter, location string) {
-	w.Header().Set("Cache-Control", "no-store")
+	noStore(w.Header())
 	w.Header().Set("Location", location)
 	w.WriteHeader(http.StatusSeeOther)
 }
@@ -561,21 +557,24 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 // approved even if the entry is gone by now: it is recorded, and the code is
 // deleted again.
 func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish func(func(*pendingAuth)) bool) {
-	plain, row, err := s.newCode(p, methodGitHub, "")
-	if err == nil {
-		var adm admission
-		adm, err = s.admit(id, &row)
-		if err == nil {
-			s.recordLogin(adm.Identity)
-			applied := finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) })
-			if !applied {
-				s.dropCode(row.Hash)
-			}
-			return
-		}
+	failed := func(err error) {
+		s.log.Error("oauth sign-in could not be recorded", "err", err)
+		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
 	}
-	s.log.Error("oauth sign-in could not be recorded", "err", err)
-	finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
+	plain, row, err := s.newCode(p, methodGitHub, "")
+	if err != nil {
+		failed(err)
+		return
+	}
+	adm, err := s.admit(id, &row)
+	if err != nil {
+		failed(err)
+		return
+	}
+	s.recordLogin(adm.Identity)
+	if !finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) }) {
+		s.dropCode(row.Hash)
+	}
 }
 
 // serveAuthorizeToken answers POST /oauth/authorize/token: the user pastes a
@@ -612,15 +611,15 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 		seeOther(w, wait)
 		return
 	}
-	login, plain, row, status := s.issuePastedCode(p, token)
-	switch status {
+	pasted := s.issuePastedCode(p, token)
+	switch pasted.outcome {
 	case pasteIssued:
 		s.pasteFailures.refund()
-		if !s.pending.approve(p.ID, s.now(), login, plain, row.Expires) {
-			s.dropCode(row.Hash)
+		if !s.pending.approve(p.ID, s.now(), pasted.login, pasted.plain, pasted.row.Expires) {
+			s.dropCode(pasted.row.Hash)
 		}
 	case pasteRefused:
-		if _, ok := s.pending.pasteFailed(p.ID, s.now(), noticeBadToken); !ok {
+		if !s.pending.pasteFailed(p.ID, s.now(), noticeBadToken) {
 			s.pasteFailures.refund()
 		}
 	default:
@@ -630,46 +629,61 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 	seeOther(w, wait)
 }
 
+// pasteOutcome is what came of a pasted token.
+type pasteOutcome int
+
 // The outcomes of issuePastedCode.
 const (
-	pasteIssued = iota
+	// pasteIssued: the token works and the code was stored.
+	pasteIssued pasteOutcome = iota
+	// pasteRefused: the token does not work on this broker.
 	pasteRefused
+	// pasteError: the broker failed; the token was not judged.
 	pasteError
 )
+
+// pastedCode is the result of issuePastedCode: the outcome and, when the code
+// was issued, the login it was issued to, the code and its stored row.
+type pastedCode struct {
+	outcome pasteOutcome
+	login   string
+	plain   string
+	row     store.Code
+}
 
 // issuePastedCode turns a pasted token into a code for p: it finds the login
 // token, holds its caller and stores the code, for the identity the token
 // belongs to, in one store call under the hold.
-func (s *Service) issuePastedCode(p pendingAuth, token string) (login, plain string, row store.Code, status int) {
+func (s *Service) issuePastedCode(p pendingAuth, token string) pastedCode {
 	caller, err := s.authenticate(identity.HashToken(token))
 	if err != nil {
 		if wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden) {
-			return "", "", store.Code{}, pasteRefused
+			return pastedCode{outcome: pasteRefused}
 		}
 		s.log.Error("oauth token paste could not be checked", "err", err)
-		return "", "", store.Code{}, pasteError
+		return pastedCode{outcome: pasteError}
 	}
-	plain, row, err = s.newCode(p, methodToken, caller.TokenHash)
+	plain, row, err := s.newCode(p, methodToken, caller.TokenHash)
 	if err != nil {
 		s.log.Error("oauth code could not be made", "err", err)
-		return "", "", store.Code{}, pasteError
+		return pastedCode{outcome: pasteError}
 	}
 	release, err := s.hold(caller)
 	if err != nil {
 		if wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden) {
-			return "", "", store.Code{}, pasteRefused
+			return pastedCode{outcome: pasteRefused}
 		}
 		s.log.Error("oauth token paste could not be checked", "err", err)
-		return "", "", store.Code{}, pasteError
+		return pastedCode{outcome: pasteError}
 	}
 	defer release()
 	stored, err := s.store.IssueCode(caller.Login, row)
 	switch {
 	case errors.Is(err, store.ErrUnknownIdentity):
-		return "", "", store.Code{}, pasteRefused
+		return pastedCode{outcome: pasteRefused}
 	case err != nil:
 		s.log.Error("oauth code could not be stored", "err", err)
-		return "", "", store.Code{}, pasteError
+		return pastedCode{outcome: pasteError}
 	}
-	return stored.Login, plain, stored, pasteIssued
+	return pastedCode{outcome: pasteIssued, login: stored.Login, plain: plain, row: stored}
 }

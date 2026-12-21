@@ -31,8 +31,8 @@ type membershipChecker interface {
 //     ago;
 //   - the OAuth rows that ended (see store.PruneOAuth), after it revokes the
 //     grants pasted from a login token that is gone or revoked (audit event
-//     oauth_revoke with the reason "logout"), and the cached client metadata
-//     documents that are no longer fresh.
+//     oauth_revoke with the reason "parent_gone"), and the cached client
+//     metadata documents that are no longer fresh.
 //
 // A step that fails does not stop the steps behind it. The error joins the
 // failures.

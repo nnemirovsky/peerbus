@@ -39,10 +39,12 @@ const (
 	viaWebhook = "webhook"
 )
 
-// The reasons of a token_revoke and of a session_delete event.
+// The reasons of a token_revoke and of a session_delete event. The two that
+// also revoke OAuth grants are the store's words for it (store.Revoked*), so
+// a token_revoke and the oauth_revoke next to it name one reason.
 const (
 	// reasonLogout: the holder of a token logged out.
-	reasonLogout = "logout"
+	reasonLogout = store.RevokedLogout
 	// reasonSubjectChanged: the login came back with another subject, so it
 	// belongs to somebody else now.
 	reasonSubjectChanged = "subject_changed"
@@ -55,7 +57,7 @@ const (
 	reasonExpired = "expired"
 	// reasonLeftOrg: the membership re-check found that the login is in no
 	// allowed org any longer.
-	reasonLeftOrg = "left_org"
+	reasonLeftOrg = store.RevokedLeftOrg
 )
 
 // auditable is one audit event: a struct that holds the fields of the event
@@ -213,6 +215,9 @@ func (oauthGrantEvent) kind() string { return auditOAuthGrant }
 
 // oauthRevokeEvent records that facade grants of a login stopped working
 // for good: one grant (Grant and ClientID) or several (Grants, a count).
+// Reason is the store's reason of the revocation (store.Revoked*), or, for
+// the grants a hand-over deleted, the reason of its token_revoke
+// (reasonSubjectChanged, reasonProviderChanged).
 type oauthRevokeEvent struct {
 	Login    string `json:"login"`
 	Reason   string `json:"reason"`

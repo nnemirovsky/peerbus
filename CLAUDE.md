@@ -686,7 +686,8 @@ launcher does.
   `broker.WithPageBytes` / `brokertest.WithPageBytes`.
 - **Deadlines live in the HTTP layer.** The read deadline of a request body is
   set in `api.ServeHTTP` before the path is looked at, and the write deadline
-  in `api.writeJSON` and, for an event of a stream, in `eventWriter.send`; all
+  in `api.writeReply` (behind `writeJSON` and the pages of the OAuth facade)
+  and, for an event of a stream, in `eventWriter.send`; all
   three scale with size (`transferTimeout`). A handler adds none of its own.
   The client's stream watchdog counts every part of a line that arrives
   (`EventStream.readLine`), or a large record over a slow line looks idle.

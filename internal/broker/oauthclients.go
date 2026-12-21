@@ -7,7 +7,6 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,8 +44,8 @@ type DocumentFetcher interface {
 // document client with the feature off). errClientBusy is a fetch the
 // broker-wide limit refused.
 var (
-	errClientUnknown = errors.New("oauth: unknown client")
-	errClientBusy    = errors.New("oauth: too many client metadata fetches")
+	errClientUnknown = errors.New("broker: unknown oauth client")
+	errClientBusy    = errors.New("broker: too many oauth client metadata fetches")
 )
 
 // documentError is a client metadata document that could not be used. host is
@@ -239,30 +238,6 @@ type registrationReply struct {
 	ResponseTypes           []string `json:"response_types"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	ApplicationType         string   `json:"application_type,omitempty"`
-}
-
-// writeOAuthError writes an error of the OAuth shape (RFC 6749 section 5.2):
-// the status of the error, a JSON body of its code and description, and, for
-// a rate limit, how long to wait. Nothing in it is an input.
-func (a *api) writeOAuthError(w http.ResponseWriter, e *oauth.Error, retryAfter time.Duration) {
-	if retryAfter > 0 || e.Status == http.StatusTooManyRequests {
-		secs := int((retryAfter + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
-	}
-	a.writeJSON(w, e.Status, e)
-}
-
-// allowOAuthMethod is allowMethod for an endpoint of the facade: the refusal
-// is an OAuth error, not a wire one.
-func (a *api) allowOAuthMethod(w http.ResponseWriter, r *http.Request, method string) bool {
-	if r.Method == method {
-		return true
-	}
-	w.Header().Set("Allow", method)
-	e := oauth.NewError(oauth.CodeInvalidRequest, "this path takes "+method)
-	e.Status = http.StatusMethodNotAllowed
-	a.writeOAuthError(w, e, 0)
-	return false
 }
 
 // serveRegister answers POST /oauth/register: dynamic client registration for

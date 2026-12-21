@@ -27,6 +27,11 @@ const (
 	maxWebhookURLBytes = 2048
 	// webhookIDBytes is the number of random bytes of a webhook generation id.
 	webhookIDBytes = 16
+
+	// inactiveOAuthOff is the reason, in the broker's log alone, why a
+	// webhook set with a facade token is not loaded at start while the
+	// facade is off. The reasons the API reports are wire.Inactive*.
+	inactiveOAuthOff = "oauth_off"
 )
 
 // webhooks is the webhook machinery of a Service.
@@ -121,7 +126,7 @@ func (s *Service) loadWebhooks() error {
 		}
 		owner := ownerOf(row)
 		if owner.Grant != "" && !s.cfg.OAuthEnabled() {
-			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", "oauth_off")
+			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactiveOAuthOff)
 			continue
 		}
 		s.hub.setWebhook(row.Key(), row.ID, owner)

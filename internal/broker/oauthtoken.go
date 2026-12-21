@@ -2,7 +2,7 @@ package broker
 
 import (
 	"errors"
-	"mime"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,6 +11,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 const (
@@ -40,6 +41,10 @@ const (
 	// maxGrantsPerLogin is how many live grants a login keeps. The next one
 	// revokes the oldest.
 	maxGrantsPerLogin = 50
+
+	// basicScheme starts an Authorization header of HTTP Basic, which the
+	// token endpoint refuses: its clients are public.
+	basicScheme = "Basic"
 )
 
 // Fixed descriptions of the token endpoint's errors. None repeats an input.
@@ -69,14 +74,42 @@ func facadeToken(prefix string) (plain, hash string, err error) {
 	return plain, identity.HashToken(plain), nil
 }
 
+// tokenPair is a new access token and refresh token, each with the hash that
+// is stored.
+type tokenPair struct {
+	access, accessHash   string
+	refresh, refreshHash string
+}
+
+// newTokenPair makes the tokens a token response hands out. A failure is
+// logged and answered with the server error of the token endpoint.
+func (s *Service) newTokenPair() (tokenPair, *oauth.Error) {
+	var p tokenPair
+	var err error
+	if p.access, p.accessHash, err = facadeToken(accessPrefix); err == nil {
+		p.refresh, p.refreshHash, err = facadeToken(refreshPrefix)
+	}
+	if err != nil {
+		s.log.Error("oauth token could not be made", "err", err)
+		return tokenPair{}, oauth.NewError(oauth.CodeServerError, descServer)
+	}
+	return p, nil
+}
+
+// isBasicAuth reports whether r carries HTTP Basic client authentication.
+func isBasicAuth(r *http.Request) bool {
+	scheme, _, found := strings.Cut(r.Header.Get("Authorization"), " ")
+	return found && strings.EqualFold(scheme, basicScheme)
+}
+
 // serveToken answers POST /oauth/token (RFC 6749 section 3.2): the two grant
 // types of the facade, for public clients.
 func (a *api) serveToken(w http.ResponseWriter, r *http.Request) {
 	if !a.allowOAuthMethod(w, r, http.MethodPost) {
 		return
 	}
-	if h := r.Header.Get("Authorization"); len(h) >= len("basic ") && strings.EqualFold(h[:len("basic ")], "basic ") {
-		w.Header().Set("WWW-Authenticate", "Basic")
+	if isBasicAuth(r) {
+		w.Header().Set("WWW-Authenticate", basicScheme)
 		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidClient,
 			"clients of this broker are public: send client_id in the body and no client authentication"), 0)
 		return
@@ -111,7 +144,7 @@ func (a *api) serveToken(w http.ResponseWriter, r *http.Request) {
 // the body (at most formBodyLimit) parses. It answers the OAuth error itself
 // when one of them fails.
 func (a *api) oauthForm(w http.ResponseWriter, r *http.Request, limit *bucket) (url.Values, bool) {
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
+	if !isForm(r) {
 		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the Content-Type must be "+formContentType), 0)
 		return nil, false
 	}
@@ -119,26 +152,24 @@ func (a *api) oauthForm(w http.ResponseWriter, r *http.Request, limit *bucket) (
 		a.writeOAuthError(w, oauth.NewError(oauth.CodeTemporarilyUnavailable, descBusy), retry)
 		return nil, false
 	}
-	body, err := a.readBody(w, r, formBodyLimit)
-	if err != nil {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
-		return nil, false
-	}
-	// The error of ParseQuery quotes its input, so it is never shown.
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
+	form, err := a.readForm(w, r)
+	switch {
+	case errors.Is(err, errNotAForm):
 		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body is not a form"), 0)
+		return nil, false
+	case err != nil:
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
 		return nil, false
 	}
 	return form, true
 }
 
 // newAnswer builds the token response for the tokens just made.
-func (s *Service) newAnswer(access, refresh string, grant store.Grant) tokenAnswer {
+func (s *Service) newAnswer(tokens tokenPair, grant store.Grant) tokenAnswer {
 	life := min(accessLife, grant.Expires.Sub(s.now()))
 	return tokenAnswer{
-		AccessToken: access, TokenType: "Bearer", ExpiresIn: max(int((life+time.Second-1)/time.Second), 1),
-		RefreshToken: refresh, Scope: oauth.ScopeBus,
+		AccessToken: tokens.access, TokenType: wire.AuthScheme, ExpiresIn: max(int((life+time.Second-1)/time.Second), 1),
+		RefreshToken: tokens.refresh, Scope: oauth.ScopeBus,
 	}
 }
 
@@ -146,21 +177,14 @@ func (s *Service) newAnswer(access, refresh string, grant store.Grant) tokenAnsw
 // the steps and their order. A hand-over waits for it (the read side of
 // holders), and nothing else is held or called.
 func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Error) {
-	serverError := oauth.NewError(oauth.CodeServerError, descServer)
 	grantID, err := randomID(grantPrefix, grantIDBytes)
 	if err != nil {
 		s.log.Error("oauth grant id could not be made", "err", err)
-		return tokenAnswer{}, serverError
+		return tokenAnswer{}, oauth.NewError(oauth.CodeServerError, descServer)
 	}
-	access, accessHash, err := facadeToken(accessPrefix)
-	if err != nil {
-		s.log.Error("oauth token could not be made", "err", err)
-		return tokenAnswer{}, serverError
-	}
-	refresh, refreshHash, err := facadeToken(refreshPrefix)
-	if err != nil {
-		s.log.Error("oauth token could not be made", "err", err)
-		return tokenAnswer{}, serverError
+	tokens, oerr := s.newTokenPair()
+	if oerr != nil {
+		return tokenAnswer{}, oerr
 	}
 	s.holders.RLock()
 	grant, superseded, err := s.store.ExchangeCode(store.CodeExchange{
@@ -171,8 +195,8 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		Resource:        req.Resource,
 		CurrentResource: oauth.Resource(s.cfg.PublicURL),
 		GrantID:         grantID,
-		AccessHash:      accessHash,
-		RefreshHash:     refreshHash,
+		AccessHash:      tokens.accessHash,
+		RefreshHash:     tokens.refreshHash,
 		AccessTTL:       accessLife,
 		RefreshTTL:      refreshLife,
 		TokenTTL:        s.cfg.TokenTTL,
@@ -194,21 +218,15 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 	for _, g := range superseded {
 		s.auditGrantRevoked(g, store.RevokedSuperseded)
 	}
-	return s.newAnswer(access, refresh, grant), nil
+	return s.newAnswer(tokens, grant), nil
 }
 
 // refreshToken is the refresh_token grant: see store.Refresh for the steps. A
 // hand-over waits for it, as for an exchange.
 func (s *Service) refreshToken(req oauth.TokenRequest) (tokenAnswer, *oauth.Error) {
-	access, accessHash, err := facadeToken(accessPrefix)
-	if err != nil {
-		s.log.Error("oauth token could not be made", "err", err)
-		return tokenAnswer{}, oauth.NewError(oauth.CodeServerError, descServer)
-	}
-	refresh, refreshHash, err := facadeToken(refreshPrefix)
-	if err != nil {
-		s.log.Error("oauth token could not be made", "err", err)
-		return tokenAnswer{}, oauth.NewError(oauth.CodeServerError, descServer)
+	tokens, oerr := s.newTokenPair()
+	if oerr != nil {
+		return tokenAnswer{}, oerr
 	}
 	s.holders.RLock()
 	grant, err := s.store.Refresh(store.RefreshExchange{
@@ -216,8 +234,8 @@ func (s *Service) refreshToken(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		ClientID:        req.ClientID,
 		Resource:        req.Resource,
 		CurrentResource: oauth.Resource(s.cfg.PublicURL),
-		AccessHash:      accessHash,
-		NewRefreshHash:  refreshHash,
+		AccessHash:      tokens.accessHash,
+		NewRefreshHash:  tokens.refreshHash,
 		AccessTTL:       accessLife,
 		RefreshTTL:      refreshLife,
 		TokenTTL:        s.cfg.TokenTTL,
@@ -232,7 +250,7 @@ func (s *Service) refreshToken(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		}
 		return tokenAnswer{}, s.tokenError(err)
 	}
-	return s.newAnswer(access, refresh, grant), nil
+	return s.newAnswer(tokens, grant), nil
 }
 
 // tokenError maps a refusal of the store to the OAuth error of the token
@@ -291,14 +309,14 @@ func (s *Service) revokeFacadeToken(req oauth.RevokeRequest) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("revoke: %w", err)
 	}
 	if grant.ClientID != req.ClientID {
 		return nil
 	}
 	revoked, err := s.store.RevokeGrant(grant.ID, store.RevokedClient)
 	if err != nil {
-		return err
+		return fmt.Errorf("revoke: %w", err)
 	}
 	if revoked {
 		s.auditGrantRevoked(grant, store.RevokedClient)

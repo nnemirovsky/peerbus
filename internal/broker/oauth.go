@@ -1,9 +1,13 @@
 package broker
 
 import (
+	"errors"
+	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -19,13 +23,13 @@ func (s *Service) publicPath() string {
 	return strings.TrimSuffix(u.EscapedPath(), "/")
 }
 
-// addOAuthRoutes adds the routes of the facade that exist so far: the two
-// metadata documents, the registration endpoint, the authorize pages and the
-// token and revocation endpoints. The broker sees request paths without the proxy's prefix,
-// so the routes are the public paths without it, except the two well-known
-// ones that sit on the host root of the public URL (RFC 8414 for an issuer
-// with a path, and the RFC 9728 path form). The facade being off, no route is
-// added and each of these paths is "not_found" like any other.
+// addOAuthRoutes adds the routes of the facade: the two metadata documents,
+// the registration endpoint, the authorize pages and the token and revocation
+// endpoints. The broker sees request paths without the proxy's prefix, so the
+// routes are the public paths without it, except the two well-known ones that
+// sit on the host root of the public URL (RFC 8414 for an issuer with a path,
+// and the RFC 9728 path form). The facade being off, no route is added and
+// each of these paths is "not_found" like any other.
 func (a *api) addOAuthRoutes() {
 	if !a.s.cfg.OAuthEnabled() {
 		return
@@ -75,4 +79,53 @@ func (a *api) challenge(r *http.Request) string {
 		value += `, error="invalid_token"`
 	}
 	return value
+}
+
+// writeOAuthError writes an error of the OAuth shape (RFC 6749 section 5.2):
+// the status of the error, a JSON body of its code and description, and, for
+// a rate limit, how long to wait. Nothing in it is an input.
+func (a *api) writeOAuthError(w http.ResponseWriter, e *oauth.Error, retryAfter time.Duration) {
+	if retryAfter > 0 || e.Status == http.StatusTooManyRequests {
+		secs := int((retryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(max(secs, 1)))
+	}
+	a.writeJSON(w, e.Status, e)
+}
+
+// allowOAuthMethod is allowMethod for an endpoint of the facade: the refusal
+// is an OAuth error, not a wire one.
+func (a *api) allowOAuthMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	w.Header().Set("Allow", method)
+	e := oauth.NewError(oauth.CodeInvalidRequest, "this path takes "+method)
+	e.Status = http.StatusMethodNotAllowed
+	a.writeOAuthError(w, e, 0)
+	return false
+}
+
+// errNotAForm is the refusal of readForm for a body that does not parse as a
+// form.
+var errNotAForm = errors.New("broker: the request body is not a form")
+
+// isForm reports whether r says its body is a form (formContentType).
+func isForm(r *http.Request) bool {
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mt == formContentType
+}
+
+// readForm reads the form body of a POST to the facade, at most formBodyLimit
+// bytes of it (see readBody). A body that does not parse is errNotAForm: the
+// error of url.ParseQuery quotes its input, so it is never passed on.
+func (a *api) readForm(w http.ResponseWriter, r *http.Request) (url.Values, error) {
+	body, err := a.readBody(w, r, formBodyLimit)
+	if err != nil {
+		return nil, err
+	}
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		return nil, errNotAForm
+	}
+	return form, nil
 }

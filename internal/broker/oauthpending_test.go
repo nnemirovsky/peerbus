@@ -276,15 +276,23 @@ func TestPending_EndPollIgnoresAnExpiredEntry(t *testing.T) {
 func TestPending_ApproveAndPasteFailures(t *testing.T) {
 	var m pendingMap
 	p := newPending(t, &m, pendingStart)
+	status := func() pendingStatus {
+		t.Helper()
+		e, ok := m.snapshot(p.ID, pendingStart)
+		if !ok {
+			t.Fatal("the entry is gone")
+		}
+		return e.Status
+	}
 	for i := 1; i < 5; i++ {
-		if status, ok := m.pasteFailed(p.ID, pendingStart, "no"); !ok || status != statusChoose {
-			t.Fatalf("failure %d: %v, %v", i, status, ok)
+		if !m.pasteFailed(p.ID, pendingStart, "no") || status() != statusChoose {
+			t.Fatalf("failure %d: %v", i, status())
 		}
 	}
-	if status, ok := m.pasteFailed(p.ID, pendingStart, "no"); !ok || status != statusFailed {
-		t.Fatalf("fifth failure: %v, %v", status, ok)
+	if !m.pasteFailed(p.ID, pendingStart, "no") || status() != statusFailed {
+		t.Fatalf("fifth failure: %v", status())
 	}
-	if _, ok := m.pasteFailed(p.ID, pendingStart, "no"); ok {
+	if m.pasteFailed(p.ID, pendingStart, "no") {
 		t.Error("a failed entry took another failure")
 	}
 	if m.approve(p.ID, pendingStart, "alice", "code", pendingStart.Add(5*time.Minute)) {

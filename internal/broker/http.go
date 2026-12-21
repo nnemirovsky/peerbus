@@ -442,10 +442,17 @@ func (a *api) writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // writeBody writes body, which is JSON, as the reply with the given status:
-// the headers of a JSON reply and the write deadline of writeJSON.
+// the headers of a JSON reply, then writeReply.
 func (a *api) writeBody(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", wire.ContentTypeJSON)
 	noStore(w.Header())
+	a.writeReply(w, status, body)
+}
+
+// writeReply writes body as the reply with the given status, under the
+// headers the caller set: its length and a write deadline that scales with
+// its size. Every reply with a body, but an event stream, is written here.
+func (a *api) writeReply(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	// A writer without deadlines (a test recorder) has no client that could
 	// stall.
