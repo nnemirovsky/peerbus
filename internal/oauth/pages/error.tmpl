@@ -1,0 +1,6 @@
+{{define "title"}}Sign-in problem{{end}}
+{{define "body"}}<h1>Sign-in problem</h1>
+<p>{{.Message}}</p>
+{{if .RedirectURI}}<p>Client: {{template "client" .}}. Return address: {{template "redirect" .}}.</p>{{end}}
+{{if .Link}}<p><a href="{{.Link}}">Return to {{.RedirectHost}}</a></p>{{end}}
+{{end}}

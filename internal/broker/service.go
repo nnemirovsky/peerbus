@@ -55,6 +55,11 @@ type Service struct {
 	deviceStarts *bucket
 	// registrations limits POST /oauth/register, over all callers.
 	registrations *bucket
+	// authorizes limits the pending authorizations GET /oauth/authorize
+	// creates, over all callers.
+	authorizes *bucket
+	// pending holds the authorizations that wait for a sign-in.
+	pending pendingMap
 	// maxClients is the cap of the clients registered by DCR.
 	maxClients int
 	// cimd is the client metadata document machinery of the OAuth facade.
@@ -257,6 +262,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
 	s.registrations = newBucket(registerLimit, registerWindow, s.now())
+	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
 	s.cimd.init(s.now(), s.webhooks.resolver)
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)

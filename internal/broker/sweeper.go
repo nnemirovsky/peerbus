@@ -34,6 +34,7 @@ type membershipChecker interface {
 // failures.
 func (s *Service) Sweep(now time.Time) error {
 	var errs []error
+	s.pending.sweep(now)
 
 	messages, err := s.store.PruneMessages(now.Add(-s.cfg.Retention))
 	if err != nil {

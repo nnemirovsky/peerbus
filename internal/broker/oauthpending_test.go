@@ -1,0 +1,222 @@
+package broker
+
+import (
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+var pendingStart = time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+func newPending(t *testing.T, m *pendingMap, now time.Time) pendingAuth {
+	t.Helper()
+	p, err := m.create(now, pendingRequest{ClientID: "pbcl_x", RedirectURI: "http://127.0.0.1:1/cb"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	return p
+}
+
+func TestPending_CreateAndLookup(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	if p.Status != statusChoose || len(p.ID) != 22 || len(p.Binding) != 43 || len(p.CSRF) != 43 {
+		t.Fatalf("entry = %+v", p)
+	}
+	if !p.Expires.Equal(pendingStart.Add(15 * time.Minute)) {
+		t.Errorf("expires = %v", p.Expires)
+	}
+	other := newPending(t, &m, pendingStart)
+	if other.ID == p.ID || other.Binding == p.Binding || other.CSRF == p.CSRF {
+		t.Errorf("two entries share a secret")
+	}
+
+	tests := []struct {
+		name          string
+		id, bind, csr string
+		check         bool
+		now           time.Time
+		want          pendingLookup
+	}{
+		{"page load", p.ID, p.Binding, "", false, pendingStart, pendingFound},
+		{"form", p.ID, p.Binding, p.CSRF, true, pendingStart, pendingFound},
+		{"form without csrf", p.ID, p.Binding, "", true, pendingStart, pendingForeign},
+		{"form with a wrong csrf", p.ID, p.Binding, other.CSRF, true, pendingStart, pendingForeign},
+		{"another entry's binding", p.ID, other.Binding, p.CSRF, true, pendingStart, pendingForeign},
+		{"no binding", p.ID, "", "", false, pendingStart, pendingForeign},
+		{"unknown id", "nope", p.Binding, p.CSRF, true, pendingStart, pendingForeign},
+		{"just before expiry", p.ID, p.Binding, "", false, pendingStart.Add(15*time.Minute - time.Nanosecond), pendingFound},
+		{"at expiry", p.ID, p.Binding, "", false, pendingStart.Add(15 * time.Minute), pendingExpired},
+		{"expired, wrong binding", p.ID, "x", "", false, pendingStart.Add(time.Hour), pendingForeign},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, got := m.lookup(tc.id, tc.bind, tc.csr, tc.check, tc.now); got != tc.want {
+				t.Errorf("lookup = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPending_Cap(t *testing.T) {
+	var m pendingMap
+	for range maxPending {
+		newPending(t, &m, pendingStart)
+	}
+	if _, err := m.create(pendingStart, pendingRequest{}); !errors.Is(err, errPendingFull) {
+		t.Fatalf("create at the cap: %v", err)
+	}
+	// An insert removes the expired entries first.
+	if _, err := m.create(pendingStart.Add(15*time.Minute), pendingRequest{}); err != nil {
+		t.Fatalf("create after expiry: %v", err)
+	}
+	if n := m.count(); n != 1 {
+		t.Errorf("count = %d, want 1", n)
+	}
+}
+
+func TestPending_Sweep(t *testing.T) {
+	var m pendingMap
+	a := newPending(t, &m, pendingStart)
+	b := newPending(t, &m, pendingStart.Add(10*time.Minute))
+	m.sweep(pendingStart.Add(14 * time.Minute))
+	if m.count() != 2 {
+		t.Fatalf("count = %d before expiry", m.count())
+	}
+	m.sweep(pendingStart.Add(15 * time.Minute))
+	if _, res := m.lookup(a.ID, a.Binding, "", false, pendingStart); res != pendingForeign {
+		t.Errorf("the expired entry is still there")
+	}
+	if _, res := m.lookup(b.ID, b.Binding, "", false, pendingStart.Add(15*time.Minute)); res != pendingFound {
+		t.Errorf("the live entry is gone")
+	}
+}
+
+func TestPending_Extend(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	look := func() pendingAuth {
+		got, _ := m.lookup(p.ID, p.Binding, "", false, pendingStart)
+		return got
+	}
+	if !m.extend(p.ID, pendingStart, pendingStart.Add(20*time.Minute)) || !look().Expires.Equal(pendingStart.Add(20*time.Minute)) {
+		t.Errorf("expires = %v, want 20 minutes", look().Expires)
+	}
+	// Never earlier than it is.
+	m.extend(p.ID, pendingStart, pendingStart.Add(5*time.Minute))
+	if !look().Expires.Equal(pendingStart.Add(20 * time.Minute)) {
+		t.Errorf("an earlier extension moved the expiry to %v", look().Expires)
+	}
+	// Never past 30 minutes after the creation.
+	m.extend(p.ID, pendingStart, pendingStart.Add(3*time.Hour))
+	if !look().Expires.Equal(pendingStart.Add(30 * time.Minute)) {
+		t.Errorf("expires = %v, want the 30 minute cap", look().Expires)
+	}
+	if m.extend("nope", pendingStart, pendingStart.Add(time.Minute)) {
+		t.Errorf("extended an unknown entry")
+	}
+	if m.extend(p.ID, pendingStart.Add(time.Hour), pendingStart.Add(2*time.Hour)) {
+		t.Errorf("extended an expired entry")
+	}
+}
+
+func TestPending_CancelTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		status pendingStatus
+		want   bool
+	}{
+		{statusChoose, true},
+		{statusDevice, true},
+		{statusDenied, true},
+		{statusFailed, true},
+		{statusApproved, false},
+		{statusUsed, false},
+		{statusCancelled, false},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			var m pendingMap
+			p := newPending(t, &m, pendingStart)
+			m.update(p.ID, pendingStart, func(e *pendingAuth) bool { e.Status = tc.status; return true })
+			if got := m.cancel(p.ID, pendingStart); got != tc.want {
+				t.Errorf("cancel = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Two tabs completing one transition: one wins.
+func TestPending_OneTransitionWins(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if m.cancel(p.ID, pendingStart) {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("%d cancels won, want 1", wins.Load())
+	}
+}
+
+func TestPending_PollFlag(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	if _, ok := m.beginPoll(p.ID, pendingStart); ok {
+		t.Fatal("polled an entry in choose")
+	}
+	m.update(p.ID, pendingStart, func(e *pendingAuth) bool {
+		e.Status, e.Device = statusDevice, pendingDevice{Handle: "h1"}
+		return true
+	})
+	handle, ok := m.beginPoll(p.ID, pendingStart)
+	if !ok || handle != "h1" {
+		t.Fatalf("beginPoll = %q, %v", handle, ok)
+	}
+	if _, ok := m.beginPoll(p.ID, pendingStart); ok {
+		t.Fatal("a second poll started while one is in flight")
+	}
+	applied := m.endPoll(p.ID, "h1", func(e *pendingAuth) { e.Status = statusApproved })
+	if !applied {
+		t.Fatal("the result was not applied")
+	}
+	got, _ := m.lookup(p.ID, p.Binding, "", false, pendingStart)
+	if got.Status != statusApproved || got.Polling {
+		t.Errorf("entry = %+v", got)
+	}
+
+	// An entry that moved on meanwhile: the flag clears, the result is not applied.
+	q := newPending(t, &m, pendingStart)
+	m.update(q.ID, pendingStart, func(e *pendingAuth) bool {
+		e.Status, e.Device = statusDevice, pendingDevice{Handle: "h2"}
+		return true
+	})
+	if _, ok := m.beginPoll(q.ID, pendingStart); !ok {
+		t.Fatal("beginPoll")
+	}
+	m.cancel(q.ID, pendingStart)
+	if m.endPoll(q.ID, "h2", func(e *pendingAuth) { e.Status = statusApproved }) {
+		t.Error("applied a result to a cancelled entry")
+	}
+	if got, _ := m.lookup(q.ID, q.Binding, "", false, pendingStart); got.Polling || got.Status != statusCancelled {
+		t.Errorf("entry = %+v", got)
+	}
+	// Another handle (the device flow was started again) is not applied either.
+	r := newPending(t, &m, pendingStart)
+	m.update(r.ID, pendingStart, func(e *pendingAuth) bool {
+		e.Status, e.Device = statusDevice, pendingDevice{Handle: "h3"}
+		return true
+	})
+	m.beginPoll(r.ID, pendingStart)
+	if m.endPoll(r.ID, "old", func(e *pendingAuth) { e.Status = statusApproved }) {
+		t.Error("applied a result for another handle")
+	}
+}
