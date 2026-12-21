@@ -371,7 +371,7 @@ func grantDB(t *testing.T, path, parent string) (pasted, signedIn string) {
 		}); err != nil {
 			t.Fatalf("IssueCode %d: %v", i, err)
 		}
-		if _, err := st.ExchangeCode(store.CodeExchange{
+		if _, _, err := st.ExchangeCode(store.CodeExchange{
 			CodeHash: g.code, ClientID: "client-1", RedirectURI: "http://127.0.0.1/cb", Challenge: "challenge-" + g.code,
 			GrantID: g.id, AccessHash: "acc-" + g.id, RefreshHash: "ref-" + g.id,
 			AccessTTL: time.Hour, RefreshTTL: 30 * 24 * time.Hour, MaxGrants: 50,

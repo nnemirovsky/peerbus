@@ -26,6 +26,14 @@ import (
 const registerRedirect = "http://localhost:8123/callback"
 
 // register posts a registration request body to the broker.
+// has reports whether a document of id is cached, fresh or not.
+func (c *documentCache) has(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.entries[id]
+	return ok
+}
+
 func (tb *testBroker) register(t *testing.T, body string) reply {
 	t.Helper()
 	return tb.send(t, http.MethodPost, "/oauth/register", map[string]string{"Content-Type": "application/json"}, []byte(body))
@@ -89,11 +97,13 @@ func TestRegister(t *testing.T) {
 		t.Errorf("client_id = %q, want pbcl_ and 22 characters", id)
 	}
 	want := map[string]any{
-		"client_id":                  id,
-		"client_id_issued_at":        float64(tb.clock.Now().Unix()),
-		"client_name":                "Example Client",
-		"redirect_uris":              []any{registerRedirect, "https://client.example/cb?x=1"},
-		"grant_types":                []any{"authorization_code"},
+		"client_id":           id,
+		"client_id_issued_at": float64(tb.clock.Now().Unix()),
+		"client_name":         "Example Client",
+		"redirect_uris":       []any{registerRedirect, "https://client.example/cb?x=1"},
+		// Both grant types whatever the client asked: every exchange issues a
+		// refresh token, and the answer says what was registered.
+		"grant_types":                []any{"authorization_code", "refresh_token"},
 		"response_types":             []any{"code"},
 		"token_endpoint_auth_method": "none",
 		"application_type":           "native",
@@ -653,7 +663,7 @@ func TestLookupClient_Registered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ID != id || c.Name != "Reg" || c.DocumentHost != "" || c.ApplicationType != "native" || len(c.RedirectURIs) != 1 {
+	if c.ID != id || c.Name != "Reg" || c.DocumentHost != "" || len(c.RedirectURIs) != 1 {
 		t.Errorf("client = %+v", c)
 	}
 	for _, unknown := range []string{"", "pbcl_unknown", "http://client.example/app.json", "https://client.example:8443/app.json", "https://client.example/a/../b", "https://client.example"} {

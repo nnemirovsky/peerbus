@@ -3,7 +3,6 @@ package oauth
 import (
 	"errors"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -38,11 +37,10 @@ func authority(u *url.URL) (string, bool) {
 	}
 	port := u.Port()
 	if port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		if !ValidPort(port) {
 			return "", false
 		}
-		if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
+		if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
 			port = ""
 		}
 	}

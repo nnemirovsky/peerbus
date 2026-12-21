@@ -29,6 +29,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -335,7 +336,7 @@ func (c *Client) Discover(ctx context.Context, mcpURL string) (*Discovery, error
 	if as.Issuer != d.Issuer {
 		return nil, fmt.Errorf("%w: the issuer of the metadata is not the issuer it was fetched for", ErrDiscovery)
 	}
-	if !contains(as.Methods, oauth.MethodS256) {
+	if !slices.Contains(as.Methods, oauth.MethodS256) {
 		return nil, fmt.Errorf("%w: the server does not advertise PKCE S256", ErrDiscovery)
 	}
 	if as.Authorization == "" || as.Token == "" {
@@ -345,15 +346,6 @@ func (c *Client) Discover(ctx context.Context, mcpURL string) (*Discovery, error
 	d.CIMD, d.IssParameter = as.CIMD, as.IssParameter
 	c.Discovery = d
 	return &d, nil
-}
-
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 // getJSON fetches a JSON document that must answer 200.

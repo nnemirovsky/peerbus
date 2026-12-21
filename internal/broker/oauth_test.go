@@ -151,8 +151,9 @@ func TestOAuthMetadata_Root(t *testing.T) {
 		if got := r.header.Get("Content-Type"); got != wire.ContentTypeJSON {
 			t.Errorf("GET %s: Content-Type = %q", path, got)
 		}
+		// Refused in the OAuth shape, like every route of the facade.
 		post := tb.send(t, http.MethodPost, path, nil, nil)
-		wantError(t, post, wire.CodeMethodNotAllowed)
+		oauthErrorOf(t, post, http.StatusMethodNotAllowed, oauth.CodeInvalidRequest)
 		if got := post.header.Get("Allow"); got != http.MethodGet {
 			t.Errorf("POST %s: Allow = %q, want GET", path, got)
 		}

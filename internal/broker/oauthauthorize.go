@@ -2,8 +2,6 @@ package broker
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"mime"
 	"net/http"
@@ -110,6 +108,15 @@ func (s *Service) pageData(p pendingAuth) oauth.PageData {
 	}
 }
 
+// choosePageData returns the data of the choose page: the GitHub form only
+// with a device flow, and the read:org line only with an allowed org.
+func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
+	d := s.pageData(p)
+	_, d.GitHub = s.provider.(identity.DeviceFlow)
+	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
+	return d
+}
+
 // redirectHost returns the host of a redirect URI, for the pages, and whether
 // it is a loopback address a program on this computer listens on.
 func redirectHost(uri string) (host string, loopback bool) {
@@ -202,10 +209,7 @@ func (a *api) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("oauth client touch failed", "client_id", client.ID, "err", err)
 	}
 	http.SetCookie(w, s.pendingCookie(p))
-	d := s.pageData(p)
-	_, d.GitHub = s.provider.(identity.DeviceFlow)
-	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
-	a.writePage(w, http.StatusOK, oauth.PageChoose, d)
+	a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
 }
 
 // matchedRedirect returns the redirect URI of an authorization request: the
@@ -389,9 +393,7 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 	d := s.pageData(p)
 	switch p.Status {
 	case statusChoose:
-		_, d.GitHub = s.provider.(identity.DeviceFlow)
-		d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
-		a.writePage(w, http.StatusOK, oauth.PageChoose, d)
+		a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
 	case statusDevice:
 		d.UserCode, d.VerificationURI = p.Device.UserCode, p.Device.VerificationURI
 		d.Interval = max(int(p.Device.Interval/time.Second), 1)
@@ -457,11 +459,10 @@ func (a *api) serveAuthorizeReturn(w http.ResponseWriter, r *http.Request) {
 // row that stores it: "pbac_" and 32 random bytes in unpadded base64url, and
 // the hash of it. The login, provider and subject are filled in by the store.
 func (s *Service) newCode(p pendingAuth, method, parent string) (string, store.Code, error) {
-	raw := make([]byte, codeBytes)
-	if _, err := rand.Read(raw); err != nil {
+	plain, err := randomID(codePrefix, codeBytes)
+	if err != nil {
 		return "", store.Code{}, err
 	}
-	plain := codePrefix + base64.RawURLEncoding.EncodeToString(raw)
 	return plain, store.Code{
 		Hash: identity.HashToken(plain), ClientID: p.ClientID, ClientName: p.ClientName,
 		RedirectURI: p.RedirectURI, Challenge: p.Challenge, Resource: p.Resource, Scope: p.Scope,
@@ -563,7 +564,7 @@ func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish fun
 	plain, row, err := s.newCode(p, methodGitHub, "")
 	if err == nil {
 		var adm admission
-		adm, err = s.admit(id, credential{code: &row})
+		adm, err = s.admit(id, &row)
 		if err == nil {
 			s.recordLogin(adm.Identity)
 			applied := finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) })
@@ -655,7 +656,11 @@ func (s *Service) issuePastedCode(p pendingAuth, token string) (login, plain str
 	}
 	release, err := s.hold(caller)
 	if err != nil {
-		return "", "", store.Code{}, pasteRefused
+		if wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden) {
+			return "", "", store.Code{}, pasteRefused
+		}
+		s.log.Error("oauth token paste could not be checked", "err", err)
+		return "", "", store.Code{}, pasteError
 	}
 	defer release()
 	stored, err := s.store.IssueCode(caller.Login, row)

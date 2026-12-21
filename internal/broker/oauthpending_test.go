@@ -94,32 +94,11 @@ func TestPending_Sweep(t *testing.T) {
 	}
 }
 
-func TestPending_Extend(t *testing.T) {
-	var m pendingMap
-	p := newPending(t, &m, pendingStart)
-	look := func() pendingAuth {
-		got, _ := m.lookup(p.ID, p.Binding, "", false, pendingStart)
-		return got
-	}
-	if !m.extend(p.ID, pendingStart, pendingStart.Add(20*time.Minute)) || !look().Expires.Equal(pendingStart.Add(20*time.Minute)) {
-		t.Errorf("expires = %v, want 20 minutes", look().Expires)
-	}
-	// Never earlier than it is.
-	m.extend(p.ID, pendingStart, pendingStart.Add(5*time.Minute))
-	if !look().Expires.Equal(pendingStart.Add(20 * time.Minute)) {
-		t.Errorf("an earlier extension moved the expiry to %v", look().Expires)
-	}
-	// Never past 30 minutes after the creation.
-	m.extend(p.ID, pendingStart, pendingStart.Add(3*time.Hour))
-	if !look().Expires.Equal(pendingStart.Add(30 * time.Minute)) {
-		t.Errorf("expires = %v, want the 30 minute cap", look().Expires)
-	}
-	if m.extend("nope", pendingStart, pendingStart.Add(time.Minute)) {
-		t.Errorf("extended an unknown entry")
-	}
-	if m.extend(p.ID, pendingStart.Add(time.Hour), pendingStart.Add(2*time.Hour)) {
-		t.Errorf("extended an expired entry")
-	}
+// count returns how many entries there are, expired ones included.
+func (m *pendingMap) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.entries)
 }
 
 func TestPending_CancelTransitions(t *testing.T) {
@@ -243,6 +222,38 @@ func TestPending_StartDeviceExtendsAndCaps(t *testing.T) {
 	}
 	if got, _ := m.snapshot(q.ID, pendingStart); !got.Expires.Equal(pendingStart.Add(pendingMaxLife)) {
 		t.Errorf("expires %v, want the longest life", got.Expires)
+	}
+
+	// A device code that ends before the entry does leaves the expiry alone.
+	r := newPending(t, &m, pendingStart)
+	if !m.startDevice(r.ID, pendingStart, pendingDevice{Handle: "h", Expires: pendingStart.Add(time.Minute)}) {
+		t.Fatal("startDevice")
+	}
+	if got, _ := m.snapshot(r.ID, pendingStart); !got.Expires.Equal(pendingStart.Add(pendingLife)) {
+		t.Errorf("expires %v, want it unchanged", got.Expires)
+	}
+}
+
+// An approval late in the life of an entry does not keep it past its longest
+// life: the cookie that binds it ends there, so a reload of the done page
+// after it would be taken for another browser.
+func TestPending_ApproveCapsTheExpiry(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	at := pendingStart.Add(14 * time.Minute)
+	if !m.startDevice(p.ID, at, pendingDevice{Handle: "h", Expires: at.Add(15 * time.Minute)}) {
+		t.Fatal("startDevice")
+	}
+	late := pendingStart.Add(28 * time.Minute)
+	if !m.approve(p.ID, late, "alice", "code", late.Add(codeLife)) {
+		t.Fatal("approve")
+	}
+	got, _ := m.snapshot(p.ID, late)
+	if want := pendingStart.Add(pendingMaxLife); !got.Expires.Equal(want) {
+		t.Errorf("expires %v, want the longest life %v", got.Expires, want)
+	}
+	if time.Duration(cookieMaxAge)*time.Second != pendingMaxLife {
+		t.Errorf("the cookie lives %ds, want the longest life of an entry", cookieMaxAge)
 	}
 }
 

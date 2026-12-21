@@ -1,8 +1,6 @@
 package broker
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"mime"
 	"net/http"
@@ -64,11 +62,10 @@ type tokenAnswer struct {
 
 // facadeToken makes a token with the prefix and the hash that is stored.
 func facadeToken(prefix string) (plain, hash string, err error) {
-	raw := make([]byte, facadeTokenBytes)
-	if _, err := rand.Read(raw); err != nil {
+	plain, err = randomID(prefix, facadeTokenBytes)
+	if err != nil {
 		return "", "", err
 	}
-	plain = prefix + base64.RawURLEncoding.EncodeToString(raw)
 	return plain, identity.HashToken(plain), nil
 }
 
@@ -84,26 +81,11 @@ func (a *api) serveToken(w http.ResponseWriter, r *http.Request) {
 			"clients of this broker are public: send client_id in the body and no client authentication"), 0)
 		return
 	}
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the Content-Type must be "+formContentType), 0)
-		return
-	}
 	s := a.s
 	// A request costs the broker-wide budget until it succeeds: only
 	// failures use it up.
-	if ok, retry := s.tokenFailures.take(s.now()); !ok {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeTemporarilyUnavailable, descBusy), retry)
-		return
-	}
-	body, err := a.readBody(w, r, formBodyLimit)
-	if err != nil {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
-		return
-	}
-	// The error of ParseQuery quotes its input, so it is never shown.
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body is not a form"), 0)
+	form, ok := a.oauthForm(w, r, s.tokenFailures)
+	if !ok {
 		return
 	}
 	req, oerr := oauth.ParseTokenRequest(form)
@@ -124,6 +106,33 @@ func (a *api) serveToken(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, http.StatusOK, answer)
 }
 
+// oauthForm reads the form body of a POST to the token or the revocation
+// endpoint: the content type is a form, the request takes from limit, and
+// the body (at most formBodyLimit) parses. It answers the OAuth error itself
+// when one of them fails.
+func (a *api) oauthForm(w http.ResponseWriter, r *http.Request, limit *bucket) (url.Values, bool) {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the Content-Type must be "+formContentType), 0)
+		return nil, false
+	}
+	if ok, retry := limit.take(a.s.now()); !ok {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeTemporarilyUnavailable, descBusy), retry)
+		return nil, false
+	}
+	body, err := a.readBody(w, r, formBodyLimit)
+	if err != nil {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
+		return nil, false
+	}
+	// The error of ParseQuery quotes its input, so it is never shown.
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body is not a form"), 0)
+		return nil, false
+	}
+	return form, true
+}
+
 // newAnswer builds the token response for the tokens just made.
 func (s *Service) newAnswer(access, refresh string, grant store.Grant) tokenAnswer {
 	life := min(accessLife, grant.Expires.Sub(s.now()))
@@ -138,7 +147,7 @@ func (s *Service) newAnswer(access, refresh string, grant store.Grant) tokenAnsw
 // holders), and nothing else is held or called.
 func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Error) {
 	serverError := oauth.NewError(oauth.CodeServerError, descServer)
-	grantID, err := newGrantID()
+	grantID, err := randomID(grantPrefix, grantIDBytes)
 	if err != nil {
 		s.log.Error("oauth grant id could not be made", "err", err)
 		return tokenAnswer{}, serverError
@@ -153,9 +162,8 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		s.log.Error("oauth token could not be made", "err", err)
 		return tokenAnswer{}, serverError
 	}
-	var superseded []store.Grant
 	s.holders.RLock()
-	grant, err := s.store.ExchangeCode(store.CodeExchange{
+	grant, superseded, err := s.store.ExchangeCode(store.CodeExchange{
 		CodeHash:        identity.HashToken(req.Code),
 		ClientID:        req.ClientID,
 		RedirectURI:     req.RedirectURI,
@@ -169,7 +177,6 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		RefreshTTL:      refreshLife,
 		TokenTTL:        s.cfg.TokenTTL,
 		MaxGrants:       s.maxGrants,
-		Superseded:      &superseded,
 	}, s.checkAccount)
 	s.holders.RUnlock()
 	if err != nil {
@@ -228,15 +235,6 @@ func (s *Service) refreshToken(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 	return s.newAnswer(access, refresh, grant), nil
 }
 
-// newGrantID returns the id of a new grant.
-func newGrantID() (string, error) {
-	raw := make([]byte, grantIDBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return grantPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
-}
-
 // tokenError maps a refusal of the store to the OAuth error of the token
 // endpoint. Which step refused is not told: every refusal of a code or a
 // token is invalid_grant, so the answer says nothing about which part of a
@@ -264,24 +262,9 @@ func (a *api) serveRevoke(w http.ResponseWriter, r *http.Request) {
 	if !a.allowOAuthMethod(w, r, http.MethodPost) {
 		return
 	}
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the Content-Type must be "+formContentType), 0)
-		return
-	}
 	s := a.s
-	if ok, retry := s.revocations.take(s.now()); !ok {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeTemporarilyUnavailable, descBusy), retry)
-		return
-	}
-	body, err := a.readBody(w, r, formBodyLimit)
-	if err != nil {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
-		return
-	}
-	// The error of ParseQuery quotes its input, so it is never shown.
-	form, err := url.ParseQuery(string(body))
-	if err != nil {
-		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body is not a form"), 0)
+	form, ok := a.oauthForm(w, r, s.revocations)
+	if !ok {
 		return
 	}
 	req, oerr := oauth.ParseRevoke(form)

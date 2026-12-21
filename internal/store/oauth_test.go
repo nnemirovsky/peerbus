@@ -84,7 +84,7 @@ func (f *oauthFixture) issue(login, hash, parent string) Code {
 func (f *oauthFixture) grant(login, id, parent string) Grant {
 	f.t.Helper()
 	f.issue(login, "code-"+id, parent)
-	g, err := f.s.ExchangeCode(testExchange("code-"+id, id), nil)
+	g, _, err := f.s.ExchangeCode(testExchange("code-"+id, id), nil)
 	if err != nil {
 		f.t.Fatalf("ExchangeCode(%s): %v", id, err)
 	}
@@ -457,7 +457,7 @@ func TestExchangeCodeRefusals(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(&ex)
 			}
-			g, err := f.s.ExchangeCode(ex, tc.check)
+			g, _, err := f.s.ExchangeCode(ex, tc.check)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("ExchangeCode = %+v, %v, want %v", g, err, tc.want)
 			}
@@ -481,7 +481,7 @@ func TestExchangeCode(t *testing.T) {
 	ex := testExchange("k1", "g1")
 	ex.RedirectURI = ""
 	var seen Identity
-	g, err := f.s.ExchangeCode(ex, func(id Identity) error { seen = id; return nil })
+	g, _, err := f.s.ExchangeCode(ex, func(id Identity) error { seen = id; return nil })
 	if err != nil {
 		t.Fatalf("ExchangeCode: %v", err)
 	}
@@ -520,7 +520,7 @@ func TestExchangeCodeCapsTheGrantByTheTokenTTL(t *testing.T) {
 	f.issue("alice", "k1", "")
 	ex := testExchange("k1", "g1")
 	ex.TokenTTL = 10 * 24 * time.Hour
-	g, err := f.s.ExchangeCode(ex, nil)
+	g, _, err := f.s.ExchangeCode(ex, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +563,7 @@ func TestExchangeCodeReuse(t *testing.T) {
 	} {
 		ex := testExchange("code-g1", "g2")
 		mutate(&ex)
-		if _, err := f.s.ExchangeCode(ex, nil); !errors.Is(err, ErrCodeBinding) && !errors.Is(err, ErrResourceMismatch) {
+		if _, _, err := f.s.ExchangeCode(ex, nil); !errors.Is(err, ErrCodeBinding) && !errors.Is(err, ErrResourceMismatch) {
 			t.Fatalf("%s: err = %v, want a binding error", name, err)
 		}
 		if got := f.getGrant("g1"); !got.Live(f.clock.Now()) {
@@ -573,7 +573,7 @@ func TestExchangeCodeReuse(t *testing.T) {
 
 	// With the right bindings the second use revokes the grant it made.
 	f.clock.Advance(time.Minute)
-	revoked, err := f.s.ExchangeCode(testExchange("code-g1", "g2"), nil)
+	revoked, _, err := f.s.ExchangeCode(testExchange("code-g1", "g2"), nil)
 	if !errors.Is(err, ErrCodeReused) {
 		t.Fatalf("second exchange: err = %v, want ErrCodeReused", err)
 	}
@@ -589,13 +589,13 @@ func TestExchangeCodeReuse(t *testing.T) {
 		t.Fatal("the reuse created a grant")
 	}
 	// The third time the grant is already revoked: nothing to report.
-	if _, err := f.s.ExchangeCode(testExchange("code-g1", "g3"), nil); !errors.Is(err, ErrCodeInvalid) {
+	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g3"), nil); !errors.Is(err, ErrCodeInvalid) {
 		t.Fatalf("third exchange: err = %v, want ErrCodeInvalid", err)
 	}
 	// Once the code expired it is simply unknown.
 	f.exec(`UPDATE oauth_grants SET revoked = 0, revoked_reason = ''`)
 	f.clock.Advance(codeTTL)
-	if _, err := f.s.ExchangeCode(testExchange("code-g1", "g4"), nil); !errors.Is(err, ErrCodeInvalid) {
+	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g4"), nil); !errors.Is(err, ErrCodeInvalid) {
 		t.Fatalf("expired used code: err = %v, want ErrCodeInvalid", err)
 	}
 	if got := f.getGrant("g1"); !got.Revoked.IsZero() {
@@ -614,11 +614,11 @@ func TestExchangeCodeRefusedByTheAccountLeavesTheCodeUnused(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := f.s.ExchangeCode(testExchange("k1", "g1"), check); !errors.Is(err, ErrGrantRefused) {
+	if _, _, err := f.s.ExchangeCode(testExchange("k1", "g1"), check); !errors.Is(err, ErrGrantRefused) {
 		t.Fatalf("denied: err = %v", err)
 	}
 	deny = false
-	if _, err := f.s.ExchangeCode(testExchange("k1", "g1"), check); err != nil {
+	if _, _, err := f.s.ExchangeCode(testExchange("k1", "g1"), check); err != nil {
 		t.Fatalf("after the deny was lifted: %v", err)
 	}
 }
@@ -631,7 +631,7 @@ func TestExchangeCodeInputs(t *testing.T) {
 		"no ttl":     {CodeHash: "c", GrantID: "g", AccessHash: "a", RefreshHash: "r"},
 		"no refresh": {CodeHash: "c", GrantID: "g", AccessHash: "a", AccessTTL: 1, RefreshTTL: 1},
 	} {
-		if _, err := f.s.ExchangeCode(ex, nil); err == nil || errors.Is(err, ErrCodeInvalid) {
+		if _, _, err := f.s.ExchangeCode(ex, nil); err == nil || errors.Is(err, ErrCodeInvalid) {
 			t.Fatalf("%s: err = %v, want an input error", name, err)
 		}
 	}
@@ -649,8 +649,8 @@ func TestGrantCapRevokesTheOldest(t *testing.T) {
 		f.issue(login, "code-"+id, "")
 		ex := testExchange("code-"+id, id)
 		ex.MaxGrants = 2
-		ex.Superseded = &superseded
-		if _, err := f.s.ExchangeCode(ex, nil); err != nil {
+		var err error
+		if _, superseded, err = f.s.ExchangeCode(ex, nil); err != nil {
 			t.Fatalf("ExchangeCode(%s): %v", id, err)
 		}
 		f.clock.Advance(time.Second)
@@ -692,7 +692,7 @@ func TestExpiredGrantsAreNotLive(t *testing.T) {
 	f.issue("alice", "k2", "")
 	ex := testExchange("k2", "g2")
 	ex.MaxGrants = 1
-	if _, err := f.s.ExchangeCode(ex, nil); err != nil {
+	if _, _, err := f.s.ExchangeCode(ex, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.getGrant("g1"); got.RevokedReason != "" || !got.Revoked.IsZero() || got.Live(f.clock.Now()) {
@@ -1057,7 +1057,7 @@ func TestRevokeTokensOfChecksTheAccount(t *testing.T) {
 		t.Fatalf("g1 = %+v, want left_org", got)
 	}
 	// A code approved before the re-check cannot be exchanged after it.
-	if _, err := f.s.ExchangeCode(testExchange("approved", "g2"), nil); !errors.Is(err, ErrCodeInvalid) {
+	if _, _, err := f.s.ExchangeCode(testExchange("approved", "g2"), nil); !errors.Is(err, ErrCodeInvalid) {
 		t.Fatalf("exchange of a deleted code: %v, want ErrCodeInvalid", err)
 	}
 }
@@ -1184,11 +1184,11 @@ func TestPruneOAuthRevokesGrantsOfAGoneParent(t *testing.T) {
 		t.Fatalf("PruneOAuth = %+v, %v, want two orphaned grants", p, err)
 	}
 	if p.Orphaned[0].ID != "g-gone" || p.Orphaned[1].ID != "g-revoked" ||
-		p.Orphaned[0].RevokedReason != RevokedLogout || p.Orphaned[0].Login != "alice" {
+		p.Orphaned[0].RevokedReason != RevokedParentGone || p.Orphaned[0].Login != "alice" {
 		t.Fatalf("orphaned = %+v", p.Orphaned)
 	}
 	for _, id := range []string{"g-gone", "g-revoked"} {
-		if got := f.getGrant(id); got.RevokedReason != RevokedLogout || !got.Revoked.Equal(f.clock.Now()) {
+		if got := f.getGrant(id); got.RevokedReason != RevokedParentGone || !got.Revoked.Equal(f.clock.Now()) {
 			t.Fatalf("%s = %+v", id, got)
 		}
 		if tok, _, _ := f.s.LookupFacadeToken("ref-" + id); tok.Revoked.IsZero() {
@@ -1223,7 +1223,7 @@ func TestPruneOAuthClients(t *testing.T) {
 	f.exec(`UPDATE oauth_codes SET client_id = 'busy'`)
 	ex := testExchange("k1", "g1")
 	ex.ClientID = "busy"
-	if _, err := f.s.ExchangeCode(ex, nil); err != nil {
+	if _, _, err := f.s.ExchangeCode(ex, nil); err != nil {
 		t.Fatal(err)
 	}
 

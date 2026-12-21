@@ -253,7 +253,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"ExchangeCode": func() error {
-			_, err := s.ExchangeCode(testExchange("k1", "g1"), nil)
+			_, _, err := s.ExchangeCode(testExchange("k1", "g1"), nil)
 			return err
 		},
 		"Refresh": func() error {

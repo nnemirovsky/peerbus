@@ -161,7 +161,7 @@ func (s *Service) checkAccount(id store.Identity) error {
 // are the ones a login token's check gives: "unauthorized" for what is gone
 // or lasting, "forbidden" for a policy that denies the login.
 func (s *Service) grantUsable(g store.Grant) error {
-	if !s.oauthOn() {
+	if !s.cfg.OAuthEnabled() {
 		return wire.Unauthorized("unknown token")
 	}
 	if !g.Live(s.now()) {
@@ -192,16 +192,25 @@ func storeIdentity(id identity.Identity) store.Identity {
 	return store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
 }
 
+// randomID returns prefix followed by n random bytes in unpadded base64url:
+// the form of every token, code and id the broker makes up.
+func randomID(prefix string, n int) (string, error) {
+	raw := make([]byte, n)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
 // newToken makes a login token and the row that stores it: "pbt_" followed
 // by 32 random bytes in unpadded base64url, and its hash. Only the hash is
 // stored, so the returned string is the one copy there is. With a token
 // lifetime configured the token expires after it; otherwise it never does.
 func (s *Service) newToken(login, label string) (string, store.Token, error) {
-	raw := make([]byte, tokenBytes)
-	if _, err := rand.Read(raw); err != nil {
+	token, err := randomID(TokenPrefix, tokenBytes)
+	if err != nil {
 		return "", store.Token{}, err
 	}
-	token := TokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
 	row := store.Token{Hash: identity.HashToken(token), Login: login, Label: label}
 	if s.cfg.TokenTTL > 0 {
 		row.Expires = s.now().Add(s.cfg.TokenTTL)
@@ -225,13 +234,6 @@ func (s *Service) IssueToken(login, label string) (string, store.Token, error) {
 	return token, stored, nil
 }
 
-// credential is what an admission ends with: a login token (the zero
-// value), or the authorization code of an OAuth sign-in.
-type credential struct {
-	// code is the code row to store, nil for a login token.
-	code *store.Code
-}
-
 // admission is what admit recorded: the identity as stored and, by the
 // credential asked for, the login token (its plain value and row) or the code
 // row as stored.
@@ -245,7 +247,7 @@ type admission struct {
 // admit records the login the provider admitted and issues its credential,
 // and returns the credential with the identity row as stored.
 //
-// The credential is a login token (the zero credential) or an authorization
+// The credential is a login token (code nil) or the authorization code row
 // code of the OAuth facade; the store records it in the transaction that
 // records the identity, so it belongs to exactly the holder that was
 // recorded: a second login of the same name with another subject, running
@@ -260,12 +262,12 @@ type admission struct {
 // hold): no request that was let in for the former holder is still at work
 // when the login is somebody else's, and none is let in until the streams are
 // ended.
-func (s *Service) admit(id identity.Identity, cred credential) (admission, error) {
+func (s *Service) admit(id identity.Identity, code *store.Code) (admission, error) {
 	var (
 		out admission
 		row store.Token
 	)
-	if cred.code == nil {
+	if code == nil {
 		// Made before the callers are shut out: nothing that can wait runs there.
 		var err error
 		out.Token, row, err = s.newToken(id.Login, labelLogin)
@@ -280,8 +282,8 @@ func (s *Service) admit(id identity.Identity, cred credential) (admission, error
 		handover *store.Handover
 		err      error
 	)
-	if cred.code != nil {
-		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *cred.code)
+	if code != nil {
+		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code)
 	} else {
 		out.Identity, out.Row, handover, err = s.store.Login(in, row)
 	}
@@ -359,7 +361,7 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{Status: wire.DeviceStatusPending}, nil
 	}
 
-	adm, err := s.admit(id, credential{})
+	adm, err := s.admit(id, nil)
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}

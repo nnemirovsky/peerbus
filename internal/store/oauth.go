@@ -30,6 +30,11 @@ const (
 	RevokedLeftOrg = "left_org"
 	// RevokedSuperseded is the 51st live grant of a login revoking the oldest.
 	RevokedSuperseded = "superseded"
+	// RevokedParentGone is the sweeper finding the login token a grant was
+	// pasted from gone or revoked without a logout having revoked the grant:
+	// the token expired and was pruned, or a static token left the
+	// configuration.
+	RevokedParentGone = "parent_gone"
 )
 
 // The kinds of a grant's token (GrantToken.Kind).
@@ -425,16 +430,12 @@ func (s *Store) IssueCode(login string, code Code) (Code, error) {
 			return ErrUnknownIdentity
 		}
 		if code.Parent != "" {
-			var one int
-			err := tx.QueryRow(`
-				SELECT 1 FROM tokens
-				WHERE hash = ? AND login = ? AND revoked = 0 AND (expires = 0 OR expires > ?)`,
-				code.Parent, login, now).Scan(&one)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrUnknownIdentity
-			}
+			alive, err := parentAlive(tx, code.Parent, login, now)
 			if err != nil {
 				return err
+			}
+			if !alive {
+				return ErrUnknownIdentity
 			}
 		}
 		code.Login, code.Provider, code.Subject = id.Login, id.Provider, id.Subject
@@ -450,8 +451,9 @@ func (s *Store) IssueCode(login string, code Code) (Code, error) {
 	return row, nil
 }
 
-// GetCode returns the code row with the hash, or ErrCodeInvalid. It is for
-// tests and diagnostics: the token endpoint goes through ExchangeCode.
+// GetCode returns the code row with the hash, or ErrCodeInvalid. Nothing of
+// the broker calls it (the token endpoint goes through ExchangeCode): it is
+// how the tests of the broker and of the commands read a code row.
 func (s *Store) GetCode(hash string) (Code, error) {
 	if err := s.ready(); err != nil {
 		return Code{}, err
@@ -467,7 +469,7 @@ func (s *Store) GetCode(hash string) (Code, error) {
 }
 
 // CountCodes returns how many authorization codes, used or not, the login
-// has. It is for diagnostics and tests.
+// has. Like GetCode it is for the tests of other packages.
 func (s *Store) CountCodes(login string) (int, error) {
 	if err := s.ready(); err != nil {
 		return 0, err
@@ -514,19 +516,29 @@ func accountHolds(tx *sql.Tx, login, provider, subject, parent string, now int64
 		return Identity{}, ErrGrantRefused
 	}
 	if parent != "" {
-		var one int
-		err := tx.QueryRow(`
-			SELECT 1 FROM tokens
-			WHERE hash = ? AND login = ? AND revoked = 0 AND (expires = 0 OR expires > ?)`,
-			parent, login, now).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			return Identity{}, ErrGrantRefused
-		}
+		alive, err := parentAlive(tx, parent, login, now)
 		if err != nil {
 			return Identity{}, err
 		}
+		if !alive {
+			return Identity{}, ErrGrantRefused
+		}
 	}
 	return id, nil
+}
+
+// parentAlive reports whether the login token with the hash parent is a
+// token of login that is neither revoked nor expired at now.
+func parentAlive(tx *sql.Tx, parent, login string, now int64) (bool, error) {
+	var one int
+	err := tx.QueryRow(`
+		SELECT 1 FROM tokens
+		WHERE hash = ? AND login = ? AND revoked = 0 AND (expires = 0 OR expires > ?)`,
+		parent, login, now).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // refuse wraps a refusal of the broker's check with ErrGrantRefused.
@@ -615,9 +627,6 @@ type CodeExchange struct {
 	TokenTTL time.Duration
 	// MaxGrants is the number of live grants a login keeps, 0 for no cap.
 	MaxGrants int
-	// Superseded, when not nil, receives the grants the exchange revoked
-	// (RevokedSuperseded) to stay within MaxGrants, as stored.
-	Superseded *[]Grant
 }
 
 // ExchangeCode exchanges an authorization code for a new grant with one
@@ -636,13 +645,13 @@ type CodeExchange struct {
 //     ErrGrantRefused and the code stays unused;
 //  5. the code is marked used and the grant and its tokens are created.
 //     When the login then has more than MaxGrants live grants, the oldest is
-//     revoked (RevokedSuperseded).
-func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant, error) {
+//     revoked (RevokedSuperseded) and returned, as stored, with the new grant.
+func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant, []Grant, error) {
 	if err := s.ready(); err != nil {
-		return Grant{}, err
+		return Grant{}, nil, err
 	}
 	if ex.CodeHash == "" || ex.GrantID == "" || ex.AccessHash == "" || ex.RefreshHash == "" || ex.RefreshTTL <= 0 || ex.AccessTTL <= 0 {
-		return Grant{}, fmt.Errorf("exchange code: code hash, grant id, token hashes and lifetimes are required")
+		return Grant{}, nil, fmt.Errorf("exchange code: code hash, grant id, token hashes and lifetimes are required")
 	}
 	now := toNanos(s.now())
 	var (
@@ -727,15 +736,12 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 		return err
 	})
 	if err != nil {
-		return Grant{}, fmt.Errorf("exchange code: %w", err)
+		return Grant{}, nil, fmt.Errorf("exchange code: %w", err)
 	}
 	if outcome != nil {
-		return grant, outcome
+		return grant, nil, outcome
 	}
-	if ex.Superseded != nil {
-		*ex.Superseded = superseded
-	}
-	return grant, nil
+	return grant, superseded, nil
 }
 
 // checkBindings is step 2 of the exchange. The challenge is compared in
@@ -849,7 +855,6 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 		}
 		grant, err = getGrant(tx, token.GrantID)
 		if errors.Is(err, ErrUnknownGrant) {
-			grant = Grant{}
 			outcome = ErrCodeInvalid
 			return nil
 		}
@@ -857,12 +862,10 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 			return err
 		}
 		if grant.ClientID != r.ClientID {
-			grant = Grant{}
 			outcome = ErrCodeBinding
 			return nil
 		}
 		if r.Resource != "" && grant.Resource != r.Resource {
-			grant = Grant{}
 			outcome = ErrResourceMismatch
 			return nil
 		}
@@ -872,20 +875,22 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 	if err != nil {
 		return Grant{}, fmt.Errorf("refresh: %w", err)
 	}
-	if outcome != nil {
-		return grant, outcome
+	// The grant goes back with a rotation and with ErrTokenReused (the grant
+	// that was revoked), never with another refusal.
+	if outcome != nil && !errors.Is(outcome, ErrTokenReused) {
+		grant = Grant{}
 	}
-	return grant, nil
+	return grant, outcome
 }
 
 // refreshChecked is steps 3 to 6 of Refresh. It returns the refusal, or nil
-// after the rotation, with grant updated to the rotated grant.
+// after the rotation, with grant updated to the rotated grant (or to the
+// revoked one with ErrTokenReused).
 func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchange,
 	check func(Identity) error, now int64,
 ) (refusal error, err error) {
 	if !token.Used.IsZero() {
 		if now < toNanos(token.Used)+int64(r.Grace) {
-			*grant = Grant{}
 			return ErrCodeInvalid, nil
 		}
 		revoked, err := revokeGrant(tx, grant.ID, RevokedRefreshReuse, now)
@@ -893,23 +898,19 @@ func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchang
 			return nil, err
 		}
 		if !revoked {
-			*grant = Grant{}
 			return ErrCodeInvalid, nil
 		}
 		*grant, err = getGrant(tx, grant.ID)
 		return ErrTokenReused, err
 	}
 	if !token.Revoked.IsZero() || token.Expired(time.Unix(0, now)) || !grant.Live(time.Unix(0, now)) {
-		*grant = Grant{}
 		return ErrCodeInvalid, nil
 	}
 	if r.CurrentResource != "" && grant.Resource != r.CurrentResource {
-		*grant = Grant{}
 		return ErrGrantRefused, nil
 	}
 	identity, err := accountHolds(tx, grant.Login, grant.Provider, grant.Subject, grant.Parent, now)
 	if errors.Is(err, ErrGrantRefused) {
-		*grant = Grant{}
 		return err, nil
 	}
 	if err != nil {
@@ -917,7 +918,6 @@ func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchang
 	}
 	if check != nil {
 		if err := check(identity); err != nil {
-			*grant = Grant{}
 			return refuse(err), nil
 		}
 	}
@@ -1100,7 +1100,7 @@ type Pruned struct {
 	Tokens  int
 	Clients int
 	// Orphaned are the grants revoked because the login token they were
-	// pasted from is gone or revoked (reason RevokedLogout).
+	// pasted from is gone or revoked (reason RevokedParentGone).
 	Orphaned []Grant
 }
 
@@ -1116,7 +1116,8 @@ const (
 // PruneOAuth removes what the OAuth tables no longer need, in one
 // transaction:
 //
-//   - grants whose parent token row is gone or revoked are revoked (logout);
+//   - grants whose parent token row is gone or revoked are revoked
+//     (parent_gone);
 //   - codes an hour after their expiry;
 //   - grants revoked or expired more than 24 hours ago, with their tokens;
 //   - access tokens that expired, refresh tokens that expired more than 24
@@ -1140,10 +1141,10 @@ func (s *Store) PruneOAuth(now time.Time) (Pruned, error) {
 			return err
 		}
 		for _, g := range orphans {
-			if _, err := revokeGrant(tx, g.ID, RevokedLogout, n); err != nil {
+			if _, err := revokeGrant(tx, g.ID, RevokedParentGone, n); err != nil {
 				return err
 			}
-			g.Revoked, g.RevokedReason = now.UTC(), RevokedLogout
+			g.Revoked, g.RevokedReason = now.UTC(), RevokedParentGone
 			out.Orphaned = append(out.Orphaned, g)
 		}
 		if out.Codes, err = execCount(tx, `DELETE FROM oauth_codes WHERE expires <= ?`,

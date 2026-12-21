@@ -38,7 +38,7 @@ func (s *Service) authenticateMCP(ctx context.Context, bearer string) (Caller, e
 		// A login token, or a failure that authenticate reports.
 		return s.authenticate(hash)
 	}
-	if !s.oauthOn() {
+	if !s.cfg.OAuthEnabled() {
 		return Caller{}, wire.Unauthorized("unknown token")
 	}
 	return s.authenticateFacade(hash)
@@ -73,7 +73,7 @@ func (s *Service) authenticateFacade(hash string) (Caller, error) {
 // isFacadeToken reports whether hash is a token of the facade, for the
 // message /v2 gives it.
 func (s *Service) isFacadeToken(hash string) bool {
-	if !s.oauthOn() {
+	if !s.cfg.OAuthEnabled() {
 		return false
 	}
 	_, _, err := s.store.LookupFacadeToken(hash)

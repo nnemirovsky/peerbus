@@ -72,23 +72,22 @@ func TestParseRegistration(t *testing.T) {
 		want       want
 	}{
 		{"minimal", `{` + ok + `}`, want{reg: Registration{
-			RedirectURIs: []string{"http://localhost:53682/callback"}, GrantTypes: []string{"authorization_code", "refresh_token"},
+			RedirectURIs: []string{"http://localhost:53682/callback"},
 		}}},
 		{
 			"everything", `{` + ok + `,"client_name":"Claude Code","grant_types":["refresh_token","authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"private_key_jwt","application_type":"native","scope":"bus","client_uri":"https://x.example","logo_uri":"https://x.example/l.png","contacts":["a@x.example"]}`,
 			want{reg: Registration{
-				RedirectURIs: []string{"http://localhost:53682/callback"}, ClientName: "Claude Code",
-				GrantTypes: []string{"refresh_token", "authorization_code"}, ApplicationType: "native",
+				RedirectURIs: []string{"http://localhost:53682/callback"}, ClientName: "Claude Code", ApplicationType: "native",
 			}},
 		},
 		{"nulls are absent", `{` + ok + `,"client_name":null,"grant_types":null,"application_type":null}`, want{reg: Registration{
-			RedirectURIs: []string{"http://localhost:53682/callback"}, GrantTypes: []string{"authorization_code", "refresh_token"},
+			RedirectURIs: []string{"http://localhost:53682/callback"},
 		}}},
 		{"a non-Latin name", `{` + ok + `,"client_name":"Клиент"}`, want{reg: Registration{
-			RedirectURIs: []string{"http://localhost:53682/callback"}, ClientName: "Клиент", GrantTypes: []string{"authorization_code", "refresh_token"},
+			RedirectURIs: []string{"http://localhost:53682/callback"}, ClientName: "Клиент",
 		}}},
 		{"an empty scope", `{` + ok + `,"scope":""}`, want{reg: Registration{
-			RedirectURIs: []string{"http://localhost:53682/callback"}, GrantTypes: []string{"authorization_code", "refresh_token"},
+			RedirectURIs: []string{"http://localhost:53682/callback"},
 		}}},
 		{"not JSON", `redirect_uris`, want{code: CodeInvalidClientMetadata}},
 		{"an array", `[]`, want{code: CodeInvalidClientMetadata}},
@@ -162,8 +161,10 @@ func TestParseAuthorize(t *testing.T) {
 	if err := r.Validate("https://broker.example/mcp"); err != nil {
 		t.Errorf("Validate = %v", err)
 	}
-	if got := r.Duplicates(); len(got) != 0 {
-		t.Errorf("Duplicates = %v", got)
+	for _, name := range authorizeParams {
+		if r.IsDuplicated(name) {
+			t.Errorf("IsDuplicated(%s) with no duplicate", name)
+		}
 	}
 
 	absent := ParseAuthorize(url.Values{})
@@ -188,9 +189,6 @@ func TestParseAuthorizeDuplicates(t *testing.T) {
 	if r.ClientID != "pbcl_abc" || r.RedirectURI != "http://localhost:53682/callback" {
 		t.Errorf("a duplicated parameter does not keep its first value: %+v", r)
 	}
-	if got, want := r.Duplicates(), []string{"client_id", "redirect_uri", "state"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Duplicates = %v, want %v", got, want)
-	}
 	for name, dup := range map[string]bool{"client_id": true, "redirect_uri": true, "state": true, "scope": false, "unknown": false} {
 		if got := r.IsDuplicated(name); got != dup {
 			t.Errorf("IsDuplicated(%s) = %v, want %v", name, got, dup)
@@ -201,14 +199,10 @@ func TestParseAuthorizeDuplicates(t *testing.T) {
 	}
 	// Only the parameter that was duplicated is reported.
 	only := ParseAuthorize(authQuery(func(q url.Values) { q.Add("scope", "bus") }))
-	if got := only.Duplicates(); !reflect.DeepEqual(got, []string{"scope"}) {
-		t.Errorf("Duplicates = %v", got)
-	}
-	// The returned slice is a copy.
-	got := only.Duplicates()
-	got[0] = "x"
-	if !only.IsDuplicated("scope") {
-		t.Error("Duplicates returns the internal slice")
+	for _, name := range authorizeParams {
+		if got := only.IsDuplicated(name); got != (name == "scope") {
+			t.Errorf("IsDuplicated(%s) = %v with only scope duplicated", name, got)
+		}
 	}
 }
 
@@ -298,7 +292,7 @@ func TestParseTokenRequest(t *testing.T) {
 		}, ""},
 		{"a code with everything", tokenForm("authorization_code", append(code, "redirect_uri", "http://localhost:1/cb", "resource", "HTTPS://Broker.example/mcp", "scope", "bus")...), TokenRequest{
 			GrantType: "authorization_code", Code: "pbac_x", ClientID: "pbcl_abc", CodeVerifier: rfcVerifier,
-			RedirectURI: "http://localhost:1/cb", RedirectURIGiven: true, Resource: "https://broker.example/mcp",
+			RedirectURI: "http://localhost:1/cb", Resource: "https://broker.example/mcp",
 		}, ""},
 		{"a refresh token", tokenForm("refresh_token", "refresh_token", "pbrt_x", "client_id", "pbcl_abc"), TokenRequest{
 			GrantType: "refresh_token", RefreshToken: "pbrt_x", ClientID: "pbcl_abc",
@@ -341,11 +335,11 @@ func TestParseTokenRequest(t *testing.T) {
 
 func TestParseRevoke(t *testing.T) {
 	got, e := ParseRevoke(url.Values{"token": {"pbrt_x"}, "client_id": {"pbcl_abc"}, "token_type_hint": {"refresh_token"}})
-	if e != nil || got != (RevokeRequest{Token: "pbrt_x", TokenTypeHint: "refresh_token", ClientID: "pbcl_abc"}) {
+	if e != nil || got != (RevokeRequest{Token: "pbrt_x", ClientID: "pbcl_abc"}) {
 		t.Errorf("ParseRevoke = %+v, %v", got, e)
 	}
 	got, e = ParseRevoke(url.Values{"token": {"pbrt_x"}, "client_id": {"pbcl_abc"}, "token_type_hint": {"unknown"}})
-	if e != nil || got.TokenTypeHint != "unknown" {
+	if e != nil || got != (RevokeRequest{Token: "pbrt_x", ClientID: "pbcl_abc"}) {
 		t.Errorf("an unknown hint: %+v, %v", got, e)
 	}
 	for name, q := range map[string]url.Values{

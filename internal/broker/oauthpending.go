@@ -1,9 +1,7 @@
 package broker
 
 import (
-	"crypto/rand"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"sync"
 	"time"
@@ -103,15 +101,6 @@ type pendingMap struct {
 	entries map[string]*pendingAuth
 }
 
-// randomToken returns n random bytes in base64url.
-func randomToken(n int) (string, error) {
-	raw := make([]byte, n)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
-}
-
 func equalSecret(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
@@ -120,15 +109,15 @@ func equalSecret(a, b string) bool {
 // snapshot of it. Expired entries go first, and a map that is still full
 // refuses with errPendingFull.
 func (m *pendingMap) create(now time.Time, req pendingRequest) (pendingAuth, error) {
-	id, err := randomToken(16)
+	id, err := randomID("", 16)
 	if err != nil {
 		return pendingAuth{}, err
 	}
-	binding, err := randomToken(32)
+	binding, err := randomID("", 32)
 	if err != nil {
 		return pendingAuth{}, err
 	}
-	csrf, err := randomToken(32)
+	csrf, err := randomID("", 32)
 	if err != nil {
 		return pendingAuth{}, err
 	}
@@ -149,9 +138,10 @@ func (m *pendingMap) create(now time.Time, req pendingRequest) (pendingAuth, err
 	return *p, nil
 }
 
-// lookup finds the entry id for the browser that presents binding. A
-// non-empty csrf must match too (a form post); an empty one asks for no CSRF
-// check (a page load). The comparisons take constant time.
+// lookup finds the entry id for the browser that presents binding. With
+// check set (a form post) csrf must match the entry's too, an empty one
+// included; without it (a page load) csrf is not looked at. The comparisons
+// take constant time.
 func (m *pendingMap) lookup(id, binding, csrf string, check bool, now time.Time) (pendingAuth, pendingLookup) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -199,19 +189,13 @@ func (m *pendingMap) cancel(id string, now time.Time) bool {
 	})
 }
 
-// extend moves the expiry of an entry to until, never past the longest life
-// of an entry and never earlier than it is now, and reports whether the
-// entry exists.
-func (m *pendingMap) extend(id string, now, until time.Time) bool {
-	return m.update(id, now, func(p *pendingAuth) bool {
-		if latest := p.Created.Add(pendingMaxLife); until.After(latest) {
-			until = latest
-		}
-		if until.After(p.Expires) {
-			p.Expires = until
-		}
-		return true
-	})
+// capped returns until, or the end of the longest life of an entry created
+// at created when until is later.
+func capped(created, until time.Time) time.Time {
+	if latest := created.Add(pendingMaxLife); until.After(latest) {
+		return latest
+	}
+	return until
 }
 
 // beginPoll marks a poll of the device flow as in flight and returns the
@@ -261,19 +245,17 @@ func (m *pendingMap) snapshot(id string, now time.Time) (pendingAuth, bool) {
 }
 
 // startDevice moves an entry in status choose to device with the device flow
-// dev and extends its expiry to the device code's (see extend). It reports
-// whether the entry was still in choose.
+// dev and extends its expiry to the device code's, never past the longest
+// life of an entry and never earlier than it is now. It reports whether the
+// entry was still in choose.
 func (m *pendingMap) startDevice(id string, now time.Time, dev pendingDevice) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
 		if p.Status != statusChoose {
 			return false
 		}
 		p.Status, p.Device, p.Notice, p.Polling = statusDevice, dev, "", false
-		if latest := p.Created.Add(pendingMaxLife); dev.Expires.After(p.Expires) {
-			p.Expires = dev.Expires
-			if p.Expires.After(latest) {
-				p.Expires = latest
-			}
+		if dev.Expires.After(p.Expires) {
+			p.Expires = capped(p.Created, dev.Expires)
 		}
 		return true
 	})
@@ -303,9 +285,11 @@ func (m *pendingMap) approve(id string, now time.Time, login, code string, expir
 	})
 }
 
-// markApproved is the transition to approved. The caller holds the mutex.
+// markApproved is the transition to approved: the entry lives as long as its
+// code, never past its longest life, which is the life of the cookie that
+// binds it. The caller holds the mutex.
 func markApproved(p *pendingAuth, login, code string, expires time.Time) {
-	p.Status, p.Code, p.Login, p.Expires = statusApproved, code, login, expires
+	p.Status, p.Code, p.Login, p.Expires = statusApproved, code, login, capped(p.Created, expires)
 	p.Notice, p.Device = "", pendingDevice{}
 }
 
@@ -357,11 +341,4 @@ func (m *pendingMap) sweepLocked(now time.Time) {
 			delete(m.entries, id)
 		}
 	}
-}
-
-// count returns how many entries there are, expired ones included.
-func (m *pendingMap) count() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.entries)
 }

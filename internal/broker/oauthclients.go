@@ -3,8 +3,6 @@ package broker
 import (
 	"container/list"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"mime"
 	"net/http"
@@ -66,10 +64,9 @@ func (e *documentError) Error() string {
 // oauthClient is a client of the facade as the authorize page uses it: a
 // registered one (DCR) or a metadata document one (CIMD).
 type oauthClient struct {
-	ID              string
-	Name            string
-	RedirectURIs    []string
-	ApplicationType string
+	ID           string
+	Name         string
+	RedirectURIs []string
 	// DocumentHost is the host that publishes the metadata document of a CIMD
 	// client, and is empty for a registered one.
 	DocumentHost string
@@ -167,14 +164,6 @@ func (c *documentCache) prune(now time.Time) {
 	}
 }
 
-// has reports whether a document of id is cached, fresh or not.
-func (c *documentCache) has(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, ok := c.entries[id]
-	return ok
-}
-
 // lookupClient finds the client named by an authorization request: a client
 // id that is a metadata document URL is fetched (or read from the cache), any
 // other is looked up among the registered clients. It returns
@@ -194,7 +183,7 @@ func (s *Service) lookupClient(ctx context.Context, id string) (oauthClient, err
 	if err != nil {
 		return oauthClient{}, err
 	}
-	return oauthClient{ID: c.ID, Name: c.Name, RedirectURIs: c.RedirectURIs, ApplicationType: c.ApplicationType}, nil
+	return oauthClient{ID: c.ID, Name: c.Name, RedirectURIs: c.RedirectURIs}, nil
 }
 
 // lookupDocument returns the client a metadata document at id describes.
@@ -238,7 +227,9 @@ func (s *Service) lookupDocument(ctx context.Context, id string) (oauthClient, e
 
 // registrationReply is the answer of a successful registration (RFC 7591
 // section 3.2.1). The broker has public clients only: no secret, and no
-// registration access token, because there is no management API.
+// registration access token, because there is no management API. Every client
+// gets both grant types, whatever it asked for: an exchange always issues a
+// refresh token.
 type registrationReply struct {
 	ClientID                string   `json:"client_id"`
 	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
@@ -248,15 +239,6 @@ type registrationReply struct {
 	ResponseTypes           []string `json:"response_types"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 	ApplicationType         string   `json:"application_type,omitempty"`
-}
-
-// newClientID returns the id of a new registered client.
-func newClientID() (string, error) {
-	raw := make([]byte, clientIDBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return clientIDPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
 // writeOAuthError writes an error of the OAuth shape (RFC 6749 section 5.2):
@@ -313,7 +295,7 @@ func (a *api) serveRegister(w http.ResponseWriter, r *http.Request) {
 		a.writeOAuthError(w, oerr, 0)
 		return
 	}
-	id, err := newClientID()
+	id, err := randomID(clientIDPrefix, clientIDBytes)
 	if err != nil {
 		s.log.Error("oauth registration failed", "err", err)
 		a.writeOAuthError(w, oauth.NewError(oauth.CodeServerError, "the registration failed"), 0)
@@ -339,7 +321,7 @@ func (a *api) serveRegister(w http.ResponseWriter, r *http.Request) {
 		ClientIDIssuedAt:        stored.Created.Unix(),
 		ClientName:              stored.Name,
 		RedirectURIs:            stored.RedirectURIs,
-		GrantTypes:              reg.GrantTypes,
+		GrantTypes:              []string{oauth.GrantAuthorizationCode, oauth.GrantRefreshToken},
 		ResponseTypes:           []string{oauth.ResponseTypeCode},
 		TokenEndpointAuthMethod: "none",
 		ApplicationType:         stored.ApplicationType,

@@ -76,10 +76,8 @@ func ValidateRedirectURI(raw string) error {
 	if err != nil || u.User != nil || u.Opaque != "" || u.Host == "" || strings.HasSuffix(u.Host, ":") || strings.ContainsAny(rest[:authorityEnd(rest)], "@") {
 		return errRedirectURI
 	}
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
-			return errRedirectURI
-		}
+	if p := u.Port(); p != "" && !ValidPort(p) {
+		return errRedirectURI
 	}
 	if u.Scheme == "http" && !IsLoopbackHost(u.Hostname()) {
 		return errRedirectURI
@@ -123,7 +121,7 @@ func authorityEnd(rest string) int {
 // loopbackParts splits an http URI of a loopback host into the host and what
 // follows the authority, the port taken out. ok is
 // false for anything else: another scheme, another host, an empty or non-numeric
-// port, user info.
+// port, user info, and brackets around anything but the IPv6 address ::1.
 func loopbackParts(uri string) (host, rest string, ok bool) {
 	after, found := strings.CutPrefix(uri, "http://")
 	if !found {
@@ -132,20 +130,34 @@ func loopbackParts(uri string) (host, rest string, ok bool) {
 	end := authorityEnd(after)
 	auth, rest := after[:end], after[end:]
 	if i := strings.LastIndexByte(auth, ':'); i >= 0 && !strings.HasSuffix(auth, "]") {
-		port := auth[i+1:]
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		if !ValidPort(auth[i+1:]) {
 			return "", "", false
 		}
 		host = auth[:i]
 	} else {
 		host = auth
 	}
-	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if inner, bracketed := strings.CutPrefix(host, "["); bracketed {
+		// Brackets hold an IPv6 address, and the only loopback one is ::1:
+		// [localhost] or [127.0.0.1] is no address at all.
+		if inner != "::1]" {
+			return "", "", false
+		}
+		host = "::1"
+	} else if strings.Contains(host, ":") {
+		return "", "", false
+	}
 	if !IsLoopbackHost(host) {
 		return "", "", false
 	}
 	return host, rest, true
+}
+
+// ValidPort reports whether p is a port as a URL writes it: a number from 1
+// to 65535 with no sign and no leading zero.
+func ValidPort(p string) bool {
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == p
 }
 
 // MatchRedirect matches the redirect URI of an authorization request against

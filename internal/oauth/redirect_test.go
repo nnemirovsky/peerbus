@@ -143,6 +143,11 @@ func TestMatchRedirect(t *testing.T) {
 		{"nothing registered", nil, "https://client.example/cb", false},
 		{"nothing requested", []string{"https://client.example/cb"}, "", false},
 		{"another host", []string{"http://localhost:8080/cb"}, "http://client.example:8080/cb", false},
+		{"localhost in brackets", []string{"http://localhost/cb"}, "http://[localhost]:5/cb", false},
+		{"127.0.0.1 in brackets", []string{"http://127.0.0.1/cb"}, "http://[127.0.0.1]:5/cb", false},
+		{"a registered host in brackets", []string{"http://[localhost]/cb"}, "http://localhost:5/cb", false},
+		{"::1 with no brackets", []string{"http://[::1]/cb"}, "http://::1:5/cb", false},
+		{"an unclosed bracket", []string{"http://[::1]/cb"}, "http://[::1:5/cb", false},
 		{"a private-use scheme, equal", []string{"app.example:/cb"}, "app.example:/cb", true},
 		{"a private-use scheme, changed", []string{"app.example:/cb"}, "app.example:/cb2", false},
 	}
@@ -157,6 +162,17 @@ func TestMatchRedirect(t *testing.T) {
 		}
 		if !ok && got != "" {
 			t.Errorf("%s: MatchRedirect returned %q with no match", c.name, got)
+		}
+	}
+}
+
+func TestValidPort(t *testing.T) {
+	for p, want := range map[string]bool{
+		"1": true, "443": true, "65535": true,
+		"": false, "0": false, "65536": false, "08": false, "+8": false, "-1": false, "8a": false,
+	} {
+		if got := ValidPort(p); got != want {
+			t.Errorf("ValidPort(%q) = %v, want %v", p, got, want)
 		}
 	}
 }

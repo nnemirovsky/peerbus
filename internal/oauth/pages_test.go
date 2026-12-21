@@ -138,7 +138,7 @@ func TestRender_WaitDoneReturn(t *testing.T) {
 	d := baseData()
 	d.UserCode, d.VerificationURI, d.Interval = "ABCD-1234", "https://github.example/login/device", 7
 	wait := renderOK(t, PageWait, d)
-	for _, want := range []string{`content="7"`, "ABCD-1234", `href="https://github.example/login/device"`, `rel="noreferrer"`, "every 7 seconds"} {
+	for _, want := range []string{`content="7"`, "ABCD-1234", `href="https://github.example/login/device"`, `target="_blank" rel="noopener noreferrer"`, "every 7 seconds"} {
 		if !strings.Contains(wait, want) {
 			t.Errorf("wait page lacks %q", want)
 		}

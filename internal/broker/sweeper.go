@@ -73,7 +73,7 @@ func (s *Service) Sweep(now time.Time) error {
 		errs = append(errs, fmt.Errorf("sweep: %w", err))
 	}
 	for _, g := range pruned.Orphaned {
-		s.auditGrantRevoked(g, reasonLogout)
+		s.auditGrantRevoked(g, store.RevokedParentGone)
 	}
 
 	if oauthRows := pruned.Codes + pruned.Grants + pruned.Tokens + pruned.Clients; oauthRows > 0 {

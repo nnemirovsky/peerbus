@@ -120,7 +120,7 @@ func (s *Service) loadWebhooks() error {
 			continue
 		}
 		owner := ownerOf(row)
-		if owner.Grant != "" && !s.oauthOn() {
+		if owner.Grant != "" && !s.cfg.OAuthEnabled() {
 			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", "oauth_off")
 			continue
 		}

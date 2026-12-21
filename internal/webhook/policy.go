@@ -27,7 +27,7 @@ type Policy struct {
 // host name is allowed, and the address the connection goes to must be public
 // global unicast, with no exception. A literal address in the URL is refused.
 func PublicOnly() *Policy {
-	return &Policy{names: map[string]struct{}{}, anyName: true}
+	return &Policy{anyName: true}
 }
 
 // Empty reports whether the policy lists nothing, so it allows nothing.

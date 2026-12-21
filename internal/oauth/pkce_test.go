@@ -15,20 +15,8 @@ func TestS256Vector(t *testing.T) {
 	if got := S256(rfcVerifier); got != rfcChallenge {
 		t.Errorf("S256 = %q, want %q", got, rfcChallenge)
 	}
-	if !VerifyS256(rfcVerifier, rfcChallenge) {
-		t.Error("the RFC 7636 vector does not verify")
-	}
-	if VerifyS256(rfcVerifier, rfcChallenge[:len(rfcChallenge)-1]+"A") {
-		t.Error("a challenge that differs in its last character verifies")
-	}
-	if VerifyS256(rfcVerifier+"x", rfcChallenge) {
-		t.Error("another verifier verifies")
-	}
-	if VerifyS256(rfcVerifier, rfcVerifier) {
-		t.Error("the plain method verifies as S256")
-	}
-	if VerifyS256(rfcVerifier[:42], S256(rfcVerifier[:42])) {
-		t.Error("a verifier that is too short verifies")
+	if S256(rfcVerifier+"x") == rfcChallenge {
+		t.Error("another verifier has the same challenge")
 	}
 }
 
@@ -51,11 +39,8 @@ func TestPKCELengthsAndCharacters(t *testing.T) {
 		{"empty", "", false},
 	}
 	for _, c := range cases {
-		if got := ValidChallenge(c.s); got != c.ok {
-			t.Errorf("ValidChallenge(%s) = %v, want %v", c.name, got, c.ok)
-		}
-		if got := ValidVerifier(c.s); got != c.ok {
-			t.Errorf("ValidVerifier(%s) = %v, want %v", c.name, got, c.ok)
+		if got := ValidPKCE(c.s); got != c.ok {
+			t.Errorf("ValidPKCE(%s) = %v, want %v", c.name, got, c.ok)
 		}
 	}
 }

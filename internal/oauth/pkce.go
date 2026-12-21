@@ -2,7 +2,6 @@ package oauth
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 )
 
@@ -14,9 +13,9 @@ const (
 	MethodS256     = "S256"
 )
 
-// validPKCEString reports whether s is 43 to 128 characters of the unreserved
-// set [A-Za-z0-9-._~].
-func validPKCEString(s string) bool {
+// ValidPKCE reports whether s is a code verifier or a code challenge: 43 to
+// 128 characters of the unreserved set [A-Za-z0-9-._~].
+func ValidPKCE(s string) bool {
 	if len(s) < MinVerifierLen || len(s) > MaxVerifierLen {
 		return false
 	}
@@ -32,27 +31,10 @@ func validPKCEString(s string) bool {
 	return true
 }
 
-// ValidChallenge reports whether s is a code challenge: 43 to 128 characters
-// of [A-Za-z0-9-._~].
-func ValidChallenge(s string) bool { return validPKCEString(s) }
-
-// ValidVerifier reports whether s is a code verifier: 43 to 128 characters of
-// [A-Za-z0-9-._~].
-func ValidVerifier(s string) bool { return validPKCEString(s) }
-
 // S256 returns the S256 challenge of a verifier: BASE64URL(SHA256(verifier))
-// without padding.
+// without padding. The broker compares it with the code's challenge in
+// constant time, in the store's transaction.
 func S256(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-// VerifyS256 reports whether the verifier is valid and its S256 challenge
-// equals challenge. The comparison takes the same time whatever the
-// challenge holds.
-func VerifyS256(verifier, challenge string) bool {
-	if !ValidVerifier(verifier) {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(S256(verifier)), []byte(challenge)) == 1
 }

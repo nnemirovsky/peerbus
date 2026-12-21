@@ -305,10 +305,10 @@ func TestRevocation_StaticTokenRemoved(t *testing.T) {
 	}
 	again.sweep(t)
 	row, err := again.store.GetGrant(grant.ID)
-	if err != nil || row.RevokedReason != store.RevokedLogout {
+	if err != nil || row.RevokedReason != store.RevokedParentGone {
 		t.Fatalf("the grant after the sweep: %+v, %v", row, err)
 	}
-	want := `{"event":"oauth_revoke","login":"alice","reason":"logout","grant":"` + grant.ID +
+	want := `{"event":"oauth_revoke","login":"alice","reason":"parent_gone","grant":"` + grant.ID +
 		`","client_id":"` + grant.ClientID + `"}`
 	if got := again.oauthRevokesAfter(t, before); !slices.Equal(got, []string{want}) {
 		t.Errorf("audit = %v, want %v", got, want)

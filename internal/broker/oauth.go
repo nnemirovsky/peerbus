@@ -9,10 +9,6 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
-// oauthOn reports whether the OAuth facade of the remote MCP is on: the
-// public URL is set and the remote MCP is on (Config.OAuthEnabled).
-func (s *Service) oauthOn() bool { return s.cfg.OAuthEnabled() }
-
 // publicPath returns the path of the public URL, which is empty for a root
 // mount: the part a proxy strips before the broker sees a request.
 func (s *Service) publicPath() string {
@@ -31,7 +27,7 @@ func (s *Service) publicPath() string {
 // with a path, and the RFC 9728 path form). The facade being off, no route is
 // added and each of these paths is "not_found" like any other.
 func (a *api) addOAuthRoutes() {
-	if !a.s.oauthOn() {
+	if !a.s.cfg.OAuthEnabled() {
 		return
 	}
 	prm := metadataHandler(a, oauth.NewProtectedResource(a.s.cfg.PublicURL).JSON())
@@ -54,10 +50,11 @@ func (a *api) addOAuthRoutes() {
 }
 
 // metadataHandler serves one metadata document, which is built once: GET
-// only, never cached.
+// only, never cached. Another method is refused in the OAuth shape, like
+// every route of the facade.
 func metadataHandler(a *api, doc []byte) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !a.allowMethod(w, r, http.MethodGet) {
+		if !a.allowOAuthMethod(w, r, http.MethodGet) {
 			return
 		}
 		a.writeBody(w, http.StatusOK, doc)
@@ -70,7 +67,7 @@ func metadataHandler(a *api, doc []byte) http.Handler {
 // the request presented a token that does not work (RFC 6750 section 3.1).
 // Anywhere else, and with the facade off, it is the plain scheme.
 func (a *api) challenge(r *http.Request) string {
-	if r.URL.Path != wire.PathMCP || !a.s.oauthOn() {
+	if r.URL.Path != wire.PathMCP || !a.s.cfg.OAuthEnabled() {
 		return wire.AuthScheme
 	}
 	value := wire.AuthScheme + ` resource_metadata="` + oauth.PRMURL(a.s.cfg.PublicURL) + `", scope="` + oauth.ScopeBus + `"`

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
-	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -85,8 +84,6 @@ type Registration struct {
 	RedirectURIs []string
 	// ClientName is empty when the request names none.
 	ClientName string
-	// GrantTypes is the request's list, or both grant types when it has none.
-	GrantTypes []string
 	// ApplicationType is "native", "web" or "" when the request names none.
 	ApplicationType string
 }
@@ -133,21 +130,15 @@ func ParseRegistration(body []byte) (Registration, *Error) {
 		}
 		reg.ClientName = name
 	}
-	reg.GrantTypes = []string{GrantAuthorizationCode, GrantRefreshToken}
+	// grant_types is checked and not kept: every client gets both.
 	if raw, ok := present("grant_types"); ok {
 		list, ok := stringList(raw)
 		if !ok || len(list) == 0 {
 			return reg, NewError(CodeInvalidClientMetadata, "grant_types must be a list of authorization_code and refresh_token")
 		}
-		reg.GrantTypes = reg.GrantTypes[:0]
-		seen := map[string]bool{}
 		for _, g := range list {
 			if g != GrantAuthorizationCode && g != GrantRefreshToken {
 				return reg, NewError(CodeInvalidClientMetadata, "grant_types must be a list of authorization_code and refresh_token")
-			}
-			if !seen[g] {
-				seen[g] = true
-				reg.GrantTypes = append(reg.GrantTypes, g)
 			}
 		}
 	}
@@ -214,12 +205,12 @@ type AuthorizeRequest struct {
 	Scope               string
 	ResponseMode        string
 
-	duplicated []string
+	duplicated map[string]bool
 }
 
 // ParseAuthorize reads the parameters of an authorization request. It fails
 // on nothing: a parameter given more than once keeps its first value and is
-// reported by IsDuplicated and Duplicates.
+// reported by IsDuplicated.
 func ParseAuthorize(q url.Values) AuthorizeRequest {
 	r := AuthorizeRequest{
 		ResponseType:        q.Get(ParamResponseType),
@@ -236,21 +227,17 @@ func ParseAuthorize(q url.Values) AuthorizeRequest {
 	}
 	for _, name := range authorizeParams {
 		if len(q[name]) > 1 {
-			r.duplicated = append(r.duplicated, name)
+			if r.duplicated == nil {
+				r.duplicated = map[string]bool{}
+			}
+			r.duplicated[name] = true
 		}
 	}
-	sort.Strings(r.duplicated)
 	return r
 }
 
 // IsDuplicated reports whether the named parameter was given more than once.
-func (r AuthorizeRequest) IsDuplicated(name string) bool {
-	i := sort.SearchStrings(r.duplicated, name)
-	return i < len(r.duplicated) && r.duplicated[i] == name
-}
-
-// Duplicates returns the names of the parameters given more than once.
-func (r AuthorizeRequest) Duplicates() []string { return append([]string(nil), r.duplicated...) }
+func (r AuthorizeRequest) IsDuplicated(name string) bool { return r.duplicated[name] }
 
 // Validate checks everything of an authorization request but the client and
 // the redirect URI, in the order of the broker's check: a parameter given
@@ -272,7 +259,7 @@ func (r AuthorizeRequest) Validate(resource string) *Error {
 	if r.CodeChallengeMethod != MethodS256 {
 		return NewError(CodeInvalidRequest, "code_challenge_method must be S256")
 	}
-	if !ValidChallenge(r.CodeChallenge) {
+	if !ValidPKCE(r.CodeChallenge) {
 		return NewError(CodeInvalidRequest, "code_challenge must be 43 to 128 characters of A-Z a-z 0-9 - . _ ~")
 	}
 	if r.ResourceGiven {
@@ -294,13 +281,13 @@ func (r AuthorizeRequest) Validate(resource string) *Error {
 // Code, CodeVerifier and ClientID are set; for refresh_token, RefreshToken
 // and ClientID.
 type TokenRequest struct {
-	GrantType        string
-	ClientID         string
-	Code             string
-	CodeVerifier     string
-	RefreshToken     string
-	RedirectURI      string
-	RedirectURIGiven bool
+	GrantType    string
+	ClientID     string
+	Code         string
+	CodeVerifier string
+	RefreshToken string
+	// RedirectURI is the redirect_uri parameter, "" when it is absent.
+	RedirectURI string
 	// Resource is the canonical form of the resource parameter, "" when it is absent.
 	Resource string
 }
@@ -342,7 +329,7 @@ func ParseTokenRequest(q url.Values) (TokenRequest, *Error) {
 		if r.Code == "" || r.ClientID == "" || r.CodeVerifier == "" {
 			return TokenRequest{}, NewError(CodeInvalidRequest, "code, client_id and code_verifier are required")
 		}
-		if !ValidVerifier(r.CodeVerifier) {
+		if !ValidPKCE(r.CodeVerifier) {
 			return TokenRequest{}, NewError(CodeInvalidGrant, "the code verifier does not match")
 		}
 	case GrantRefreshToken:
@@ -354,7 +341,6 @@ func ParseTokenRequest(q url.Values) (TokenRequest, *Error) {
 		return TokenRequest{}, NewError(CodeUnsupportedGrantType, "grant_type must be authorization_code or refresh_token")
 	}
 	r.RedirectURI = q.Get(ParamRedirectURI)
-	r.RedirectURIGiven = q.Has(ParamRedirectURI)
 	if q.Has(ParamResource) {
 		got, err := CanonicalResource(q.Get(ParamResource))
 		if err != nil {
@@ -370,19 +356,19 @@ func ParseTokenRequest(q url.Values) (TokenRequest, *Error) {
 
 // RevokeRequest is a parsed revocation request (RFC 7009 section 2.1).
 type RevokeRequest struct {
-	Token         string
-	TokenTypeHint string
-	ClientID      string
+	Token    string
+	ClientID string
 }
 
 // ParseRevoke parses the form of a revocation request: token and client_id
-// are required and neither may repeat. The hint is passed on and is only a
-// hint.
+// are required, and neither they nor token_type_hint may repeat. The hint is
+// not kept: the broker looks a token up among both kinds, as RFC 7009
+// allows.
 func ParseRevoke(q url.Values) (RevokeRequest, *Error) {
 	if duplicated(q, []string{"token", "token_type_hint", ParamClientID}) {
 		return RevokeRequest{}, NewError(CodeInvalidRequest, "a parameter was given more than once")
 	}
-	r := RevokeRequest{Token: q.Get("token"), TokenTypeHint: q.Get("token_type_hint"), ClientID: q.Get(ParamClientID)}
+	r := RevokeRequest{Token: q.Get("token"), ClientID: q.Get(ParamClientID)}
 	if r.Token == "" || r.ClientID == "" {
 		return RevokeRequest{}, NewError(CodeInvalidRequest, "token and client_id are required")
 	}
