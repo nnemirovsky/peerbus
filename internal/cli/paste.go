@@ -28,10 +28,10 @@ const (
 	pasteSlack = 256
 	// pastePrompt is what `login --paste` asks for on stderr.
 	pastePrompt = "paste a peerbus token, or the address the broker's sign-in page showed, and press Enter: "
-	// errNotASignIn is the whole message for a line that holds "://" and is
+	// msgNotASignIn is the whole message for a line that holds "://" and is
 	// no sign-in address. It never repeats the line or a parse error: the
 	// line may hold a code.
-	errNotASignIn = "not a token and not a sign-in address: paste the address from the field of the sign-in page, or a token alone"
+	msgNotASignIn = "not a token and not a sign-in address: paste the address from the field of the sign-in page, or a token alone"
 )
 
 // errNotLoopback marks a delivery refused because a name resolves, or a
@@ -52,7 +52,7 @@ func (a *app) loginPaste(ctx context.Context, o loginOptions) error {
 		return a.deliverSignIn(ctx, target)
 	}
 	if strings.Contains(line, "://") {
-		return usagef("%s", errNotASignIn)
+		return usagef("%s", msgNotASignIn)
 	}
 	if line == "" {
 		return usagef("no token pasted: paste a token, or the address the sign-in page showed")
@@ -166,7 +166,7 @@ func (a *app) deliverSignIn(ctx context.Context, target *url.URL) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return usagef("%s", errNotASignIn)
+		return usagef("%s", msgNotASignIn)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

@@ -115,8 +115,7 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 	_, _ = fmt.Fprintf(stdout, "login %s, provider %s, admitted via %s\n", id.Login, id.Provider, id.Via)
 	if len(tokens) == 0 {
 		_, _ = fmt.Fprintln(stdout, "no tokens")
-		listGrants(stdout, grants)
-		return cli.ExitOK
+		return listGrants(stdout, stderr, grants)
 	}
 	now := time.Now()
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
@@ -139,19 +138,24 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 	if err := tw.Flush(); err != nil {
 		return tokenFailed(stderr, err)
 	}
-	listGrants(stdout, grants)
-	return cli.ExitOK
+	return listGrants(stdout, stderr, grants)
 }
 
-// listGrants prints one line per live OAuth grant of the remote MCP: the
-// grant id, the client and its name, and when it was made and ends. The name
-// is a string the client chose, so it goes through framing.Field.
-func listGrants(stdout io.Writer, grants []store.Grant) {
+// listGrants prints one line per live OAuth grant of the remote MCP, in
+// columns aligned like the token table: the grant id, the client and its
+// name, and when it was made and ends. The name is a string the client
+// chose, so it goes through framing.Field.
+func listGrants(stdout, stderr io.Writer, grants []store.Grant) int {
+	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	for _, g := range grants {
-		_, _ = fmt.Fprintf(stdout, "oauth  %s  client %s %q  created %s  expires %s\n",
+		_, _ = fmt.Fprintf(tw, "oauth\t%s\tclient %s %q\tcreated %s\texpires %s\n",
 			g.ID, g.ClientID, framing.Field(g.ClientName),
 			g.Created.Format(time.RFC3339), g.Expires.Format(time.RFC3339))
 	}
+	if err := tw.Flush(); err != nil {
+		return tokenFailed(stderr, err)
+	}
+	return cli.ExitOK
 }
 
 // shortHash returns the start of a token hash, enough to tell two rows
@@ -173,21 +177,20 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 	if err != nil {
 		return tokenFailed(stderr, err)
 	}
-	revoked, static := result.Tokens, result.SkippedStatic
-	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", revoked, id.Login)
+	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", result.Tokens, id.Login)
 	_, _ = fmt.Fprintf(stdout, "revoked %d OAuth grant(s) of %s and deleted %d unused authorization code(s)\n",
 		result.Grants, id.Login, result.Codes)
-	if revoked+result.Grants > 0 {
+	if result.Tokens+result.Grants > 0 {
 		_, _ = fmt.Fprintln(stdout, "a running broker refuses them from the next request on "+
 			"and ends their event streams within one keep-alive interval")
 	}
-	if static == 0 {
+	if result.SkippedStatic == 0 {
 		return cli.ExitOK
 	}
 	_, _ = fmt.Fprintf(stderr, "peerbus: token: %d static token(s) of %s were not revoked: "+
 		"they are controlled by %s. Remove the login from that list and restart the broker.\n",
-		static, id.Login, broker.EnvStaticTokens)
-	if revoked == 0 && result.Grants == 0 {
+		result.SkippedStatic, id.Login, broker.EnvStaticTokens)
+	if result.Tokens == 0 && result.Grants == 0 {
 		return cli.ExitFailed
 	}
 	return cli.ExitOK

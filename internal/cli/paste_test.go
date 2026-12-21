@@ -286,7 +286,7 @@ func TestPasteRefusesOtherAddresses(t *testing.T) {
 		env := newCLIEnv(t)
 		env.stdin = line + "\n"
 		r := runCLI(t, env, "login", "--url", broker.URL, "--paste").wantCode(t, 2)
-		if !strings.Contains(r.stderr, errNotASignIn) {
+		if !strings.Contains(r.stderr, msgNotASignIn) {
 			t.Errorf("%q: stderr = %q", line, r.stderr)
 		}
 		for _, part := range []string{"code=x", "pw", "%zz", "invalid", "parse"} {

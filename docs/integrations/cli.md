@@ -581,7 +581,8 @@ HASH           LABEL   CREATED               EXPIRES  STATE
 a3c62fd0f995…  static  2026-11-27T11:17:44Z  never    active
 ```
 
-`token list` adds one line per live OAuth grant of the remote MCP:
+`token list` adds one line per live OAuth grant of the remote MCP, in aligned
+columns:
 `oauth  <grant id>  client <client id> "<client name>"  created <t>  expires <t>`
 (the name is the client's own word, shown with control characters replaced).
 `token revoke` revokes the broker-issued tokens of a login and prints how many,
