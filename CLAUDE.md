@@ -78,7 +78,12 @@ before changing behaviour. Do not duplicate the protocol here.
   identities, tokens, sessions, logs, messages, subscriptions and cursors,
   the `webhooks` table (one sealed webhook per session, its generation `id`)
   and the `placements` table (the rewind counts of `delivery_id`), retention,
-  the explicit v1 migration (`Migrate`, `OpenAudit`).
+  the explicit v1 migration (`Migrate`, `OpenAudit`). `oauth.go` holds the
+  tables of the OAuth facade (`oauth_clients`, `oauth_codes`, `oauth_grants`,
+  `oauth_tokens`, in `schema_added.sql`) and their calls: registration and
+  eviction, `IssueCode` and `LoginWithCode`, `ExchangeCode` and `Refresh` (the
+  account checked in the transaction), the revocations with their reasons, and
+  `PruneOAuth`.
 - `internal/identity` — the `Provider` interface, the allow/deny policy, the
   `static` provider, the `github` provider and `githubfake` (a fake GitHub for
   tests).
@@ -104,7 +109,10 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/brokertest` — a real broker inside a test, with a controllable
   clock, probes of a session's state and the one polling wait
   (`Eventually`); `WithWebhooks` (webhooks on for the loopback network),
-  `SetWebhook`, `ClearWebhook` and `WithDeliveryBackoff` for webhook tests.
+  `SetWebhook`, `ClearWebhook` and `WithDeliveryBackoff` for webhook tests;
+  `WithOAuth` (the facade on, with the broker's own address as the public
+  URL) and `WithServiceOptions` (a `broker.Option` passed through, such as
+  `broker.WithCIMDClient`).
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`
   (which treats `webhook_active` as final, like a refused token),
   `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
@@ -133,8 +141,12 @@ before changing behaviour. Do not duplicate the protocol here.
   destination policy
   (`PEERBUS_WEBHOOK_ALLOW`),
   the guarded dialer and HTTP client, the sealing of URL and secret
-  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). No network
-  call of its own besides the client it builds.
+  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). The same
+  client makes the broker's fetch of a client metadata document of the OAuth
+  facade: `PublicOnly` (any host name, the dialed address public global
+  unicast only) and `Client.Get` (a `Response` of status, headers and body,
+  `ErrResponseTooLarge` past its limit). No network call of its own besides
+  the client it builds.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
 - `internal/oauthtest` — the one OAuth client for tests of the MCP facade:
   `Client` (`Discover` from a 401, `Register` or `UseCIMD`, `Authorize` with a
@@ -176,15 +188,16 @@ Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `sshsig`, `keys
 `version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
 `claudeplugin/gen`;
 `oauth`, `wire` ← `oauthtest`; `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
-`adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
-`broker` ← `cmd/peerbus`; the tests of `cmd/peerbus` (the skills drift test)
+`adapter`; `client`, `framing`, `keys`, `sshsig`, `oauth` ← `cli`; `cli`,
+`adapter`, `broker`, `framing` ← `cmd/peerbus` (`framing` for the grant list
+of `token list`); the tests of `cmd/peerbus` (the skills drift test)
 also import `cli`, `mcp`, `adapter`, `claudeplugin`, `version`, `webhook` and
 `wire`, and the tests of `cli` and `e2e` import `claudeplugin` (for its path
 constants and `ReadManifests`). `sshsig` imports no package of this module.
 `broker` never imports `client`. `mcp` never imports `broker`, so the broker
 can serve it. `mcptest` and `oauthtest` are imported by tests only. `oauth`
-imports `wire` alone (no `framing`: a client name is refused, not rewritten) and
-`cli` does not import it.
+imports `wire` alone (no `framing`: a client name is refused, not rewritten);
+`cli` takes `IsLoopbackHost` and `ValidPort` from it for `login --paste`.
 
 ## Build / test / run
 
@@ -709,9 +722,12 @@ launcher does.
   timeout, the wait and the jitter of a webhook worker), the stream hooks
   (`streamHooks`: among them `posting`, `webhookWaits`, `webhookStored`,
   `leaving`), `broker.WithDeliveryBackoff`, `broker.WithWebhookResolver`,
+  `broker.WithCIMDClient` (the fetcher of client metadata documents),
   `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock`,
-  `cli.Env.Sleep`, and `cli.Env.Executable` and `cli.Env.LookPath` (the
-  binary path `mcp-config` prints). A test never waits on real
+  `cli.Env.Sleep`, `cli.Env.Executable` and `cli.Env.LookPath` (the
+  binary path `mcp-config` prints), and `cli.Env.LookupIP` and the unexported
+  `cli.Env.pasteTimeout` (the resolver and the bound of a `login --paste`
+  delivery). A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.

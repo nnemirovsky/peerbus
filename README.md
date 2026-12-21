@@ -93,7 +93,8 @@ flowchart TB
   session use NAME` first, or `webhook set` answers `unknown_session`. Guide:
   [`docs/integrations/webhooks.md`](docs/integrations/webhooks.md).
 - **Remote MCP.** The broker serves the `bus_*` tools itself at `/mcp`, for an
-  agent with nothing installed: a bearer token and a session name, no push
+  agent with nothing installed: a bearer token, or an OAuth sign-in by the host
+  when the operator sets `PEERBUS_PUBLIC_URL`, and a session name; no push
   except through a webhook, unsigned sends only. Guide:
   [`docs/integrations/remote-mcp.md`](docs/integrations/remote-mcp.md).
 
@@ -670,8 +671,9 @@ its own `/mcp` (section 18 of the wire protocol, and the
 - **No secret in a log, an audit row or an error.** No code, token, verifier,
   `state` or string a client chose is logged or audited.
 - **A grant follows its login.** It ends with the client's revocation, the
-  logout of the token it was pasted from, `peerbus token revoke`, the GitHub
-  re-check and a hand-over, and it is refused while the policy denies the login.
+  logout of the token it was pasted from (or that token's expiry or removal
+  from the configuration), `peerbus token revoke`, the GitHub re-check and a
+  hand-over, and it is refused while the policy denies the login.
 
 ### The tiers
 
@@ -947,7 +949,10 @@ An append-only chain. The broker appends a row for each login, token
 revocation, session and topic change, post, delivery, ack and migration, and
 for webhooks `webhook_set` (the session, the host only and the format),
 `webhook_clear` and `webhook_disable` (with the classified reason); a webhook
-delivery is a `deliver` row with `via: "webhook"`, before its `ack`. Each
+delivery is a `deliver` row with `via: "webhook"`, before its `ack`. For OAuth
+it appends `oauth_grant` (the login, the client id, the grant and how the
+sign-in was proved) and `oauth_revoke` (the login, the reason, and the grant
+or a count of grants). Each
 row's hash is `blake3(prev_hash || canonical_event)`. A post row carries the
 blake3 of the payload, so the chain commits to what was posted, and the
 signature algorithm, the broker's `sig_check` and the fingerprint of the key
@@ -1039,7 +1044,8 @@ arm64 on GHCR. There is no cgo.
 to write a client in any language: names, payload and signature, the message
 record, the tier check, every operation with examples, the error table, the
 event stream and its rules for client and broker, delivery semantics, limits,
-a minimal client checklist, webhooks and the remote MCP.
+a minimal client checklist, webhooks, the remote MCP and its OAuth facade
+(section 18).
 
 ## Inspired by
 

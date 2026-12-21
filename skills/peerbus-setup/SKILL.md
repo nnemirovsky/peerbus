@@ -126,7 +126,7 @@ When the user says the broker's operator turned on OAuth for the remote MCP (set
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" mcp-config remote --session <name> --oauth
 ```
 
-Put the printed config in the host, then the user signs in from the host: in Claude Code, `/mcp` and Authenticate, or `claude mcp login <server>` (`--no-browser` over SSH). The session stays a header; never put `?session=` in the address with OAuth. A browser on another machine pastes the address it ended on into Claude Code's prompt, or into `login --paste` on the host's machine (section 2). When the host reports that it cannot sign in, the broker has OAuth off: use the token way, which is also the way for a headless host (`claude -p` cannot sign in):
+Put the printed config in the host, then the user signs in from the host: in Claude Code, `/mcp` and Authenticate, or `claude mcp login <server>` (`--no-browser` over SSH). The session stays a header; never put `?session=` in the address with OAuth. A browser on another machine pastes the address it ended on into Claude Code's prompt, or into `login --paste` on the host's machine (section 2). When the host reports that it cannot sign in, most likely the broker has OAuth off (a proxy that does not forward the broker's metadata, or a refused sign-in, fail the same way): use the token way, which is also the way for a headless host (`claude -p` cannot sign in):
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" mcp-config remote --session <name>

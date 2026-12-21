@@ -15,6 +15,8 @@
 //   - request.go: the parsers of the registration, the authorization, the
 //     token and the revocation request, the scope syntax, client names.
 //   - cimd.go: client ID metadata documents.
+//   - pages.go: the templates of the sign-in pages (pages/*.tmpl, embedded),
+//     Render and SetPageHeaders.
 //
 // No function here quotes its input in an error: a value may hold a code, a
 // token or a verifier, and an error text is fixed.

@@ -338,7 +338,7 @@ Access token at `/mcp` (`Service.authenticateMCP`): hash; a login token row is a
 | `peerbus token revoke --login L` | the login's tokens as today (static skipped), all its grants and its unused codes (`store.RevokeTokensFor` gains both); prints both counts; no audit row (single writer, unchanged) | permanent |
 | the GitHub re-check | `store.RevokeTokensOf(id)` revokes the grants and deletes the unused codes of that account in the same transaction (provider and subject checked), so a code approved just before the re-check cannot be exchanged after it; reason `left_org` | permanent |
 | a hand-over | `handOver` deletes the login's codes, grants and tokens with its login tokens; `Handover.Grants` counts the grants; `recordHandover` writes an `oauth_revoke` with that count | permanent |
-| a static token taken out of `PEERBUS_STATIC_TOKENS` | `SyncStaticTokens` deletes the token; the grants pasted from it fail the parent check on their next use; the sweeper revokes them (reason `logout`) | permanent |
+| a static token taken out of `PEERBUS_STATIC_TOKENS` | `SyncStaticTokens` deletes the token; the grants pasted from it fail the parent check on their next use; the sweeper revokes them (reason `parent_gone`, also for a parent that expired and was pruned) | permanent |
 | the policy denies the login | every use is refused (`403` at `/mcp`, `invalid_grant` at a refresh, a webhook owned by the grant disabled), nothing is revoked or audited, and the grant works again once the deny is lifted, as a login token does | temporary |
 | a provider switch | the identity row's provider is not the broker's: every use is refused (`401` at `/mcp`, `invalid_grant` at a refresh, an owned webhook disabled), nothing is revoked or audited; switching back restores it unless a login of the new provider took the name meanwhile (a hand-over, above), as for login tokens | temporary |
 
@@ -432,7 +432,7 @@ Store calls (the broker makes every token, code and id and passes hashes in; `ch
 
 Every write that names an identity checks its provider and subject in the transaction. Times are unix nanoseconds, `0` "not set", as everywhere.
 
-`PruneOAuth(now)` (called by `Sweep`): codes 1 hour after their expiry; grants revoked or expired more than 24 hours ago, with their tokens; access tokens that have expired, refresh tokens expired more than 24 hours ago; grants whose parent token row is gone or revoked are revoked (`logout`); DCR clients per the retention rule (never exchanged and older than 24 hours; or no unexpired code, no live grant and `last_used` older than 365 days). The pending map and the CIMD cache are pruned by `Sweep` too.
+`PruneOAuth(now)` (called by `Sweep`): codes 1 hour after their expiry; grants revoked or expired more than 24 hours ago, with their tokens; access tokens that have expired, refresh tokens expired more than 24 hours ago; grants whose parent token row is gone or revoked are revoked (`parent_gone`: the token expired and was pruned, or a static token left the configuration; a logout revokes its grants itself, with `logout`); DCR clients per the retention rule (never exchanged and older than 24 hours; or no unexpired code, no live grant and `last_used` older than 365 days). The pending map and the CIMD cache are pruned by `Sweep` too.
 
 ### Rate limits and bounds
 
@@ -440,7 +440,7 @@ Every write that names an identity checks its provider and subject in the transa
 | --- | --- |
 | `POST /oauth/register` | 30 a minute for the broker |
 | `GET /oauth/authorize` creating a pending authorization | 60 a minute for the broker |
-| CIMD fetches (a fresh cached document costs nothing) | 30 a minute for the broker, inside the authorize limit |
+| CIMD fetches (a fresh cached document costs nothing) | 30 a minute for the broker, a bucket of its own taken before the authorize limit (the fetch is step 1 of the request) |
 | device-flow starts (page and `/v2/auth/device/start` together) | 30 a minute for the broker (the existing limiter) |
 | failed token pastes | 5 per pending authorization; 30 a minute for the broker |
 | `POST /oauth/token` | 300 failed requests a minute for the broker (successes refunded) |
@@ -721,6 +721,7 @@ Commit: `test(oauth): run the remote parity scenarios and the real binary on fac
 - Create: `e2e/oauth_test.go`
 
 - [x] OAuth variants of the classic and the stateless remote MCP factories whose token comes from `oauthtest` (paste of the scenario login's token on a static broker, the broker started with `WithOAuth`) and that refresh on `401 invalid_token` before they retry, as a real host does, so the fixtures that move the clock by hours keep working
+  - ➕ review: only the rows with an OAuth surface start the broker with `WithOAuth` (`facadeFor`, checked by `wantFacade`); every other row, the login-token `/mcp` and webhook rows among them, runs with the facade off, as the default deployment does
 - [x] one classification of the remote surfaces shared by every list: a helper (for example `isRemote(factory)` and `remoteSendsUnsigned(factory)`) replaces the comparisons by factory name in `parity_test.go` (the unsigned-only skip, `brokerChecked`) and in `push_scenarios_test.go` (the remote scenarios), and the OAuth variants are added to `matrixReceivers`, `matrixSenders` and each remote scenario's factory list
 - [x] e2e with the real binary: `serve` with `PEERBUS_PUBLIC_URL=http://127.0.0.1:<port>` and static tokens: `oauthtest` paste flow, `/mcp` calls, refresh, reuse detection, `/oauth/revoke`; `serve` with the GitHub provider against `githubfake` (`PEERBUS_GITHUB_URL`, `PEERBUS_GITHUB_API_URL`): the device approval flow; `peerbus login --paste` delivering the done page's URL to `oauthtest`'s loopback listener (fallback (c)), the client then exchanging the code; `mcp-config remote --oauth` output; the start log lines `oauth on` and `oauth off` (no public URL; `PEERBUS_MCP=off`); a facade token refused by `peerbus status` (`/v2`)
 - [x] run `go test -race -count=1 ./internal/integration/... && go test -tags e2e -race -count=1 -run 'OAuth' ./e2e/...` - must pass before task 13

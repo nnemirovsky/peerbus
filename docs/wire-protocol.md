@@ -37,8 +37,8 @@ the deployment (a TLS reverse proxy or a private network); see
 [Known limits](#14-known-limits).
 
 - Base path: `/v2`. Two groups of routes sit outside it and outside the rules
-  below: `POST /mcp` (section 17) and, when `PEERBUS_PUBLIC_URL` is set, the
-  OAuth routes and the two `/.well-known/` metadata routes of section 18, which
+  below: `POST /mcp` (section 17) and, with OAuth on (`PEERBUS_PUBLIC_URL` set
+  and the remote MCP on), the OAuth routes and the two `/.well-known/` metadata routes of section 18, which
   have their own methods, content types, limits and error shapes.
 - Every operation is `POST` with a JSON object as the body and
   `Content-Type: application/json`, and a JSON reply. The exceptions are
@@ -638,13 +638,15 @@ session.
 | `POST /mcp` | yes | JSON-RPC | the remote MCP, section 17 |
 | `GET /v2/stream?session=NAME` | yes | | event stream, section 10 |
 
-With `PEERBUS_PUBLIC_URL` set the broker also serves these routes, which are
-not `/v2` operations and answer in the OAuth shapes of section 18:
+With OAuth on (`PEERBUS_PUBLIC_URL` set and the remote MCP on) the broker also
+serves these routes, which are not `/v2` operations and answer in the OAuth
+shapes of section 18 (`<p>` is the path of the public URL, empty for a root
+mount, section 18.2):
 
 | Path | Auth | Request | Reply |
 | --- | --- | --- | --- |
 | `GET /.well-known/oauth-protected-resource/mcp` | no | | protected resource metadata |
-| `GET /.well-known/oauth-authorization-server` | no | | authorization server metadata |
+| `GET /.well-known/oauth-authorization-server<p>` | no | | authorization server metadata |
 | `POST /oauth/register` | no | client metadata (JSON) | `201` client |
 | `GET /oauth/authorize` | no | query | the sign-in page |
 | `POST /oauth/authorize/github`, `/token`, `/cancel` | page cookie | form | `303` |
@@ -1585,8 +1587,9 @@ tier (section 6).
   span at least an hour it is disabled with the classified reason. Messages
   stay in the log. `webhook/set` again re-enables.
 - **A webhook stops when the token that set it stops working.** It is bound to
-  that token: a revoked or expired token, or a login the policy no longer
-  serves, disables it (`token no longer works`; set it again). A broker
+  that token (one set through an OAuth access token at `/mcp` is bound to its
+  grant, section 18.7): a revoked or expired token, or a login the policy no
+  longer serves, disables it (`token no longer works`; set it again). A broker
   restart, a hand-over of the login and a deleted session never deliver to
   a webhook of the former holder.
 - A rewind (`subscribe` with `from`) resets delivery: the rest of the page is
@@ -1887,8 +1890,8 @@ identified one of two ways.
 | Member | Rule |
 | --- | --- |
 | `redirect_uris` | required, 1 to 16 URIs (below) |
-| `client_name` | optional, 1 to 100 characters, valid UTF-8, no character of Unicode category Cc or Cf (controls, line breaks, bidi and other format characters), not only spaces. Otherwise `invalid_client_metadata` |
-| `grant_types` | optional, a subset of `authorization_code` and `refresh_token`, default both |
+| `client_name` | optional, 1 to 100 characters, valid UTF-8, no character of Unicode category Cc, Cf, Zl or Zp (controls, line and paragraph separators, bidi and other format characters), not only spaces. Otherwise `invalid_client_metadata` |
+| `grant_types` | optional, a subset of `authorization_code` and `refresh_token`; checked, not kept: the answer always names both, because every exchange issues a refresh token |
 | `response_types` | optional, `["code"]` only |
 | `token_endpoint_auth_method` | optional, any value is answered as `none` |
 | `application_type` | optional, `native` or `web`, recorded and echoed |
@@ -1908,11 +1911,12 @@ API: a client registers again. Errors are `400` `invalid_redirect_uri` and
 `invalid_client_metadata` (an over-long body included: there is no `413`), `429`
 `temporarily_unavailable` past the rate limit, and `503`
 `temporarily_unavailable` when 1000 clients are registered and every one has a
-live code or grant. Below that cap a registration evicts the client with the
-oldest use that has no unexpired code and no live grant.
+live code or grant. At that cap a registration first evicts the client with
+the oldest use that has no unexpired code and no live grant; below it nothing
+is evicted.
 
 **Client ID Metadata Documents** (CIMD). A `client_id` that is an `https` URL
-with the port 443, a path with no `.` or `..` segment, no fragment, no user
+with no explicit port (so 443; `https://host:443/...` is not one), a path with no `.` or `..` segment, no fragment, no user
 info and no query, at most 512 bytes, names a metadata document. The broker
 fetches it at `/oauth/authorize` only, never at the token or revoke endpoint:
 `GET` with `Accept: application/json`, no cookies or credentials, no redirect
@@ -2010,8 +2014,9 @@ http://localhost:51234/callback?error=access_denied&error_description=the+sign-i
 ```
 
 **The pending authorization** lives in memory: at most 1000, 15 minutes
-(extended to the device code's expiry on a GitHub start, at most 30 minutes in
-all). A restart drops them. Each has a cookie
+(extended to the device code's expiry on a GitHub start; once approved it
+lives as long as its code; at most 30 minutes in all, the life of its cookie).
+A restart drops them. Each has a cookie
 `peerbus_oauth_<id>=<binding>; Path=<p>/oauth/; HttpOnly; SameSite=Strict;
 Max-Age=1800` (plus `Secure` for an `https` issuer) and a CSRF field in every
 form, both compared in constant time. Several sign-ins in one browser have one
@@ -2022,7 +2027,7 @@ with `Sec-Fetch-Site: cross-site` is refused outright.
 | State | Entered by | Page | Leaves to |
 | --- | --- | --- | --- |
 | `choose` | the authorization request | choose | `device`, `approved`, `cancelled`, `failed` (5 failed pastes) |
-| `device` | POST `/oauth/authorize/github` | wait: the user code, the verification link, a meta refresh at the device interval | `approved`, `denied`, `choose` with a notice, `cancelled` |
+| `device` | POST `/oauth/authorize/github` | wait: the user code, the verification link (it opens in a new tab, so the wait page keeps polling), a meta refresh at the device interval | `approved`, `denied`, `choose` with a notice, `cancelled` |
 | `approved` | a completed sign-in: the code is stored | done | `used`, or gone at the code's expiry |
 | `used` | the token endpoint | "signed in, you can close this tab" | gone |
 | `denied` | the policy refused the GitHub account | denied, with a return button | `cancelled` |
@@ -2131,8 +2136,9 @@ grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<
 `resource` and `scope`. In one transaction under the same lock:
 
 1. the token is a refresh token, and its grant's `client_id` and a given
-   `resource` equal the request's. Otherwise `invalid_grant` and nothing is
-   revoked, because the presenter is not the client;
+   `resource` equal the request's. Otherwise `invalid_grant` (`invalid_target`
+   for the resource) and nothing is revoked, because the presenter is not the
+   client;
 2. a token already rotated is `invalid_grant` and revokes nothing within 30
    seconds of its rotation (two refreshes of one client that raced: the other
    one got the new pair). **Later, the grant is revoked** (reason
@@ -2187,6 +2193,10 @@ text>"}`: `invalid_request`, `invalid_grant`, `unsupported_grant_type`,
 `429 temporarily_unavailable`. `500 server_error` with nothing else. No error
 repeats a code, a token, a verifier or a string the client chose, and every
 refusal of a code or refresh token carries the same fixed `invalid_grant` text.
+The one other `invalid_grant` text is "the code verifier does not match", for a
+`code_verifier` that is not 43 to 128 characters of `[A-Za-z0-9-._~]`: such a
+verifier matches no challenge, and the answer is given before the code is
+looked at, so it says nothing about the code (RFC 7636 section 4.6).
 
 ### 18.7 Using the tokens
 
@@ -2224,7 +2234,7 @@ public URL again brings it back at the next start.
 | `peerbus token revoke --login L` | the login's tokens as today, all its grants and its unused codes. It writes no audit row (section 12) | permanent |
 | the GitHub re-check | the grants and unused codes of the account it judged, in the same transaction as the login tokens, so a code approved just before the re-check cannot be exchanged after it (reason `left_org`) | permanent |
 | a hand-over | the login's codes, grants and tokens are deleted with its login tokens | permanent |
-| a static token taken out of `PEERBUS_STATIC_TOKENS` | the grants pasted from it fail the parent check on their next use, and the sweeper revokes them (reason `logout`) | permanent |
+| a static token taken out of `PEERBUS_STATIC_TOKENS`, or a pasted token that expired and was pruned | the grants pasted from it fail the parent check on their next use, and the sweeper revokes them (reason `parent_gone`) | permanent |
 | the policy denies the login | every use is refused (`403` at `/mcp`, `invalid_grant` at a refresh, an owned webhook disabled), nothing is revoked or audited, and the grant works again once the deny is lifted | temporary |
 | a provider switch | every use is refused (`401` at `/mcp`, `invalid_grant` at a refresh), nothing is revoked, and switching back restores it unless a login of the new provider took the name meanwhile (a hand-over) | temporary |
 | a changed `PEERBUS_PUBLIC_URL` | the grants of the old resource are refused and expire with their refresh tokens | lasting |
@@ -2238,7 +2248,7 @@ more than 24 hours ago with their tokens, expired access tokens and refresh
 tokens expired more than 24 hours ago, and registered clients that never
 exchanged a code 24 hours after registration or have had no live code or grant
 and no use for 365 days. A grant whose pasted token row is gone or revoked is
-revoked.
+revoked (reason `parent_gone`).
 
 The audit chain gets these events, none of which holds a token, code, verifier,
 `state`, redirect URI or client name:
@@ -2249,9 +2259,15 @@ The audit chain gets these events, none of which holds a token, code, verifier,
 | `oauth_grant` | `login`, `client_id`, `grant`, `method` (`github` or `token`) | a code exchanged for a new grant |
 | `oauth_revoke` | `login`, `reason`, and `grant` with `client_id` for one grant or `grants` (a count) for several | every permanent revocation the broker carries out |
 
-Revocation reasons: `client`, `logout`, `refresh_reuse`, `code_reuse`,
-`operator`, `left_org`, `superseded` (a login has at most 50 live grants and the
-51st revokes the oldest).
+Revocation reasons, on the grant row and in the `oauth_revoke` row: `client`,
+`logout`, `refresh_reuse`, `code_reuse`, `left_org`, `superseded` (a login has
+at most 50 live grants and the 51st revokes the oldest) and `parent_gone` (the
+sweeper found the login token a pasted grant came from gone or revoked without
+a logout: it expired and was pruned, or a static token left the
+configuration). A hand-over writes `oauth_revoke` with `subject_changed` or
+`provider_changed` and a count, and deletes the grants with the former holder.
+`operator` (`peerbus token revoke`) is on the grant row only: that command
+writes no audit row.
 
 ### 18.9 Limits
 
@@ -2259,7 +2275,7 @@ Revocation reasons: `client`, `logout`, `refresh_reuse`, `code_reuse`,
 | --- | --- |
 | `POST /oauth/register` | 30 a minute for the broker |
 | `GET /oauth/authorize` that creates a pending authorization | 60 a minute for the broker |
-| metadata document fetches (a fresh cached document costs nothing) | 30 a minute for the broker, inside the authorize limit |
+| metadata document fetches (a fresh cached document costs nothing) | 30 a minute for the broker, a bucket of its own, taken before the authorize limit |
 | device-flow starts (the page and `/v2/auth/device/start` together) | 30 a minute for the broker |
 | failed token pastes | 5 per pending authorization, 30 a minute for the broker |
 | `POST /oauth/token` | 300 failed requests a minute for the broker |
@@ -2286,7 +2302,7 @@ which delays sign-ins and refreshes and never exposes anything.
 | `/oauth/authorize` after | loopback: `302` with `error`, `error_description`, `state`, `iss`. `https`: the error page with a link to that response | `invalid_request`, `unsupported_response_type`, `invalid_scope`, `invalid_target`, `temporarily_unavailable`, `server_error` |
 | `/oauth/authorize/return` | the return page, then the client gets `access_denied` | `access_denied` |
 | `/oauth/token` | RFC 6749 JSON | `invalid_request`, `invalid_client` (401, Basic only), `invalid_grant`, `unsupported_grant_type`, `invalid_scope`, `invalid_target`, `temporarily_unavailable` (429), `server_error` (500) |
-| `/oauth/revoke` | RFC 7009 | `200` always for a well-formed request, `invalid_request`, `temporarily_unavailable` (429) |
+| `/oauth/revoke` | RFC 7009 | `200` always for a well-formed request, `invalid_request`, `temporarily_unavailable` (429), `server_error` (500) when the store fails |
 | `/mcp` | the API error object | `401 unauthorized` with the challenge of section 18.3, `403 forbidden` |
 | `/v2/*` with a facade token | the API error object | `401 unauthorized` |
 
