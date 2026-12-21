@@ -45,7 +45,8 @@ before changing behaviour. Do not duplicate the protocol here.
   registration, authorization, token and revocation requests, the metadata
   documents (`NewProtectedResource`, `NewAuthorizationServer`), `Error` and the
   codes, `AppendQuery`, and the client ID metadata document rules
-  (`ValidCIMDClientID`, `ParseClientDocument`, `CacheLifetime`). No error of it
+  (`ValidCIMDClientID`, `ParseClientDocument`, `CacheLifetime`), and the page templates
+  (`pages/*.tmpl`, `html/template`, embedded). No error of it
   quotes its input: a value may hold a code, a token or a verifier.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
   -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
@@ -146,16 +147,6 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/adapter` — the cc and generic modes, the mode registry, the
   start-up both modes share (`connect.go`) and the push decision (`push.go`,
   `procread_*.go`).
-- `internal/oauth` — the pure protocol pieces of the OAuth facade of the
-  remote MCP, no I/O and no state: the metadata documents (goldens), redirect
-  URI validation and `MatchRedirect` (RFC 8252 loopback ports), PKCE,
-  `CanonicalResource`, the request parsers of each endpoint, `ValidClientName`,
-  the CIMD document rules, `Error` and the codes, and the page templates
-  (`pages/*.tmpl`, `html/template`, embedded). Imports `wire` only.
-- `internal/oauthtest` — an OAuth client in Go for tests (discovery,
-  DCR or CIMD, the authorize pages with a cookie jar, PKCE, the exchange,
-  refresh, revoke, and the misuse steps). Imported by tests only, like
-  `mcptest`; imports `oauth` and `wire`.
 - `internal/integration` — in-process cross-surface parity tests.
 - `.claude-plugin/` — the Claude Code plugin: `plugin.json` (the one version),
   `marketplace.json` (the `github` source with `ref` = `v<version>`) and

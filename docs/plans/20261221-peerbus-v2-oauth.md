@@ -797,9 +797,10 @@ Commit: `docs: final pass for the oauth facade`
 **Files:**
 - Modify: `README.md`, `CLAUDE.md`, `docs/wire-protocol.md`, `docs/integrations/*.md`, `skills/*/SKILL.md` where they drifted
 
-- [ ] re-read README, CLAUDE.md, the wire spec sections 1, 7, 8, 12, 13, 17 and 18, the guides and both skills against the final code (paths, parameters, lifetimes, limits, error codes, env vars, flags, the hand-check results); fix drift from review rounds; `go generate ./...` changes no rendered file
-- [ ] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/... ./internal/oauth/...`
-- [ ] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
+- [x] re-read README, CLAUDE.md, the wire spec sections 1, 7, 8, 12, 13, 17 and 18, the guides and both skills against the final code (paths, parameters, lifetimes, limits, error codes, env vars, flags, the hand-check results); fix drift from review rounds; `go generate ./...` changes no rendered file
+  - ➕ re-read against the code: env vars, flags (`login`, `mcp-config remote`, `token`), lifetimes and limits (against `TestOAuthLimitsAreTheDocumentedOnes`), the guides and the skills match; the one drift was CLAUDE.md listing `internal/oauth` and `internal/oauthtest` twice, now once; `go generate ./...` changes no rendered file
+- [x] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/... ./internal/oauth/...`
+- [x] move this plan to `docs/plans/completed/` (tick only; the harness moves it)
 
 ## Post-Completion
 
