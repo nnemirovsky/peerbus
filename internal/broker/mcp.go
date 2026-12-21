@@ -90,6 +90,14 @@ func sessionOf(r *http.Request) string {
 // call takes the hold for its own store work (mcpBus) and releases it, and the
 // reply is written with none held. A body that holds only notifications and
 // responses is answered with 202 and no body.
+//
+// The check of the token that counts is the one of a hold, after the body was
+// read. When it refuses the caller, the request is answered as the check
+// before the body would have answered it (401 with the challenge, or 403),
+// not with a JSON-RPC reply: the replies of a batch are dropped, the members
+// that ran before stay done, and the members after it do not run. A host
+// that refreshes on the 401 sends the request again, and a member that ran
+// twice is a duplicate, never a loss (a drain acks only what its ack names).
 func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if !a.allowMethod(w, r, http.MethodPost) {
 		return
@@ -115,6 +123,10 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		Method:          r.Header.Get(wire.HeaderMCPMethod),
 		Name:            r.Header.Get(wire.HeaderMCPName),
 	})
+	if bus.refused != nil {
+		a.writeError(w, r, bus.refused)
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusAccepted)
 		return

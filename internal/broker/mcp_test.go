@@ -3,9 +3,14 @@ package broker
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -610,10 +615,12 @@ func TestMCP_HandoverBetweenRequestAndCall(t *testing.T) {
 	newToken := tb.handOverAlice(t)
 	decodeReply[wire.SessionEnsureReply](t, tb.post(t, wire.PathSessionEnsure, newToken, wire.SessionEnsureRequest{Session: "laptop"}))
 
+	// The refusal of the hold is the answer of the request, as a refusal
+	// before the body would be: a 401 a host refreshes on, no tool error.
 	got := held.finish(t)
-	out := outcomeOf(t, decodeRPC(t, got).Result)
-	if !out.isError || !strings.Contains(out.text, wire.CodeUnauthorized) {
-		t.Errorf("the call of the former holder = %+v, want unauthorized", out)
+	wantError(t, got, wire.CodeUnauthorized)
+	if challenge := got.header.Get("WWW-Authenticate"); challenge != wire.AuthScheme {
+		t.Errorf("WWW-Authenticate = %q, want %q", challenge, wire.AuthScheme)
 	}
 	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
 		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
@@ -626,9 +633,10 @@ func TestMCP_HandoverBetweenRequestAndCall(t *testing.T) {
 
 // TestMCP_HandoverInsideABatch: the hold of a call ends with the call, so a
 // login can change hands between two calls of one batch, and the second call
-// does not run for the former holder. The first call is a webhook test whose
-// receiver does not answer: it must not hold anything while it waits, or the
-// hand-over could not complete.
+// does not run for the former holder: the batch is answered with the 401 of
+// its refused hold. The first call is a webhook test whose receiver does not
+// answer: it must not hold anything while it waits, or the hand-over could not
+// complete.
 func TestMCP_HandoverInsideABatch(t *testing.T) {
 	tb := newTestBroker(t, withGitHub(allowAlice), withLoopbackWebhooks())
 	rcv := newReceiver(t)
@@ -672,22 +680,9 @@ func TestMCP_HandoverInsideABatch(t *testing.T) {
 	}
 	close(rcv.release)
 
-	var replies []rpcReply
-	r := <-done
-	if r.status != http.StatusOK {
-		t.Fatalf("status = %d: %s", r.status, r.body)
-	}
-	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != 2 {
-		t.Fatalf("batch reply %s: %v", r.body, err)
-	}
-	first := outcomeOf(t, replies[0].Result)
-	if first.isError || first.structured["status"] != float64(200) {
-		t.Errorf("the test call = %+v, want its 200", first)
-	}
-	second := outcomeOf(t, replies[1].Result)
-	if !second.isError || !strings.Contains(second.text, wire.CodeUnauthorized) {
-		t.Errorf("the call after the hand-over = %+v, want unauthorized", second)
-	}
+	// The test delivery went out (the first call ran); the second call's hold
+	// refused the former holder, which is the answer of the whole batch.
+	wantError(t, <-done, wire.CodeUnauthorized)
 	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
 		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
 	}
@@ -1014,5 +1009,154 @@ func TestMCP_BrokerFailureIsInternal(t *testing.T) {
 	reply, _ := core.Handle(t.Context(), bus, raw)
 	if !strings.Contains(string(reply), wire.HeaderSession) {
 		t.Errorf("the no-session refusal lost its text: %s", reply)
+	}
+}
+
+// bodyHook is the body of a request that runs hook once, at the first read.
+// serveMCP reads the body after the check of the token before it and before
+// the hold of any tool call, so hook runs between the two checks.
+type bodyHook struct {
+	io.ReadCloser
+	once sync.Once
+	hook func()
+}
+
+func (b *bodyHook) Read(p []byte) (int, error) {
+	b.once.Do(b.hook)
+	return b.ReadCloser.Read(p)
+}
+
+// mcpHooked sends a request to /mcp through the handler of the test server,
+// in process, with hook run when the handler starts to read the body.
+func (tb *testBroker) mcpHooked(t *testing.T, header map[string]string, rpc any, hook func()) reply {
+	t.Helper()
+	body, err := json.Marshal(rpc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, wire.PathMCP, &bodyHook{ReadCloser: io.NopCloser(bytes.NewReader(body)), hook: hook})
+	for name, value := range header {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	tb.srv.Config.Handler.ServeHTTP(rec, req)
+	return reply{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}
+}
+
+// TestMCP_RefusedAfterTheBody: the check of a hold, after the body was read,
+// answers the request as the check before the body does (a 401 with the
+// challenge, a 403 without one), not with a tool error, and nothing runs.
+func TestMCP_RefusedAfterTheBody(t *testing.T) {
+	peers := rpcRequest(1, "tools/call", map[string]any{"name": "bus_peers", "arguments": map[string]any{}})
+	tests := []struct {
+		name string
+		// between runs between the two checks.
+		between   func(tb *testBroker, denied *atomic.Bool)
+		status    int
+		challenge string
+	}{
+		{"revoked", func(tb *testBroker, _ *atomic.Bool) {
+			if _, err := tb.store.RevokeToken(identity.HashToken(tb.token(t, "alice"))); err != nil {
+				t.Errorf("RevokeToken: %v", err)
+			}
+		}, http.StatusUnauthorized, `error="invalid_token"`},
+		{"denied", func(_ *testBroker, denied *atomic.Bool) { denied.Store(true) }, http.StatusForbidden, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tb, denied := denyingBroker(t)
+			token := tb.token(t, "alice")
+			r := tb.mcpHooked(t, mcpHeaders(token, "laptop", nil), peers, func() { tc.between(tb, denied) })
+			if r.status != tc.status {
+				t.Fatalf("status = %d, want %d: %s", r.status, tc.status, r.body)
+			}
+			if strings.Contains(string(r.body), "jsonrpc") {
+				t.Errorf("the refusal is a JSON-RPC reply: %s", r.body)
+			}
+			challenge := r.header.Get("WWW-Authenticate")
+			if tc.challenge == "" && challenge != "" || !strings.Contains(challenge, tc.challenge) {
+				t.Errorf("WWW-Authenticate = %q, want one with %q", challenge, tc.challenge)
+			}
+			if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); !errors.Is(err, store.ErrUnknownSession) {
+				t.Errorf("the refused call made its session: %v", err)
+			}
+		})
+	}
+}
+
+// TestMCP_RefusedInTheMiddleOfABatch: a batch whose caller is refused
+// between two members is answered as a whole as the check before the body
+// would answer it. The members before the refusal stay done (a host sends the
+// batch again: a duplicate, never a loss), and the members after it do not
+// run, even when their hold would pass (the policy case).
+func TestMCP_RefusedInTheMiddleOfABatch(t *testing.T) {
+	tests := []struct {
+		name string
+		// policy is what the provider answers, call by call, from the
+		// first hold on; it allows every call after these.
+		policy func(tb *testBroker) []func() error
+		status int
+	}{
+		{"the token expires", func(tb *testBroker) []func() error {
+			// The first hold is checked, then the token expires: the
+			// second hold refuses it before it asks the policy.
+			return []func() error{func() error { tb.clock.Advance(accessLife); return nil }}
+		}, http.StatusUnauthorized},
+		{"the policy denies once", func(*testBroker) []func() error {
+			return []func() error{func() error { return nil }, func() error { return identity.ErrNotAllowed }}
+		}, http.StatusForbidden},
+	}
+	call := func(id int, name string, args map[string]any) map[string]any {
+		return rpcRequest(id, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	batch := []any{
+		call(1, "bus_peers", map[string]any{}),
+		call(2, "bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"}),
+		call(3, "bus_subscribe", map[string]any{"topic": "conflict/widgets/16"}),
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				answer []func() error
+			)
+			provider := stubProvider{name: identity.ProviderStatic, allowed: func(identity.Identity) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(answer) == 0 {
+					return nil
+				}
+				next := answer[0]
+				answer = answer[1:]
+				return next()
+			}}
+			tb := newTestBroker(t, withOAuth(""), withProvider(provider))
+			in := tb.facadeSignIn(t)
+			r := tb.mcpHooked(t, mcpHeaders(in.tokens.AccessToken, "laptop", nil), batch, func() {
+				mu.Lock()
+				defer mu.Unlock()
+				answer = tc.policy(tb)
+			})
+			if r.status != tc.status {
+				t.Fatalf("status = %d, want %d: %s", r.status, tc.status, r.body)
+			}
+			challenge := r.header.Get("WWW-Authenticate")
+			if (tc.status == http.StatusUnauthorized) != strings.Contains(challenge, `error="invalid_token"`) {
+				t.Errorf("WWW-Authenticate = %q", challenge)
+			}
+			key := store.SessionKey{Login: "alice", Name: "laptop"}
+			if _, err := tb.store.GetSession(key); err != nil {
+				t.Errorf("the first member did not run: %v", err)
+			}
+			subs, err := tb.store.Subscriptions(key)
+			if err != nil {
+				t.Fatalf("Subscriptions: %v", err)
+			}
+			for _, sub := range subs {
+				if sub.Log.Kind == wire.KindTopic {
+					t.Errorf("a member after the refusal ran: subscribed to %s", sub.Log.Name)
+				}
+			}
+		})
 	}
 }

@@ -1,7 +1,9 @@
 package broker
 
 import (
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/oauthtest"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -423,4 +426,142 @@ func TestRecheckGrant_AnotherLogin(t *testing.T) {
 	if !wire.IsCode(err, wire.CodeUnauthorized) || !strings.Contains(err.Error(), "grant is gone") {
 		t.Errorf("recheckGrant of a gone grant = %v", err)
 	}
+}
+
+// TestMCPFacade_TokenExpiresWhileTheBodyIsRead: an access token that expires
+// between the check before the body and the hold gets the 401 with the
+// challenge a host refreshes on, in either shape and in a batch, and no tool
+// runs.
+func TestMCPFacade_TokenExpiresWhileTheBodyIsRead(t *testing.T) {
+	peers := map[string]any{"name": "bus_peers", "arguments": map[string]any{}}
+	stateless := map[string]any{"name": "bus_peers", "arguments": map[string]any{}, "_meta": statelessMeta("2026-07-28")}
+	tests := []struct {
+		name   string
+		header func(token string) map[string]string
+		rpc    any
+	}{
+		{"classic", func(token string) map[string]string { return mcpHeaders(token, "laptop", nil) }, rpcRequest(1, "tools/call", peers)},
+		{"stateless", func(token string) map[string]string {
+			return statelessHeaders(token, "laptop", "tools/call", "bus_peers")
+		}, rpcRequest(1, "tools/call", stateless)},
+		{"batch", func(token string) map[string]string { return mcpHeaders(token, "laptop", nil) }, []any{
+			rpcRequest(1, "tools/call", peers), rpcRequest(2, "tools/call", peers),
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := newTestBroker(t, withOAuth(""))
+			in := tb.facadeSignIn(t)
+			r := tb.mcpHooked(t, tc.header(in.tokens.AccessToken), tc.rpc, func() { tb.clock.Advance(accessLife) })
+			wantError(t, r, wire.CodeUnauthorized)
+			challenge := r.header.Get("WWW-Authenticate")
+			if !strings.Contains(challenge, `error="invalid_token"`) || !strings.Contains(challenge, "resource_metadata=") {
+				t.Errorf("WWW-Authenticate = %q", challenge)
+			}
+			if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); !errors.Is(err, store.ErrUnknownSession) {
+				t.Errorf("a tool ran for the expired token: %v", err)
+			}
+		})
+	}
+}
+
+// hookedTransport sends the requests of an oauthtest client to the test
+// broker. The POST to /mcp after arm is served by the handler in process, with
+// the hook run when the handler starts to read the body (bodyHook).
+type hookedTransport struct {
+	handler http.Handler
+	next    http.RoundTripper
+	hook    atomic.Pointer[func()]
+}
+
+// arm makes the next POST to /mcp run hook between the two checks.
+func (h *hookedTransport) arm(hook func()) { h.hook.Store(&hook) }
+
+func (h *hookedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost || req.URL.Path != wire.PathMCP {
+		return h.next.RoundTrip(req)
+	}
+	hook := h.hook.Swap(nil)
+	if hook == nil {
+		return h.next.RoundTrip(req)
+	}
+	body := req.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	defer func() { _ = body.Close() }()
+	in := req.Clone(req.Context())
+	in.Body = &bodyHook{ReadCloser: body, hook: *hook}
+	in.RequestURI = req.URL.RequestURI()
+	in.RemoteAddr = "127.0.0.1:1"
+	rec := httptest.NewRecorder()
+	h.handler.ServeHTTP(rec, in)
+	return rec.Result(), nil
+}
+
+// hookedSignIn signs alice in by a token paste with a client whose transport
+// a test arms.
+func (tb *testBroker) hookedSignIn(t *testing.T) (signedIn, *hookedTransport) {
+	t.Helper()
+	next := &http.Transport{}
+	t.Cleanup(next.CloseIdleConnections)
+	h := &hookedTransport{handler: tb.srv.Config.Handler, next: next}
+	c := oauthtest.New(&http.Client{Transport: h})
+	if _, err := c.Discover(testCtx(t), tb.srv.URL+wire.PathMCP); err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if _, err := c.Register(testCtx(t), oauthtest.RegisterOptions{Name: "Test Client"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	c.MCPHeader.Set(wire.HeaderSession, "laptop")
+	return tb.exchanged(t, c, tb.pasteAs(t, c, "alice")), h
+}
+
+// TestMCPFacade_CallMCPRefreshesAfterTheBody: a host that refreshes on a 401
+// (oauthtest.CallMCP) recovers from a token that expired while the body was
+// read, and tries to recover from one that was revoked meanwhile, which its
+// refresh then learns is gone with the grant.
+func TestMCPFacade_CallMCPRefreshesAfterTheBody(t *testing.T) {
+	peers := map[string]any{"name": "bus_peers", "arguments": map[string]any{}}
+
+	t.Run("expired", func(t *testing.T) {
+		tb := newTestBroker(t, withOAuth(""))
+		in, hooked := tb.hookedSignIn(t)
+		hooked.arm(func() { tb.clock.Advance(accessLife) })
+		r, err := in.c.CallMCP(testCtx(t), "tools/call", peers, true)
+		if err != nil {
+			t.Fatalf("CallMCP: %v", err)
+		}
+		if hooked.hook.Load() != nil {
+			t.Fatal("the hook did not run")
+		}
+		if r.Status != http.StatusOK {
+			t.Fatalf("CallMCP: status %d: %s", r.Status, r.Body)
+		}
+		if out := outcomeOf(t, decodeRPC(t, reply{status: r.Status, header: r.Header, body: r.Body}).Result); out.isError {
+			t.Fatalf("bus_peers after the refresh: %s", out.text)
+		}
+		if in.c.Tokens().AccessToken == in.tokens.AccessToken {
+			t.Error("CallMCP did not refresh")
+		}
+	})
+
+	t.Run("revoked", func(t *testing.T) {
+		tb := newTestBroker(t, withOAuth(""))
+		in, hooked := tb.hookedSignIn(t)
+		grant := tb.grantOf(t, in.tokens.AccessToken)
+		hooked.arm(func() {
+			if _, err := tb.store.RevokeGrant(grant.ID, store.RevokedClient); err != nil {
+				t.Errorf("RevokeGrant: %v", err)
+			}
+		})
+		_, err := in.c.CallMCP(testCtx(t), "tools/call", peers, true)
+		var oe *oauthtest.OAuthError
+		if !errors.As(err, &oe) || oe.Code != oauth.CodeInvalidGrant {
+			t.Fatalf("CallMCP = %v, want the invalid_grant of its refresh", err)
+		}
+		if _, err := tb.store.GetSession(store.SessionKey{Login: "alice", Name: "laptop"}); !errors.Is(err, store.ErrUnknownSession) {
+			t.Errorf("a tool ran for the revoked token: %v", err)
+		}
+	})
 }

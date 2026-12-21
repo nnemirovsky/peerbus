@@ -560,7 +560,11 @@ launcher does.
   new entry point of the API (another transport, a new handler) authenticates
   and does its store work under a hold (one per operation; the remote MCP
   takes one per tool call), and holds nothing while it reads a request,
-  writes a reply or makes a network call.
+  writes a reply or makes a network call. A hold of the remote MCP that
+  refuses the caller (`unauthorized`, `forbidden`) is no tool error: it is
+  kept on the `mcpBus` (`refused`), the later calls of the request run
+  nothing, and `serveMCP` answers the whole request with it (a `401` with the
+  challenge, so a host refreshes, or a `403`).
 
 - **Facade tokens have the audience `/mcp`.** `/v2` refuses them
   (`unauthorized`, a message that names `/mcp`), and `/mcp` takes them and login

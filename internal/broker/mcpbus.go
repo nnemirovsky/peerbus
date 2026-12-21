@@ -60,10 +60,22 @@ func (b *mcpBus) shown(err error) error {
 // login can come between two calls of one batch. The session is ensured inside
 // that hold. Nothing here calls GitHub; the one network call, the test
 // delivery of a webhook, runs after the hold is released.
+//
+// A hold whose check of the caller refuses it ("unauthorized" or "forbidden":
+// the token expired or was revoked while the body was read, the login changed
+// hands, the policy denies it) is no tool error: it is kept in refused, every
+// later call of the request gets it without a hold, and serveMCP answers the
+// whole request with it (a 401 with the challenge, or a 403), as the check
+// before the body was read does. A host refreshes its token on that 401; on a
+// 200 with an in-band error it would not.
 type mcpBus struct {
 	s       *Service
 	caller  Caller
 	session string
+	// refused is the refusal of the first hold whose check of the caller
+	// failed, nil while none did. The calls of one request run one after the
+	// other (mcp.Core), so it needs no lock.
+	refused error
 }
 
 var (
@@ -74,16 +86,24 @@ var (
 )
 
 // with runs fn under the hold of the caller, for the session of the request,
-// which it creates when it is not there yet. A hold that fails (the token was
-// revoked, the login changed hands, the policy no longer allows it) is the
-// error of the call. The error goes through shown, so a failure of the broker
-// is logged and reaches the caller as "internal" only.
+// which it creates when it is not there yet. A hold that refuses the caller
+// (the token was revoked or expired, the login changed hands, the policy no
+// longer allows it) is kept in b.refused, which ends the request (see
+// mcpBus), and a call after it runs nothing. Any other error goes through
+// shown, so a failure of the broker is logged and reaches the caller as
+// "internal" only.
 func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (v T, err error) {
 	if b.session == "" {
 		return v, errNoRemoteSession
 	}
+	if b.refused != nil {
+		return v, b.refused
+	}
 	release, err := b.s.hold(b.caller)
 	if err != nil {
+		if wire.IsCode(err, wire.CodeUnauthorized) || wire.IsCode(err, wire.CodeForbidden) {
+			b.refused = err
+		}
 		return v, b.shown(err)
 	}
 	defer release()
