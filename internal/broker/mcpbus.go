@@ -63,19 +63,40 @@ func (b *mcpBus) shown(err error) error {
 //
 // A hold whose check of the caller refuses it ("unauthorized" or "forbidden":
 // the token expired or was revoked while the body was read, the login changed
-// hands, the policy denies it) is no tool error: it is kept in refused, every
-// later call of the request gets it without a hold, and serveMCP answers the
-// whole request with it (a 401 with the challenge, or a 403), as the check
-// before the body was read does. A host refreshes its token on that 401; on a
-// 200 with an in-band error it would not.
+// hands, the policy denies it) is kept in refused, and every later call of the
+// request gets it without a hold. What the request is answered with depends on
+// whether a hold was granted before it (held). Every change of state a call
+// makes runs under its hold, so with none granted nothing has changed, and
+// serveMCP answers the whole request with the refusal (a 401 with the
+// challenge, or a 403), as the check before the body was read does: a host
+// refreshes its token on that 401 (on a 200 with an in-band error it would
+// not) and sends the request again, which repeats nothing. With one granted,
+// a member before the refusal may have changed state (a subscribe from the
+// end, an unsubscribe, an ack) and a whole-request refusal would make the host
+// run it again, which can skip messages: the replies of those members stand,
+// the refused call and each call after it is an in-band tool error that ran
+// nothing, and the request is a 200. The next request of the host meets the
+// check before the body and gets the 401.
 type mcpBus struct {
 	s       *Service
 	caller  Caller
 	session string
 	// refused is the refusal of the first hold whose check of the caller
 	// failed, nil while none did. The calls of one request run one after the
-	// other (mcp.Core), so it needs no lock.
+	// other (mcp.Core), so neither field needs a lock.
 	refused error
+	// held is whether a hold of this request was granted, so a call may have
+	// changed state.
+	held bool
+}
+
+// refusedRequest returns the refusal that answers the whole request: that of
+// a hold refused before any hold was granted, nil otherwise (see mcpBus).
+func (b *mcpBus) refusedRequest() error {
+	if b.held {
+		return nil
+	}
+	return b.refused
 }
 
 var (
@@ -88,10 +109,10 @@ var (
 // with runs fn under the hold of the caller, for the session of the request,
 // which it creates when it is not there yet. A hold that refuses the caller
 // (the token was revoked or expired, the login changed hands, the policy no
-// longer allows it) is kept in b.refused, which ends the request (see
-// mcpBus), and a call after it runs nothing. Any other error goes through
-// shown, so a failure of the broker is logged and reaches the caller as
-// "internal" only.
+// longer allows it) is kept in b.refused, and a call after it runs nothing
+// and gets the same refusal (see mcpBus for how the request is answered). Any
+// other error goes through shown, so a failure of the broker is logged and
+// reaches the caller as "internal" only.
 func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (v T, err error) {
 	if b.session == "" {
 		return v, errNoRemoteSession
@@ -106,6 +127,7 @@ func with[T any](b *mcpBus, fn func(key store.SessionKey) (T, error)) (v T, err 
 		}
 		return v, b.shown(err)
 	}
+	b.held = true
 	defer release()
 	if _, err := b.s.SessionEnsure(b.caller, wire.SessionEnsureRequest{Session: b.session}); err != nil {
 		return v, b.shown(err)

@@ -1657,15 +1657,21 @@ the path is `not_found`).
   token a host got from the broker's authorize page, checked before the body is
   read (`401` with `WWW-Authenticate: Bearer`, or with the OAuth challenge of
   section 18.3 when OAuth is on, `403` for `forbidden`). Each tool call checks
-  it again under its hold (below); when that check refuses the caller (the
-  token expired or was revoked while the body was read, the login changed
-  hands, the policy denies it), the whole request gets the same `401` or `403`,
-  not a JSON-RPC reply with a tool error, so a host that refreshes on a `401`
-  does so. In a batch, the members before the refusal stay done and their
-  replies are dropped, and the members after it do not run: a host that sends
-  the batch again repeats the members that ran (a duplicate, never a loss; a
-  drain acknowledges only the `ack` it is given). `/v2` refuses a facade
-  token. An `Origin`
+  it again under its hold (below), and every change of state a tool call
+  makes runs under that hold. When the first hold of a request refuses the
+  caller (the token expired or was revoked while the body was read, the login
+  changed hands, the policy denies it), nothing has changed yet and the whole
+  request gets the same `401` or `403`, not a JSON-RPC reply with a tool
+  error, so a host that refreshes on a `401` does so and sends the request
+  again, which repeats nothing. When a hold refuses the caller after one was
+  granted (a later member of a batch), a member before it may have changed
+  state, and sending the batch again would repeat it (a `bus_subscribe` with
+  `from` placed again at a later head skips what arrived meanwhile): the batch
+  is a `200`, the members that ran keep their replies, and the refused member
+  and each member after it are an in-band tool error (`isError`, the text
+  starting with `unauthorized` or `forbidden`) that ran nothing. The host's
+  next request meets the check before the body and gets the `401` or `403`.
+  `/v2` refuses a facade token. An `Origin`
   header is refused (`403`) unless it is listed in `PEERBUS_MCP_ALLOWED_ORIGINS`
   (a client that is no browser sends none), which keeps a web page from reaching
   a broker through DNS rebinding. The endpoint answers no CORS preflight and
@@ -2220,8 +2226,10 @@ keeps working.
 
 A facade access token is checked at `/mcp` before the body is read, and every
 tool call checks it again under the hold, as for a login token; a refusal of
-that check is answered like one before the body (section 17, Auth), with the
-challenge on a `401`. A request is
+the first hold of a request is answered like one before the body (section 17,
+Auth), with the challenge on a `401`, and a refusal after a hold was granted
+is an in-band tool error of the members it stops, so a member that ran is not
+sent again. A request is
 refused when the grant is revoked or expired, when its resource is not the
 current `<P>/mcp`, when the identity row is not held by the grant's account
 under the broker's provider (`401`), when the pasted token it came from is gone
@@ -2313,7 +2321,7 @@ which delays sign-ins and refreshes and never exposes anything.
 | `/oauth/authorize/return` | the return page, then the client gets `access_denied` | `access_denied` |
 | `/oauth/token` | RFC 6749 JSON | `invalid_request`, `invalid_client` (401, Basic only), `invalid_grant`, `unsupported_grant_type`, `invalid_scope`, `invalid_target`, `temporarily_unavailable` (429), `server_error` (500) |
 | `/oauth/revoke` | RFC 7009 | `200` always for a well-formed request, `invalid_request`, `temporarily_unavailable` (429), `server_error` (500) when the store fails |
-| `/mcp` | the API error object | `401 unauthorized` with the challenge of section 18.3, `403 forbidden`, before the body or at the hold of a tool call |
+| `/mcp` | the API error object | `401 unauthorized` with the challenge of section 18.3, `403 forbidden`, before the body or at the first hold of a request (a later refusal in a batch is an in-band tool error) |
 | `/v2/*` with a facade token | the API error object | `401 unauthorized` |
 
 Every authorization response, error ones included, carries `iss` (RFC 9207),

@@ -92,12 +92,16 @@ func sessionOf(r *http.Request) string {
 // responses is answered with 202 and no body.
 //
 // The check of the token that counts is the one of a hold, after the body was
-// read. When it refuses the caller, the request is answered as the check
-// before the body would have answered it (401 with the challenge, or 403),
-// not with a JSON-RPC reply: the replies of a batch are dropped, the members
-// that ran before stay done, and the members after it do not run. A host
-// that refreshes on the 401 sends the request again, and a member that ran
-// twice is a duplicate, never a loss (a drain acks only what its ack names).
+// read. When the first hold of the request refuses the caller, nothing has
+// changed state yet (every change runs under a hold), and the request is
+// answered as the check before the body would have answered it (401 with the
+// challenge, or 403), not with a JSON-RPC reply: a host that refreshes on the
+// 401 sends it again and repeats nothing. When a hold refuses the caller after
+// one was granted, a member before it may have changed state, and a host that
+// sent the batch again would repeat it (a subscribe from the end again skips
+// what arrived meanwhile): the replies of the members that ran stand, the
+// refused call and the calls after it are in-band tool errors that ran
+// nothing, and the request is a 200 (see mcpBus).
 func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 	if !a.allowMethod(w, r, http.MethodPost) {
 		return
@@ -123,8 +127,8 @@ func (a *api) serveMCP(w http.ResponseWriter, r *http.Request) {
 		Method:          r.Header.Get(wire.HeaderMCPMethod),
 		Name:            r.Header.Get(wire.HeaderMCPName),
 	})
-	if bus.refused != nil {
-		a.writeError(w, r, bus.refused)
+	if refused := bus.refusedRequest(); refused != nil {
+		a.writeError(w, r, refused)
 		return
 	}
 	if !ok {

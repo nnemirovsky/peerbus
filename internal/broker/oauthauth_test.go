@@ -430,8 +430,8 @@ func TestRecheckGrant_AnotherLogin(t *testing.T) {
 
 // TestMCPFacade_TokenExpiresWhileTheBodyIsRead: an access token that expires
 // between the check before the body and the hold gets the 401 with the
-// challenge a host refreshes on, in either shape and in a batch, and no tool
-// runs.
+// challenge a host refreshes on, in either shape and in a batch (whose first
+// member's hold is the one refused, so nothing ran), and no tool runs.
 func TestMCPFacade_TokenExpiresWhileTheBodyIsRead(t *testing.T) {
 	peers := map[string]any{"name": "bus_peers", "arguments": map[string]any{}}
 	stateless := map[string]any{"name": "bus_peers", "arguments": map[string]any{}, "_meta": statelessMeta("2026-07-28")}

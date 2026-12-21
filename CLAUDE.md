@@ -561,10 +561,16 @@ launcher does.
   and does its store work under a hold (one per operation; the remote MCP
   takes one per tool call), and holds nothing while it reads a request,
   writes a reply or makes a network call. A hold of the remote MCP that
-  refuses the caller (`unauthorized`, `forbidden`) is no tool error: it is
-  kept on the `mcpBus` (`refused`), the later calls of the request run
-  nothing, and `serveMCP` answers the whole request with it (a `401` with the
-  challenge, so a host refreshes, or a `403`).
+  refuses the caller (`unauthorized`, `forbidden`) is kept on the `mcpBus`
+  (`refused`), and the later calls of the request run nothing. When no hold
+  of the request was granted before it (`held`), nothing changed and
+  `serveMCP` answers the whole request with it (a `401` with the challenge,
+  so a host refreshes and sends it again, or a `403`). After a granted hold,
+  a member may have changed state that a retry must not repeat (a subscribe
+  from the end skips what arrived meanwhile): the request is a `200`, the
+  members that ran keep their replies, and the rest are in-band tool errors.
+  Every change of state of a tool call runs under its hold, or that rule
+  does not hold.
 
 - **Facade tokens have the audience `/mcp`.** `/v2` refuses them
   (`unauthorized`, a message that names `/mcp`), and `/mcp` takes them and login

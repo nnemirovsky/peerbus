@@ -16,6 +16,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/oauthtest"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -633,8 +634,10 @@ func TestMCP_HandoverBetweenRequestAndCall(t *testing.T) {
 
 // TestMCP_HandoverInsideABatch: the hold of a call ends with the call, so a
 // login can change hands between two calls of one batch, and the second call
-// does not run for the former holder: the batch is answered with the 401 of
-// its refused hold. The first call is a webhook test whose receiver does not
+// does not run for the former holder. The first call ran (its hold was
+// granted), so the batch is a 200 that keeps its reply and answers the second
+// call with an in-band unauthorized: a 401 would make a host send the first
+// call again. The first call is a webhook test whose receiver does not
 // answer: it must not hold anything while it waits, or the hand-over could not
 // complete.
 func TestMCP_HandoverInsideABatch(t *testing.T) {
@@ -680,9 +683,15 @@ func TestMCP_HandoverInsideABatch(t *testing.T) {
 	}
 	close(rcv.release)
 
-	// The test delivery went out (the first call ran); the second call's hold
-	// refused the former holder, which is the answer of the whole batch.
-	wantError(t, <-done, wire.CodeUnauthorized)
+	replies := decodeBatch(t, <-done, 2)
+	first := outcomeOf(t, replies[0].Result)
+	if first.isError || first.structured["status"] != float64(200) {
+		t.Errorf("the test call = %+v, want its 200", first)
+	}
+	second := outcomeOf(t, replies[1].Result)
+	if !second.isError || !strings.Contains(second.text, wire.CodeUnauthorized) {
+		t.Errorf("the call after the hand-over = %+v, want unauthorized", second)
+	}
 	if head := tb.head(t, wire.LogRef{Kind: wire.KindTopic, Name: "conflict/widgets/12+15"}); head != 0 {
 		t.Errorf("the former holder posted as alice/laptop: the topic has %d message(s)", head)
 	}
@@ -1084,70 +1093,99 @@ func TestMCP_RefusedAfterTheBody(t *testing.T) {
 	}
 }
 
-// TestMCP_RefusedInTheMiddleOfABatch: a batch whose caller is refused
-// between two members is answered as a whole as the check before the body
-// would answer it. The members before the refusal stay done (a host sends the
-// batch again: a duplicate, never a loss), and the members after it do not
-// run, even when their hold would pass (the policy case).
+// scriptedPolicy is a test broker with the facade on whose static provider
+// answers the policy check of each authentication and hold from a script, and
+// allows every one after it. script replaces the script.
+func scriptedPolicy(t *testing.T) (tb *testBroker, script func(answers ...func() error)) {
+	t.Helper()
+	var (
+		mu     sync.Mutex
+		answer []func() error
+	)
+	provider := stubProvider{name: identity.ProviderStatic, allowed: func(identity.Identity) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(answer) == 0 {
+			return nil
+		}
+		next := answer[0]
+		answer = answer[1:]
+		return next()
+	}}
+	tb = newTestBroker(t, withOAuth(""), withProvider(provider))
+	return tb, func(answers ...func() error) {
+		mu.Lock()
+		defer mu.Unlock()
+		answer = answers
+	}
+}
+
+// decodeBatch decodes the body of a 200 reply to a batch of n requests.
+func decodeBatch(t *testing.T, r reply, n int) []rpcReply {
+	t.Helper()
+	if r.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", r.status, r.body)
+	}
+	var replies []rpcReply
+	if err := json.Unmarshal(r.body, &replies); err != nil || len(replies) != n {
+		t.Fatalf("batch reply %s: %v", r.body, err)
+	}
+	return replies
+}
+
+// mcpCall is the JSON-RPC request of a tools/call.
+func mcpCall(id int, name string, args map[string]any) map[string]any {
+	return rpcRequest(id, "tools/call", map[string]any{"name": name, "arguments": args})
+}
+
+// TestMCP_RefusedInTheMiddleOfABatch: a batch whose caller is refused after
+// a hold was granted is a 200. The member before the refusal ran and keeps
+// its reply (a whole-request 401 would make a host run it again), and the
+// refused member and the one after it are in-band tool errors that ran
+// nothing, the last even when its hold would pass (the policy case).
 func TestMCP_RefusedInTheMiddleOfABatch(t *testing.T) {
 	tests := []struct {
 		name string
-		// policy is what the provider answers, call by call, from the
-		// first hold on; it allows every call after these.
+		// policy is the script of the policy from the first hold on.
 		policy func(tb *testBroker) []func() error
-		status int
+		code   string
 	}{
 		{"the token expires", func(tb *testBroker) []func() error {
 			// The first hold is checked, then the token expires: the
 			// second hold refuses it before it asks the policy.
 			return []func() error{func() error { tb.clock.Advance(accessLife); return nil }}
-		}, http.StatusUnauthorized},
+		}, wire.CodeUnauthorized},
 		{"the policy denies once", func(*testBroker) []func() error {
 			return []func() error{func() error { return nil }, func() error { return identity.ErrNotAllowed }}
-		}, http.StatusForbidden},
-	}
-	call := func(id int, name string, args map[string]any) map[string]any {
-		return rpcRequest(id, "tools/call", map[string]any{"name": name, "arguments": args})
+		}, wire.CodeForbidden},
 	}
 	batch := []any{
-		call(1, "bus_peers", map[string]any{}),
-		call(2, "bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"}),
-		call(3, "bus_subscribe", map[string]any{"topic": "conflict/widgets/16"}),
+		mcpCall(1, "bus_peers", map[string]any{}),
+		mcpCall(2, "bus_subscribe", map[string]any{"topic": "conflict/widgets/12+15"}),
+		mcpCall(3, "bus_subscribe", map[string]any{"topic": "conflict/widgets/16"}),
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var (
-				mu     sync.Mutex
-				answer []func() error
-			)
-			provider := stubProvider{name: identity.ProviderStatic, allowed: func(identity.Identity) error {
-				mu.Lock()
-				defer mu.Unlock()
-				if len(answer) == 0 {
-					return nil
-				}
-				next := answer[0]
-				answer = answer[1:]
-				return next()
-			}}
-			tb := newTestBroker(t, withOAuth(""), withProvider(provider))
+			tb, script := scriptedPolicy(t)
 			in := tb.facadeSignIn(t)
-			r := tb.mcpHooked(t, mcpHeaders(in.tokens.AccessToken, "laptop", nil), batch, func() {
-				mu.Lock()
-				defer mu.Unlock()
-				answer = tc.policy(tb)
-			})
-			if r.status != tc.status {
-				t.Fatalf("status = %d, want %d: %s", r.status, tc.status, r.body)
+			r := tb.mcpHooked(t, mcpHeaders(in.tokens.AccessToken, "laptop", nil), batch, func() { script(tc.policy(tb)...) })
+			if challenge := r.header.Get("WWW-Authenticate"); challenge != "" {
+				t.Errorf("WWW-Authenticate = %q on a 200", challenge)
 			}
-			challenge := r.header.Get("WWW-Authenticate")
-			if (tc.status == http.StatusUnauthorized) != strings.Contains(challenge, `error="invalid_token"`) {
-				t.Errorf("WWW-Authenticate = %q", challenge)
+			replies := decodeBatch(t, r, len(batch))
+			if out := outcomeOf(t, replies[0].Result); out.isError {
+				t.Errorf("the member before the refusal = %s, want its reply", out.text)
+			}
+			for i, rep := range replies[1:] {
+				if rep.Error != nil {
+					t.Errorf("member %d: JSON-RPC error %+v, want a tool error", i+2, rep.Error)
+					continue
+				}
+				if out := outcomeOf(t, rep.Result); !out.isError || !strings.Contains(out.text, tc.code) {
+					t.Errorf("member %d = %+v, want the in-band %s", i+2, out, tc.code)
+				}
 			}
 			key := store.SessionKey{Login: "alice", Name: "laptop"}
-			if _, err := tb.store.GetSession(key); err != nil {
-				t.Errorf("the first member did not run: %v", err)
-			}
 			subs, err := tb.store.Subscriptions(key)
 			if err != nil {
 				t.Fatalf("Subscriptions: %v", err)
@@ -1158,5 +1196,56 @@ func TestMCP_RefusedInTheMiddleOfABatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMCP_RefusalAfterASubscribeFromTheEnd: a batch whose subscribe from the
+// end ran before the next member's hold refused the caller keeps the
+// subscription and is no 401, so a host that refreshes does not send the
+// subscribe again. Sent again, it would place the cursor at the head of that
+// moment and skip what arrived between the two requests. The host here does
+// what a host does: on a 401 it refreshes and sends the request again, on a
+// 200 it goes on; its next drain must see the message bob sent meanwhile.
+func TestMCP_RefusalAfterASubscribeFromTheEnd(t *testing.T) {
+	tb, script := scriptedPolicy(t)
+	tb.ensureSession(t, "bob", "desk")
+	in := tb.facadeSignIn(t)
+	batch := []any{
+		mcpCall(1, "bus_subscribe", map[string]any{"topic": topicName, "from": wire.FromEnd}),
+		mcpCall(2, "bus_peers", map[string]any{}),
+	}
+	// The subscribe's hold is granted, then the token expires: the hold of
+	// bus_peers refuses it.
+	r := tb.mcpHooked(t, mcpHeaders(in.tokens.AccessToken, "laptop", nil), batch, func() {
+		script(func() error { tb.clock.Advance(accessLife); return nil })
+	})
+	sent := tb.sendFromBob(t, 1)
+	fresh, err := in.c.Refresh(testCtx(t), in.tokens.RefreshToken, oauthtest.RefreshOptions{})
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if r.status == http.StatusUnauthorized {
+		// What a host does with a 401: the bug this test is for.
+		r = tb.mcpSend(t, mcpHeaders(fresh.AccessToken, "laptop", nil), batch)
+	}
+	replies := decodeBatch(t, r, len(batch))
+	if out := outcomeOf(t, replies[0].Result); out.isError {
+		t.Fatalf("bus_subscribe = %s", out.text)
+	}
+	if out := outcomeOf(t, replies[1].Result); !out.isError || !strings.Contains(out.text, wire.CodeUnauthorized) {
+		t.Errorf("bus_peers = %+v, want the in-band unauthorized", out)
+	}
+
+	got := tb.callToolWith(t, fresh.AccessToken, "laptop", "bus_drain", map[string]any{})
+	if got.isError {
+		t.Fatalf("bus_drain: %s", got.text)
+	}
+	msgs, _ := got.structured["messages"].([]any)
+	var ids []string
+	for _, m := range msgs {
+		ids = append(ids, m.(map[string]any)["message"].(map[string]any)["id"].(string))
+	}
+	if !slices.Equal(ids, sent) {
+		t.Errorf("the drain after the refusal = %v, want bob's %v", ids, sent)
 	}
 }
