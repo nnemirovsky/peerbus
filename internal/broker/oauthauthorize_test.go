@@ -762,3 +762,36 @@ func TestAuthorize_OffWithoutFacade(t *testing.T) {
 		wantError(t, tb.send(t, http.MethodGet, path, nil, nil), "not_found")
 	}
 }
+
+// TestAuthorize_SetsLastUsed: an authorization request that creates a pending
+// authorization records the use of its DCR client (the order of the
+// eviction); one refused at step 3 does not.
+func TestAuthorize_SetsLastUsed(t *testing.T) {
+	tb := newTestBroker(t, withOAuth(""))
+	id := tb.registerClient(t, "Raw Client", authRedirect)
+	lastUsed := func() time.Time {
+		c, err := tb.store.GetClient(id)
+		if err != nil {
+			t.Fatalf("GetClient: %v", err)
+		}
+		return c.LastUsed
+	}
+	if got := lastUsed(); !got.IsZero() {
+		t.Fatalf("last used %v before any request", got)
+	}
+	tb.clock.Advance(time.Hour)
+	r, _ := tb.authorize(t, tb.authParams(id, authRedirect))
+	mustStatus(t, r, http.StatusOK)
+	used := tb.clock.Now()
+	if got := lastUsed(); !got.Equal(used) {
+		t.Fatalf("last used %v, want %v", got, used)
+	}
+	tb.clock.Advance(time.Hour)
+	bad := tb.authParams(id, authRedirect)
+	bad.Set("response_type", "token")
+	r, _ = tb.authorize(t, bad)
+	wantErrorRedirect(t, tb, r, authRedirect+"?", oauth.CodeUnsupportedResponseType)
+	if got := lastUsed(); !got.Equal(used) {
+		t.Errorf("a refused request moved last used to %v", got)
+	}
+}

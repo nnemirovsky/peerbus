@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -854,4 +855,99 @@ func TestOAuthLimitsAreTheDocumentedOnes(t *testing.T) {
 	if svc.maxGrants != maxGrantsPerLogin {
 		t.Errorf("the service keeps %d grants a login, want %d", svc.maxGrants, maxGrantsPerLogin)
 	}
+}
+
+// refreshForm is the form of a refresh_token request.
+func refreshForm(clientID, refresh string) url.Values {
+	return url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientID}}
+}
+
+// holdHandOver takes the write side of the hand-over lock, as a hand-over
+// does, until release is called or the test ends.
+func (tb *testBroker) holdHandOver(t *testing.T) (release func()) {
+	t.Helper()
+	tb.svc.holders.Lock()
+	var once sync.Once
+	release = func() { once.Do(tb.svc.holders.Unlock) }
+	t.Cleanup(release)
+	return release
+}
+
+// TestToken_WaitsForAHandOver: the exchange and the refresh take the read
+// side of the hand-over lock, so neither runs while a login changes hands.
+func TestToken_WaitsForAHandOver(t *testing.T) {
+	tb := newTestBroker(t, withOAuth(""))
+	c := tb.oauthClient(t)
+	a := tb.pasteAs(t, c, "alice")
+
+	release := tb.holdHandOver(t)
+	exchange := tb.goTokenPost(codeForm(c.ClientID, a))
+	notYet(t, exchange, "the exchange")
+	release()
+	mustStatus(t, await(t, exchange, "the exchange"), http.StatusOK)
+
+	in := tb.facadeSignIn(t)
+	release = tb.holdHandOver(t)
+	refresh := tb.goTokenPost(refreshForm(in.c.ClientID, in.tokens.RefreshToken))
+	notYet(t, refresh, "the refresh")
+	release()
+	mustStatus(t, await(t, refresh, "the refresh"), http.StatusOK)
+}
+
+// TestToken_RacingExchangesAndRefreshes: two exchanges of one code give one
+// grant (the other is refused, and as a reuse it revokes the grant), and two
+// refreshes of one refresh token give one rotation, the other refused within
+// the grace and nothing revoked.
+func TestToken_RacingExchangesAndRefreshes(t *testing.T) {
+	split := func(t *testing.T, chs ...<-chan answered) (ok []reply, refused int) {
+		t.Helper()
+		for i, ch := range chs {
+			r := await(t, ch, "request "+string(rune('a'+i)))
+			switch r.status {
+			case http.StatusOK:
+				ok = append(ok, r)
+			case http.StatusBadRequest:
+				wantTokenError(t, r, http.StatusBadRequest, oauth.CodeInvalidGrant)
+				refused++
+			default:
+				t.Fatalf("status %d: %s", r.status, r.body)
+			}
+		}
+		return ok, refused
+	}
+
+	t.Run("exchanges", func(t *testing.T) {
+		tb := newTestBroker(t, withOAuth(""))
+		c := tb.oauthClient(t)
+		a := tb.pasteAs(t, c, "alice")
+		form := codeForm(c.ClientID, a)
+		ok, refused := split(t, tb.goTokenPost(form), tb.goTokenPost(form))
+		if len(ok) != 1 || refused != 1 {
+			t.Fatalf("%d exchanges answered tokens, %d refused, want one of each", len(ok), refused)
+		}
+		var n int
+		if err := rawDB(t, tb).QueryRow(`SELECT count(*) FROM oauth_grants WHERE login = 'alice'`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("%d grants (%v), want one", n, err)
+		}
+	})
+	t.Run("refreshes", func(t *testing.T) {
+		tb := newTestBroker(t, withOAuth(""))
+		in := tb.facadeSignIn(t)
+		form := refreshForm(in.c.ClientID, in.tokens.RefreshToken)
+		ok, refused := split(t, tb.goTokenPost(form), tb.goTokenPost(form))
+		if len(ok) != 1 || refused != 1 {
+			t.Fatalf("%d refreshes answered tokens, %d refused, want one of each", len(ok), refused)
+		}
+		var tokens tokenAnswer
+		if err := json.Unmarshal(ok[0].body, &tokens); err != nil {
+			t.Fatalf("the answer %s: %v", ok[0].body, err)
+		}
+		if g := tb.grantOf(t, tokens.AccessToken); !g.Revoked.IsZero() {
+			t.Fatalf("the grant was revoked: %+v", g)
+		}
+		mustStatus(t, tb.mcpAs(t, tokens.AccessToken), http.StatusOK)
+		if strings.Contains(tb.auditText(t), `"event":"oauth_revoke"`) {
+			t.Errorf("a revocation was audited:\n%s", tb.auditText(t))
+		}
+	})
 }
