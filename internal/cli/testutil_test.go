@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,7 +26,9 @@ type cliEnv struct {
 	// onSleep runs at every Sleep of a polling loop, before the clock moves,
 	// with what the running command wrote to stderr so far.
 	onSleep func(stderr string)
-	stderr  *bytes.Buffer
+	// lookupIP replaces the resolver of `login --paste` when set.
+	lookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	stderr   *bytes.Buffer
 }
 
 func newCLIEnv(t *testing.T) *cliEnv {
@@ -56,12 +59,13 @@ func runCLI(t *testing.T, env *cliEnv, args ...string) result {
 	var stdout, stderr bytes.Buffer
 	env.stderr = &stderr
 	code := RunContext(context.Background(), args, Env{
-		Stdin:  strings.NewReader(env.stdin),
-		Stdout: &stdout,
-		Stderr: &stderr,
-		Getenv: func(k string) string { return env.vars[k] },
-		Cwd:    env.cwd,
-		Clock:  env.clock.Now,
+		Stdin:    strings.NewReader(env.stdin),
+		Stdout:   &stdout,
+		Stderr:   &stderr,
+		Getenv:   func(k string) string { return env.vars[k] },
+		Cwd:      env.cwd,
+		Clock:    env.clock.Now,
+		LookupIP: env.lookupIP,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			if env.onSleep != nil {
 				env.onSleep(stderr.String())

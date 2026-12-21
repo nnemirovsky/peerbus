@@ -49,6 +49,7 @@ var (
 type loginOptions struct {
 	url        string
 	tokenStdin bool
+	paste      bool
 	start      bool
 	finish     bool
 	asJSON     bool
@@ -65,6 +66,8 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	fs := a.commandFlags("login")
 	fs.StringVar(&o.url, "url", "", "broker address")
 	fs.BoolVar(&o.tokenStdin, "token-stdin", false, "read a login token from stdin instead of using the device flow")
+	fs.BoolVar(&o.paste, "paste", false,
+		"read one line: a login token, or the address a browser on another machine ended on, which is handed to the client on this machine")
 	fs.BoolVar(&o.start, "start", false, "begin a device-flow login and exit without waiting")
 	fs.BoolVar(&o.finish, "finish", false, "complete a login that --start began")
 	fs.BoolVar(&o.asJSON, "json", false, "with --start: print one JSON object")
@@ -87,6 +90,8 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	switch {
+	case o.paste && (o.tokenStdin || o.start || o.finish || o.asJSON || given["wait"]):
+		return o, usagef("--paste cannot be combined with --token-stdin, --start, --finish, --json or --wait")
 	case o.start && o.finish:
 		return o, usagef("--start and --finish cannot be combined")
 	case (o.start || o.finish) && o.tokenStdin:
@@ -108,6 +113,9 @@ func (a *app) login(ctx context.Context, args []string) error {
 	o, err := a.loginFlags(args)
 	if err != nil {
 		return err
+	}
+	if o.paste {
+		return a.loginPaste(ctx, o)
 	}
 	r, err := a.resolve(Flags{URL: o.url})
 	if err != nil {
@@ -165,6 +173,11 @@ func (a *app) loginWithToken(ctx context.Context, r Resolved, provider, githubAP
 	if token == "" {
 		return usagef("no token on stdin: pipe it in, for example `peerbus login --token-stdin < token-file`")
 	}
+	return a.loginToken(ctx, r, token, provider, githubAPIURL)
+}
+
+// loginToken stores a token after the broker accepted it.
+func (a *app) loginToken(ctx context.Context, r Resolved, token, provider, githubAPIURL string) error {
 	who, err := client.New(r.URL, token).WhoAmI(ctx)
 	if err != nil {
 		return failWrap(err, "the broker did not accept the token")

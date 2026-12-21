@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -50,6 +51,10 @@ type Env struct {
 	// `mcp-config` prefers its answer for peerbus when it is the same file
 	// as Executable.
 	LookPath func(file string) (string, error)
+	// LookupIP resolves a host name to its addresses. Nil means the system
+	// resolver. `login --paste` resolves the host of a sign-in address with
+	// it and refuses one that is not a loopback address.
+	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 // exitError carries an exit code. An empty message prints nothing: the
@@ -164,7 +169,7 @@ func commands() []command {
 	return []command{
 		{
 			name:    "login",
-			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --paste | --start [--json] | --finish [--wait DURATION]]",
 			summary: "log in to a broker", run: (*app).login,
 		},
 		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
@@ -216,7 +221,7 @@ func commands() []command {
 		},
 		{
 			name:    "mcp-config",
-			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
+			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME] [--oauth]",
 			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
