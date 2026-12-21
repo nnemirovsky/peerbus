@@ -1275,3 +1275,31 @@ func TestOAuthSurvivesReopen(t *testing.T) {
 		t.Fatalf("LookupFacadeToken after a reopen: %v", err)
 	}
 }
+
+func TestDeleteCodeAndCountCodes(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.account("alice")
+	f.account("bob")
+	f.issue("alice", "c1", "")
+	f.issue("alice", "c2", "")
+	f.issue("bob", "c3", "")
+
+	if n, err := f.s.CountCodes("alice"); err != nil || n != 2 {
+		t.Fatalf("CountCodes(alice) = %d, %v, want 2", n, err)
+	}
+	if ok, err := f.s.DeleteCode("c1"); err != nil || !ok {
+		t.Fatalf("DeleteCode(c1) = %v, %v", ok, err)
+	}
+	if ok, err := f.s.DeleteCode("c1"); err != nil || ok {
+		t.Fatalf("DeleteCode(c1) again = %v, %v, want false", ok, err)
+	}
+	if _, err := f.s.GetCode("c1"); !errors.Is(err, ErrCodeInvalid) {
+		t.Fatalf("GetCode(c1) = %v, want ErrCodeInvalid", err)
+	}
+	if n, _ := f.s.CountCodes("alice"); n != 1 {
+		t.Fatalf("CountCodes(alice) = %d, want 1", n)
+	}
+	if n, _ := f.s.CountCodes("bob"); n != 1 {
+		t.Fatalf("CountCodes(bob) = %d, want bob's code untouched", n)
+	}
+}

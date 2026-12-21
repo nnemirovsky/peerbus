@@ -1,6 +1,9 @@
 package broker
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"mime"
 	"net/http"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/oauth"
+	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -26,6 +30,41 @@ const (
 	cookiePrefix = "peerbus_oauth_"
 	// formContentType is the content type of every page form.
 	formContentType = "application/x-www-form-urlencoded"
+	// formBodyLimit is the longest body of a page form: a token of up to 4096
+	// bytes and the three fields around it.
+	formBodyLimit = 8 << 10
+	// devicePollTimeout bounds one poll of the device flow, which runs on a
+	// context a closed tab does not cancel.
+	devicePollTimeout = 30 * time.Second
+	// pasteFailureLimit is how many failed token pastes end a pending
+	// authorization. The broker as a whole takes pasteBrokerLimit a minute.
+	pasteFailureLimit = 5
+	pasteBrokerLimit  = 30
+	pasteBrokerWindow = time.Minute
+	// codePrefix starts every authorization code, codeBytes is the number of
+	// random bytes after it and codeLife how long a code is good.
+	codePrefix = "pbac_"
+	codeBytes  = 32
+	codeLife   = 5 * time.Minute
+)
+
+// The methods a code records: how its sign-in was proved.
+const (
+	methodGitHub = "github"
+	methodToken  = "token"
+)
+
+// Fixed notices of the choose and wait pages.
+const (
+	noticeStartsBusy   = "Too many sign-ins are starting: try again in a minute."
+	noticeGitHubDown   = "GitHub could not be reached: try again."
+	noticeGitHubRetry  = "GitHub could not be reached: trying again."
+	noticeCodeGone     = "The GitHub code expired or was refused: start again."
+	noticeNoGitHub     = "This broker has no GitHub sign-in."
+	noticeBadToken     = "That token does not work on this broker."
+	noticeNoToken      = "Paste a token first."
+	noticePasteBusy    = "Too many failed tries on this broker: try again in a minute."
+	noticeCouldNotSign = "The sign-in could not be completed: try again."
 )
 
 // Fixed texts of the error pages.
@@ -251,7 +290,7 @@ func (a *api) formRequest(w http.ResponseWriter, r *http.Request) (url.Values, b
 		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
 		return nil, false
 	}
-	body, err := a.readBody(w, r, openBodyLimit)
+	body, err := a.readBody(w, r, formBodyLimit)
 	if err != nil {
 		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
 		return nil, false
@@ -339,6 +378,14 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := a.s
+	if p.Status == statusDevice {
+		// Polls once when none is in flight, then shows what that came to.
+		s.pollDevice(r, p)
+		if p, ok = s.pending.snapshot(p.ID, s.now()); !ok {
+			a.writeErrorPage(w, http.StatusBadRequest, msgExpired)
+			return
+		}
+	}
 	d := s.pageData(p)
 	switch p.Status {
 	case statusChoose:
@@ -404,4 +451,220 @@ func (a *api) serveAuthorizeReturn(w http.ResponseWriter, r *http.Request) {
 	d := s.pageData(p)
 	d.Target = target
 	a.writePage(w, http.StatusOK, oauth.PageReturn, d)
+}
+
+// newCode makes an authorization code for the pending authorization p and the
+// row that stores it: "pbac_" and 32 random bytes in unpadded base64url, and
+// the hash of it. The login, provider and subject are filled in by the store.
+func (s *Service) newCode(p pendingAuth, method, parent string) (string, store.Code, error) {
+	raw := make([]byte, codeBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", store.Code{}, err
+	}
+	plain := codePrefix + base64.RawURLEncoding.EncodeToString(raw)
+	return plain, store.Code{
+		Hash: identity.HashToken(plain), ClientID: p.ClientID, ClientName: p.ClientName,
+		RedirectURI: p.RedirectURI, Challenge: p.Challenge, Resource: p.Resource, Scope: p.Scope,
+		Parent: parent, Method: method, Expires: s.now().Add(codeLife),
+	}, nil
+}
+
+// dropCode deletes a code row whose sign-in has nowhere to go.
+func (s *Service) dropCode(hash string) {
+	if _, err := s.store.DeleteCode(hash); err != nil {
+		s.log.Error("oauth code could not be deleted", "err", err)
+	}
+}
+
+// serveAuthorizeGitHub answers POST /oauth/authorize/github: the user chose
+// the GitHub sign-in. It starts the device flow and answers a 303 to the wait
+// page, which shows the code. A start that fails leaves the entry in choose
+// with a notice.
+func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
+	form, ok := a.formRequest(w, r)
+	if !ok {
+		return
+	}
+	p, ok := a.formEntry(w, r, form)
+	if !ok {
+		return
+	}
+	s := a.s
+	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
+	if p.Status != statusChoose {
+		seeOther(w, wait)
+		return
+	}
+	// Nothing is held while GitHub is asked.
+	start, err := s.DeviceStart(r.Context())
+	switch {
+	case wire.IsCode(err, wire.CodeUnsupported):
+		s.pending.setNotice(p.ID, s.now(), noticeNoGitHub)
+	case wire.IsCode(err, wire.CodeRateLimited):
+		s.pending.setNotice(p.ID, s.now(), noticeStartsBusy)
+	case err != nil:
+		s.log.Warn("oauth device start failed", "err", err)
+		s.pending.setNotice(p.ID, s.now(), noticeGitHubDown)
+	default:
+		now := s.now()
+		s.pending.startDevice(p.ID, now, pendingDevice{
+			Handle: start.Handle, UserCode: start.UserCode, VerificationURI: start.VerificationURI,
+			Interval: time.Duration(start.Interval) * time.Second,
+			Expires:  now.Add(time.Duration(start.ExpiresIn) * time.Second),
+		})
+	}
+	seeOther(w, wait)
+}
+
+// pollDevice polls the device flow of p once, unless a poll of it is in
+// flight, and applies what it found to the entry: approved (the login is
+// recorded with the code of the sign-in), denied, back to choose when GitHub
+// no longer knows the code, or a notice when GitHub could not be reached.
+//
+// The poll runs on a context a closed tab does not cancel, with no hold held,
+// and the provider throttles it, so reloads of the page cannot make the
+// broker ask GitHub more often than GitHub's interval.
+func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
+	flow, ok := s.provider.(identity.DeviceFlow)
+	if !ok {
+		return
+	}
+	handle, ok := s.pending.beginPoll(p.ID, s.now())
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), devicePollTimeout)
+	defer cancel()
+	id, pending, err := flow.Poll(ctx, handle)
+
+	finish := func(apply func(e *pendingAuth)) bool { return s.pending.endPoll(p.ID, handle, s.now(), apply) }
+	switch {
+	case errors.Is(err, identity.ErrUnknownHandle):
+		finish(func(e *pendingAuth) {
+			e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCodeGone
+		})
+	case errors.Is(err, identity.ErrNotAllowed):
+		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
+	case err != nil:
+		s.log.Warn("oauth device poll failed", "err", err)
+		finish(func(e *pendingAuth) { e.Notice = noticeGitHubRetry })
+	case pending:
+		finish(func(e *pendingAuth) { e.Notice = "" })
+	default:
+		s.completeDevice(p, id, finish)
+	}
+}
+
+// completeDevice records the login the provider admitted together with the
+// code of the sign-in, and moves the entry to approved. The login was
+// approved even if the entry is gone by now: it is recorded, and the code is
+// deleted again.
+func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish func(func(*pendingAuth)) bool) {
+	plain, row, err := s.newCode(p, methodGitHub, "")
+	if err == nil {
+		var adm admission
+		adm, err = s.admit(id, credential{code: &row})
+		if err == nil {
+			s.recordLogin(adm.Identity)
+			applied := finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) })
+			if !applied {
+				s.dropCode(row.Hash)
+			}
+			return
+		}
+	}
+	s.log.Error("oauth sign-in could not be recorded", "err", err)
+	finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
+}
+
+// serveAuthorizeToken answers POST /oauth/authorize/token: the user pastes a
+// peerbus login token instead of signing in with GitHub. The token is looked
+// up among login tokens only, the caller is held, and the code is issued for
+// the identity behind the token, which it keeps as the parent of the grant.
+// The token is never echoed, logged or kept.
+func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
+	form, ok := a.formRequest(w, r)
+	if !ok {
+		return
+	}
+	p, ok := a.formEntry(w, r, form)
+	if !ok {
+		return
+	}
+	s := a.s
+	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
+	if p.Status != statusChoose {
+		seeOther(w, wait)
+		return
+	}
+	token := strings.TrimSpace(form.Get("token"))
+	if token == "" {
+		s.pending.setNotice(p.ID, s.now(), noticeNoToken)
+		seeOther(w, wait)
+		return
+	}
+	// A failed paste costs the broker-wide budget, a good one gives it back,
+	// so the budget bounds how fast tokens can be tried, not how many users
+	// sign in. An empty budget answers without looking at the token.
+	if ok, _ := s.pasteFailures.take(s.now()); !ok {
+		s.pending.setNotice(p.ID, s.now(), noticePasteBusy)
+		seeOther(w, wait)
+		return
+	}
+	login, plain, row, status := s.issuePastedCode(p, token)
+	switch status {
+	case pasteIssued:
+		s.pasteFailures.refund()
+		if !s.pending.approve(p.ID, s.now(), login, plain, row.Expires) {
+			s.dropCode(row.Hash)
+		}
+	case pasteRefused:
+		if _, ok := s.pending.pasteFailed(p.ID, s.now(), noticeBadToken); !ok {
+			s.pasteFailures.refund()
+		}
+	default:
+		s.pasteFailures.refund()
+		s.pending.setNotice(p.ID, s.now(), noticeCouldNotSign)
+	}
+	seeOther(w, wait)
+}
+
+// The outcomes of issuePastedCode.
+const (
+	pasteIssued = iota
+	pasteRefused
+	pasteError
+)
+
+// issuePastedCode turns a pasted token into a code for p: it finds the login
+// token, holds its caller and stores the code, for the identity the token
+// belongs to, in one store call under the hold.
+func (s *Service) issuePastedCode(p pendingAuth, token string) (login, plain string, row store.Code, status int) {
+	caller, err := s.authenticate(identity.HashToken(token))
+	if err != nil {
+		if wire.IsCode(err, wire.CodeUnauthorized, wire.CodeForbidden) {
+			return "", "", store.Code{}, pasteRefused
+		}
+		s.log.Error("oauth token paste could not be checked", "err", err)
+		return "", "", store.Code{}, pasteError
+	}
+	plain, row, err = s.newCode(p, methodToken, caller.TokenHash)
+	if err != nil {
+		s.log.Error("oauth code could not be made", "err", err)
+		return "", "", store.Code{}, pasteError
+	}
+	release, err := s.hold(caller)
+	if err != nil {
+		return "", "", store.Code{}, pasteRefused
+	}
+	defer release()
+	stored, err := s.store.IssueCode(caller.Login, row)
+	switch {
+	case errors.Is(err, store.ErrUnknownIdentity):
+		return "", "", store.Code{}, pasteRefused
+	case err != nil:
+		s.log.Error("oauth code could not be stored", "err", err)
+		return "", "", store.Code{}, pasteError
+	}
+	return stored.Login, plain, stored, pasteIssued
 }

@@ -167,39 +167,71 @@ func (s *Service) IssueToken(login, label string) (string, store.Token, error) {
 	return token, stored, nil
 }
 
-// admit records the login the provider admitted and issues its token, and
-// returns the token with the two rows as stored.
+// credential is what an admission ends with: a login token (the zero
+// value), or the authorization code of an OAuth sign-in.
+type credential struct {
+	// code is the code row to store, nil for a login token.
+	code *store.Code
+}
+
+// admission is what admit recorded: the identity as stored and, by the
+// credential asked for, the login token (its plain value and row) or the code
+// row as stored.
+type admission struct {
+	Identity store.Identity
+	Token    string
+	Row      store.Token
+	Code     store.Code
+}
+
+// admit records the login the provider admitted and issues its credential,
+// and returns the credential with the identity row as stored.
 //
-// The store does both in one transaction, so the token is one of exactly the
-// holder that was recorded: a second login of the same name with another
-// subject, running next to this one, comes before both or after both.
+// The credential is a login token (the zero credential) or an authorization
+// code of the OAuth facade; the store records it in the transaction that
+// records the identity, so it belongs to exactly the holder that was
+// recorded: a second login of the same name with another subject, running
+// next to this one, comes before both or after both. admit is the one caller
+// of Store.Login and Store.LoginWithCode.
 //
 // A login that comes back with another subject or under another provider
 // than its stored identity has changed hands. The same transaction then
-// deletes every token and session of the former holder, and admit writes the
-// audit rows of the hand-over and ends the event streams of the deleted
-// sessions. All of that happens with every caller shut out (see hold): no
-// request that was let in for the former holder is still at work when the
-// login is somebody else's, and none is let in until the streams are ended.
-func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Token, error) {
-	// Made before the callers are shut out: nothing that can wait runs there.
-	token, row, err := s.newToken(id.Login, labelLogin)
-	if err != nil {
-		return "", store.Identity{}, store.Token{}, err
+// deletes every token, grant, code and session of the former holder, and
+// admit writes the audit rows of the hand-over and ends the event streams of
+// the deleted sessions. All of that happens with every caller shut out (see
+// hold): no request that was let in for the former holder is still at work
+// when the login is somebody else's, and none is let in until the streams are
+// ended.
+func (s *Service) admit(id identity.Identity, cred credential) (admission, error) {
+	var (
+		out admission
+		row store.Token
+	)
+	if cred.code == nil {
+		// Made before the callers are shut out: nothing that can wait runs there.
+		var err error
+		out.Token, row, err = s.newToken(id.Login, labelLogin)
+		if err != nil {
+			return admission{}, err
+		}
 	}
 	s.holders.Lock()
 	defer s.holders.Unlock()
-	stored, row, handover, err := s.store.Login(store.Identity{
-		Login:    id.Login,
-		Provider: id.Provider,
-		Subject:  id.Subject,
-		Via:      id.Via,
-	}, row)
+	in := store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
+	var (
+		handover *store.Handover
+		err      error
+	)
+	if cred.code != nil {
+		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *cred.code)
+	} else {
+		out.Identity, out.Row, handover, err = s.store.Login(in, row)
+	}
 	if err != nil {
-		return "", store.Identity{}, store.Token{}, err
+		return admission{}, err
 	}
 	if handover != nil {
-		s.recordHandover(*handover, stored.Provider)
+		s.recordHandover(*handover, out.Identity.Provider)
 		// The former holder's sessions are gone and so are its tokens: a
 		// stream that still follows one of them ends here.
 		for _, session := range handover.Sessions {
@@ -207,7 +239,7 @@ func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Tok
 				"this login belongs to another holder now: log in again"))
 		}
 	}
-	return token, stored, row, nil
+	return out, nil
 }
 
 // deviceFlow returns the device flow of the provider, or the error
@@ -269,18 +301,23 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{Status: wire.DeviceStatusPending}, nil
 	}
 
-	token, stored, row, err := s.admit(id)
+	adm, err := s.admit(id, credential{})
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}
-	s.auditEvent(loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
-	s.log.Info("login", "login", stored.Login, "provider", stored.Provider, "via", stored.Via)
+	s.recordLogin(adm.Identity)
 	return wire.DevicePollReply{
 		Status:    wire.DeviceStatusOK,
-		Token:     token,
-		Login:     stored.Login,
-		ExpiresAt: timeOrNil(row.Expires),
+		Token:     adm.Token,
+		Login:     adm.Identity.Login,
+		ExpiresAt: timeOrNil(adm.Row.Expires),
 	}, nil
+}
+
+// recordLogin writes the audit event and the log line of an admitted login.
+func (s *Service) recordLogin(stored store.Identity) {
+	s.auditEvent(loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
+	s.log.Info("login", "login", stored.Login, "provider", stored.Provider, "via", stored.Via)
 }
 
 // WhoAmI describes the caller's identity and the token it presented.

@@ -466,6 +466,38 @@ func (s *Store) GetCode(hash string) (Code, error) {
 	return c, nil
 }
 
+// CountCodes returns how many authorization codes, used or not, the login
+// has. It is for diagnostics and tests.
+func (s *Store) CountCodes(login string) (int, error) {
+	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM oauth_codes WHERE login = ?`, login).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count codes: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteCode deletes the authorization code with the hash, used or not, and
+// reports whether there was one. The broker uses it when a sign-in finished
+// after its pending authorization was gone: the code was stored, but nobody
+// can be handed it.
+func (s *Store) DeleteCode(hash string) (bool, error) {
+	if err := s.ready(); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`DELETE FROM oauth_codes WHERE hash = ?`, hash)
+	if err != nil {
+		return false, fmt.Errorf("delete code: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("delete code: %w", err)
+	}
+	return n > 0, nil
+}
+
 // accountHolds checks, inside the transaction, the account part of a grant's
 // use: the identity row of login has the provider and subject, and a parent
 // token, when set, exists unrevoked and unexpired. It returns the identity

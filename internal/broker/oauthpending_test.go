@@ -184,7 +184,7 @@ func TestPending_PollFlag(t *testing.T) {
 	if _, ok := m.beginPoll(p.ID, pendingStart); ok {
 		t.Fatal("a second poll started while one is in flight")
 	}
-	applied := m.endPoll(p.ID, "h1", func(e *pendingAuth) { e.Status = statusApproved })
+	applied := m.endPoll(p.ID, "h1", pendingStart, func(e *pendingAuth) { e.Status = statusApproved })
 	if !applied {
 		t.Fatal("the result was not applied")
 	}
@@ -203,7 +203,7 @@ func TestPending_PollFlag(t *testing.T) {
 		t.Fatal("beginPoll")
 	}
 	m.cancel(q.ID, pendingStart)
-	if m.endPoll(q.ID, "h2", func(e *pendingAuth) { e.Status = statusApproved }) {
+	if m.endPoll(q.ID, "h2", pendingStart, func(e *pendingAuth) { e.Status = statusApproved }) {
 		t.Error("applied a result to a cancelled entry")
 	}
 	if got, _ := m.lookup(q.ID, q.Binding, "", false, pendingStart); got.Polling || got.Status != statusCancelled {
@@ -216,7 +216,83 @@ func TestPending_PollFlag(t *testing.T) {
 		return true
 	})
 	m.beginPoll(r.ID, pendingStart)
-	if m.endPoll(r.ID, "old", func(e *pendingAuth) { e.Status = statusApproved }) {
+	if m.endPoll(r.ID, "old", pendingStart, func(e *pendingAuth) { e.Status = statusApproved }) {
 		t.Error("applied a result for another handle")
+	}
+}
+
+func TestPending_StartDeviceExtendsAndCaps(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	at := pendingStart.Add(14 * time.Minute)
+	if !m.startDevice(p.ID, at, pendingDevice{Handle: "h", Expires: at.Add(15 * time.Minute)}) {
+		t.Fatal("startDevice refused an entry in choose")
+	}
+	got, _ := m.snapshot(p.ID, at)
+	if got.Status != statusDevice || !got.Expires.Equal(pendingStart.Add(29*time.Minute)) {
+		t.Fatalf("entry = %+v", got)
+	}
+	if m.startDevice(p.ID, at, pendingDevice{Handle: "again"}) {
+		t.Error("startDevice took an entry that is in device already")
+	}
+
+	// A device code that outlives the longest life is cut at it.
+	q := newPending(t, &m, pendingStart)
+	if !m.startDevice(q.ID, pendingStart, pendingDevice{Handle: "h", Expires: pendingStart.Add(2 * time.Hour)}) {
+		t.Fatal("startDevice")
+	}
+	if got, _ := m.snapshot(q.ID, pendingStart); !got.Expires.Equal(pendingStart.Add(pendingMaxLife)) {
+		t.Errorf("expires %v, want the longest life", got.Expires)
+	}
+}
+
+func TestPending_EndPollIgnoresAnExpiredEntry(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	m.update(p.ID, pendingStart, func(e *pendingAuth) bool {
+		e.Status, e.Device = statusDevice, pendingDevice{Handle: "h"}
+		return true
+	})
+	m.beginPoll(p.ID, pendingStart)
+	if m.endPoll(p.ID, "h", pendingStart.Add(pendingLife), func(e *pendingAuth) { e.Status = statusApproved }) {
+		t.Error("a result was applied to an expired entry")
+	}
+	if _, ok := m.snapshot(p.ID, pendingStart.Add(pendingLife)); ok {
+		t.Error("an expired entry has a snapshot")
+	}
+}
+
+func TestPending_ApproveAndPasteFailures(t *testing.T) {
+	var m pendingMap
+	p := newPending(t, &m, pendingStart)
+	for i := 1; i < 5; i++ {
+		if status, ok := m.pasteFailed(p.ID, pendingStart, "no"); !ok || status != statusChoose {
+			t.Fatalf("failure %d: %v, %v", i, status, ok)
+		}
+	}
+	if status, ok := m.pasteFailed(p.ID, pendingStart, "no"); !ok || status != statusFailed {
+		t.Fatalf("fifth failure: %v, %v", status, ok)
+	}
+	if _, ok := m.pasteFailed(p.ID, pendingStart, "no"); ok {
+		t.Error("a failed entry took another failure")
+	}
+	if m.approve(p.ID, pendingStart, "alice", "code", pendingStart.Add(5*time.Minute)) {
+		t.Error("a failed entry was approved")
+	}
+
+	q := newPending(t, &m, pendingStart)
+	until := pendingStart.Add(5 * time.Minute)
+	if !m.approve(q.ID, pendingStart, "alice", "code", until) {
+		t.Fatal("approve")
+	}
+	if m.approve(q.ID, pendingStart, "bob", "other", until) {
+		t.Error("an approved entry was approved again")
+	}
+	got, _ := m.snapshot(q.ID, pendingStart)
+	if got.Status != statusApproved || got.Login != "alice" || got.Code != "code" || !got.Expires.Equal(until) {
+		t.Errorf("entry = %+v", got)
+	}
+	if m.setNotice(q.ID, pendingStart, "x") {
+		t.Error("a notice was set on an approved entry")
 	}
 }

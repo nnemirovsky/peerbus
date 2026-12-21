@@ -43,6 +43,8 @@ func (a *api) addOAuthRoutes() {
 	a.routes[wire.PathASMetadataPrefix+prefix] = as
 	a.routes[wire.PathOAuthRegister] = http.HandlerFunc(a.serveRegister)
 	a.routes[wire.PathOAuthAuthorize] = http.HandlerFunc(a.serveAuthorize)
+	a.routes[wire.PathOAuthAuthorizeGitHub] = http.HandlerFunc(a.serveAuthorizeGitHub)
+	a.routes[wire.PathOAuthAuthorizeToken] = http.HandlerFunc(a.serveAuthorizeToken)
 	a.routes[wire.PathOAuthAuthorizeCancel] = http.HandlerFunc(a.serveAuthorizeCancel)
 	a.routes[wire.PathOAuthAuthorizeWait] = http.HandlerFunc(a.serveAuthorizeWait)
 	a.routes[wire.PathOAuthAuthorizeReturn] = http.HandlerFunc(a.serveAuthorizeReturn)

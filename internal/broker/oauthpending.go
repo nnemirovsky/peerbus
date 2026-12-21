@@ -229,10 +229,11 @@ func (m *pendingMap) beginPoll(id string, now time.Time) (handle string, ok bool
 }
 
 // endPoll clears the in-flight flag and, only while the entry is still in
-// status device with that handle, runs apply on it (the poll's result). It
-// reports whether apply ran. The flag is cleared either way; an entry that
-// expired meanwhile is simply gone from the caller's point of view.
-func (m *pendingMap) endPoll(id, handle string, apply func(p *pendingAuth)) bool {
+// status device with that handle and has not expired, runs apply on it (the
+// poll's result). It reports whether apply ran. The flag is cleared either
+// way; an entry that expired meanwhile is simply gone from the caller's point
+// of view.
+func (m *pendingMap) endPoll(id, handle string, now time.Time, apply func(p *pendingAuth)) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.entries[id]
@@ -240,11 +241,92 @@ func (m *pendingMap) endPoll(id, handle string, apply func(p *pendingAuth)) bool
 		return false
 	}
 	p.Polling = false
-	if p.Status != statusDevice || p.Device.Handle != handle {
+	if p.Status != statusDevice || p.Device.Handle != handle || !now.Before(p.Expires) {
 		return false
 	}
 	apply(p)
 	return true
+}
+
+// snapshot returns a copy of the entry id, or false when there is none or it
+// has expired. It checks no binding: the caller has done so.
+func (m *pendingMap) snapshot(id string, now time.Time) (pendingAuth, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.entries[id]
+	if !ok || !now.Before(p.Expires) {
+		return pendingAuth{}, false
+	}
+	return *p, true
+}
+
+// startDevice moves an entry in status choose to device with the device flow
+// dev and extends its expiry to the device code's (see extend). It reports
+// whether the entry was still in choose.
+func (m *pendingMap) startDevice(id string, now time.Time, dev pendingDevice) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusChoose {
+			return false
+		}
+		p.Status, p.Device, p.Notice, p.Polling = statusDevice, dev, "", false
+		if latest := p.Created.Add(pendingMaxLife); dev.Expires.After(p.Expires) {
+			p.Expires = dev.Expires
+			if p.Expires.After(latest) {
+				p.Expires = latest
+			}
+		}
+		return true
+	})
+}
+
+// setNotice sets the notice of an entry in status choose or device.
+func (m *pendingMap) setNotice(id string, now time.Time, notice string) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusChoose && p.Status != statusDevice {
+			return false
+		}
+		p.Notice = notice
+		return true
+	})
+}
+
+// approve moves an entry in status choose or device to approved with the
+// plain code, which is good until expires, and reports whether it did. Of two
+// tabs completing at once only one wins.
+func (m *pendingMap) approve(id string, now time.Time, login, code string, expires time.Time) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusChoose && p.Status != statusDevice {
+			return false
+		}
+		markApproved(p, login, code, expires)
+		return true
+	})
+}
+
+// markApproved is the transition to approved. The caller holds the mutex.
+func markApproved(p *pendingAuth, login, code string, expires time.Time) {
+	p.Status, p.Code, p.Login, p.Expires = statusApproved, code, login, expires
+	p.Notice, p.Device = "", pendingDevice{}
+}
+
+// pasteFailed counts a failed token paste of an entry in status choose with
+// notice, and moves the entry to failed at pasteFailureLimit. It returns the status
+// the entry is in afterwards, and whether the entry could take the failure.
+func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) (pendingStatus, bool) {
+	var status pendingStatus
+	ok := m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusChoose {
+			return false
+		}
+		p.PasteFailures++
+		p.Notice = notice
+		if p.PasteFailures >= pasteFailureLimit {
+			p.Status, p.Notice = statusFailed, ""
+		}
+		status = p.Status
+		return true
+	})
+	return status, ok
 }
 
 // sweep drops the expired entries.
