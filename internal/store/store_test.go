@@ -416,7 +416,7 @@ func TestDatabaseErrors(t *testing.T) {
 		ErrClosed, ErrAuditOnly, ErrUnknownIdentity, ErrUnknownToken,
 		ErrUnknownSession, ErrSessionExists, ErrUnknownLog, ErrIDConflict, ErrUnknownMessage,
 		ErrBuiltinSubscription, ErrForeignInbox, ErrBadSeq, ErrUnknownWebhook,
-		ErrUnknownClient, ErrUnknownGrant, ErrClientLimit, ErrCodeInvalid, ErrGrantRefused,
+		ErrUnknownClient, ErrUnknownGrant, ErrClientLimit, ErrGrantInvalid, ErrGrantRefused,
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {

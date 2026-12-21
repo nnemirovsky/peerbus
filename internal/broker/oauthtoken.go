@@ -243,7 +243,7 @@ func (s *Service) tokenError(err error) *oauth.Error {
 	switch {
 	case errors.Is(err, store.ErrResourceMismatch):
 		return oauth.NewError(oauth.CodeInvalidTarget, descTarget)
-	case errors.Is(err, store.ErrCodeInvalid), errors.Is(err, store.ErrCodeBinding),
+	case errors.Is(err, store.ErrGrantInvalid), errors.Is(err, store.ErrBindingMismatch),
 		errors.Is(err, store.ErrCodeReused), errors.Is(err, store.ErrTokenReused),
 		errors.Is(err, store.ErrGrantRefused):
 		return oauth.NewError(oauth.CodeInvalidGrant, descGrantInvalid)

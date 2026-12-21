@@ -28,7 +28,7 @@ const (
 	RevokedOperator = "operator"
 	// RevokedLeftOrg is the re-check of the GitHub membership.
 	RevokedLeftOrg = "left_org"
-	// RevokedSuperseded is the 51st live grant of a login revoking the oldest.
+	// RevokedSuperseded is a grant beyond MaxGrants revoking the oldest.
 	RevokedSuperseded = "superseded"
 	// RevokedParentGone is the sweeper finding the login token a grant was
 	// pasted from gone or revoked without a logout having revoked the grant:
@@ -45,7 +45,7 @@ const (
 	KindRefresh = "refresh"
 )
 
-// Refusals of the OAuth store calls. ErrCodeInvalid, ErrCodeBinding,
+// Refusals of the OAuth store calls. ErrGrantInvalid, ErrBindingMismatch,
 // ErrResourceMismatch, ErrCodeReused and ErrGrantRefused name the step of the
 // token endpoint that refused (see ExchangeCode and Refresh).
 var (
@@ -56,13 +56,13 @@ var (
 	// ErrClientLimit is returned by RegisterClient at the cap when no client
 	// can be evicted.
 	ErrClientLimit = errors.New("store: oauth client limit reached")
-	// ErrCodeInvalid is a code that is unknown or expired, or a refresh
+	// ErrGrantInvalid is a code that is unknown or expired, or a refresh
 	// token that is unknown, not a refresh token, revoked, expired, of a
 	// revoked or expired grant, or rotated moments ago (inside the grace).
-	ErrCodeInvalid = errors.New("store: oauth code or token invalid")
-	// ErrCodeBinding is a client id, redirect URI or verifier that is not the
-	// one the code or the grant was made for. Nothing changed.
-	ErrCodeBinding = errors.New("store: oauth request does not match the code or grant")
+	ErrGrantInvalid = errors.New("store: oauth code or token invalid")
+	// ErrBindingMismatch is a client id, redirect URI or verifier that is not
+	// the one the code or the grant was made for. Nothing changed.
+	ErrBindingMismatch = errors.New("store: oauth request does not match the code or grant")
 	// ErrResourceMismatch is a resource that is not the code's or the
 	// grant's. Nothing changed.
 	ErrResourceMismatch = errors.New("store: oauth resource does not match")
@@ -451,7 +451,7 @@ func (s *Store) IssueCode(login string, code Code) (Code, error) {
 	return row, nil
 }
 
-// GetCode returns the code row with the hash, or ErrCodeInvalid. Nothing of
+// GetCode returns the code row with the hash, or ErrGrantInvalid. Nothing of
 // the broker calls it (the token endpoint goes through ExchangeCode): it is
 // how the tests of the broker and of the commands read a code row.
 func (s *Store) GetCode(hash string) (Code, error) {
@@ -460,7 +460,7 @@ func (s *Store) GetCode(hash string) (Code, error) {
 	}
 	c, err := scanCode(s.db.QueryRow(`SELECT `+codeColumns+` FROM oauth_codes WHERE hash = ?`, hash))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Code{}, ErrCodeInvalid
+		return Code{}, ErrGrantInvalid
 	}
 	if err != nil {
 		return Code{}, fmt.Errorf("get code: %w", err)
@@ -633,9 +633,9 @@ type CodeExchange struct {
 // access and one refresh token, in one transaction, in the order of the token
 // endpoint:
 //
-//  1. the code exists and has not expired, else ErrCodeInvalid;
+//  1. the code exists and has not expired, else ErrGrantInvalid;
 //  2. the client id, the redirect URI (when sent), the verifier and the
-//     resource (when sent) are the code's, else ErrCodeBinding or
+//     resource (when sent) are the code's, else ErrBindingMismatch or
 //     ErrResourceMismatch, and nothing changes;
 //  3. the code is unused, else the grant made from it is revoked (reason
 //     RevokedCodeReuse) and ErrCodeReused is returned with that grant. Only a
@@ -662,77 +662,21 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		code, err := scanCode(tx.QueryRow(`SELECT `+codeColumns+` FROM oauth_codes WHERE hash = ?`, ex.CodeHash))
 		if errors.Is(err, sql.ErrNoRows) {
-			outcome = ErrCodeInvalid
+			outcome = ErrGrantInvalid
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		if toNanos(code.Expires) <= now {
-			outcome = ErrCodeInvalid
+			outcome = ErrGrantInvalid
 			return nil
 		}
 		if err := checkBindings(code, ex); err != nil {
 			outcome = err
 			return nil
 		}
-		if !code.Used.IsZero() {
-			revoked, err := revokeGrant(tx, code.GrantID, RevokedCodeReuse, now)
-			if err != nil {
-				return err
-			}
-			if !revoked {
-				outcome = ErrCodeInvalid
-				return nil
-			}
-			grant, err = getGrant(tx, code.GrantID)
-			if err != nil {
-				return err
-			}
-			outcome = ErrCodeReused
-			return nil
-		}
-		if ex.CurrentResource != "" && code.Resource != ex.CurrentResource {
-			outcome = ErrGrantRefused
-			return nil
-		}
-		identity, err := accountHolds(tx, code.Login, code.Provider, code.Subject, code.Parent, now)
-		if errors.Is(err, ErrGrantRefused) {
-			outcome = err
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if check != nil {
-			if err := check(identity); err != nil {
-				outcome = refuse(err)
-				return nil
-			}
-		}
-		expires := grantExpiry(now, now, ex.RefreshTTL, ex.TokenTTL)
-		accessExpires := min(now+int64(ex.AccessTTL), expires)
-		grant, err = scanGrant(tx.QueryRow(`
-			INSERT INTO oauth_grants (id, client_id, client_name, login, provider, subject, parent, resource,
-				scope, method, created, expires, revoked, revoked_reason)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')
-			RETURNING `+grantColumns,
-			ex.GrantID, code.ClientID, code.ClientName, code.Login, code.Provider, code.Subject, code.Parent,
-			code.Resource, code.Scope, code.Method, now, expires))
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE oauth_codes SET used = ?, grant_id = ? WHERE hash = ?`,
-			now, ex.GrantID, ex.CodeHash); err != nil {
-			return err
-		}
-		if err := insertGrantToken(tx, ex.AccessHash, ex.GrantID, KindAccess, now, accessExpires); err != nil {
-			return err
-		}
-		if err := insertGrantToken(tx, ex.RefreshHash, ex.GrantID, KindRefresh, now, expires); err != nil {
-			return err
-		}
-		superseded, err = capGrants(tx, code.Login, ex.MaxGrants, now)
+		outcome, err = exchangeChecked(tx, code, ex, check, now, &grant, &superseded)
 		return err
 	})
 	if err != nil {
@@ -744,13 +688,75 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 	return grant, superseded, nil
 }
 
+// exchangeChecked is steps 3 to 5 of ExchangeCode, for a code that passed
+// steps 1 and 2. It returns the refusal, or nil after the exchange, with
+// grant set to the new grant (or to the revoked one with ErrCodeReused) and
+// superseded to the grants the cap revoked.
+func exchangeChecked(tx *sql.Tx, code Code, ex CodeExchange, check func(Identity) error, now int64,
+	grant *Grant, superseded *[]Grant,
+) (refusal error, err error) {
+	if !code.Used.IsZero() {
+		revoked, err := revokeGrant(tx, code.GrantID, RevokedCodeReuse, now)
+		if err != nil {
+			return nil, err
+		}
+		if !revoked {
+			return ErrGrantInvalid, nil
+		}
+		*grant, err = getGrant(tx, code.GrantID)
+		if err != nil {
+			return nil, err
+		}
+		return ErrCodeReused, nil
+	}
+	if ex.CurrentResource != "" && code.Resource != ex.CurrentResource {
+		return ErrGrantRefused, nil
+	}
+	identity, err := accountHolds(tx, code.Login, code.Provider, code.Subject, code.Parent, now)
+	if errors.Is(err, ErrGrantRefused) {
+		return err, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if check != nil {
+		if err := check(identity); err != nil {
+			return refuse(err), nil
+		}
+	}
+	expires := grantExpiry(now, now, ex.RefreshTTL, ex.TokenTTL)
+	accessExpires := min(now+int64(ex.AccessTTL), expires)
+	*grant, err = scanGrant(tx.QueryRow(`
+		INSERT INTO oauth_grants (id, client_id, client_name, login, provider, subject, parent, resource,
+			scope, method, created, expires, revoked, revoked_reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')
+		RETURNING `+grantColumns,
+		ex.GrantID, code.ClientID, code.ClientName, code.Login, code.Provider, code.Subject, code.Parent,
+		code.Resource, code.Scope, code.Method, now, expires))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE oauth_codes SET used = ?, grant_id = ? WHERE hash = ?`,
+		now, ex.GrantID, ex.CodeHash); err != nil {
+		return nil, err
+	}
+	if err := insertGrantToken(tx, ex.AccessHash, ex.GrantID, KindAccess, now, accessExpires); err != nil {
+		return nil, err
+	}
+	if err := insertGrantToken(tx, ex.RefreshHash, ex.GrantID, KindRefresh, now, expires); err != nil {
+		return nil, err
+	}
+	*superseded, err = capGrants(tx, code.Login, ex.MaxGrants, now)
+	return nil, err
+}
+
 // checkBindings is step 2 of the exchange. The challenge is compared in
 // constant time.
 func checkBindings(code Code, ex CodeExchange) error {
 	challengeOK := subtle.ConstantTimeCompare([]byte(code.Challenge), []byte(ex.Challenge)) == 1
 	if code.ClientID != ex.ClientID || !challengeOK ||
 		(ex.RedirectURI != "" && code.RedirectURI != ex.RedirectURI) {
-		return ErrCodeBinding
+		return ErrBindingMismatch
 	}
 	if ex.Resource != "" && code.Resource != ex.Resource {
 		return ErrResourceMismatch
@@ -815,14 +821,14 @@ type RefreshExchange struct {
 
 // Refresh rotates a refresh token in one transaction:
 //
-//  1. the token exists and is a refresh token, else ErrCodeInvalid;
+//  1. the token exists and is a refresh token, else ErrGrantInvalid;
 //  2. the grant's client id (and resource, when sent) are the request's, else
-//     ErrCodeBinding or ErrResourceMismatch, and nothing is revoked: the
+//     ErrBindingMismatch or ErrResourceMismatch, and nothing is revoked: the
 //     presenter is not the client;
-//  3. a token rotated already is ErrCodeInvalid inside the grace and, later,
+//  3. a token rotated already is ErrGrantInvalid inside the grace and, later,
 //     reuse: the grant is revoked (RevokedRefreshReuse) and ErrTokenReused
 //     returned with that grant;
-//  4. a revoked or expired token or grant is ErrCodeInvalid; an account that
+//  4. a revoked or expired token or grant is ErrGrantInvalid; an account that
 //     does not hold, a parent token that is gone or another resource is
 //     ErrGrantRefused;
 //  5. check refuses the identity: ErrGrantRefused and nothing changes, so the
@@ -847,7 +853,7 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 		token, err := scanGrantToken(tx.QueryRow(
 			`SELECT `+grantTokenColumns+` FROM oauth_tokens WHERE hash = ?`, r.RefreshHash))
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && token.Kind != KindRefresh) {
-			outcome = ErrCodeInvalid
+			outcome = ErrGrantInvalid
 			return nil
 		}
 		if err != nil {
@@ -855,14 +861,14 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 		}
 		grant, err = getGrant(tx, token.GrantID)
 		if errors.Is(err, ErrUnknownGrant) {
-			outcome = ErrCodeInvalid
+			outcome = ErrGrantInvalid
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		if grant.ClientID != r.ClientID {
-			outcome = ErrCodeBinding
+			outcome = ErrBindingMismatch
 			return nil
 		}
 		if r.Resource != "" && grant.Resource != r.Resource {
@@ -891,20 +897,20 @@ func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchang
 ) (refusal error, err error) {
 	if !token.Used.IsZero() {
 		if now < toNanos(token.Used)+int64(r.Grace) {
-			return ErrCodeInvalid, nil
+			return ErrGrantInvalid, nil
 		}
 		revoked, err := revokeGrant(tx, grant.ID, RevokedRefreshReuse, now)
 		if err != nil {
 			return nil, err
 		}
 		if !revoked {
-			return ErrCodeInvalid, nil
+			return ErrGrantInvalid, nil
 		}
 		*grant, err = getGrant(tx, grant.ID)
 		return ErrTokenReused, err
 	}
 	if !token.Revoked.IsZero() || token.Expired(time.Unix(0, now)) || !grant.Live(time.Unix(0, now)) {
-		return ErrCodeInvalid, nil
+		return ErrGrantInvalid, nil
 	}
 	if r.CurrentResource != "" && grant.Resource != r.CurrentResource {
 		return ErrGrantRefused, nil

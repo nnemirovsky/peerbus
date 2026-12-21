@@ -456,7 +456,7 @@ func TestTokenRevoke_Grants(t *testing.T) {
 	if grants, err := st.ListGrants("alice"); err != nil || len(grants) != 0 {
 		t.Errorf("live grants after = %v, %v, want none", grants, err)
 	}
-	if _, err := st.GetCode("code-3"); !errors.Is(err, store.ErrCodeInvalid) {
+	if _, err := st.GetCode("code-3"); !errors.Is(err, store.ErrGrantInvalid) {
 		t.Errorf("unused code after = %v, want it gone", err)
 	}
 	if n := auditCount(t, db); n != 0 {

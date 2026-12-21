@@ -522,7 +522,7 @@ func TestSignIn_HandOverDuringDeviceFlow(t *testing.T) {
 	if row.Login != "alice" || row.Subject != "4" {
 		t.Errorf("the new code = %+v, want the new holder's", row)
 	}
-	if _, err := tb.store.GetCode(identity.HashToken(first.Code)); !errors.Is(err, store.ErrCodeInvalid) {
+	if _, err := tb.store.GetCode(identity.HashToken(first.Code)); !errors.Is(err, store.ErrGrantInvalid) {
 		t.Errorf("the former holder's code: %v, want it gone", err)
 	}
 	if n, _ := tb.store.CountCodes("alice"); n != 1 {

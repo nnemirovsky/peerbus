@@ -401,13 +401,13 @@ func TestExchangeCodeRefusals(t *testing.T) {
 		check  func(Identity) error
 		want   error
 	}{
-		{name: "unknown code", mutate: func(ex *CodeExchange) { ex.CodeHash = "nope" }, want: ErrCodeInvalid},
-		{name: "expired code", setup: func(f *oauthFixture) { f.clock.Advance(codeTTL) }, want: ErrCodeInvalid},
-		{name: "another client", mutate: func(ex *CodeExchange) { ex.ClientID = "client-2" }, want: ErrCodeBinding},
-		{name: "another redirect uri", mutate: func(ex *CodeExchange) { ex.RedirectURI = testRedirect + "x" }, want: ErrCodeBinding},
-		{name: "another port", mutate: func(ex *CodeExchange) { ex.RedirectURI = "http://127.0.0.1:5001/cb" }, want: ErrCodeBinding},
-		{name: "wrong verifier", mutate: func(ex *CodeExchange) { ex.Challenge = "challenge-k1x" }, want: ErrCodeBinding},
-		{name: "empty verifier", mutate: func(ex *CodeExchange) { ex.Challenge = "" }, want: ErrCodeBinding},
+		{name: "unknown code", mutate: func(ex *CodeExchange) { ex.CodeHash = "nope" }, want: ErrGrantInvalid},
+		{name: "expired code", setup: func(f *oauthFixture) { f.clock.Advance(codeTTL) }, want: ErrGrantInvalid},
+		{name: "another client", mutate: func(ex *CodeExchange) { ex.ClientID = "client-2" }, want: ErrBindingMismatch},
+		{name: "another redirect uri", mutate: func(ex *CodeExchange) { ex.RedirectURI = testRedirect + "x" }, want: ErrBindingMismatch},
+		{name: "another port", mutate: func(ex *CodeExchange) { ex.RedirectURI = "http://127.0.0.1:5001/cb" }, want: ErrBindingMismatch},
+		{name: "wrong verifier", mutate: func(ex *CodeExchange) { ex.Challenge = "challenge-k1x" }, want: ErrBindingMismatch},
+		{name: "empty verifier", mutate: func(ex *CodeExchange) { ex.Challenge = "" }, want: ErrBindingMismatch},
 		{name: "another resource", mutate: func(ex *CodeExchange) { ex.Resource = "https://other.example/mcp" }, want: ErrResourceMismatch},
 		{name: "not the current resource", mutate: func(ex *CodeExchange) { ex.CurrentResource = "https://moved.example/mcp" }, want: ErrGrantRefused},
 		{
@@ -563,7 +563,7 @@ func TestExchangeCodeReuse(t *testing.T) {
 	} {
 		ex := testExchange("code-g1", "g2")
 		mutate(&ex)
-		if _, _, err := f.s.ExchangeCode(ex, nil); !errors.Is(err, ErrCodeBinding) && !errors.Is(err, ErrResourceMismatch) {
+		if _, _, err := f.s.ExchangeCode(ex, nil); !errors.Is(err, ErrBindingMismatch) && !errors.Is(err, ErrResourceMismatch) {
 			t.Fatalf("%s: err = %v, want a binding error", name, err)
 		}
 		if got := f.getGrant("g1"); !got.Live(f.clock.Now()) {
@@ -589,14 +589,14 @@ func TestExchangeCodeReuse(t *testing.T) {
 		t.Fatal("the reuse created a grant")
 	}
 	// The third time the grant is already revoked: nothing to report.
-	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g3"), nil); !errors.Is(err, ErrCodeInvalid) {
-		t.Fatalf("third exchange: err = %v, want ErrCodeInvalid", err)
+	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g3"), nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("third exchange: err = %v, want ErrGrantInvalid", err)
 	}
 	// Once the code expired it is simply unknown.
 	f.exec(`UPDATE oauth_grants SET revoked = 0, revoked_reason = ''`)
 	f.clock.Advance(codeTTL)
-	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g4"), nil); !errors.Is(err, ErrCodeInvalid) {
-		t.Fatalf("expired used code: err = %v, want ErrCodeInvalid", err)
+	if _, _, err := f.s.ExchangeCode(testExchange("code-g1", "g4"), nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("expired used code: err = %v, want ErrGrantInvalid", err)
 	}
 	if got := f.getGrant("g1"); !got.Revoked.IsZero() {
 		t.Fatalf("an expired code revoked a grant: %+v", got)
@@ -631,7 +631,7 @@ func TestExchangeCodeInputs(t *testing.T) {
 		"no ttl":     {CodeHash: "c", GrantID: "g", AccessHash: "a", RefreshHash: "r"},
 		"no refresh": {CodeHash: "c", GrantID: "g", AccessHash: "a", AccessTTL: 1, RefreshTTL: 1},
 	} {
-		if _, _, err := f.s.ExchangeCode(ex, nil); err == nil || errors.Is(err, ErrCodeInvalid) {
+		if _, _, err := f.s.ExchangeCode(ex, nil); err == nil || errors.Is(err, ErrGrantInvalid) {
 			t.Fatalf("%s: err = %v, want an input error", name, err)
 		}
 	}
@@ -747,16 +747,16 @@ func TestRefreshRefusals(t *testing.T) {
 		check  func(Identity) error
 		want   error
 	}{
-		{name: "unknown token", mutate: func(r *RefreshExchange) { r.RefreshHash = "nope" }, want: ErrCodeInvalid},
-		{name: "an access token", mutate: func(r *RefreshExchange) { r.RefreshHash = "acc-g1" }, want: ErrCodeInvalid},
-		{name: "another client", mutate: func(r *RefreshExchange) { r.ClientID = "client-2" }, want: ErrCodeBinding},
+		{name: "unknown token", mutate: func(r *RefreshExchange) { r.RefreshHash = "nope" }, want: ErrGrantInvalid},
+		{name: "an access token", mutate: func(r *RefreshExchange) { r.RefreshHash = "acc-g1" }, want: ErrGrantInvalid},
+		{name: "another client", mutate: func(r *RefreshExchange) { r.ClientID = "client-2" }, want: ErrBindingMismatch},
 		{name: "another resource", mutate: func(r *RefreshExchange) { r.Resource = "https://other.example/mcp" }, want: ErrResourceMismatch},
 		{name: "not the current resource", mutate: func(r *RefreshExchange) { r.CurrentResource = "https://moved.example/mcp" }, want: ErrGrantRefused},
-		{name: "expired", setup: func(f *oauthFixture) { f.clock.Advance(refreshTTL) }, want: ErrCodeInvalid},
+		{name: "expired", setup: func(f *oauthFixture) { f.clock.Advance(refreshTTL) }, want: ErrGrantInvalid},
 		{
 			name:  "revoked grant",
 			setup: func(f *oauthFixture) { _, _ = f.s.RevokeGrant("g1", RevokedClient) },
-			want:  ErrCodeInvalid,
+			want:  ErrGrantInvalid,
 		},
 		{
 			name:  "the login changed subject",
@@ -832,8 +832,8 @@ func TestRefreshReuse(t *testing.T) {
 	// Inside the grace the old token is invalid and revokes nothing: the
 	// other request of a client that raced got the new pair.
 	f.clock.Advance(29 * time.Second)
-	if _, err := f.s.Refresh(testRefresh("ref-g1", "acc3", "ref3"), nil); !errors.Is(err, ErrCodeInvalid) {
-		t.Fatalf("inside the grace: err = %v, want ErrCodeInvalid", err)
+	if _, err := f.s.Refresh(testRefresh("ref-g1", "acc3", "ref3"), nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("inside the grace: err = %v, want ErrGrantInvalid", err)
 	}
 	if got := f.getGrant("g1"); !got.Revoked.IsZero() {
 		t.Fatalf("the grace revoked the grant: %+v", got)
@@ -861,7 +861,7 @@ func TestRefreshReuse(t *testing.T) {
 		}
 	}
 	// A repeat finds the grant revoked and reports nothing new.
-	if _, err := f.s.Refresh(testRefresh("ref-g1", "acc6", "ref6"), nil); !errors.Is(err, ErrCodeInvalid) {
+	if _, err := f.s.Refresh(testRefresh("ref-g1", "acc6", "ref6"), nil); !errors.Is(err, ErrGrantInvalid) {
 		t.Fatalf("reuse of a revoked family: %v", err)
 	}
 }
@@ -1015,7 +1015,7 @@ func TestRevokeTokensForCountsGrantsAndCodes(t *testing.T) {
 	if got := f.getGrant("gb"); !got.Revoked.IsZero() {
 		t.Fatalf("bob's grant = %+v", got)
 	}
-	if _, err := f.s.GetCode("unused"); !errors.Is(err, ErrCodeInvalid) {
+	if _, err := f.s.GetCode("unused"); !errors.Is(err, ErrGrantInvalid) {
 		t.Fatalf("the unused code of alice: %v, want it deleted", err)
 	}
 	if _, err := f.s.GetCode("code-g1"); err != nil {
@@ -1057,8 +1057,8 @@ func TestRevokeTokensOfChecksTheAccount(t *testing.T) {
 		t.Fatalf("g1 = %+v, want left_org", got)
 	}
 	// A code approved before the re-check cannot be exchanged after it.
-	if _, _, err := f.s.ExchangeCode(testExchange("approved", "g2"), nil); !errors.Is(err, ErrCodeInvalid) {
-		t.Fatalf("exchange of a deleted code: %v, want ErrCodeInvalid", err)
+	if _, _, err := f.s.ExchangeCode(testExchange("approved", "g2"), nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("exchange of a deleted code: %v, want ErrGrantInvalid", err)
 	}
 }
 
@@ -1301,8 +1301,8 @@ func TestDeleteCodeAndCountCodes(t *testing.T) {
 	if ok, err := f.s.DeleteCode("c1"); err != nil || ok {
 		t.Fatalf("DeleteCode(c1) again = %v, %v, want false", ok, err)
 	}
-	if _, err := f.s.GetCode("c1"); !errors.Is(err, ErrCodeInvalid) {
-		t.Fatalf("GetCode(c1) = %v, want ErrCodeInvalid", err)
+	if _, err := f.s.GetCode("c1"); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("GetCode(c1) = %v, want ErrGrantInvalid", err)
 	}
 	if n, _ := f.s.CountCodes("alice"); n != 1 {
 		t.Fatalf("CountCodes(alice) = %d, want 1", n)
