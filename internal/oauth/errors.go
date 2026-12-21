@@ -66,15 +66,15 @@ func (e *Error) Error() string {
 // section 4.1.2.1 and RFC 9207): error, error_description, state when it is
 // not empty, and iss when the issuer is not empty.
 func (e *Error) Values(state, issuer string) url.Values {
-	v := url.Values{"error": {e.Code}}
+	v := url.Values{ParamError: {e.Code}}
 	if e.Description != "" {
-		v.Set("error_description", e.Description)
+		v.Set(ParamErrorDescription, e.Description)
 	}
 	if state != "" {
-		v.Set("state", state)
+		v.Set(ParamState, state)
 	}
 	if issuer != "" {
-		v.Set("iss", issuer)
+		v.Set(ParamIssuer, issuer)
 	}
 	return v
 }

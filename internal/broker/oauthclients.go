@@ -323,7 +323,7 @@ func (a *api) serveRegister(w http.ResponseWriter, r *http.Request) {
 		RedirectURIs:            stored.RedirectURIs,
 		GrantTypes:              []string{oauth.GrantAuthorizationCode, oauth.GrantRefreshToken},
 		ResponseTypes:           []string{oauth.ResponseTypeCode},
-		TokenEndpointAuthMethod: "none",
+		TokenEndpointAuthMethod: oauth.AuthMethodNone,
 		ApplicationType:         stored.ApplicationType,
 	})
 }

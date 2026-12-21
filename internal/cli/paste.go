@@ -131,7 +131,7 @@ func signInAddress(line string) (*url.URL, bool) {
 		return nil, false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || (!q.Has("code") && !q.Has("error")) {
+	if err != nil || (!q.Has(oauth.ParamCode) && !q.Has(oauth.ParamError)) {
 		return nil, false
 	}
 	return u, true

@@ -14,14 +14,14 @@ const (
 )
 
 var (
-	errRedirectCount = errors.New("oauth: a client has 1 to 16 redirect URIs")
+	errRedirectCount = errors.New("oauth: a client has 1 to " + strconv.Itoa(MaxRedirectURIs) + " redirect URIs")
 	errRedirectURI   = errors.New("oauth: not a redirect URI the broker takes")
 )
 
 // reservedQueryNames are the parameters the broker appends to a redirect.
 var reservedQueryNames = map[string]bool{
-	"code": true, "state": true, "iss": true,
-	"error": true, "error_description": true, "error_uri": true,
+	ParamCode: true, ParamState: true, ParamIssuer: true,
+	ParamError: true, ParamErrorDescription: true, ParamErrorURI: true,
 }
 
 // uriChars reports whether s holds only RFC 3986 characters: the unreserved

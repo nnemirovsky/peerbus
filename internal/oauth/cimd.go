@@ -93,7 +93,7 @@ func ParseClientDocument(clientID string, body []byte) (ClientDocument, error) {
 	}
 	if raw, ok := members["token_endpoint_auth_method"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		var method string
-		if err := json.Unmarshal(raw, &method); err != nil || method != "none" {
+		if err := json.Unmarshal(raw, &method); err != nil || method != AuthMethodNone {
 			return ClientDocument{}, ErrDocumentAuthMethod
 		}
 	}

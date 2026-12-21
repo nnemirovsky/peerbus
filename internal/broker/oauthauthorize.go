@@ -400,7 +400,7 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 		a.writePage(w, http.StatusOK, oauth.PageWait, d)
 	case statusApproved:
 		target, err := oauth.AppendQuery(p.RedirectURI, url.Values{
-			"code": {p.Code}, "state": stateValues(p.State), "iss": {s.cfg.PublicURL},
+			oauth.ParamCode: {p.Code}, oauth.ParamState: stateValues(p.State), oauth.ParamIssuer: {s.cfg.PublicURL},
 		})
 		if err != nil {
 			a.writeErrorPage(w, http.StatusInternalServerError, msgInternal)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -23,11 +24,25 @@ const (
 	MaxRegistrationBytes = 16 << 10
 )
 
-// The grant types and the response type of the facade.
+// The grant types, the response type and mode and the client authentication
+// method of the facade.
 const (
 	GrantAuthorizationCode = "authorization_code"
 	GrantRefreshToken      = "refresh_token"
 	ResponseTypeCode       = "code"
+	ResponseModeQuery      = "query"
+	// AuthMethodNone is the token_endpoint_auth_method of a public client,
+	// the only kind the facade has.
+	AuthMethodNone = "none"
+)
+
+// The error descriptions of a registration that name a bound, built from the
+// bound.
+var (
+	descRedirectURIs = "redirect_uris must hold 1 to " + strconv.Itoa(MaxRedirectURIs) +
+		" https or loopback http URIs of at most " + strconv.Itoa(MaxRedirectURIBytes) + " bytes"
+	descClientName = "client_name must be 1 to " + strconv.Itoa(MaxClientNameChars) +
+		" characters with no control or format character"
 )
 
 // ValidScope reports whether s is RFC 6749 scope syntax (section 3.3): scope
@@ -120,13 +135,13 @@ func ParseRegistration(body []byte) (Registration, *Error) {
 	}
 	uris, ok := stringList(raw)
 	if !ok || ValidateRedirectURIs(uris) != nil {
-		return reg, NewError(CodeInvalidRedirectURI, "redirect_uris must hold 1 to 16 https or loopback http URIs of at most 512 bytes")
+		return reg, NewError(CodeInvalidRedirectURI, descRedirectURIs)
 	}
 	reg.RedirectURIs = uris
 	if raw, ok := present("client_name"); ok {
 		var name string
 		if err := json.Unmarshal(raw, &name); err != nil || !ValidClientName(name) {
-			return reg, NewError(CodeInvalidClientMetadata, "client_name must be 1 to 100 characters with no control or format character")
+			return reg, NewError(CodeInvalidClientMetadata, descClientName)
 		}
 		reg.ClientName = name
 	}
@@ -169,7 +184,8 @@ func ParseRegistration(body []byte) (Registration, *Error) {
 	return reg, nil
 }
 
-// The names of the parameters of the authorization request.
+// The names of the parameters of the requests (authorization, token,
+// revocation) and of the authorization response.
 const (
 	ParamResponseType        = "response_type"
 	ParamClientID            = "client_id"
@@ -180,6 +196,18 @@ const (
 	ParamResource            = "resource"
 	ParamScope               = "scope"
 	ParamResponseMode        = "response_mode"
+
+	ParamGrantType     = "grant_type"
+	ParamCode          = "code"
+	ParamCodeVerifier  = "code_verifier"
+	ParamRefreshToken  = "refresh_token"
+	ParamToken         = "token"
+	ParamTokenTypeHint = "token_type_hint"
+
+	ParamIssuer           = "iss"
+	ParamError            = "error"
+	ParamErrorDescription = "error_description"
+	ParamErrorURI         = "error_uri"
 )
 
 var authorizeParams = []string{
@@ -225,14 +253,7 @@ func ParseAuthorize(q url.Values) AuthorizeRequest {
 		Scope:               q.Get(ParamScope),
 		ResponseMode:        q.Get(ParamResponseMode),
 	}
-	for _, name := range authorizeParams {
-		if len(q[name]) > 1 {
-			if r.duplicated == nil {
-				r.duplicated = map[string]bool{}
-			}
-			r.duplicated[name] = true
-		}
-	}
+	r.duplicated = repeated(q, authorizeParams)
 	return r
 }
 
@@ -253,7 +274,7 @@ func (r AuthorizeRequest) Validate(resource string) *Error {
 	if r.ResponseType != ResponseTypeCode {
 		return NewError(CodeUnsupportedResponseType, "only response_type code is supported")
 	}
-	if r.ResponseMode != "" && r.ResponseMode != "query" {
+	if r.ResponseMode != "" && r.ResponseMode != ResponseModeQuery {
 		return NewError(CodeInvalidRequest, "only response_mode query is supported")
 	}
 	if r.CodeChallengeMethod != MethodS256 {
@@ -292,17 +313,27 @@ type TokenRequest struct {
 	Resource string
 }
 
-var tokenParams = []string{
-	"grant_type", ParamClientID, "code", "code_verifier", "refresh_token", ParamRedirectURI, ParamResource, ParamScope,
-}
+var (
+	tokenParams = []string{
+		ParamGrantType, ParamClientID, ParamCode, ParamCodeVerifier, ParamRefreshToken,
+		ParamRedirectURI, ParamResource, ParamScope,
+	}
+	revokeParams = []string{ParamToken, ParamTokenTypeHint, ParamClientID}
+)
 
-func duplicated(q url.Values, names []string) bool {
+// repeated returns the set of the named parameters q holds more than once,
+// nil when there is none.
+func repeated(q url.Values, names []string) map[string]bool {
+	var set map[string]bool
 	for _, name := range names {
 		if len(q[name]) > 1 {
-			return true
+			if set == nil {
+				set = map[string]bool{}
+			}
+			set[name] = true
 		}
 	}
-	return false
+	return set
 }
 
 // ParseTokenRequest parses the form of a token request: the grant type, the
@@ -315,17 +346,17 @@ func duplicated(q url.Values, names []string) bool {
 // the grant, is for the broker to check.
 func ParseTokenRequest(q url.Values) (TokenRequest, *Error) {
 	var r TokenRequest
-	if duplicated(q, tokenParams) {
+	if len(repeated(q, tokenParams)) > 0 {
 		return TokenRequest{}, NewError(CodeInvalidRequest, "a parameter was given more than once")
 	}
-	r.GrantType = q.Get("grant_type")
+	r.GrantType = q.Get(ParamGrantType)
 	r.ClientID = q.Get(ParamClientID)
 	switch r.GrantType {
 	case "":
 		return TokenRequest{}, NewError(CodeInvalidRequest, "grant_type is required")
 	case GrantAuthorizationCode:
-		r.Code = q.Get("code")
-		r.CodeVerifier = q.Get("code_verifier")
+		r.Code = q.Get(ParamCode)
+		r.CodeVerifier = q.Get(ParamCodeVerifier)
 		if r.Code == "" || r.ClientID == "" || r.CodeVerifier == "" {
 			return TokenRequest{}, NewError(CodeInvalidRequest, "code, client_id and code_verifier are required")
 		}
@@ -333,7 +364,7 @@ func ParseTokenRequest(q url.Values) (TokenRequest, *Error) {
 			return TokenRequest{}, NewError(CodeInvalidGrant, "the code verifier does not match")
 		}
 	case GrantRefreshToken:
-		r.RefreshToken = q.Get("refresh_token")
+		r.RefreshToken = q.Get(ParamRefreshToken)
 		if r.RefreshToken == "" || r.ClientID == "" {
 			return TokenRequest{}, NewError(CodeInvalidRequest, "refresh_token and client_id are required")
 		}
@@ -365,10 +396,10 @@ type RevokeRequest struct {
 // not kept: the broker looks a token up among both kinds, as RFC 7009
 // allows.
 func ParseRevoke(q url.Values) (RevokeRequest, *Error) {
-	if duplicated(q, []string{"token", "token_type_hint", ParamClientID}) {
+	if len(repeated(q, revokeParams)) > 0 {
 		return RevokeRequest{}, NewError(CodeInvalidRequest, "a parameter was given more than once")
 	}
-	r := RevokeRequest{Token: q.Get("token"), ClientID: q.Get(ParamClientID)}
+	r := RevokeRequest{Token: q.Get(ParamToken), ClientID: q.Get(ParamClientID)}
 	if r.Token == "" || r.ClientID == "" {
 		return RevokeRequest{}, NewError(CodeInvalidRequest, "token and client_id are required")
 	}
