@@ -398,9 +398,13 @@ func TestMCPConfigRemoteOAuth(t *testing.T) {
 	if !strings.Contains(res.stdout, `"X-Peerbus-Session": "laptop"`) {
 		t.Errorf("stdout = %q", res.stdout)
 	}
-	want := "sign in from the host: in Claude Code run /mcp and choose Authenticate, or claude mcp login bus-2"
-	if !strings.Contains(res.stderr, want) {
-		t.Errorf("stderr = %q, want %q", res.stderr, want)
+	for _, want := range []string{
+		"sign in from the host: in Claude Code run /mcp and choose Authenticate, or claude mcp login bus-2",
+		"the url https://broker.example/mcp must be the broker's public URL followed by /mcp",
+	} {
+		if !strings.Contains(res.stderr, want) {
+			t.Errorf("stderr = %q, want %q", res.stderr, want)
+		}
 	}
 	plain := runMCPConfig(t, mcpEnv(t), fakeBinary, notOnPath, "remote", "--session", "laptop")
 	if strings.Contains(plain.stderr, "sign in") {

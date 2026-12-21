@@ -28,7 +28,9 @@ type cliEnv struct {
 	onSleep func(stderr string)
 	// lookupIP replaces the resolver of `login --paste` when set.
 	lookupIP func(ctx context.Context, host string) ([]net.IP, error)
-	stderr   *bytes.Buffer
+	// pasteTimeout replaces the bound of a `login --paste` delivery when set.
+	pasteTimeout time.Duration
+	stderr       *bytes.Buffer
 }
 
 func newCLIEnv(t *testing.T) *cliEnv {
@@ -66,6 +68,8 @@ func runCLI(t *testing.T, env *cliEnv, args ...string) result {
 		Cwd:      env.cwd,
 		Clock:    env.clock.Now,
 		LookupIP: env.lookupIP,
+
+		pasteTimeout: env.pasteTimeout,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			if env.onSleep != nil {
 				env.onSleep(stderr.String())

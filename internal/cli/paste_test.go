@@ -1,14 +1,19 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 )
@@ -192,6 +197,46 @@ func TestPasteDeliveryFailures(t *testing.T) {
 			t.Errorf("stderr holds the query: %q", r.stderr)
 		}
 	})
+	// A client that takes the connection and never answers is not "nobody
+	// listens": the message says it did not answer, and the wait is bounded.
+	t.Run("stalled listener", func(t *testing.T) {
+		port, release := stalledListener(t)
+		defer release()
+		env := newCLIEnv(t)
+		env.pasteTimeout = 50 * time.Millisecond
+		env.stdin = "http://127.0.0.1:" + port + "/cb?code=x\n"
+		r := runCLI(t, env, "login", "--paste").wantCode(t, 1)
+		want := "the client on localhost:" + port + " took the connection and gave no answer: is it still waiting?"
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr = %q, want %q", r.stderr, want)
+		}
+		if strings.Contains(r.stderr, "nobody listens") || strings.Contains(r.stderr, "code=x") {
+			t.Errorf("stderr = %q", r.stderr)
+		}
+	})
+	t.Run("listener that closes without an answer", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		env := newCLIEnv(t)
+		env.stdin = "http://127.0.0.1:" + port + "/cb?code=x\n"
+		r := runCLI(t, env, "login", "--paste").wantCode(t, 1)
+		if want := "took the connection and gave no answer"; !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr = %q, want %q", r.stderr, want)
+		}
+	})
 	t.Run("redirect is not followed", func(t *testing.T) {
 		rec := newRecorder(t, http.StatusFound)
 		env := newCLIEnv(t)
@@ -280,4 +325,110 @@ func TestPasteAndOAuthAreCommandFlags(t *testing.T) {
 			t.Errorf("%s flags = %v, want %s", name, flags[name], flag)
 		}
 	}
+}
+
+// stalledListener listens on a loopback port, takes every connection and
+// answers none of them until release is called.
+func stalledListener(t *testing.T) (port string, release func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var conns sync.WaitGroup
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer conns.Done()
+				<-done
+				_ = c.Close()
+			}()
+		}
+	}()
+	_, port, _ = net.SplitHostPort(l.Addr().String())
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			_ = l.Close()
+			close(done)
+			conns.Wait()
+		})
+	}
+	t.Cleanup(release)
+	return port, release
+}
+
+// The token paths of `login --paste` that end before a token is checked: no
+// broker address, a broker that cannot be reached, and an interrupt while
+// stdin is still being waited on. None of them repeats the line.
+func TestPasteTokenWithoutABroker(t *testing.T) {
+	const token = "a-token-that-is-never-checked-0123456789"
+	t.Run("no broker address", func(t *testing.T) {
+		env := newCLIEnv(t)
+		env.stdin = token + "\n"
+		r := runCLI(t, env, "login", "--paste").wantCode(t, 2)
+		if want := "no broker address: pass --url or set " + EnvURL; !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr = %q, want %q", r.stderr, want)
+		}
+		if strings.Contains(r.stdout+r.stderr, token) {
+			t.Errorf("the output repeats the token: %q", r.stdout+r.stderr)
+		}
+	})
+	t.Run("unreachable broker", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		url := "http://" + l.Addr().String()
+		_ = l.Close()
+		env := newCLIEnv(t)
+		env.stdin = token + "\n"
+		r := runCLI(t, env, "login", "--url", url, "--paste").wantCode(t, 1)
+		if want := "cannot reach the broker at " + url; !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr = %q, want %q", r.stderr, want)
+		}
+		if strings.Contains(r.stdout+r.stderr, token) {
+			t.Errorf("the output repeats the token: %q", r.stdout+r.stderr)
+		}
+		if _, err := os.Stat(filepath.Join(env.configDir(), "credentials.json")); !os.IsNotExist(err) {
+			t.Errorf("credentials written: %v", err)
+		}
+	})
+	t.Run("interrupt while waiting on stdin", func(t *testing.T) {
+		stdin, w := io.Pipe()
+		t.Cleanup(func() { _ = w.Close() })
+		ctx, cancel := context.WithCancel(context.Background())
+		var stderr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- RunContext(ctx, []string{"login", "--url", "http://127.0.0.1:1", "--paste"}, Env{
+				Stdin: stdin, Stdout: io.Discard, Stderr: &stderr,
+				Getenv: func(k string) string {
+					if k == EnvConfigDir {
+						return filepath.Join(t.TempDir(), "config")
+					}
+					return ""
+				},
+				Cwd: t.TempDir(),
+			})
+		}()
+		cancel()
+		select {
+		case code := <-done:
+			if code != ExitFailed {
+				t.Errorf("exit %d, want %d: %s", code, ExitFailed, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "cannot read stdin") {
+				t.Errorf("stderr = %q", stderr.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("login --paste did not end on its context")
+		}
+	})
 }

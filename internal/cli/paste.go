@@ -9,12 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/client"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
 )
 
 const (
@@ -126,12 +127,7 @@ func signInAddress(line string) (*url.URL, bool) {
 	if err != nil || u.Scheme != "http" || u.User != nil {
 		return nil, false
 	}
-	switch strings.ToLower(u.Hostname()) {
-	case "127.0.0.1", "::1", "localhost":
-	default:
-		return nil, false
-	}
-	if port, err := strconv.Atoi(u.Port()); err != nil || port < 1 || port > 65535 {
+	if !oauth.IsLoopbackHost(strings.ToLower(u.Hostname())) || !oauth.ValidPort(u.Port()) {
 		return nil, false
 	}
 	q, err := url.ParseQuery(u.RawQuery)
@@ -145,11 +141,25 @@ func signInAddress(line string) (*url.URL, bool) {
 // It prints the port and the status, never the address.
 func (a *app) deliverSignIn(ctx context.Context, target *url.URL) error {
 	port := target.Port()
+	timeout := pasteTimeout
+	if a.env.pasteTimeout > 0 {
+		timeout = a.env.pasteTimeout
+	}
+	// connected tells a client that took the connection and then gave no
+	// answer from one that nobody listens for.
+	var connected atomic.Bool
+	dial := a.loopbackDialer()
 	hc := &http.Client{
-		Timeout: pasteTimeout,
+		Timeout: timeout,
 		Transport: &http.Transport{
-			Proxy:             nil,
-			DialContext:       a.loopbackDialer(),
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dial(ctx, network, addr)
+				if err == nil {
+					connected.Store(true)
+				}
+				return conn, err
+			},
 			DisableKeepAlives: true,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -165,6 +175,9 @@ func (a *app) deliverSignIn(ctx context.Context, target *url.URL) error {
 		}
 		if ctx.Err() != nil {
 			return failWrap(errInterrupted, "cannot deliver the sign-in")
+		}
+		if connected.Load() {
+			return failf("the client on localhost:%s took the connection and gave no answer: is it still waiting?", port)
 		}
 		return failf("nobody listens on localhost:%s: is the client still waiting?", port)
 	}

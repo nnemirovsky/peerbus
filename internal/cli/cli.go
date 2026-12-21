@@ -55,6 +55,9 @@ type Env struct {
 	// resolver. `login --paste` resolves the host of a sign-in address with
 	// it and refuses one that is not a loopback address.
 	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	// pasteTimeout replaces the bound of a `login --paste` delivery when it
+	// is not zero. A test shortens it.
+	pasteTimeout time.Duration
 }
 
 // exitError carries an exit code. An empty message prints nothing: the

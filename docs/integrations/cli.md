@@ -99,6 +99,8 @@ end dropped). Then:
 
 - A **token** goes through exactly the `--token-stdin` path: the same checks,
   `whoami`, messages and exit codes, and `--url` or the stored address as there.
+  An empty line is exit 2 with `no token pasted: paste a token, or the address
+  the sign-in page showed`.
 - A **sign-in address** is the final address of the broker's OAuth sign-in page
   (see [`remote-mcp.md`](remote-mcp.md#sign-in-with-oauth)): an `http` URL whose
   host is `127.0.0.1`, `[::1]` or `localhost`, with an explicit port and a
@@ -109,8 +111,12 @@ end dropped). Then:
   address and never prints the query. It prints `delivered the sign-in to the
   client on localhost:<port> (HTTP <status>)` and exits 0 for a `2xx` or `3xx`.
   Otherwise it exits 1 with `the client on localhost:<port> answered HTTP
-  <status>` or `nobody listens on localhost:<port>: is the client still
-  waiting?`. A `curl '<the address>'` on that machine does the same.
+  <status>`, `the client on localhost:<port> took the connection and gave no
+  answer: is it still waiting?` (it closed the connection or let the 10 s
+  pass), `nobody listens on localhost:<port>: is the client still waiting?`, or
+  `the sign-in address does not lead to this machine: nothing was sent` (a
+  host name that resolves to an address that is not loopback). A
+  `curl '<the address>'` on that machine does the same.
 - Any other line that holds `://` is exit 2 with `not a token and not a
   sign-in address: paste the address from the field of the sign-in page, or a
   token alone`, and neither a broker nor a client is contacted. A token that
@@ -529,9 +535,15 @@ link survives an upgrade). `--name` is the server key (default `peerbus`,
 `--oauth` (with `remote` only, exit 2 for another host) prints the `remote`
 entry without the `Authorization` header, for a host that signs in by itself
 when the broker has `PEERBUS_PUBLIC_URL` set, and keeps `X-Peerbus-Session`
-(with OAuth the session must be a header, never the `?session=` query). Stderr
-adds `sign in from the host: in Claude Code run /mcp and choose Authenticate,
-or claude mcp login peerbus`. It stays offline: a broker without OAuth answers
+(with OAuth the session must be a header, never the `?session=` query). The
+`url` comes from this CLI's broker address, and the host signs in only when it
+is the broker's public URL (`PEERBUS_PUBLIC_URL`) followed by `/mcp`: the
+broker's metadata names that resource, and a host refuses metadata for another
+address or is refused with `invalid_target`. Replace the `url` when this CLI
+reaches the broker by another address (an internal or loopback one). Stderr
+says so (`the url <url> must be the broker's public URL followed by /mcp, ...`)
+and adds `sign in from the host: in Claude Code run /mcp and choose
+Authenticate, or claude mcp login peerbus`. It stays offline: a broker without OAuth answers
 the host with a plain `401`, and the token way is the fallback. See
 [`remote-mcp.md`](remote-mcp.md).
 

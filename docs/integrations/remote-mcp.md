@@ -26,9 +26,14 @@ claude mcp add --transport http peerbus https://broker.example/mcp \
 Then open `/mcp`, choose `peerbus` and Authenticate, or run `claude mcp login
 peerbus`. Over SSH or with no browser, `claude mcp login peerbus --no-browser`
 prints the address to open elsewhere and asks for the address the browser ended
-on (it needs an interactive terminal for that prompt: `ssh -t`). `peerbus mcp-config remote --session laptop --oauth` prints the same entry
-as an `.mcp.json` block, without the `Authorization` header, and says how to
-sign in. It never asks the broker whether OAuth is on.
+on (it needs an interactive terminal for that prompt: `ssh -t`).
+`peerbus mcp-config remote --session laptop --oauth` prints the same entry as
+an `.mcp.json` block, without the `Authorization` header, and says how to sign
+in. It never asks the broker whether OAuth is on. Its `url` is this CLI's
+broker address with `/mcp`, and it must be the broker's public URL with `/mcp`:
+when this CLI reaches the broker by another address (an internal or loopback
+one), replace the `url`, or the host refuses the broker's metadata or is
+refused with `invalid_target`.
 
 The session must be the header, never `?session=` in the address, with OAuth:
 the resource is `<public URL>/mcp` with no query, so a host configured with the
@@ -141,7 +146,6 @@ request but GitHub's sets `PEERBUS_OAUTH_CIMD=off`: URL client ids are then
 refused, and hosts register themselves instead.
 
 ## Connect Claude Code with a token
-
 
 Log in once on a machine with the CLI (`peerbus login`), or take a static
 token from the operator, and then add the server with the token and a session
