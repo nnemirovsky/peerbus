@@ -1833,6 +1833,21 @@ and, for a token that is unknown, expired, revoked or of another audience,
 error object. A `403` (the policy denies the login) does not change. On `/v2`,
 or with OAuth off, the challenge is `Bearer`, as in section 7.
 
+```
+POST /mcp
+(no Authorization header)
+
+401
+WWW-Authenticate: Bearer resource_metadata="https://broker.example/.well-known/oauth-protected-resource/mcp", scope="bus"
+{"error":{"code":"unauthorized","message":"a bearer token is required"}}
+
+POST /mcp
+Authorization: Bearer pbat_<unknown>
+
+401
+WWW-Authenticate: Bearer resource_metadata="https://broker.example/.well-known/oauth-protected-resource/mcp", scope="bus", error="invalid_token"
+```
+
 Protected resource metadata:
 
 ```json
@@ -1968,6 +1983,31 @@ query or user info) and must equal `<P>/mcp`. An absent `resource` is taken as
 `<P>/mcp`, the only resource. `state` is passed through unchanged. Query
 parameters of a redirect are appended to the registered URI's own query with
 URL query encoding.
+
+An error for a client registered with `http://localhost:33418/callback`,
+requested on another port (the port of a loopback URI is chosen at request
+time):
+
+```
+GET /oauth/authorize?response_type=code&client_id=pbcl_<22>&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback&state=xyz&code_challenge=<43>&code_challenge_method=plain
+
+302
+Location: http://localhost:51234/callback?error=invalid_request&error_description=code_challenge_method+must+be+S256&iss=https%3A%2F%2Fbroker.example&state=xyz
+```
+
+The same refusal for an `https` redirect URI is a `400` page that names the
+client, shows the URI and links to that address. A completed sign-in sends the
+browser (from the done page, after 3 seconds) to
+
+```
+http://localhost:51234/callback?code=pbac_<43>&iss=https%3A%2F%2Fbroker.example&state=st-123
+```
+
+and a cancelled one (from the return page, at once) to
+
+```
+http://localhost:51234/callback?error=access_denied&error_description=the+sign-in+was+cancelled&iss=https%3A%2F%2Fbroker.example&state=st-123
+```
 
 **The pending authorization** lives in memory: at most 1000, 15 minutes
 (extended to the device code's expiry on a GitHub start, at most 30 minutes in
@@ -2125,6 +2165,22 @@ base64url, stored as SHA-256 hashes. A token is issued for the audience
 | refresh reuse grace | 30 seconds |
 | authorization code | 5 minutes |
 
+```
+POST /oauth/token
+grant_type=refresh_token&refresh_token=pbrt_<43>&client_id=pbcl_<22>
+
+200
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<43>","scope":"bus"}
+```
+
+A used code, or a rotated refresh token presented again (inside the grace or
+after it), gets the one fixed text:
+
+```
+400
+{"error":"invalid_grant","error_description":"the code or refresh token is invalid, expired, revoked or was already used"}
+```
+
 **Token errors.** `400` with `{"error":"<code>","error_description":"<fixed
 text>"}`: `invalid_request`, `invalid_grant`, `unsupported_grant_type`,
 `invalid_target`, `invalid_scope`. `401 invalid_client` for a Basic header.
@@ -2135,7 +2191,8 @@ refusal of a code or refresh token carries the same fixed `invalid_grant` text.
 ### 18.7 Using the tokens
 
 `/mcp` takes a facade access token or a login token. `/v2` refuses a facade
-token (`401 unauthorized`, with a message that names `/mcp`): the token was
+token (`401 unauthorized`, with the message "this token was issued for the
+remote MCP (/mcp) only: use a login token here"): the token was
 requested for the resource `<P>/mcp`, and a server must accept only tokens
 issued for it as audience. A host's OAuth token therefore grants nothing beyond
 `/mcp`: no streams, no signed sends, no `logout` of someone's login token.

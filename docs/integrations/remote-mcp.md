@@ -24,9 +24,9 @@ claude mcp add --transport http peerbus https://broker.example/mcp \
 ```
 
 Then open `/mcp`, choose `peerbus` and Authenticate, or run `claude mcp login
-peerbus`. Over SSH or with no browser, `claude mcp login --no-browser peerbus`
+peerbus`. Over SSH or with no browser, `claude mcp login peerbus --no-browser`
 prints the address to open elsewhere and asks for the address the browser ended
-on. `peerbus mcp-config remote --session laptop --oauth` prints the same entry
+on (it needs an interactive terminal for that prompt: `ssh -t`). `peerbus mcp-config remote --session laptop --oauth` prints the same entry
 as an `.mcp.json` block, without the `Authorization` header, and says how to
 sign in. It never asks the broker whether OAuth is on.
 
@@ -73,7 +73,18 @@ If the broker no longer knows the client the host registered (the database was
 replaced, or an unused client was pruned), the sign-in page says "unknown
 client" and how to recover: clear the sign-in in the host (in Claude Code,
 `claude mcp logout peerbus`, or Clear authentication under `/mcp`) and sign in
-again.
+again. If the host keeps the registration through that and the page says
+"unknown client" again, remove the server from the host and add it again (in
+Claude Code, `claude mcp remove peerbus` deletes the stored registration too).
+
+### Signing out
+
+`claude mcp logout peerbus` clears what Claude Code stored, and by its
+documentation also revokes the tokens at an authorization server that supports
+revocation, which the broker does (`/oauth/revoke`). `claude mcp remove`
+deletes the stored tokens without revoking them, so run `logout` first: a grant
+that was never revoked stays live until it expires (30 days after its last
+refresh) or the operator revokes it.
 
 ### Headless, on bearer tokens
 
@@ -109,11 +120,13 @@ metadata of an issuer with a path there:
 
 ```
 /.well-known/oauth-authorization-server/peerbus   (required)
-/.well-known/oauth-protected-resource/peerbus/mcp (optional)
+/.well-known/oauth-protected-resource/peerbus/mcp (recommended)
 ```
 
 The second is needed only by a client that ignores the `resource_metadata`
-address of the `401`. Browser-based MCP clients, which need CORS, are not
+address of the `401` and probes the RFC 9728 path form. Claude Code's
+documentation names the well-known path and not the challenge, so forward it
+too when Claude Code signs in through a prefix mount. Browser-based MCP clients, which need CORS, are not
 supported, because the broker sends no CORS header on any of these routes or
 on `/mcp`.
 

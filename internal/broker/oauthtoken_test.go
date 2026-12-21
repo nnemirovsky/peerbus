@@ -756,3 +756,80 @@ func TestCheckAccount(t *testing.T) {
 	denied.Store(true)
 	wantError2(t, tb.svc.checkAccount(id), wire.CodeForbidden)
 }
+
+func TestToken_GrantKeepsItsNewestRows(t *testing.T) {
+	tb := githubBroker(t)
+	c := tb.oauthClient(t)
+	first := tb.exchanged(t, c, tb.authorizeAs(t, c, "alice"))
+	grant := tb.grantOf(t, first.tokens.AccessToken)
+	refresh := first.tokens.RefreshToken
+	for range keepRotated + 2 {
+		tb.clock.Advance(time.Minute)
+		next, err := c.Refresh(testCtx(t), refresh, oauthtest.RefreshOptions{})
+		if err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+		refresh = next.RefreshToken
+	}
+	db, err := sql.Open("sqlite", tb.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	count := func(query string) int {
+		t.Helper()
+		var n int
+		if err := db.QueryRow(query, grant.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// 13 access tokens and 12 rotated refresh tokens were issued; the
+	// grant keeps the newest 10 of each and its current refresh token.
+	if n := count(`SELECT count(*) FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh' AND used != 0`); n != 10 {
+		t.Errorf("%d rotated refresh tokens kept, want 10", n)
+	}
+	if n := count(`SELECT count(*) FROM oauth_tokens WHERE grant_id = ? AND kind = 'refresh' AND used = 0`); n != 1 {
+		t.Errorf("%d current refresh tokens, want 1", n)
+	}
+	if n := count(`SELECT count(*) FROM oauth_tokens WHERE grant_id = ? AND kind = 'access'`); n != 10 {
+		t.Errorf("%d access tokens kept, want 10", n)
+	}
+}
+
+// TestOAuthLimitsAreTheDocumentedOnes pins the fixed values of the facade
+// that docs/wire-protocol.md section 18 states, so a change to one is a
+// change to the specification too.
+func TestOAuthLimitsAreTheDocumentedOnes(t *testing.T) {
+	tests := []struct {
+		name      string
+		got, want any
+	}{
+		{"code life", codeLife, 5 * time.Minute},
+		{"access token life", accessLife, time.Hour},
+		{"refresh token life", refreshLife, 30 * 24 * time.Hour},
+		{"refresh reuse grace", refreshGrace, 30 * time.Second},
+		{"rotated refresh tokens kept", keepRotated, 10},
+		{"access tokens kept", keepAccess, 10},
+		{"live grants per login", maxGrantsPerLogin, 50},
+		{"registered clients", maxDCRClients, 1000},
+		{"cached metadata documents", maxCIMDDocuments, 256},
+		{"pending authorizations", maxPending, 1000},
+		{"pending authorization life", pendingLife, 15 * time.Minute},
+		{"longest pending authorization", pendingMaxLife, 30 * time.Minute},
+		{"failed pastes per sign-in", pasteFailureLimit, 5},
+		{"failed pastes a minute", pasteBrokerLimit, 30},
+	}
+	for _, tc := range tests {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+	svc := newTestBroker(t, withOAuth("")).svc
+	if svc.maxClients != maxDCRClients {
+		t.Errorf("the service caps clients at %d, want %d", svc.maxClients, maxDCRClients)
+	}
+	if svc.maxGrants != maxGrantsPerLogin {
+		t.Errorf("the service keeps %d grants a login, want %d", svc.maxGrants, maxGrantsPerLogin)
+	}
+}

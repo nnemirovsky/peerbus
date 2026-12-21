@@ -419,6 +419,29 @@ func TestCIMD_Fetch(t *testing.T) {
 	}
 }
 
+func TestSweep_PrunesTheCIMDCache(t *testing.T) {
+	d := newDocumentServer(t)
+	d.serveDocument(docFor, "")
+	tb := cimdBroker(t, d)
+	id := idFor("/swept.json")
+	if _, err := tb.lookup(t, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := tb.svc.Sweep(tb.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if !tb.svc.cimd.cache.has(id) {
+		t.Fatal("the sweep dropped a fresh document")
+	}
+	tb.clock.Advance(time.Hour)
+	if err := tb.svc.Sweep(tb.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if tb.svc.cimd.cache.has(id) {
+		t.Error("the sweep kept a stale document")
+	}
+}
+
 func TestCIMD_Freshness(t *testing.T) {
 	tests := []struct {
 		name         string

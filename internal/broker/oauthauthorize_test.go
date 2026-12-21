@@ -634,21 +634,29 @@ func TestAuthorize_FormPostsNeedTheBrowserAndTheField(t *testing.T) {
 		{"wrong content type", f.cookies, f.form(f.p.ID, f.p.CSRF), map[string]string{"Content-Type": "application/json"}, http.StatusBadRequest},
 		{"unknown entry", f.cookies, f.form("nope", f.p.CSRF), nil, http.StatusForbidden},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			r := f.post(t, "/oauth/authorize/cancel", tc.cookies, tc.body, tc.extra)
-			wantPage(t, r, tc.status)
-			if r.header.Get("Location") != "" {
-				t.Errorf("redirected to %q", r.header.Get("Location"))
-			}
-			tb.svc.pending.mu.Lock()
-			defer tb.svc.pending.mu.Unlock()
-			for _, p := range tb.svc.pending.entries {
-				if p.Status != statusChoose {
-					t.Errorf("entry %s moved to %s", p.ID, p.Status)
+	// Every form of the pages takes the same checks: the cancel, the GitHub
+	// start and the token paste (whose refused attempts would count).
+	for _, path := range []string{"/oauth/authorize/cancel", "/oauth/authorize/github", "/oauth/authorize/token"} {
+		for _, tc := range tests {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				body := tc.body
+				if path == "/oauth/authorize/token" {
+					body += "&token=" + url.QueryEscape(tb.token(t, "alice"))
 				}
-			}
-		})
+				r := f.post(t, path, tc.cookies, body, tc.extra)
+				wantPage(t, r, tc.status)
+				if r.header.Get("Location") != "" {
+					t.Errorf("redirected to %q", r.header.Get("Location"))
+				}
+				tb.svc.pending.mu.Lock()
+				defer tb.svc.pending.mu.Unlock()
+				for _, p := range tb.svc.pending.entries {
+					if p.Status != statusChoose || p.PasteFailures != 0 {
+						t.Errorf("entry %s moved to %s with %d failures", p.ID, p.Status, p.PasteFailures)
+					}
+				}
+			})
+		}
 	}
 	t.Run("a get needs the cookie too", func(t *testing.T) {
 		wantPage(t, f.get(t, "/oauth/authorize/wait", nil), http.StatusForbidden)

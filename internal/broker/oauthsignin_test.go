@@ -151,6 +151,16 @@ func mustStatus(t *testing.T, r reply, status int) {
 	}
 }
 
+// mustSeeWait fails the test unless a form post answered a 303 to the wait
+// page of its own entry on this broker: no form post leads to another origin.
+func mustSeeWait(t *testing.T, r reply, p pendingAuth) {
+	t.Helper()
+	mustStatus(t, r, http.StatusSeeOther)
+	if got, want := r.header.Get("Location"), "/oauth/authorize/wait?p="+url.QueryEscape(p.ID); got != want {
+		t.Fatalf("Location %q, want %q", got, want)
+	}
+}
+
 func TestSignIn_GitHubApproval(t *testing.T) {
 	tb := githubBroker(t)
 	c := tb.oauthClient(t)
@@ -183,7 +193,7 @@ func TestSignIn_PollsNoMoreOftenThanTheInterval(t *testing.T) {
 	tb := githubBroker(t)
 	tb.gh.SetInterval(5)
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 
 	for range 4 {
 		r := tb.waitPage(t, p)
@@ -242,7 +252,7 @@ func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
 	})
 	tb := newTestBroker(t, withOAuth(""), withProvider(flow))
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 
 	first := make(chan reply, 1)
 	go func() { first <- tb.waitPage(t, p) }()
@@ -279,7 +289,7 @@ func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
 func TestSignIn_GitHubErrorOnPollStaysInDevice(t *testing.T) {
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	tb.gh.FailNextAt("/login/oauth/access_token", http.StatusInternalServerError)
 
 	r := tb.waitPage(t, p)
@@ -308,7 +318,7 @@ func TestSignIn_CancelledRequestDoesNotLoseTheApproval(t *testing.T) {
 	})
 	tb := newTestBroker(t, withOAuth(""), withProvider(flow))
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.srv.URL+"/oauth/authorize/wait?p="+url.QueryEscape(p.ID), nil)
@@ -345,7 +355,7 @@ func TestSignIn_DenyAndExpireOnGitHub(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tb := githubBroker(t)
 			p := tb.startAuth(t)
-			mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+			mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 			end(tb, tb.entry(t, p).Device.UserCode)
 
 			r := tb.waitPage(t, p)
@@ -358,7 +368,7 @@ func TestSignIn_DenyAndExpireOnGitHub(t *testing.T) {
 				t.Fatalf("entry = %+v", got)
 			}
 			// Starting again works.
-			mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+			mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 			tb.gh.Approve(tb.entry(t, p).Device.UserCode, "bob")
 			tb.waitPage(t, p)
 			if got := tb.entry(t, p); got.Status != statusApproved || got.Login != "bob" {
@@ -372,7 +382,7 @@ func TestSignIn_StartFailures(t *testing.T) {
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
 	tb.gh.FailNextAt("/login/device/code", http.StatusInternalServerError)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	if got := tb.entry(t, p); got.Status != statusChoose || got.Notice != noticeGitHubDown {
 		t.Fatalf("entry = %+v", got)
 	}
@@ -385,7 +395,7 @@ func TestSignIn_StartFailures(t *testing.T) {
 	for range deviceStartLimit {
 		tb.svc.deviceStarts.take(tb.clock.Now())
 	}
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	if got := tb.entry(t, p); got.Status != statusChoose || got.Notice != noticeStartsBusy {
 		t.Fatalf("entry = %+v", got)
 	}
@@ -411,7 +421,7 @@ func TestSignIn_DeniedLoginLeadsToAccessDenied(t *testing.T) {
 func TestSignIn_TwoTabsYieldOneCode(t *testing.T) {
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	tb.gh.Approve(tb.entry(t, p).Device.UserCode, "alice")
 
 	var wg sync.WaitGroup
@@ -443,7 +453,7 @@ func TestSignIn_TwoTabsYieldOneCode(t *testing.T) {
 func TestSignIn_CancelDuringDevice(t *testing.T) {
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	userCode := tb.entry(t, p).Device.UserCode
 	r := tb.postForm(t, "/oauth/authorize/cancel", p, nil)
 	mustStatus(t, r, http.StatusSeeOther)
@@ -469,7 +479,7 @@ func TestSignIn_ApprovalAfterTheEntryEndedStoresNoCode(t *testing.T) {
 			})
 			tb := newTestBroker(t, withOAuth(""), withProvider(flow))
 			p := tb.startAuth(t)
-			mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+			mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 			done := make(chan struct{})
 			go func() { defer close(done); tb.waitPage(t, p) }()
 			<-entered
@@ -495,7 +505,7 @@ func TestSignIn_EntryOutlivesFifteenMinutesWhileTheDeviceCodeLives(t *testing.T)
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
 	tb.clock.Advance(14 * time.Minute)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	if got := tb.entry(t, p); !got.Expires.Equal(p.Created.Add(14*time.Minute + 15*time.Minute)) {
 		t.Fatalf("expires %v, want the device code's expiry %v", got.Expires, p.Created.Add(29*time.Minute))
 	}
@@ -541,7 +551,7 @@ func TestSignIn_HandOverDuringDeviceFlow(t *testing.T) {
 // pasteOn pastes a token on the entry's page and returns the entry afterwards.
 func (tb *testBroker) pasteOn(t *testing.T, p pendingAuth, token string) pendingAuth {
 	t.Helper()
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {token}}), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {token}}), p)
 	return tb.entry(t, p)
 }
 
@@ -642,7 +652,7 @@ func TestSignIn_BrokerWideFailureLimit(t *testing.T) {
 func TestSignIn_PasteOnlyOnTheChoosePage(t *testing.T) {
 	tb := githubBroker(t)
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	got := tb.pasteOn(t, p, tb.login(t, "bob"))
 	if got.Status != statusDevice || got.PasteFailures != 0 {
 		t.Fatalf("entry = %+v", got)
@@ -652,7 +662,7 @@ func TestSignIn_PasteOnlyOnTheChoosePage(t *testing.T) {
 func TestSignIn_StaticBrokerHasNoGitHub(t *testing.T) {
 	tb := newTestBroker(t, withOAuth(""))
 	p := tb.startAuth(t)
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/github", p, nil), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	if got := tb.entry(t, p); got.Status != statusChoose || got.Notice != noticeNoGitHub {
 		t.Fatalf("entry = %+v", got)
 	}
@@ -669,7 +679,7 @@ func TestSignIn_SecretsOnlyWhereIntended(t *testing.T) {
 	wrongToken := "wrong-" + token
 	collect(tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {wrongToken}}))
 	collect(tb.waitPage(t, p))
-	mustStatus(t, tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {token}}), http.StatusSeeOther)
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {token}}), p)
 	got := tb.entry(t, p)
 	done := tb.waitPage(t, p)
 	mustStatus(t, done, http.StatusOK)
