@@ -631,6 +631,48 @@ the code enforces, no more.
   even from a listed `Origin`: the list is for clients outside a browser that
   send an `Origin` header.
 
+### OAuth for the remote MCP
+
+With `PEERBUS_PUBLIC_URL` set the broker is the OAuth authorization server of
+its own `/mcp` (section 18 of the wire protocol, and the
+[guide](docs/integrations/remote-mcp.md#sign-in-with-oauth)).
+
+- **The audience is `/mcp`.** A token is issued for `<public URL>/mcp`. `/v2`
+  refuses it, so a host's OAuth token grants no streams, no signed sends and no
+  logout of a login token. `/mcp` takes it and login tokens.
+- **Tokens are hashed at rest.** Codes, access tokens and refresh tokens are
+  stored as SHA-256 hashes. A code lives 5 minutes and is used once, an access
+  token an hour and a refresh token 30 days. A refresh replaces the refresh
+  token. A replaced one presented again within 30 seconds is refused and changes
+  nothing (two refreshes that raced), and after that it **revokes the whole
+  grant**. A code redeemed twice revokes the grant issued from it, but only for
+  a request that proved the verifier.
+- **The sign-in page is the consent, every time.** The broker signs everyone in
+  through one GitHub OAuth app, so for each client the page names the client (a
+  name a client chose is labelled as not verified), shows the full address the
+  sign-in returns to and asks, with a CSRF field and a cookie bound to the
+  browser that started it. It has no script and a strict
+  `Content-Security-Policy`, and every client-supplied string is escaped, the
+  client name inside `<bdi>`.
+- **No automatic redirect to an `https` client before a user action.** Before the
+  user acts on the page the broker redirects automatically only to a loopback
+  address. An `https` redirect address is shown and reached by a click. It only
+  ever redirects to an address that matched one the client registered, and
+  every form answers a same-origin `303`.
+- **The device flow has a phishing limit, as `peerbus login` has.** A user who
+  types a code that someone else started gives that person a grant. The page
+  shows the client and the address, so read them.
+- **Client metadata documents are outbound requests.** A client may use a URL as
+  its id, and the broker fetches that URL when someone opens the authorize
+  address: a request to a public address chosen by that person, bounded (16 KiB,
+  5 s, no redirect, 30 a minute) and refused for a private or loopback address.
+  `PEERBUS_OAUTH_CIMD=off` turns it off.
+- **No secret in a log, an audit row or an error.** No code, token, verifier,
+  `state` or string a client chose is logged or audited.
+- **A grant follows its login.** It ends with the client's revocation, the
+  logout of the token it was pasted from, `peerbus token revoke`, the GitHub
+  re-check and a hand-over, and it is refused while the policy denies the login.
+
 ### The tiers
 
 The receiver, not the broker, decides the tier of each message. It computes it
@@ -885,6 +927,15 @@ set.
   receiver refuses for good (a permanent `4xx`) holds back the later ones
   until the webhook is disabled (20 consecutive failures over at least an
   hour, or a `410`); the messages stay in the log for `pull`.
+- **OAuth for the remote MCP keeps some state in memory and has whole-broker
+  limits.** Pending sign-ins and cached client metadata documents do not
+  survive a restart (a sign-in starts again). The rate limits (registration,
+  authorize, token, revoke, device starts, pastes) are for the whole broker, so
+  whoever can reach it can use them up and delay sign-ins and refreshes. A user
+  cannot list or revoke their own grants: the client, the operator, a logout of
+  the pasted token or the GitHub re-check can. Revoking the OAuth app on
+  github.com does not touch grants the broker issued. Browser-based MCP clients
+  are not supported (no CORS). The broker serves no OpenID Connect discovery.
 - **The remote MCP has fixed limits and sends unsigned only.** A request body
   has the limit of a `send`; a JSON-RPC batch has at most 32 members, and its
   members stop running once their replies reach 4 MiB. Its sends are unsigned:
@@ -940,6 +991,8 @@ and `PEERBUS_GITHUB_CLIENT_ID` is required.
 | `PEERBUS_WEBHOOK_KEY` | | 32-byte base64 key that seals webhook URLs and secrets; required when the allowlist is set (fatal otherwise) |
 | `PEERBUS_MCP` | `1` | serve the remote MCP at `/mcp`; `1`/`true`/`on` or `0`/`false`/`off`, in any case; any other value is fatal |
 | `PEERBUS_MCP_ALLOWED_ORIGINS` | | `Origin` values the remote MCP accepts, for clients outside a browser that send one (it answers no CORS preflight); empty refuses any `Origin` |
+| `PEERBUS_PUBLIC_URL` | | the broker's external base URL, `https` (or `http` on a loopback host for development), no query or fragment. Setting it turns on OAuth for the remote MCP: it is the issuer and `<it>/mcp` the resource. Anything else is fatal; with `PEERBUS_MCP=off` OAuth stays off |
+| `PEERBUS_OAUTH_CIMD` | `on` | `1`/`true`/`on` or `0`/`false`/`off`: let clients use a URL as their id and publish a metadata document there, which the broker fetches. Off refuses URL client ids. Any other value is fatal |
 
 At least one allowed org or user is required with the github provider.
 `PEERBUS_TOKENS` (v1) is a fatal error. The operator commands `peerbus token
