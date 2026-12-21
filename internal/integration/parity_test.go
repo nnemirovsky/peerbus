@@ -137,7 +137,12 @@ func TestParityMatrix(t *testing.T) {
 							rcfg.pins = map[string][]ssh.PublicKey{"alice": {key.pub}}
 							scfg.ssh = key
 						}
-						f := newFixture(t, opts...)
+						f := newFixture(t, append(opts, facadeFor(sf, rf)...)...)
+						// The facade is on only for a row with a surface that
+						// signs in through it: the others are the default
+						// deployment, the login-token /mcp and webhook rows
+						// among them.
+						f.wantFacade(t, usesFacade(sf) || usesFacade(rf))
 						r := rf.start(t, f.b, rcfg)
 						s := sf.start(t, f.b, scfg)
 						if k.prepare != nil {

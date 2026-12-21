@@ -4,7 +4,9 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/oauthtest"
@@ -277,24 +279,148 @@ func TestMCPFacade_WebhookAcrossRestarts(t *testing.T) {
 	waitUntil(t, "a delivery after the restart", func() bool { return len(rcv.requests()) > before })
 }
 
+// switchProvider is a static provider whose name a test can switch to
+// "github", as a deployment that changed its identity provider. It admits
+// every login.
+type switchProvider struct{ github atomic.Bool }
+
+func (p *switchProvider) Name() string {
+	if p.github.Load() {
+		return identity.ProviderGitHub
+	}
+	return identity.ProviderStatic
+}
+
+func (p *switchProvider) Allowed(identity.Identity) error { return nil }
+
+// TestMCPFacade_WebhookDisabledWithItsGrant: a webhook set through a facade
+// access token is bound to its grant, so whatever makes the grant unusable
+// disables it: a revocation, a policy that denies the login (403), another
+// provider, the grant's expiry, another public URL, and the grant row gone.
+// Once the worker has left nothing more is delivered.
 func TestMCPFacade_WebhookDisabledWithItsGrant(t *testing.T) {
-	tb := hookFacadeBroker(t)
-	rcv := newReceiver(t)
-	tb.runBackground(t)
+	var denied atomic.Bool
+	deny := stubProvider{name: identity.ProviderStatic, allowed: func(id identity.Identity) error {
+		if denied.Load() && id.Login == "alice" {
+			return identity.ErrNotAllowed
+		}
+		return nil
+	}}
+	switching := &switchProvider{}
+	tests := []struct {
+		name string
+		opts []brokerOption
+		// end makes the grant unusable and returns the broker that runs from
+		// then on; restore, when set, lifts what end did for bob's send once
+		// the webhook is disabled for good.
+		end     func(t *testing.T, tb *testBroker, grant store.Grant, stop func()) *testBroker
+		restore func()
+	}{
+		{"revoked", nil, func(t *testing.T, tb *testBroker, grant store.Grant, _ func()) *testBroker {
+			if ok, err := tb.store.RevokeGrant(grant.ID, store.RevokedClient); err != nil || !ok {
+				t.Fatalf("RevokeGrant: %v %v", ok, err)
+			}
+			return tb
+		}, nil},
+		{"the policy denies the login", []brokerOption{withProvider(deny)}, func(_ *testing.T, tb *testBroker, _ store.Grant, _ func()) *testBroker {
+			denied.Store(true)
+			return tb
+		}, nil},
+		{"another provider", []brokerOption{withProvider(switching)}, func(_ *testing.T, tb *testBroker, _ store.Grant, _ func()) *testBroker {
+			switching.github.Store(true)
+			return tb
+		}, func() { switching.github.Store(false) }},
+		{
+			"the grant expires",
+			[]brokerOption{withConfig(func(c *Config) { c.TokenTTL = time.Hour })},
+			func(_ *testing.T, tb *testBroker, _ store.Grant, _ func()) *testBroker {
+				tb.clock.Advance(time.Hour + time.Second)
+				return tb
+			}, nil,
+		},
+		{"another public URL", nil, func(t *testing.T, tb *testBroker, _ store.Grant, stop func()) *testBroker {
+			stop()
+			again := newTestBroker(t, rebuiltFrom(tb), withLoopbackWebhooks(), withKeepAlive(shortKeepAlive),
+				withFastBackoff(), withOAuth("https://other.example"))
+			again.runBackground(t)
+			return again
+		}, nil},
+		{"the grant row is gone", nil, func(t *testing.T, tb *testBroker, grant store.Grant, _ func()) *testBroker {
+			db := rawDB(t, tb)
+			for _, q := range []string{`DELETE FROM oauth_tokens WHERE grant_id = ?`, `DELETE FROM oauth_grants WHERE id = ?`} {
+				if _, err := db.Exec(q, grant.ID); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			return tb
+		}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			denied.Store(false)
+			switching.github.Store(false)
+			tb := hookFacadeBroker(t, tt.opts...)
+			rcv := newReceiver(t)
+			stop := tb.runBackground(t)
+			in := tb.facadeSignIn(t)
+			grant := tb.grantOf(t, in.tokens.AccessToken)
+			tb.setFacadeHook(t, in.tokens.AccessToken, rcv.hookURL())
+			tb.mailTo(t, "one")
+			rcv.waitRequests(t, 1)
+
+			tb = tt.end(t, tb, grant, stop)
+			waitUntil(t, "the webhook to be disabled", func() bool {
+				return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero()
+			})
+			if got := tb.hookRow(t, "alice", "laptop").DisabledReason; got != reasonTokenGone {
+				t.Errorf("disabled reason = %q", got)
+			}
+			key := store.SessionKey{Login: "alice", Name: "laptop"}
+			waitUntil(t, "the sink to go", func() bool { return tb.svc.hub.sink(key) == "" })
+			// The worker has returned, so nothing can post what comes next.
+			waitWorkersGone(t, tb)
+			if tt.restore != nil {
+				tt.restore()
+			}
+			tb.mailTo(t, "two")
+			if n := len(rcv.requests()); n != 1 {
+				t.Errorf("%d deliveries, want the one before the grant stopped", n)
+			}
+		})
+	}
+}
+
+// TestRecheckGrant_AnotherLogin: a caller whose grant names another login
+// than the one it was held for is refused, for a webhook owner and for an
+// access token alike. Nothing of the API makes such a caller: the check is
+// the last fence of recheckGrant.
+func TestRecheckGrant_AnotherLogin(t *testing.T) {
+	tb := newTestBroker(t, withOAuth(""))
 	in := tb.facadeSignIn(t)
 	grant := tb.grantOf(t, in.tokens.AccessToken)
-	tb.setFacadeHook(t, in.tokens.AccessToken, rcv.hookURL())
-	tb.mailTo(t, "one")
-	rcv.waitRequests(t, 1)
+	hash := identity.HashToken(in.tokens.AccessToken)
 
-	if ok, err := tb.store.RevokeGrant(grant.ID, store.RevokedClient); err != nil || !ok {
-		t.Fatalf("RevokeGrant: %v %v", ok, err)
+	for name, caller := range map[string]Caller{
+		"webhook owner": {Login: "bob", TokenHash: ownerPrefix + grant.ID, Grant: grant.ID},
+		"access token":  {Login: "bob", TokenHash: hash, Grant: grant.ID},
+	} {
+		err := tb.svc.recheckGrant(caller)
+		if !wire.IsCode(err, wire.CodeUnauthorized) || !strings.Contains(err.Error(), "another login") {
+			t.Errorf("%s: recheckGrant = %v, want unauthorized for another login", name, err)
+		}
+		caller.Login = "alice"
+		if err := tb.svc.recheckGrant(caller); err != nil {
+			t.Errorf("%s: the right login: %v", name, err)
+		}
 	}
-	waitUntil(t, "the webhook to be disabled", func() bool {
-		return !tb.hookRow(t, "alice", "laptop").Disabled.IsZero()
-	})
-	tb.mailTo(t, "two")
-	if n := len(rcv.requests()); n != 1 {
-		t.Errorf("%d deliveries, want the one before the revocation", n)
+	// An access token checked for another grant than its own.
+	err := tb.svc.recheckGrant(Caller{Login: "alice", TokenHash: hash, Grant: "pbgr_other"})
+	if !wire.IsCode(err, wire.CodeUnauthorized) || !strings.Contains(err.Error(), "another grant") {
+		t.Errorf("recheckGrant of another grant = %v", err)
+	}
+	// A webhook owner whose grant row is gone.
+	err = tb.svc.recheckGrant(Caller{Login: "alice", TokenHash: ownerPrefix + "pbgr_gone", Grant: "pbgr_gone"})
+	if !wire.IsCode(err, wire.CodeUnauthorized) || !strings.Contains(err.Error(), "grant is gone") {
+		t.Errorf("recheckGrant of a gone grant = %v", err)
 	}
 }

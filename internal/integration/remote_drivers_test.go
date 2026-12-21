@@ -321,7 +321,7 @@ type mcpDriver struct {
 // mcpFactory is the remote MCP in the classic shape (initialize) or the
 // stateless one (per-request _meta), with the login token or, when facade is
 // set, with the tokens of an OAuth sign-in (the broker must run with
-// WithOAuth).
+// WithOAuth: see facadeFor).
 func mcpFactory(name string, stateless, facade bool) factory {
 	return factory{name: name, start: func(t testing.TB, b *brokertest.Broker, cfg driverConfig) Driver {
 		return startMCP(t, b, cfg, name, stateless, facade)
@@ -335,6 +335,12 @@ var (
 	mcpOAuthStatelessFactory = mcpFactory("mcp-oauth-stateless", true, true)
 	remoteFactories          = []factory{mcpClassicFactory, mcpStatelessFactory, mcpOAuthClassicFactory, mcpOAuthStatelessFactory}
 )
+
+// usesFacade reports whether f signs in through the OAuth facade, which the
+// broker of its row must run (facadeFor).
+func usesFacade(f factory) bool {
+	return f.name == mcpOAuthClassicFactory.name || f.name == mcpOAuthStatelessFactory.name
+}
 
 // isRemote reports whether f is a surface of the remote MCP, whatever its
 // shape and its way to sign in.

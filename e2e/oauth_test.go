@@ -192,8 +192,13 @@ func TestOAuthGitHubDeviceFlow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
 	defer cancel()
 	a, err := denied.Authorize(ctx, oauthtest.GitHub(func(code string) { gh.Approve(code, "mallory") }))
-	if err == nil && a.Code != "" {
-		t.Fatalf("a member of another organization got the code %q", a.Code)
+	// The policy refuses the account: the denied page, then access_denied at
+	// the client, and no code.
+	if err != nil {
+		t.Fatalf("the sign-in of a member of another organization: %v", err)
+	}
+	if a.ErrorCode != oauth.CodeAccessDenied || a.Code != "" {
+		t.Fatalf("a member of another organization: error %q, code %q; want access_denied and no code", a.ErrorCode, a.Code)
 	}
 }
 

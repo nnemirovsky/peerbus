@@ -422,7 +422,8 @@ func TestPushScenarioWebhookStandardFormatAndTest(t *testing.T) {
 func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
 	for _, rf := range append([]factory{webhookFactory}, remoteFactories...) {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			alice := sender(t, f)
 			r := bobSession(t, f, rf, "recv")
 			mustSubscribe(t, r, scenarioTopic, "")
@@ -458,7 +459,8 @@ func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
 func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
 	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			alice := sender(t, f)
 			r := bobSession(t, f, rf, "recv").(*mcpDriver)
 			if err := alice.Direct("bob/recv", text("once")); err != nil {
@@ -480,7 +482,8 @@ func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
 func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
 	for _, sf := range remoteFactories {
 		t.Run(sf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(sf)...)
+			f.wantFacade(t, usesFacade(sf))
 			s := sf.start(t, f.b, driverConfig{login: "alice", session: "send"})
 			r := apiFactory.start(t, f.b, driverConfig{login: "bob", session: "recv"})
 			if err := s.Direct("bob/recv", text("from the remote mcp")); err != nil {
@@ -500,7 +503,8 @@ func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
 func TestPushScenarioRemoteMCPStopsWithTheToken(t *testing.T) {
 	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
 			if err := d.Post(scenarioTopic, text("before")); err != nil {
 				t.Fatalf("a post before the revocation: %v", err)
@@ -557,7 +561,8 @@ func quietFor(t *testing.T, window time.Duration, what string, count func() int)
 func TestPushScenarioOAuthDriverRefreshesAnExpiredToken(t *testing.T) {
 	for _, rf := range []factory{mcpOAuthClassicFactory, mcpOAuthStatelessFactory} {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
 			before := d.oc.Tokens().AccessToken
 			f.b.Advance(2 * time.Hour)

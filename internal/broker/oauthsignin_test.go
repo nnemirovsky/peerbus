@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -254,13 +253,8 @@ func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
 	p := tb.startAuth(t)
 	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 
-	first := make(chan reply, 1)
-	go func() { first <- tb.waitPage(t, p) }()
-	select {
-	case <-entered:
-	case <-time.After(signinTimeout):
-		t.Fatal("the poll did not start")
-	}
+	first := tb.goWaitPage(p)
+	awaitSignal(t, entered, "the poll")
 	// Another tab loads the page while the poll is in flight: it shows the
 	// wait page and polls nothing.
 	r := tb.waitPage(t, p)
@@ -272,11 +266,7 @@ func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
 		t.Fatalf("%d polls, want 1", polls.Load())
 	}
 	close(release)
-	select {
-	case <-first:
-	case <-time.After(signinTimeout):
-		t.Fatal("the first load did not return")
-	}
+	mustStatus(t, await(t, first, "the first load"), http.StatusOK)
 	got := tb.entry(t, p)
 	if got.Status != statusApproved || got.Login != "carol" || got.Code == "" {
 		t.Fatalf("entry = %+v, want approved for carol", got)
@@ -339,7 +329,7 @@ func TestSignIn_CancelledRequestDoesNotLoseTheApproval(t *testing.T) {
 		t.Fatal("the poll did not start")
 	}
 	cancel() // the tab is closed
-	<-done
+	awaitSignal(t, done, "the cancelled request")
 	close(release)
 	waitUntil(t, "the approval", func() bool { return tb.entry(t, p).Status == statusApproved })
 	if ctxEnded.Load() {
@@ -424,15 +414,13 @@ func TestSignIn_TwoTabsYieldOneCode(t *testing.T) {
 	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
 	tb.gh.Approve(tb.entry(t, p).Device.UserCode, "alice")
 
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			tb.waitPage(t, p)
-		}()
+	loads := make([]<-chan answered, 8)
+	for i := range loads {
+		loads[i] = tb.goWaitPage(p)
 	}
-	wg.Wait()
+	for _, load := range loads {
+		mustStatus(t, await(t, load, "a load of the wait page"), http.StatusOK)
+	}
 	got := tb.entry(t, p)
 	if got.Status != statusApproved {
 		t.Fatalf("entry = %+v", got)
@@ -480,16 +468,15 @@ func TestSignIn_ApprovalAfterTheEntryEndedStoresNoCode(t *testing.T) {
 			tb := newTestBroker(t, withOAuth(""), withProvider(flow))
 			p := tb.startAuth(t)
 			mustSeeWait(t, tb.postForm(t, "/oauth/authorize/github", p, nil), p)
-			done := make(chan struct{})
-			go func() { defer close(done); tb.waitPage(t, p) }()
-			<-entered
+			done := tb.goWaitPage(p)
+			awaitSignal(t, entered, "the poll")
 			if how == "cancelled" {
 				mustStatus(t, tb.postForm(t, "/oauth/authorize/cancel", p, nil), http.StatusSeeOther)
 			} else {
 				tb.clock.Advance(pendingMaxLife + time.Second)
 			}
 			close(release)
-			<-done
+			await(t, done, "the load that polled")
 			// The login was approved and is recorded; no code is left.
 			if _, err := tb.store.GetIdentity("carol"); err != nil {
 				t.Errorf("the login was not recorded: %v", err)
