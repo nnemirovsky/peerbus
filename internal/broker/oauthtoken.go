@@ -253,3 +253,72 @@ func (s *Service) tokenError(err error) *oauth.Error {
 	s.log.Error("oauth token request failed", "err", err)
 	return oauth.NewError(oauth.CodeServerError, descServer)
 }
+
+// serveRevoke answers POST /oauth/revoke (RFC 7009): the grant of the access
+// or refresh token is revoked when the token was issued to the client_id that
+// asks. The answer is 200 with an empty body whatever the token was (unknown,
+// already revoked, another client's), so the endpoint tells nothing about
+// which tokens exist. token_type_hint is read and ignored, as the RFC allows:
+// a token is looked up among both kinds.
+func (a *api) serveRevoke(w http.ResponseWriter, r *http.Request) {
+	if !a.allowOAuthMethod(w, r, http.MethodPost) {
+		return
+	}
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != formContentType {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the Content-Type must be "+formContentType), 0)
+		return
+	}
+	s := a.s
+	if ok, retry := s.revocations.take(s.now()); !ok {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeTemporarilyUnavailable, descBusy), retry)
+		return
+	}
+	body, err := a.readBody(w, r, formBodyLimit)
+	if err != nil {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body could not be read"), 0)
+		return
+	}
+	// The error of ParseQuery quotes its input, so it is never shown.
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeInvalidRequest, "the request body is not a form"), 0)
+		return
+	}
+	req, oerr := oauth.ParseRevoke(form)
+	if oerr != nil {
+		a.writeOAuthError(w, oerr, 0)
+		return
+	}
+	if err := s.revokeFacadeToken(req); err != nil {
+		s.log.Error("oauth revocation failed", "err", err)
+		a.writeOAuthError(w, oauth.NewError(oauth.CodeServerError, descServer), 0)
+		return
+	}
+	w.Header().Set("Content-Length", "0")
+	noStore(w.Header())
+	w.WriteHeader(http.StatusOK)
+}
+
+// revokeFacadeToken revokes the grant the token belongs to when its client is
+// the one named. A token that is unknown, or belongs to another client, is
+// left alone and is no error.
+func (s *Service) revokeFacadeToken(req oauth.RevokeRequest) error {
+	_, grant, err := s.store.LookupFacadeToken(identity.HashToken(req.Token))
+	if errors.Is(err, store.ErrUnknownToken) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if grant.ClientID != req.ClientID {
+		return nil
+	}
+	revoked, err := s.store.RevokeGrant(grant.ID, store.RevokedClient)
+	if err != nil {
+		return err
+	}
+	if revoked {
+		s.auditGrantRevoked(grant, store.RevokedClient)
+	}
+	return nil
+}

@@ -64,6 +64,8 @@ type Service struct {
 	// tokenFailures limits the failed requests to POST /oauth/token, over
 	// all callers. A success refunds its token.
 	tokenFailures *bucket
+	// revocations limits POST /oauth/revoke, over all callers.
+	revocations *bucket
 	// maxGrants is the number of live grants a login keeps.
 	maxGrants int
 	// pending holds the authorizations that wait for a sign-in.
@@ -274,6 +276,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
 	s.pasteFailures = newBucket(pasteBrokerLimit, pasteBrokerWindow, s.now())
 	s.tokenFailures = newBucket(tokenFailureLimit, tokenFailureWindow, s.now())
+	s.revocations = newBucket(revokeLimit, revokeWindow, s.now())
 	s.cimd.init(s.now(), s.webhooks.resolver)
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)

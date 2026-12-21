@@ -326,8 +326,8 @@ func TestSweep_StoreFailure(t *testing.T) {
 	if !errors.Is(err, store.ErrClosed) {
 		t.Fatalf("Sweep on a closed store = %v, want ErrClosed", err)
 	}
-	if n := strings.Count(err.Error(), "sweep: "); n != 4 {
-		t.Errorf("the error names %d failed steps, want 4: %v", n, err)
+	if n := strings.Count(err.Error(), "sweep: "); n != 5 {
+		t.Errorf("the error names %d failed steps, want 5: %v", n, err)
 	}
 }
 

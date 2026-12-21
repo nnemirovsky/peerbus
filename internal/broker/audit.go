@@ -287,11 +287,14 @@ func (s *Service) recordHandover(h store.Handover, provider string) {
 		reason = reasonProviderChanged
 	}
 	s.auditEvent(tokenRevokeEvent{Login: h.Previous.Login, Reason: reason})
+	if h.Grants > 0 {
+		s.auditEvent(oauthRevokeEvent{Login: h.Previous.Login, Reason: reason, Grants: h.Grants})
+	}
 	for _, session := range h.Sessions {
 		s.auditEvent(sessionDeleteEvent{Session: session.Peer(), Reason: reason})
 	}
 	s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
-		"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
+		"tokens_deleted", h.Tokens, "grants_deleted", h.Grants, "sessions_deleted", len(h.Sessions))
 }
 
 // AuditMigration records in the audit log, through appender, that the

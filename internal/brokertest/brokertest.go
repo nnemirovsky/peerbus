@@ -64,6 +64,7 @@ type options struct {
 	pageBytes     int
 	hookBackoff   time.Duration
 	oauth         bool
+	service       []broker.Option
 }
 
 // Option configures the broker New builds.
@@ -137,6 +138,13 @@ func WithDeliveryBackoff(d time.Duration) Option {
 // and is the same after a Restart.
 func WithOAuth() Option {
 	return func(o *options) { o.oauth = true }
+}
+
+// WithServiceOptions passes options to broker.NewService, after the ones the
+// harness sets: a test injects what the service takes (a client metadata
+// document fetcher that reaches a loopback server, for one).
+func WithServiceOptions(opts ...broker.Option) Option {
+	return func(o *options) { o.service = append(o.service, opts...) }
 }
 
 // logBuffer collects the log of the broker.
@@ -283,11 +291,12 @@ func (b *Broker) start() {
 	if b.opts.oauth {
 		cfg.PublicURL = "http://" + b.addr
 	}
-	svc, err := broker.NewService(cfg, b.store, provider, b.appender,
+	svc, err := broker.NewService(cfg, b.store, provider, b.appender, append([]broker.Option{
 		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
 		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
 		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver),
-		broker.WithDeliveryBackoff(b.opts.hookBackoff))
+		broker.WithDeliveryBackoff(b.opts.hookBackoff),
+	}, b.opts.service...)...)
 	if err != nil {
 		_ = ln.Close()
 		b.t.Fatalf("brokertest: the service: %v", err)

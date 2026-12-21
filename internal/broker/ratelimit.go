@@ -24,6 +24,9 @@ const (
 	// budget up.
 	tokenFailureLimit  = 300
 	tokenFailureWindow = time.Minute
+	// revokeLimit bounds POST /oauth/revoke, whatever its answer.
+	revokeLimit  = 300
+	revokeWindow = time.Minute
 )
 
 // limitKey names one bucket of the send limit: the messages one peer posts

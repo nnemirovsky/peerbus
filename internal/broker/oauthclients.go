@@ -148,6 +148,25 @@ func (c *documentCache) put(id string, doc oauth.ClientDocument, fresh time.Time
 	}
 }
 
+// prune drops the documents that are not fresh at now. A stale document is
+// only ever replaced by a fetch, so without this a client nobody opens again
+// would keep its entry until the cap pushes it out.
+func (c *documentCache) prune(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.order == nil {
+		return
+	}
+	for el := c.order.Back(); el != nil; {
+		prev := el.Prev()
+		if entry := el.Value.(*cachedDocument); !now.Before(entry.fresh) {
+			delete(c.entries, entry.id)
+			c.order.Remove(el)
+		}
+		el = prev
+	}
+}
+
 // has reports whether a document of id is cached, fresh or not.
 func (c *documentCache) has(id string) bool {
 	c.mu.Lock()

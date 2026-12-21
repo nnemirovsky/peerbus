@@ -19,6 +19,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/cli"
+	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -107,9 +108,14 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 	if err != nil {
 		return tokenFailed(stderr, err)
 	}
+	grants, err := st.ListGrants(id.Login)
+	if err != nil {
+		return tokenFailed(stderr, err)
+	}
 	_, _ = fmt.Fprintf(stdout, "login %s, provider %s, admitted via %s\n", id.Login, id.Provider, id.Via)
 	if len(tokens) == 0 {
 		_, _ = fmt.Fprintln(stdout, "no tokens")
+		listGrants(stdout, grants)
 		return cli.ExitOK
 	}
 	now := time.Now()
@@ -133,7 +139,19 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 	if err := tw.Flush(); err != nil {
 		return tokenFailed(stderr, err)
 	}
+	listGrants(stdout, grants)
 	return cli.ExitOK
+}
+
+// listGrants prints one line per live OAuth grant of the remote MCP: the
+// grant id, the client and its name, and when it was made and ends. The name
+// is a string the client chose, so it goes through framing.Field.
+func listGrants(stdout io.Writer, grants []store.Grant) {
+	for _, g := range grants {
+		_, _ = fmt.Fprintf(stdout, "oauth  %s  client %s %q  created %s  expires %s\n",
+			g.ID, g.ClientID, framing.Field(g.ClientName),
+			g.Created.Format(time.RFC3339), g.Expires.Format(time.RFC3339))
+	}
 }
 
 // shortHash returns the start of a token hash, enough to tell two rows
@@ -149,7 +167,7 @@ func shortHash(hash string) string {
 // the static configuration are left alone: the configuration is
 // authoritative and the next start of the broker would bring a revoked one
 // back. When they are all the login has, the command revokes nothing and
-// exits 1.
+// exits 1 (a revoked grant counts as something revoked).
 func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) int {
 	result, err := st.RevokeTokensFor(id.Login)
 	if err != nil {
@@ -157,7 +175,9 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 	}
 	revoked, static := result.Tokens, result.SkippedStatic
 	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", revoked, id.Login)
-	if revoked > 0 {
+	_, _ = fmt.Fprintf(stdout, "revoked %d OAuth grant(s) of %s and deleted %d unused authorization code(s)\n",
+		result.Grants, id.Login, result.Codes)
+	if revoked+result.Grants > 0 {
 		_, _ = fmt.Fprintln(stdout, "a running broker refuses them from the next request on "+
 			"and ends their event streams within one keep-alive interval")
 	}
@@ -167,7 +187,7 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 	_, _ = fmt.Fprintf(stderr, "peerbus: token: %d static token(s) of %s were not revoked: "+
 		"they are controlled by %s. Remove the login from that list and restart the broker.\n",
 		static, id.Login, broker.EnvStaticTokens)
-	if revoked == 0 {
+	if revoked == 0 && result.Grants == 0 {
 		return cli.ExitFailed
 	}
 	return cli.ExitOK

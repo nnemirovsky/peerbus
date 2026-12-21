@@ -424,13 +424,17 @@ func (s *Service) Logout(caller Caller) error {
 		return wire.Unsupported("a static token cannot be revoked by a logout: " +
 			"it stays valid until it is removed from " + EnvStaticTokens)
 	}
-	if _, err := s.store.RevokeToken(caller.TokenHash); err != nil {
+	grants, err := s.store.RevokeToken(caller.TokenHash)
+	if err != nil {
 		if errors.Is(err, store.ErrUnknownToken) {
 			return wire.Unauthorized("unknown token")
 		}
 		return fmt.Errorf("logout: %w", err)
 	}
 	s.auditEvent(tokenRevokeEvent{Login: caller.Login, Reason: reasonLogout})
+	if grants > 0 {
+		s.auditEvent(oauthRevokeEvent{Login: caller.Login, Reason: reasonLogout, Grants: grants})
+	}
 	s.log.Info("logout", "login", caller.Login)
 	return nil
 }
