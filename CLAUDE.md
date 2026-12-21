@@ -38,6 +38,15 @@ before changing behaviour. Do not duplicate the protocol here.
   (`IsCode` matches one), and every constant both sides of the API need (the
   paths, the header values, the limits, `DefaultSource`, the `from` words).
   A value the broker and a client must agree on is defined here, once.
+- `internal/oauth` — the pure protocol pieces of the OAuth facade of the remote
+  MCP (no I/O, no state): `ValidPublicURL` and `CanonicalResource`,
+  `ValidateRedirectURI` and `MatchRedirect` (RFC 8252 loopback ports), the S256
+  PKCE checks, `ValidScope` and `ValidClientName`, the parsers of the
+  registration, authorization, token and revocation requests, the metadata
+  documents (`NewProtectedResource`, `NewAuthorizationServer`), `Error` and the
+  codes, `AppendQuery`, and the client ID metadata document rules
+  (`ValidCIMDClientID`, `ParseClientDocument`, `CacheLifetime`). No error of it
+  quotes its input: a value may hold a code, a token or a verifier.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
   -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
   `Dev`, the version of an unstamped build) and the launch variables the CLI
@@ -147,7 +156,7 @@ before changing behaviour. Do not duplicate the protocol here.
   branches on.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
-Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
+Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
 `mcp`, `framing`, `trust`, `webhook`, `version` ← `broker`; `framing`, `wire`,
