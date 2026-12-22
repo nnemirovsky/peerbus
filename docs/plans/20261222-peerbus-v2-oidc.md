@@ -605,9 +605,9 @@ Commit: `docs: final pass for the oidc provider`
 - Modify: `README.md`, `CLAUDE.md`, `docs/wire-protocol.md`, `docs/integrations/*.md`, `skills/*/SKILL.md` where they drifted
 - Move: `docs/plans/20261222-peerbus-v2-oidc.md` to `docs/plans/completed/`
 
-- [ ] re-read README, CLAUDE.md, the wire spec sections 1, 8, 12, 13, 14 and 18, the guides and both skills against the final code (variables, defaults, flags, routes, lifetimes, limits, error codes, reasons, the hand-check results); fix drift from review rounds
-- [ ] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/... ./internal/oidc/...`
-- [ ] move this plan to `docs/plans/completed/`
+- [x] re-read README, CLAUDE.md, the wire spec sections 1, 8, 12, 13, 14 and 18, the guides and both skills against the final code (variables, defaults, flags, routes, lifetimes, limits, error codes, reasons, the hand-check results); fix drift from review rounds
+- [x] run `go generate ./... && go test -race -count=1 ./cmd/peerbus/... ./internal/claudeplugin/... ./internal/oidc/...`
+- [x] move this plan to `docs/plans/completed/`
 
 ## Post-Completion
 

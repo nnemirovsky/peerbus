@@ -137,11 +137,11 @@ func asDiscoveryError(err error, target **DiscoveryError) bool {
 }
 
 func TestParseDiscoveryHTTPLoopbackIssuer(t *testing.T) {
-	issuer := "http://127.0.0.1:9000/dex"
+	issuer := "http://127.0.0.1:9000/idp"
 	doc := map[string]any{
 		"issuer":                                issuer,
 		"authorization_endpoint":                issuer + "/auth",
-		"token_endpoint":                        "http://127.0.0.1:9000/dex/token",
+		"token_endpoint":                        "http://127.0.0.1:9000/idp/token",
 		"jwks_uri":                              "https://keys.example/jwks",
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},

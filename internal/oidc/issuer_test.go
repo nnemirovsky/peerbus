@@ -12,7 +12,7 @@ func TestValidIssuer(t *testing.T) {
 		"https://idp.example/realms/main",
 		"https://idp.example:8443/tenant/v2.0",
 		"http://127.0.0.1:9000",
-		"http://localhost:9000/dex",
+		"http://localhost:9000/idp",
 		"http://[::1]:9000",
 	}
 	for _, in := range good {

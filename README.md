@@ -698,6 +698,9 @@ its own `/mcp` (section 18 of the wire protocol, and the
   address. An `https` redirect address is shown and reached by a click. It only
   ever redirects to an address that matched one the client registered, and
   every form answers a same-origin `303`.
+  On an OIDC broker the choose page's `form-action` also names the origin of the
+  issuer's authorization endpoint, because the sign-in form ends in a redirect
+  to the issuer and Chromium checks that redirect against it.
 - **The device flow has a phishing limit, as `peerbus login` has.** A user who
   types a code that someone else started gives that person a grant. The page
   shows the client and the address, so read them.
