@@ -1,4 +1,11 @@
-# :satellite: peerbus — Agent-Agnostic Durable Message Bus
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/logo-dark.svg">
+    <img src="assets/logo/logo-light.svg" alt="peerbus" height="72">
+  </picture>
+</h1>
+
+**Agent-agnostic durable message bus**
 
 [![Tests](https://github.com/nnemirovsky/peerbus/actions/workflows/test.yml/badge.svg)](https://github.com/nnemirovsky/peerbus/actions/workflows/test.yml)
 [![Lint](https://github.com/nnemirovsky/peerbus/actions/workflows/lint.yml/badge.svg)](https://github.com/nnemirovsky/peerbus/actions/workflows/lint.yml)
