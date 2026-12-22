@@ -41,6 +41,7 @@ func TestValidClientName(t *testing.T) {
 		{"U+200B", "a\u200bb", false},
 		{"a zero-width joiner", "a\u200db", false},
 		{"invalid UTF-8", "a\xffb", false},
+		{"U+FFFD", "a\ufffdb", false},
 	}
 	for _, c := range cases {
 		if got := ValidClientName(c.in); got != c.ok {
@@ -103,6 +104,9 @@ func TestParseRegistration(t *testing.T) {
 		{"javascript redirect", `{"redirect_uris":["javascript:alert(1)"]}`, want{code: CodeInvalidRedirectURI}},
 		{"http non-loopback redirect", `{"redirect_uris":["http://x.example/cb"]}`, want{code: CodeInvalidRedirectURI}},
 		{"name with U+202E", `{` + ok + `,"client_name":"a` + "\u202e" + `b"}`, want{code: CodeInvalidClientMetadata}},
+		{"name with an invalid byte", `{` + ok + `,"client_name":"a` + "\xff" + `b"}`, want{code: CodeInvalidClientMetadata}},
+		{"name with a lone surrogate escape", `{` + ok + `,"client_name":"a\ud800b"}`, want{code: CodeInvalidClientMetadata}},
+		{"an invalid byte in an ignored member", `{` + ok + `,"client_uri":"` + "\xff" + `"}`, want{code: CodeInvalidClientMetadata}},
 		{"name with an escaped newline", `{` + ok + `,"client_name":"a\nb"}`, want{code: CodeInvalidClientMetadata}},
 		{"name too long", `{` + ok + `,"client_name":"` + strings.Repeat("a", 101) + `"}`, want{code: CodeInvalidClientMetadata}},
 		{"empty name", `{` + ok + `,"client_name":""}`, want{code: CodeInvalidClientMetadata}},

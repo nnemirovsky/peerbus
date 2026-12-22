@@ -32,6 +32,8 @@ func TestValidPublicURL(t *testing.T) {
 		{"https://broker.example/./a", "", false},
 		{"https://broker.example/a%2Fb", "", false},
 		{"https://broker.example/a b", "", false},
+		{"https://broker.example/a;b", "", false},
+		{"https://broker.example/a;", "", false},
 		{"https://broker.example:0", "", false},
 		{"https://broker.example:99999", "", false},
 		{"https://broker.example:", "", false},

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // The bounds of a client ID metadata document.
@@ -28,7 +29,7 @@ const (
 // texts that a page may show: none holds anything of the document.
 var (
 	ErrDocumentSize       = errors.New("the document is too large")
-	ErrDocumentSyntax     = errors.New("the document is not a JSON object")
+	ErrDocumentSyntax     = errors.New("the document is not a JSON object in UTF-8")
 	ErrDocumentClientID   = errors.New("the document's client_id is not the address it was fetched from")
 	ErrDocumentName       = errors.New("the document has no valid client_name")
 	ErrDocumentRedirects  = errors.New("the document has no valid redirect_uris")
@@ -88,8 +89,10 @@ func ParseClientDocument(clientID string, body []byte) (ClientDocument, error) {
 	if len(body) > MaxDocumentBytes {
 		return ClientDocument{}, ErrDocumentSize
 	}
+	// encoding/json replaces invalid UTF-8 instead of refusing it, so the
+	// bytes are checked first: nothing of the document is taken rewritten.
 	var members map[string]json.RawMessage
-	if err := json.Unmarshal(body, &members); err != nil || members == nil {
+	if !utf8.Valid(body) || json.Unmarshal(body, &members) != nil || members == nil {
 		return ClientDocument{}, ErrDocumentSyntax
 	}
 	var id string

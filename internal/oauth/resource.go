@@ -96,7 +96,10 @@ func ValidPublicURL(raw string) (string, error) {
 }
 
 // cleanPath reports whether every segment of an absolute path is plain: no
-// "." or ".." segment, no empty one.
+// "." or ".." segment, no empty one, no control, space, non-ASCII byte or
+// percent sign, and no ";", which net/http drops from the Path of a cookie
+// (the sign-in cookie is set for a path under the public URL, and a cookie
+// with another path would never come back).
 func cleanPath(path string) bool {
 	for _, seg := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." {
@@ -104,7 +107,7 @@ func cleanPath(path string) bool {
 		}
 		for i := 0; i < len(seg); i++ {
 			c := seg[i]
-			if c <= 0x20 || c >= 0x7f || c == '%' {
+			if c <= 0x20 || c >= 0x7f || c == '%' || c == ';' {
 				return false
 			}
 		}

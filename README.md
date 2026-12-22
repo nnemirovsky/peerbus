@@ -998,7 +998,7 @@ and `PEERBUS_GITHUB_CLIENT_ID` is required.
 | `PEERBUS_WEBHOOK_KEY` | | 32-byte base64 key that seals webhook URLs and secrets; required when the allowlist is set (fatal otherwise) |
 | `PEERBUS_MCP` | `1` | serve the remote MCP at `/mcp`; `1`/`true`/`on` or `0`/`false`/`off`, in any case; any other value is fatal |
 | `PEERBUS_MCP_ALLOWED_ORIGINS` | | `Origin` values the remote MCP accepts, for clients outside a browser that send one (it answers no CORS preflight); empty refuses any `Origin` |
-| `PEERBUS_PUBLIC_URL` | | the broker's external base URL, `https` (or `http` on a loopback host for development), no query or fragment. Setting it turns on OAuth for the remote MCP: it is the issuer and `<it>/mcp` the resource. Anything else is fatal; with `PEERBUS_MCP=off` OAuth stays off |
+| `PEERBUS_PUBLIC_URL` | | the broker's external base URL, `https` (or `http` on a loopback host for development), no query or fragment, no `;` in the path. Setting it turns on OAuth for the remote MCP: it is the issuer and `<it>/mcp` the resource. Anything else is fatal; with `PEERBUS_MCP=off` OAuth stays off |
 | `PEERBUS_OAUTH_CIMD` | `on` | `1`/`true`/`on` or `0`/`false`/`off`: let clients use a URL as their id and publish a metadata document there, which the broker fetches. Off refuses URL client ids. Any other value is fatal |
 
 At least one allowed org or user is required with the github provider.

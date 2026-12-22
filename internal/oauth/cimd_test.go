@@ -70,6 +70,8 @@ func TestParseClientDocument(t *testing.T) {
 		{"client_id a number", `{"client_id":1,` + good + `}`, ErrDocumentClientID},
 		{"client_name missing", `{"client_id":"` + id + `","redirect_uris":["https://client.example/cb"]}`, ErrDocumentName},
 		{"client_name empty", `{"client_id":"` + id + `","client_name":"","redirect_uris":["https://client.example/cb"]}`, ErrDocumentName},
+		{"client_name with an invalid byte", `{"client_id":"` + id + `","client_name":"a` + "\xff" + `b","redirect_uris":["https://client.example/cb"]}`, ErrDocumentSyntax},
+		{"client_name with a lone surrogate escape", `{"client_id":"` + id + `","client_name":"a\udc00b","redirect_uris":["https://client.example/cb"]}`, ErrDocumentName},
 		{"client_name with U+202E", `{"client_id":"` + id + `","client_name":"a\u202eb","redirect_uris":["https://client.example/cb"]}`, ErrDocumentName},
 		{"client_name too long", `{"client_id":"` + id + `","client_name":"` + strings.Repeat("a", 101) + `","redirect_uris":["https://client.example/cb"]}`, ErrDocumentName},
 		{"private_key_jwt", `{"client_id":"` + id + `",` + good + `,"token_endpoint_auth_method":"private_key_jwt"}`, ErrDocumentAuthMethod},

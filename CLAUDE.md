@@ -256,7 +256,7 @@ else is fatal) and `PEERBUS_MCP_ALLOWED_ORIGINS` (the `Origin` values `/mcp`
 accepts; empty refuses any; no CORS preflight is answered, so the list is for
 clients outside a browser), `PEERBUS_PUBLIC_URL` (the external base URL: an
 absolute `https` URL, or `http` on a loopback host, no query, fragment or user
-info, canonicalized; it is the OAuth issuer, `<it>/mcp` the resource, setting it
+info, path segments plain (no `;`, which a cookie path drops), canonicalized; it is the OAuth issuer, `<it>/mcp` the resource, setting it
 turns the OAuth facade on while the remote MCP is on, anything else is fatal; the
 broker learns its URL from it only) and `PEERBUS_OAUTH_CIMD` (on by default,
 the same switch syntax as `PEERBUS_MCP`; off refuses URL client ids). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
@@ -717,8 +717,9 @@ launcher does.
   migration and needs a schema version.
 - **The authorize pages have no script and come from `html/template` only.**
   Every client-supplied value is escaped by the template (the client name in
-  `<bdi>`, refused when it holds a Cc or Cf character, and also Zl, Zp or only
-  spaces). Pages are kept fresh by `<meta http-equiv="refresh">`, bound to the
+  `<bdi>`, refused when it holds a Cc or Cf character, and also Zl, Zp, U+FFFD
+  or only spaces; a body that is not valid UTF-8 is refused before it is
+  decoded, because `encoding/json` would rewrite it). Pages are kept fresh by `<meta http-equiv="refresh">`, bound to the
   browser by a cookie and protected by a CSRF field, under a strict
   `Content-Security-Policy`.
 - **A webhook set through a facade token is owned by the grant**

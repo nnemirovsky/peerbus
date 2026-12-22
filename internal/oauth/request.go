@@ -76,10 +76,12 @@ func ValidScope(s string) bool {
 // character of the categories Cc and Cf (controls and format characters:
 // every line break but U+2028 and U+2029, the bidirectional controls U+200E,
 // U+200F, U+202A to U+202E and U+2066 to U+2069, U+061C, the zero-width
-// characters and the byte order mark) and none of the categories Zl and Zp
-// (U+2028 and U+2029, the line and the paragraph separator).
+// characters and the byte order mark), none of the categories Zl and Zp
+// (U+2028 and U+2029, the line and the paragraph separator) and no U+FFFD,
+// which a JSON decoder writes in place of what it could not read (an invalid
+// byte, a lone surrogate escape): a name is refused, never shown rewritten.
 func ValidClientName(name string) bool {
-	if !utf8.ValidString(name) {
+	if !utf8.ValidString(name) || strings.ContainsRune(name, utf8.RuneError) {
 		return false
 	}
 	n := utf8.RuneCountInString(name)
@@ -121,9 +123,11 @@ func ParseRegistration(body []byte) (Registration, *Error) {
 	if len(body) > MaxRegistrationBytes {
 		return reg, NewError(CodeInvalidClientMetadata, "the registration request is too large")
 	}
+	// encoding/json replaces invalid UTF-8 instead of refusing it, so the
+	// bytes are checked first: nothing of the request is taken rewritten.
 	var members map[string]json.RawMessage
-	if err := json.Unmarshal(body, &members); err != nil || members == nil {
-		return reg, NewError(CodeInvalidClientMetadata, "the registration request is not a JSON object")
+	if !utf8.Valid(body) || json.Unmarshal(body, &members) != nil || members == nil {
+		return reg, NewError(CodeInvalidClientMetadata, "the registration request is not a JSON object in UTF-8")
 	}
 	present := func(name string) (json.RawMessage, bool) {
 		raw, ok := members[name]

@@ -1781,7 +1781,7 @@ only method.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PEERBUS_PUBLIC_URL` | unset | the broker's external base URL. An absolute `https` URL, or `http` with a loopback host (`127.0.0.1`, `[::1]`, `localhost`) for development, with no query, fragment or user info. A trailing slash is dropped, scheme and host are lowercased and a default port is dropped. Anything else is fatal at start. It is the OAuth **issuer** and `<it>/mcp` is the **resource** |
+| `PEERBUS_PUBLIC_URL` | unset | the broker's external base URL. An absolute `https` URL, or `http` with a loopback host (`127.0.0.1`, `[::1]`, `localhost`) for development, with no query, fragment or user info. A path (a proxy that mounts the broker under a prefix) has plain segments: none empty, `.` or `..`, and no space, control or non-ASCII byte, `%` or `;` (a cookie path cannot hold one). A trailing slash is dropped, scheme and host are lowercased and a default port is dropped. Anything else is fatal at start. It is the OAuth **issuer** and `<it>/mcp` is the **resource** |
 | `PEERBUS_OAUTH_CIMD` | `on` | `1`/`true`/`on` or `0`/`false`/`off` in any case, anything else is fatal. `off` refuses URL client ids and advertises `client_id_metadata_document_supported: false` |
 
 OAuth is on when `PEERBUS_PUBLIC_URL` is set and the remote MCP is on. There
@@ -1906,7 +1906,7 @@ identified one of two ways.
 | Member | Rule |
 | --- | --- |
 | `redirect_uris` | required, 1 to 16 URIs (below) |
-| `client_name` | optional, 1 to 100 characters, valid UTF-8, no character of Unicode category Cc, Cf, Zl or Zp (controls, line and paragraph separators, bidi and other format characters), not only spaces. Otherwise `invalid_client_metadata` |
+| `client_name` | optional, 1 to 100 characters, valid UTF-8, no character of Unicode category Cc, Cf, Zl or Zp (controls, line and paragraph separators, bidi and other format characters), no U+FFFD (what a decoder writes for a lone surrogate escape), not only spaces. Otherwise `invalid_client_metadata`. A request body that is not valid UTF-8 is refused whole: a name is never taken rewritten |
 | `grant_types` | optional, a subset of `authorization_code` and `refresh_token`; checked, not kept: the answer always names both, because every exchange issues a refresh token |
 | `response_types` | optional, `["code"]` only |
 | `token_endpoint_auth_method` | optional, any value is answered as `none` |
