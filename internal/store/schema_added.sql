@@ -152,3 +152,34 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     revoked  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens (grant_id);
+
+-- The issuer's refresh token of an OIDC login, sealed by the broker. One row
+-- per login, written with the identity (Login, LoginWithCode) and deleted
+-- with it on a hand-over. id is the generation: a new login or a rotation
+-- writes a new one, and the broker binds it, with the provider and the
+-- subject, into the additional data of the seal, so a row never opens for
+-- another account.
+-- state: '' (normal), 'unanswered' (the last refresh request got no answer),
+-- 'stalled' (invalid_grant after an unanswered request: not refreshed again;
+-- revoked as recheck_stalled once state_at is 24 hours old).
+CREATE TABLE IF NOT EXISTS oidc_refresh (
+    login     TEXT PRIMARY KEY,
+    provider  TEXT NOT NULL,
+    subject   TEXT NOT NULL,
+    id        TEXT NOT NULL,
+    sealed    BLOB NOT NULL,
+    created   INTEGER NOT NULL,
+    refreshed INTEGER NOT NULL DEFAULT 0,
+    state     TEXT NOT NULL DEFAULT '',
+    state_at  INTEGER NOT NULL DEFAULT 0
+);
+
+-- A login name whose holder was released (the operator's token revoke, or a
+-- re-check that found the issuer gives the holder another name): the next
+-- login of another subject of the same issuer may take it over. Deleted when
+-- the name changes hands or the released subject logs in again.
+CREATE TABLE IF NOT EXISTS oidc_released (
+    login    TEXT PRIMARY KEY,
+    subject  TEXT NOT NULL,
+    released INTEGER NOT NULL
+);

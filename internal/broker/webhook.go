@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
@@ -35,7 +36,7 @@ type webhooks struct {
 	// is nil when the broker has none. on says that webhooks run: there is a
 	// key and an allowlist.
 	policy *webhook.Policy
-	key    *webhook.Key
+	key    *seal.Key
 	on     bool
 	// resolver is how the client looks host names up; nil means the system
 	// resolver.
@@ -46,7 +47,7 @@ type webhooks struct {
 }
 
 // init finishes the webhooks of a Service once its options have run.
-func (w *webhooks) init(policy *webhook.Policy, key *webhook.Key, now func() time.Time) {
+func (w *webhooks) init(policy *webhook.Policy, key *seal.Key, now func() time.Time) {
 	w.policy, w.key = policy, key
 	w.on = key != nil && !policy.Empty()
 	w.client = webhook.NewClient(policy, w.resolver)

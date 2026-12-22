@@ -180,6 +180,10 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", result.Tokens, id.Login)
 	_, _ = fmt.Fprintf(stdout, "revoked %d OAuth grant(s) of %s and deleted %d unused authorization code(s)\n",
 		result.Grants, id.Login, result.Codes)
+	if result.Released {
+		_, _ = fmt.Fprintf(stdout, "released the login name %s: another account of the issuer may take it over "+
+			"at its next login\n", id.Login)
+	}
 	if result.Tokens+result.Grants > 0 {
 		_, _ = fmt.Fprintln(stdout, "a running broker refuses them from the next request on "+
 			"and ends their event streams within one keep-alive interval")

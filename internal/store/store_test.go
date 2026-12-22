@@ -115,7 +115,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"Login": func() error {
-			_, _, _, err := s.Login(Identity{Login: "alice", Provider: "github"}, Token{Hash: "h1"})
+			_, _, _, err := s.Login(Identity{Login: "alice", Provider: "github"}, Token{Hash: "h1"}, nil, NameRule{})
 			return err
 		},
 		"LookupToken": func() error {
@@ -131,7 +131,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return err
 		},
 		"RevokeTokensOf": func() error {
-			_, err := s.RevokeTokensOf(Identity{Login: "alice", Provider: "github", Subject: "1"})
+			_, err := s.RevokeTokensOf(Identity{Login: "alice", Provider: "github", Subject: "1"}, RevokedLeftOrg, "")
 			return err
 		},
 		"ListTokens": func() error {
@@ -241,7 +241,7 @@ func nonAuditCalls(s *Store) map[string]func() error {
 			return s.TouchClient("c1", true)
 		},
 		"LoginWithCode": func() error {
-			_, _, _, err := s.LoginWithCode(Identity{Login: "alice", Provider: "github"}, testCode("k1"))
+			_, _, _, err := s.LoginWithCode(Identity{Login: "alice", Provider: "github"}, testCode("k1"), nil, NameRule{})
 			return err
 		},
 		"IssueCode": func() error {
@@ -278,6 +278,18 @@ func nonAuditCalls(s *Store) map[string]func() error {
 		},
 		"ListGrants": func() error {
 			_, err := s.ListGrants("alice")
+			return err
+		},
+		"ListRefresh": func() error {
+			_, err := s.ListRefresh(ProviderOIDC)
+			return err
+		},
+		"RotateRefresh": func() error {
+			return s.RotateRefresh(RefreshRow{Login: "alice", Provider: ProviderOIDC, Subject: "s", ID: "g1"},
+				RefreshUpdate{}, testEpoch)
+		},
+		"PruneRefresh": func() error {
+			_, err := s.PruneRefresh(testEpoch)
 			return err
 		},
 		"PruneOAuth": func() error {
@@ -403,6 +415,7 @@ func TestDatabaseErrors(t *testing.T) {
 	for _, table := range []string{
 		"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit", "replays", "retired_logs",
 		"webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens",
+		"oidc_refresh", "oidc_released",
 	} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
@@ -416,7 +429,7 @@ func TestDatabaseErrors(t *testing.T) {
 		ErrClosed, ErrAuditOnly, ErrUnknownIdentity, ErrUnknownToken,
 		ErrUnknownSession, ErrSessionExists, ErrUnknownLog, ErrIDConflict, ErrUnknownMessage,
 		ErrBuiltinSubscription, ErrForeignInbox, ErrBadSeq, ErrUnknownWebhook,
-		ErrUnknownClient, ErrUnknownGrant, ErrClientLimit, ErrGrantInvalid, ErrGrantRefused,
+		ErrUnknownClient, ErrUnknownGrant, ErrClientLimit, ErrGrantInvalid, ErrGrantRefused, ErrStale, ErrNameHeld,
 	}
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {

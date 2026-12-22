@@ -468,3 +468,49 @@ func TestTokenRevoke_Grants(t *testing.T) {
 		t.Errorf("second token revoke = exit %d with %q", code, out)
 	}
 }
+
+// TestTokenRevoke_OIDC: revoking an OIDC login deletes its stored refresh
+// token and releases its name, and says so.
+func TestTokenRevoke_OIDC(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "peerbus.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	alice := store.Identity{Login: "alice", Provider: store.ProviderOIDC, Subject: "https://idp.example#1", Via: "user"}
+	if _, _, _, err := st.Login(alice, store.Token{Hash: issuedHash("oidc"), Label: "login"},
+		&store.SealedRefresh{ID: "g1", Sealed: []byte("sealed")}, store.NameRule{}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	code, out, errb := run("token", "revoke", "--login", "alice", "--db", db)
+	if code != 0 || errb != "" {
+		t.Fatalf("token revoke exit %d (stdout=%q stderr=%q)", code, out, errb)
+	}
+	if !strings.Contains(out, "released the login name alice") {
+		t.Errorf("stdout = %q, want the release", out)
+	}
+	if st, err = store.Open(db); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if rows, err := st.ListRefresh(store.ProviderOIDC); err != nil || len(rows) != 0 {
+		t.Errorf("refresh rows after = %+v, %v, want none", rows, err)
+	}
+	// Another account of the issuer takes the name now.
+	bob := alice
+	bob.Subject = "https://idp.example#2"
+	if _, _, handover, err := st.Login(bob, store.Token{Hash: issuedHash("oidc-2"), Label: "login"},
+		nil, store.NameRule{Protect: "https://idp.example#"}); err != nil || handover == nil {
+		t.Errorf("Login of another account = %+v, %v, want a hand-over", handover, err)
+	}
+
+	// A GitHub login has nothing to release.
+	gh, _, _, _ := tokenDB(t)
+	if _, out, _ := run("token", "revoke", "--login", "alice", "--db", gh); strings.Contains(out, "released") {
+		t.Errorf("stdout = %q, a GitHub login released a name", out)
+	}
+}

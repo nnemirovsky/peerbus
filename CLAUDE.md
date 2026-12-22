@@ -146,14 +146,19 @@ before changing behaviour. Do not duplicate the protocol here.
   `Drainer` (stdio `bus_drain`), `AckDrainer` (stateless `bus_drain`),
   `MessageGetter`, `Webhooks`. `stateless.go` is the 2026-07-28 revision,
   which the stdio server never enables.
+- `internal/seal` — AES-256-GCM sealing at rest (`Key`, `ParseKey`, `Seal`,
+  `Open`, `ErrOpen`), a 32-byte key and additional data that binds a blob to
+  its owner. It imports nothing of this module. The webhook URL and secret
+  are sealed with it, and so is an OIDC login's refresh token.
 - `internal/webhook` — the delivery body (`Build`, `BuildTest`), the two
   signature formats (`github`, `standard`) as one `Signature` value checked by
   `NewSignature`, the secret rules (`ParseSecret`), the `Signer` a
   `Signature` makes from a secret that parses (the only way to sign), the
   destination policy
   (`PEERBUS_WEBHOOK_ALLOW`),
-  the guarded dialer and HTTP client, the sealing of URL and secret
-  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). The same
+  the guarded dialer and HTTP client and the classified errors
+  (`ErrorClass`); the sealing of URL and secret
+  (`PEERBUS_WEBHOOK_KEY`) is `internal/seal`. The same
   client makes the broker's fetch of a client metadata document of the OAuth
   facade: `PublicOnly` (any host name, the dialed address public global
   unicast only) and `Client.Get` (a `Response` of status, headers and body,
@@ -196,7 +201,7 @@ before changing behaviour. Do not duplicate the protocol here.
 Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `oauth`, go-jose ← `oidc`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
-`mcp`, `framing`, `trust`, `webhook`, `oauth`, `version` ← `broker`; `framing`, `wire`,
+`mcp`, `framing`, `trust`, `webhook`, `seal`, `oauth`, `version` ← `broker`; `framing`, `wire`,
 `version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
 `claudeplugin/gen`;
 `oauth`, `wire` ← `oauthtest`; `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←

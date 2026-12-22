@@ -283,9 +283,9 @@ func (s *Service) admit(id identity.Identity, code *store.Code) (admission, erro
 		err      error
 	)
 	if code != nil {
-		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code)
+		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code, nil, store.NameRule{})
 	} else {
-		out.Identity, out.Row, handover, err = s.store.Login(in, row)
+		out.Identity, out.Row, handover, err = s.store.Login(in, row, nil, store.NameRule{})
 	}
 	if err != nil {
 		return admission{}, err

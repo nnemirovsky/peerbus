@@ -76,13 +76,18 @@ func (s *Service) Sweep(now time.Time) error {
 		s.auditGrantRevoked(g, store.RevokedParentGone)
 	}
 
+	refresh, err := s.store.PruneRefresh(now)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("sweep: %w", err))
+	}
+
 	if oauthRows := pruned.Codes + pruned.Grants + pruned.Tokens + pruned.Clients; oauthRows > 0 {
 		s.log.Info("oauth sweep", "codes", pruned.Codes, "grants", pruned.Grants,
 			"tokens", pruned.Tokens, "clients", pruned.Clients)
 	}
-	if messages+len(topics)+len(sessions)+tokens > 0 {
+	if messages+len(topics)+len(sessions)+tokens+refresh > 0 {
 		s.log.Info("retention sweep", "messages", messages, "topics", len(topics),
-			"sessions", len(sessions), "tokens", tokens)
+			"sessions", len(sessions), "tokens", tokens, "refresh_tokens", refresh)
 	}
 	return errors.Join(errs...)
 }
@@ -148,7 +153,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		}
 	}
 	for _, id := range revoke {
-		result, err := s.store.RevokeTokensOf(storeIdentity(id))
+		result, err := s.store.RevokeTokensOf(storeIdentity(id), store.RevokedLeftOrg, "")
 		if errors.Is(err, store.ErrUnknownIdentity) {
 			continue
 		}

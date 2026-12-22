@@ -367,8 +367,9 @@ func checkCode(c Code) error {
 // authorization code of its sign-in, in one transaction, as Login does for a
 // token. The Login, Provider and Subject of code are ignored: the code
 // belongs to the account the identity row holds when the transaction ends,
-// and a hand-over in it deletes the former holder's codes and grants.
-func (s *Store) LoginWithCode(id Identity, code Code) (Identity, Code, *Handover, error) {
+// and a hand-over in it deletes the former holder's codes and grants. The
+// refresh row and the name rule are those of Login.
+func (s *Store) LoginWithCode(id Identity, code Code, refresh *SealedRefresh, names NameRule) (Identity, Code, *Handover, error) {
 	if err := s.ready(); err != nil {
 		return Identity{}, Code{}, nil, err
 	}
@@ -376,6 +377,9 @@ func (s *Store) LoginWithCode(id Identity, code Code) (Identity, Code, *Handover
 		return Identity{}, Code{}, nil, fmt.Errorf("login with code: login and provider are required")
 	}
 	if err := checkCode(code); err != nil {
+		return Identity{}, Code{}, nil, fmt.Errorf("login with code: %w", err)
+	}
+	if err := checkSealed(refresh); err != nil {
 		return Identity{}, Code{}, nil, fmt.Errorf("login with code: %w", err)
 	}
 	now := toNanos(s.now())
@@ -386,7 +390,7 @@ func (s *Store) LoginWithCode(id Identity, code Code) (Identity, Code, *Handover
 	)
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		stored, handover, err = upsertIdentity(tx, id, now)
+		stored, handover, err = loginTx(tx, id, names, refresh, now)
 		if err != nil {
 			return err
 		}

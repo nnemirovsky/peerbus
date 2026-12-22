@@ -11,6 +11,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/oauth"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -515,7 +516,7 @@ func (c Config) checkLimits() error {
 // allowlist needs a key, because a webhook URL and secret are never stored in
 // the clear. The policy of an empty list allows nothing; the key is nil
 // without one. An error names the variable and never repeats a value.
-func (c Config) webhookSetup() (*webhook.Policy, *webhook.Key, error) {
+func (c Config) webhookSetup() (*webhook.Policy, *seal.Key, error) {
 	policy, err := webhook.ParsePolicy(c.WebhookAllow)
 	if err != nil {
 		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookAllow, err)
@@ -527,7 +528,7 @@ func (c Config) webhookSetup() (*webhook.Policy, *webhook.Key, error) {
 		}
 		return policy, nil, nil
 	}
-	key, err := webhook.ParseKey(c.WebhookKey)
+	key, err := seal.ParseKey(c.WebhookKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookKey, err)
 	}
