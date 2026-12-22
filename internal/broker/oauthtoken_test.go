@@ -156,7 +156,7 @@ func TestToken_ExchangeAnswer(t *testing.T) {
 	}
 	access, _ := got["access_token"].(string)
 	refresh, _ := got["refresh_token"].(string)
-	if !strings.HasPrefix(access, "pbat_") || len(access) != 5+43 || !strings.HasPrefix(refresh, "pbrt_") || len(refresh) != 5+43 {
+	if !strings.HasPrefix(access, "pbat_") || len(access) != 5+43 || !strings.HasPrefix(refresh, "pbrt_") || len(refresh) != 5+22+1+43 {
 		t.Errorf("tokens do not have the shape: %d, %d characters", len(access), len(refresh))
 	}
 	if got["token_type"] != "Bearer" || got["expires_in"] != float64(3600) || got["scope"] != "bus" || len(got) != 5 {
@@ -393,6 +393,61 @@ func TestToken_RotatedTokenAfterTheGraceRevokesTheFamily(t *testing.T) {
 	wantOAuthError(t, err, http.StatusBadRequest, oauth.CodeInvalidGrant)
 	if want := `"event":"oauth_revoke","login":"alice","reason":"refresh_reuse","grant":"` + g.ID + `"`; !strings.Contains(tb.auditText(t), want) {
 		t.Errorf("no oauth_revoke row for refresh_reuse:\n%s", tb.auditText(t))
+	}
+}
+
+// TestToken_ReuseOfARefreshTokenPastTheRowBound: the thief of a refresh
+// token that used it first and rotated the grant past keepRotated has had
+// the stolen token's row deleted, and the client that presents it later
+// still revokes the grant: the token carries its grant's family.
+func TestToken_ReuseOfARefreshTokenPastTheRowBound(t *testing.T) {
+	tb := githubBroker(t)
+	c := tb.oauthClient(t)
+	first := tb.exchanged(t, c, tb.authorizeAs(t, c, "alice"))
+	ctx := testCtx(t)
+	grant := tb.grantOf(t, first.tokens.AccessToken)
+	refresh := first.tokens.RefreshToken
+	for range keepRotated + 1 {
+		next, err := c.Refresh(ctx, refresh, oauthtest.RefreshOptions{})
+		if err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+		refresh = next.RefreshToken
+	}
+	if _, _, err := tb.store.LookupFacadeToken(identity.HashToken(first.tokens.RefreshToken)); !errors.Is(err, store.ErrUnknownToken) {
+		t.Fatalf("the first refresh token still has its row: %v", err)
+	}
+	_, err := c.Refresh(ctx, first.tokens.RefreshToken, oauthtest.RefreshOptions{})
+	wantOAuthError(t, err, http.StatusBadRequest, oauth.CodeInvalidGrant)
+	g, err := tb.store.GetGrant(grant.ID)
+	if err != nil || g.Revoked.IsZero() || g.RevokedReason != store.RevokedRefreshReuse {
+		t.Fatalf("grant = %+v, %v, want it revoked for refresh_reuse", g, err)
+	}
+	_, err = c.Refresh(ctx, refresh, oauthtest.RefreshOptions{})
+	wantOAuthError(t, err, http.StatusBadRequest, oauth.CodeInvalidGrant)
+	if want := `"event":"oauth_revoke","login":"alice","reason":"refresh_reuse","grant":"` + g.ID + `"`; !strings.Contains(tb.auditText(t), want) {
+		t.Errorf("no oauth_revoke row for refresh_reuse:\n%s", tb.auditText(t))
+	}
+}
+
+func TestRefreshFamily(t *testing.T) {
+	family := strings.Repeat("A", 22)
+	random := strings.Repeat("b", 43)
+	for token, want := range map[string]bool{
+		refreshPrefix + family + familySep + random:           true,
+		refreshPrefix + family + familySep:                    true,
+		refreshPrefix + random:                                false,
+		refreshPrefix + family[:21] + familySep + random:      false,
+		refreshPrefix + family + "A" + familySep + random:     false,
+		refreshPrefix + "!" + family[1:] + familySep + random: false,
+		accessPrefix + family + familySep + random:            false,
+		family + familySep + random:                           false,
+		"":                                                    false,
+	} {
+		got, ok := refreshFamily(token)
+		if ok != want || (ok && got != family) {
+			t.Errorf("refreshFamily(%q) = %q, %v, want %v", token, got, ok, want)
+		}
 	}
 }
 

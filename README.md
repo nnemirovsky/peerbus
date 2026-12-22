@@ -646,7 +646,9 @@ its own `/mcp` (section 18 of the wire protocol, and the
   token an hour and a refresh token 30 days. A refresh replaces the refresh
   token. A replaced one presented again within 30 seconds is refused and changes
   nothing (two refreshes that raced), and after that it **revokes the whole
-  grant**. A code redeemed twice revokes the grant issued from it, but only for
+  grant**, however many refreshes came since: every refresh token carries a
+  secret of its grant, so the broker knows a replaced one after it deleted its
+  row. A code redeemed twice revokes the grant issued from it, but only for
   a request that proved the verifier.
 - **The sign-in page is the consent, every time.** The broker signs everyone in
   through one GitHub OAuth app, so for each client the page names the client (a

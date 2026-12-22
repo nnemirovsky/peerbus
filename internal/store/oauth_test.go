@@ -31,7 +31,7 @@ func testCode(hash string) Code {
 func testExchange(code, grant string) CodeExchange {
 	return CodeExchange{
 		CodeHash: code, ClientID: "client-1", RedirectURI: testRedirect, Challenge: "challenge-" + code,
-		GrantID: grant, AccessHash: "acc-" + grant, RefreshHash: "ref-" + grant,
+		GrantID: grant, AccessHash: "acc-" + grant, RefreshHash: "ref-" + grant, FamilyHash: "fam-" + grant,
 		AccessTTL: accessTTL, RefreshTTL: refreshTTL, MaxGrants: 50,
 	}
 }
@@ -626,10 +626,11 @@ func TestExchangeCodeRefusedByTheAccountLeavesTheCodeUnused(t *testing.T) {
 func TestExchangeCodeInputs(t *testing.T) {
 	f := newOAuthFixture(t)
 	for name, ex := range map[string]CodeExchange{
-		"no code":    {GrantID: "g", AccessHash: "a", RefreshHash: "r", AccessTTL: 1, RefreshTTL: 1},
-		"no grant":   {CodeHash: "c", AccessHash: "a", RefreshHash: "r", AccessTTL: 1, RefreshTTL: 1},
-		"no ttl":     {CodeHash: "c", GrantID: "g", AccessHash: "a", RefreshHash: "r"},
-		"no refresh": {CodeHash: "c", GrantID: "g", AccessHash: "a", AccessTTL: 1, RefreshTTL: 1},
+		"no code":    {GrantID: "g", AccessHash: "a", RefreshHash: "r", FamilyHash: "f", AccessTTL: 1, RefreshTTL: 1},
+		"no grant":   {CodeHash: "c", AccessHash: "a", RefreshHash: "r", FamilyHash: "f", AccessTTL: 1, RefreshTTL: 1},
+		"no ttl":     {CodeHash: "c", GrantID: "g", AccessHash: "a", RefreshHash: "r", FamilyHash: "f"},
+		"no refresh": {CodeHash: "c", GrantID: "g", AccessHash: "a", FamilyHash: "f", AccessTTL: 1, RefreshTTL: 1},
+		"no family":  {CodeHash: "c", GrantID: "g", AccessHash: "a", RefreshHash: "r", AccessTTL: 1, RefreshTTL: 1},
 	} {
 		if _, _, err := f.s.ExchangeCode(ex, nil); err == nil || errors.Is(err, ErrGrantInvalid) {
 			t.Fatalf("%s: err = %v, want an input error", name, err)
@@ -897,6 +898,59 @@ func TestRefreshKeepsFewRows(t *testing.T) {
 	f.clock.Advance(time.Minute)
 	if _, err := f.s.Refresh(testRefresh("ref-98", "acc-x", "ref-x"), nil); !errors.Is(err, ErrTokenReused) {
 		t.Fatalf("the newest rotated token: err = %v, want ErrTokenReused", err)
+	}
+}
+
+// TestRefreshReuseOfAPrunedToken: a rotated refresh token whose row the
+// bound of KeepRefresh deleted is still known by the family it carries, and
+// presenting it revokes the grant, inside the grace of its rotation too (when
+// it was rotated is gone with the row). A token with no row and no known
+// family, another client's request and a family whose grant is revoked
+// already revoke nothing.
+func TestRefreshReuseOfAPrunedToken(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.account("alice")
+	f.grant("alice", "g1", "")
+	current := "ref-g1"
+	for i := range 11 {
+		next := fmt.Sprintf("ref-%d", i)
+		if _, err := f.s.Refresh(testRefresh(current, fmt.Sprintf("acc-%d", i), next), nil); err != nil {
+			t.Fatalf("rotation %d: %v", i, err)
+		}
+		current = next
+	}
+	if tok, _, err := f.s.LookupFacadeToken("ref-g1"); !errors.Is(err, ErrUnknownToken) {
+		t.Fatalf("the first refresh token still has its row: %+v, %v", tok, err)
+	}
+	pruned := testRefresh("ref-g1", "acc-x", "ref-x")
+	if _, err := f.s.Refresh(pruned, nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("no family: err = %v, want ErrGrantInvalid", err)
+	}
+	pruned.FamilyHash = "fam-other"
+	if _, err := f.s.Refresh(pruned, nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("an unknown family: err = %v, want ErrGrantInvalid", err)
+	}
+	pruned.FamilyHash = "fam-g1"
+	pruned.ClientID = "client-2"
+	if _, err := f.s.Refresh(pruned, nil); !errors.Is(err, ErrBindingMismatch) {
+		t.Fatalf("another client: err = %v, want ErrBindingMismatch", err)
+	}
+	if got := f.getGrant("g1"); !got.Revoked.IsZero() {
+		t.Fatalf("a refusal revoked the grant: %+v", got)
+	}
+	pruned.ClientID = "client-1"
+	g, err := f.s.Refresh(pruned, nil)
+	if !errors.Is(err, ErrTokenReused) {
+		t.Fatalf("the pruned token: err = %v, want ErrTokenReused", err)
+	}
+	if g.ID != "g1" || g.RevokedReason != RevokedRefreshReuse {
+		t.Fatalf("revoked grant = %+v", g)
+	}
+	if _, err := f.s.Refresh(testRefresh(current, "acc-y", "ref-y"), nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("the current token after the reuse: err = %v, want ErrGrantInvalid", err)
+	}
+	if _, err := f.s.Refresh(pruned, nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("a repeat on the revoked grant: err = %v, want ErrGrantInvalid", err)
 	}
 }
 

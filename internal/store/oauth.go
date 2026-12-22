@@ -620,6 +620,9 @@ type CodeExchange struct {
 	GrantID     string
 	AccessHash  string
 	RefreshHash string
+	// FamilyHash is the hash of the family secret that every refresh token
+	// of the grant carries (see Refresh).
+	FamilyHash string
 	// AccessTTL and RefreshTTL are the lifetimes of the two tokens.
 	AccessTTL  time.Duration
 	RefreshTTL time.Duration
@@ -650,8 +653,9 @@ func (s *Store) ExchangeCode(ex CodeExchange, check func(Identity) error) (Grant
 	if err := s.ready(); err != nil {
 		return Grant{}, nil, err
 	}
-	if ex.CodeHash == "" || ex.GrantID == "" || ex.AccessHash == "" || ex.RefreshHash == "" || ex.RefreshTTL <= 0 || ex.AccessTTL <= 0 {
-		return Grant{}, nil, fmt.Errorf("exchange code: code hash, grant id, token hashes and lifetimes are required")
+	if ex.CodeHash == "" || ex.GrantID == "" || ex.AccessHash == "" || ex.RefreshHash == "" || ex.FamilyHash == "" ||
+		ex.RefreshTTL <= 0 || ex.AccessTTL <= 0 {
+		return Grant{}, nil, fmt.Errorf("exchange code: code hash, grant id, token and family hashes and lifetimes are required")
 	}
 	now := toNanos(s.now())
 	var (
@@ -728,11 +732,11 @@ func exchangeChecked(tx *sql.Tx, code Code, ex CodeExchange, check func(Identity
 	accessExpires := min(now+int64(ex.AccessTTL), expires)
 	*grant, err = scanGrant(tx.QueryRow(`
 		INSERT INTO oauth_grants (id, client_id, client_name, login, provider, subject, parent, resource,
-			scope, method, created, expires, revoked, revoked_reason)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')
+			scope, method, created, expires, revoked, revoked_reason, family)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
 		RETURNING `+grantColumns,
 		ex.GrantID, code.ClientID, code.ClientName, code.Login, code.Provider, code.Subject, code.Parent,
-		code.Resource, code.Scope, code.Method, now, expires))
+		code.Resource, code.Scope, code.Method, now, expires, ex.FamilyHash))
 	if err != nil {
 		return nil, err
 	}
@@ -796,6 +800,9 @@ func capGrants(tx *sql.Tx, login string, limit int, now int64) ([]Grant, error) 
 type RefreshExchange struct {
 	// RefreshHash is the hash of the presented refresh token.
 	RefreshHash string
+	// FamilyHash is the hash of the family secret the presented token
+	// carries, empty when it carries none.
+	FamilyHash string
 	// ClientID is the request's client id.
 	ClientID string
 	// Resource is the request's resource, empty when not sent.
@@ -821,7 +828,11 @@ type RefreshExchange struct {
 
 // Refresh rotates a refresh token in one transaction:
 //
-//  1. the token exists and is a refresh token, else ErrGrantInvalid;
+//  1. the token exists and is a refresh token, else ErrGrantInvalid. A
+//     token with no row whose family hash is a grant's is a rotated token of
+//     that grant whose row was deleted (KeepRefresh, or the sweep of expired
+//     rows): it goes on to step 2 and is reuse at step 3 whenever it is
+//     presented, since when it was rotated is not known any more;
 //  2. the grant's client id (and resource, when sent) are the request's, else
 //     ErrBindingMismatch or ErrResourceMismatch, and nothing is revoked: the
 //     presenter is not the client;
@@ -852,6 +863,9 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		token, err := scanGrantToken(tx.QueryRow(
 			`SELECT `+grantTokenColumns+` FROM oauth_tokens WHERE hash = ?`, r.RefreshHash))
+		if errors.Is(err, sql.ErrNoRows) {
+			token, err = prunedRefreshToken(tx, r.RefreshHash, r.FamilyHash)
+		}
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && token.Kind != KindRefresh) {
 			outcome = ErrGrantInvalid
 			return nil
@@ -887,6 +901,22 @@ func (s *Store) Refresh(r RefreshExchange, check func(Identity) error) (Grant, e
 		grant = Grant{}
 	}
 	return grant, outcome
+}
+
+// prunedRefreshToken stands in for the row of a refresh token that has none:
+// when familyHash is the family of a grant, the token is one of that grant's
+// rotated tokens whose row was deleted, and it is returned as a refresh token
+// of the grant rotated at the Unix epoch, so that step 3 of Refresh takes it
+// for reuse past any grace. Otherwise it is sql.ErrNoRows.
+func prunedRefreshToken(tx *sql.Tx, hash, familyHash string) (GrantToken, error) {
+	if familyHash == "" {
+		return GrantToken{}, sql.ErrNoRows
+	}
+	var grantID string
+	if err := tx.QueryRow(`SELECT id FROM oauth_grants WHERE family = ?`, familyHash).Scan(&grantID); err != nil {
+		return GrantToken{}, err
+	}
+	return GrantToken{Hash: hash, GrantID: grantID, Kind: KindRefresh, Used: time.Unix(0, 1)}, nil
 }
 
 // refreshChecked is steps 3 to 6 of Refresh. It returns the refusal, or nil

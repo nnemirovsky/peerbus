@@ -590,7 +590,10 @@ launcher does.
 - **A rotated refresh token presented again after the 30 second grace revokes
   its grant, and a reused code revokes only after its bindings and verifier
   passed.** A request that is not the client's own (another client id, a wrong
-  verifier) revokes nothing.
+  verifier) revokes nothing. Every refresh token carries its grant's family
+  secret (`oauth_grants.family` holds its hash), so a rotated token whose row
+  the bound of 10 deleted is still reuse (`prunedRefreshToken`): never bound
+  the rows in a way that forgets a family.
 - **The token and revoke endpoints never read the client table or the CIMD
   cache.** The code and the grant carry the client id and name, and the check is
   equality with the request's `client_id`.

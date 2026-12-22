@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,13 +17,20 @@ import (
 
 const (
 	// accessPrefix, refreshPrefix and grantPrefix start the access tokens,
-	// the refresh tokens and the ids of the grants of the facade. A token is
-	// the prefix and facadeTokenBytes random bytes in unpadded base64url.
+	// the refresh tokens and the ids of the grants of the facade. An access
+	// token is the prefix and facadeTokenBytes random bytes in unpadded
+	// base64url. A refresh token is the prefix, the family secret of its
+	// grant (familyBytes random bytes in unpadded base64url), familySep and
+	// facadeTokenBytes random bytes: every refresh token of a grant carries
+	// the grant's family, so a rotated one whose row was deleted is still
+	// known as the grant's and its reuse still revokes the grant.
 	accessPrefix     = "pbat_"
 	refreshPrefix    = "pbrt_"
 	grantPrefix      = "pbgr_"
 	facadeTokenBytes = 32
 	grantIDBytes     = 16
+	familyBytes      = 16
+	familySep        = "."
 
 	// accessLife is the life of an access token. A refresh leaves the earlier
 	// access tokens live to their own expiry.
@@ -81,19 +89,37 @@ type tokenPair struct {
 	refresh, refreshHash string
 }
 
-// newTokenPair makes the tokens a token response hands out. A failure is
-// logged and answered with the server error of the token endpoint.
-func (s *Service) newTokenPair() (tokenPair, *oauth.Error) {
+// newTokenPair makes the tokens a token response hands out, the refresh
+// token carrying family. A failure is logged and answered with the server
+// error of the token endpoint.
+func (s *Service) newTokenPair(family string) (tokenPair, *oauth.Error) {
 	var p tokenPair
 	var err error
 	if p.access, p.accessHash, err = facadeToken(accessPrefix); err == nil {
-		p.refresh, p.refreshHash, err = facadeToken(refreshPrefix)
+		p.refresh, p.refreshHash, err = facadeToken(refreshPrefix + family + familySep)
 	}
 	if err != nil {
 		s.log.Error("oauth token could not be made", "err", err)
 		return tokenPair{}, oauth.NewError(oauth.CodeServerError, descServer)
 	}
 	return p, nil
+}
+
+// refreshFamily returns the family secret a refresh token carries, or false
+// when the token has not the shape of one.
+func refreshFamily(token string) (string, bool) {
+	rest, ok := strings.CutPrefix(token, refreshPrefix)
+	if !ok {
+		return "", false
+	}
+	family, _, ok := strings.Cut(rest, familySep)
+	if !ok || base64.RawURLEncoding.DecodedLen(len(family)) != familyBytes {
+		return "", false
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(family); err != nil {
+		return "", false
+	}
+	return family, true
 }
 
 // isBasicAuth reports whether r carries HTTP Basic client authentication.
@@ -178,11 +204,15 @@ func (s *Service) newAnswer(tokens tokenPair, grant store.Grant) tokenAnswer {
 // holders), and nothing else is held or called.
 func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Error) {
 	grantID, err := randomID(grantPrefix, grantIDBytes)
+	var family string
+	if err == nil {
+		family, err = randomID("", familyBytes)
+	}
 	if err != nil {
 		s.log.Error("oauth grant id could not be made", "err", err)
 		return tokenAnswer{}, oauth.NewError(oauth.CodeServerError, descServer)
 	}
-	tokens, oerr := s.newTokenPair()
+	tokens, oerr := s.newTokenPair(family)
 	if oerr != nil {
 		return tokenAnswer{}, oerr
 	}
@@ -197,6 +227,7 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 		GrantID:         grantID,
 		AccessHash:      tokens.accessHash,
 		RefreshHash:     tokens.refreshHash,
+		FamilyHash:      identity.HashToken(family),
 		AccessTTL:       accessLife,
 		RefreshTTL:      refreshLife,
 		TokenTTL:        s.cfg.TokenTTL,
@@ -222,15 +253,21 @@ func (s *Service) exchangeCode(req oauth.TokenRequest) (tokenAnswer, *oauth.Erro
 }
 
 // refreshToken is the refresh_token grant: see store.Refresh for the steps. A
-// hand-over waits for it, as for an exchange.
+// hand-over waits for it, as for an exchange. A token that carries no family
+// was never issued by this broker.
 func (s *Service) refreshToken(req oauth.TokenRequest) (tokenAnswer, *oauth.Error) {
-	tokens, oerr := s.newTokenPair()
+	family, ok := refreshFamily(req.RefreshToken)
+	if !ok {
+		return tokenAnswer{}, s.tokenError(store.ErrGrantInvalid)
+	}
+	tokens, oerr := s.newTokenPair(family)
 	if oerr != nil {
 		return tokenAnswer{}, oerr
 	}
 	s.holders.RLock()
 	grant, err := s.store.Refresh(store.RefreshExchange{
 		RefreshHash:     identity.HashToken(req.RefreshToken),
+		FamilyHash:      identity.HashToken(family),
 		ClientID:        req.ClientID,
 		Resource:        req.Resource,
 		CurrentResource: oauth.Resource(s.cfg.PublicURL),

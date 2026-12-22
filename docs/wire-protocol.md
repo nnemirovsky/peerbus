@@ -2145,7 +2145,7 @@ POST /oauth/token
 grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<verifier>&redirect_uri=http%3A%2F%2Flocalhost%3A33418%2Fcallback&resource=https%3A%2F%2Fbroker.example%2Fmcp
 
 200
-{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<43>","scope":"bus"}
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<22>.<43>","scope":"bus"}
 ```
 
 `grant_type=refresh_token` takes `refresh_token`, `client_id`, and optionally
@@ -2158,7 +2158,10 @@ grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<
 2. a token already rotated is `invalid_grant` and revokes nothing within 30
    seconds of its rotation (two refreshes of one client that raced: the other
    one got the new pair). **Later, the grant is revoked** (reason
-   `refresh_reuse`);
+   `refresh_reuse`). A rotated token whose row was deleted (step 5, or the
+   sweep of expired rows) is still known by the family secret it carries, and
+   it revokes the grant whenever it is presented, since when it was rotated is
+   no longer known;
 3. a revoked or expired token or grant, or a lasting refusal (the identity row
    gone or held by another subject, the pasted token gone, another resource,
    OAuth off), is `invalid_grant`;
@@ -2175,9 +2178,11 @@ grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<
 The token endpoint is limited to 300 failed requests a minute for the broker (a
 success gives its token back), past which it answers `429` with `Retry-After`.
 
-Tokens are `pbat_` (access) and `pbrt_` (refresh) followed by 32 random bytes in
-base64url, stored as SHA-256 hashes. A token is issued for the audience
-`<P>/mcp`.
+An access token is `pbat_` followed by 32 random bytes in base64url. A refresh
+token is `pbrt_`, the family secret of its grant (16 random bytes in base64url,
+the same in every refresh token of the grant), `.` and 32 random bytes in
+base64url. Tokens are stored as SHA-256 hashes, and a grant keeps the hash of
+its family secret. A token is issued for the audience `<P>/mcp`.
 
 | Lifetime | Value |
 | --- | --- |
@@ -2189,10 +2194,10 @@ base64url, stored as SHA-256 hashes. A token is issued for the audience
 
 ```
 POST /oauth/token
-grant_type=refresh_token&refresh_token=pbrt_<43>&client_id=pbcl_<22>
+grant_type=refresh_token&refresh_token=pbrt_<22>.<43>&client_id=pbcl_<22>
 
 200
-{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<43>","scope":"bus"}
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<22>.<43>","scope":"bus"}
 ```
 
 A used code, or a rotated refresh token presented again (inside the grace or

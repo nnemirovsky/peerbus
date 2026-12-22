@@ -133,7 +133,7 @@ Fixed constants (in `internal/broker`, overridable only by unexported test optio
 | refresh token lifetime | 30 days from its issue |
 | grant expiry | the expiry of its current refresh token (each rotation moves it to now + 30 days), never later than `PEERBUS_TOKEN_TTL` after its creation when that is set |
 | refresh reuse grace | 30 seconds after a rotation: the rotated token presented again is `invalid_grant` and revokes nothing |
-| rows kept per grant | the newest 10 rotated refresh tokens and the newest 10 live access tokens; a refresh deletes the older ones in its transaction |
+| rows kept per grant | the newest 10 rotated refresh tokens and the newest 10 live access tokens; a refresh deletes the older ones in its transaction. A deleted rotated refresh token is still known by its family secret, so its reuse still revokes the grant |
 | code lifetime | 5 minutes |
 | pending authorization lifetime | 15 minutes; a GitHub start extends it to the device code's expiry, at most 30 minutes after creation |
 | live grants per login | 50; the 51st revokes the oldest (reason `superseded`) |
@@ -294,17 +294,19 @@ The endpoint never reads `oauth_clients` or the CIMD cache: the code and the gra
 2. `client_id` equals the row's, `redirect_uri` (when given) equals the row's exactly, the verifier matches the challenge, `resource` (when given) equals the row's: else `invalid_grant` (`invalid_target` for the resource), and nothing changes;
 3. the code is unused, else `invalid_grant` and the grant issued from it is revoked (reason `code_reuse`): only a request that passed step 2, the client's own retry or a thief who holds the verifier too, revokes (OAuth 2.1 section 4.1.3);
 4. `grantUsable` for the code's account (the identity row has the row's provider and subject, the provider is the broker's, a parent token (paste) exists unrevoked and unexpired, `provider.Allowed` admits the identity: the policy is in memory, no call, no wait): else `invalid_grant`, and the code stays unused until it expires;
-5. mark the code used; create the grant (client id and name from the code; `expires` = the refresh token's expiry, capped by `PEERBUS_TOKEN_TTL`); insert the access and the refresh token; when the login now has more than 50 live grants, revoke the oldest (`superseded`).
+5. mark the code used; create the grant (client id and name from the code; `expires` = the refresh token's expiry, capped by `PEERBUS_TOKEN_TTL`; `family` = the hash of a new family secret of 16 random bytes, which every refresh token of the grant carries); insert the access and the refresh token; when the login now has more than 50 live grants, revoke the oldest (`superseded`).
 
 After the transaction `last_used` of a DCR client is set (a missing row changes nothing). Nothing is issued to a denied account. The `oauth_grant` audit event is written, and the answer:
 
 ```json
-{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<43>","scope":"bus"}
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<22>.<43>","scope":"bus"}
 ```
+
+A refresh token is `pbrt_`, the family secret of its grant (16 random bytes in base64url, 22 characters), `.` and 32 random bytes in base64url; the stored hash is of the whole token. A token without that shape is `invalid_grant` before the store is asked.
 
 `grant_type=refresh_token`: `refresh_token`, `client_id`, optional `resource`, `scope`. Under the same lock, one transaction (`store.Refresh`):
 
-1. the token row by hash is a refresh token, else `invalid_grant`;
+1. the token row by hash is a refresh token, else `invalid_grant`. A token with no row whose family secret hashes to a grant's `family` is a rotated token of that grant whose row was deleted (the bound of step 6, or the sweep of expired rows): it goes on as a token rotated at an unknown time, so step 3 takes it for reuse whenever it comes, and the bound on the rows never turns reuse detection off;
 2. its grant's `client_id` equals the request's and `resource` (when given) equals the grant's, else `invalid_grant` (`invalid_target` for the resource) and nothing revoked: the presenter is not the client;
 3. the token was rotated already (`used` set): within 30 seconds of its rotation `invalid_grant` and nothing revoked (two refreshes of one client that raced: the other one got the new pair); later, **reuse**: revoke the grant (reason `refresh_reuse`), `invalid_grant`;
 4. the token or the grant is revoked or expired, or `grantUsable` refuses it for a lasting reason (the identity row gone or held by another subject, the parent gone, another resource, the facade off): `invalid_grant`;
@@ -318,7 +320,7 @@ Errors are `400` `{"error":"<code>","error_description":"<fixed text>"}` with `i
 | Object | States |
 | --- | --- |
 | grant | `active` → `revoked` (reason `client`, `logout`, `refresh_reuse`, `code_reuse`, `operator`, `left_org`, `superseded`) or `expired` (its current refresh token expired, or `PEERBUS_TOKEN_TTL` after creation, when set); deleted with the login on a hand-over |
-| refresh token | `live` → `used` (rotated; kept while it is among the grant's newest 10 rotated ones, and at most until its own expiry, so a reuse is recognised) → presenting it again after the 30-second grace revokes the grant; `expired` 30 days after issue; `revoked` with the grant |
+| refresh token | `live` → `used` (rotated; its row kept while it is among the grant's newest 10 rotated ones, and at most until its own expiry) → presenting it again after the 30-second grace revokes the grant, and so does presenting it after its row was deleted (it carries its grant's family secret); `expired` 30 days after issue; `revoked` with the grant |
 | access token | `live` → `expired` (1 hour) or deleted as the 11th live one of its grant; `revoked` with the grant |
 
 **`grantUsable(grant, now)`**, the one check of a grant: the facade is on; the grant is not revoked and not expired; its resource equals the current `<P>/mcp`; the identity row of its login has the grant's provider and subject, and that provider is the broker's (`unauthorized` otherwise, as a login token under another provider); the parent token, when set, exists unrevoked and unexpired; `provider.Allowed` admits the identity (`forbidden` otherwise, as a login token). It is pure over the store rows it reads and makes no call.
@@ -384,7 +386,9 @@ CREATE INDEX IF NOT EXISTS idx_oauth_codes_login ON oauth_codes (login);
 CREATE INDEX IF NOT EXISTS idx_oauth_codes_client ON oauth_codes (client_id);
 
 -- A grant: one refresh family. revoked is 0 while active. expires is the
--- expiry of its current refresh token, capped by the token TTL.
+-- expiry of its current refresh token, capped by the token TTL. family is the
+-- hash of the family secret every refresh token of the grant carries, so a
+-- rotated token whose row is gone is still known as one of the grant's.
 CREATE TABLE IF NOT EXISTS oauth_grants (
     id             TEXT PRIMARY KEY,
     client_id      TEXT NOT NULL,
@@ -399,8 +403,10 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
     created        INTEGER NOT NULL,
     expires        INTEGER NOT NULL,
     revoked        INTEGER NOT NULL DEFAULT 0,
-    revoked_reason TEXT NOT NULL DEFAULT ''
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    family         TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_family ON oauth_grants (family);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_login ON oauth_grants (login);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_parent ON oauth_grants (parent);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants (client_id);
@@ -587,7 +593,7 @@ Commit: `feat(store): store oauth clients, codes, grants and tokens of the facad
 - [x] `ExchangeCode` in the order of "Token endpoint" (bindings before the reuse revocation); `Refresh` with the grace, the expiry move capped by the TTL, and the row bounds
 - [x] `handOver` deletes the login's codes, grants and their tokens; `RevokeTokensFor` and `RevokeTokensOf` revoke the grants and delete the unused codes (and report the counts) in their transactions; `RevokeToken` revokes the grants pasted from the token
 - [x] `PruneOAuth` per its rules
-- [x] tests: a database of the previous build (no OAuth tables) opens and gets them empty; the client cap evicts the least recently used idle client and keeps one with a live grant or an unexpired code, `ErrClientLimit` when all have one; `LoginWithCode` with a new login, the same holder, another subject (the former holder's grants and codes deleted, counted in `Handover`); `IssueCode` for a login whose row changed subject meanwhile refuses; `ExchangeCode` each refusal of steps 1-4, an absent redirect URI accepted, a used code presented with a wrong verifier or client id changes nothing, a used code with the right bindings revokes the grant; the grant cap revoking the oldest; `Refresh` rotation (the grant's `expires` moves, capped by a TTL), a rotated token inside the grace revokes nothing, after it revokes the family, client mismatch revokes nothing, an expired grant; 100 rotations leave at most 10 rotated refresh rows and 10 live access rows; a grant whose refresh token expired counts as not live (cap, `ListGrants`); `RevokeTokensOf` with a changed subject revokes nothing, with the right one deletes an approved unused code; `RevokeTokensFor` counts; the parent rule; `PruneOAuth` boundaries (just before and after each age)
+- [x] tests: a database of the previous build (no OAuth tables) opens and gets them empty; the client cap evicts the least recently used idle client and keeps one with a live grant or an unexpired code, `ErrClientLimit` when all have one; `LoginWithCode` with a new login, the same holder, another subject (the former holder's grants and codes deleted, counted in `Handover`); `IssueCode` for a login whose row changed subject meanwhile refuses; `ExchangeCode` each refusal of steps 1-4, an absent redirect URI accepted, a used code presented with a wrong verifier or client id changes nothing, a used code with the right bindings revokes the grant; the grant cap revoking the oldest; `Refresh` rotation (the grant's `expires` moves, capped by a TTL), a rotated token inside the grace revokes nothing, after it revokes the family, client mismatch revokes nothing, an expired grant; 100 rotations leave at most 10 rotated refresh rows and 10 live access rows, and a rotated token whose row that bound deleted is still reuse by its family (another client's request or an unknown family revokes nothing); a grant whose refresh token expired counts as not live (cap, `ListGrants`); `RevokeTokensOf` with a changed subject revokes nothing, with the right one deletes an approved unused code; `RevokeTokensFor` counts; the parent rule; `PruneOAuth` boundaries (just before and after each age)
 - [x] run `go test -race -count=1 ./internal/store/...` - must pass before task 3
 
 ### Task 3: Configuration, discovery and the challenge

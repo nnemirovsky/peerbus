@@ -115,7 +115,9 @@ CREATE INDEX IF NOT EXISTS idx_oauth_codes_login ON oauth_codes (login);
 CREATE INDEX IF NOT EXISTS idx_oauth_codes_client ON oauth_codes (client_id);
 
 -- A grant: one refresh family. revoked is 0 while active. expires is the
--- expiry of its current refresh token, capped by the token TTL.
+-- expiry of its current refresh token, capped by the token TTL. family is the
+-- hash of the family secret every refresh token of the grant carries, so a
+-- rotated token whose row is gone is still known as one of the grant's.
 CREATE TABLE IF NOT EXISTS oauth_grants (
     id             TEXT PRIMARY KEY,
     client_id      TEXT NOT NULL,
@@ -130,8 +132,10 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
     created        INTEGER NOT NULL,
     expires        INTEGER NOT NULL,
     revoked        INTEGER NOT NULL DEFAULT 0,
-    revoked_reason TEXT NOT NULL DEFAULT ''
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    family         TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_family ON oauth_grants (family);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_login ON oauth_grants (login);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_parent ON oauth_grants (parent);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants (client_id);
