@@ -467,11 +467,12 @@ func TestBrowserLogin_CallbackNeedsTheBrowserThatStarted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
+	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("a wrong binding got %d", resp.StatusCode)
+	if err != nil {
+		t.Fatalf("read: %v", err)
 	}
-	foreign(reply{status: resp.StatusCode, body: []byte("another browser")})
+	foreign(reply{status: resp.StatusCode, body: body})
 	// A wrong secret in the state.
 	badState := *h.callback
 	q := badState.Query()
