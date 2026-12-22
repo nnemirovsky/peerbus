@@ -1245,3 +1245,45 @@ func TestSignIn_DevicePollIsBounded(t *testing.T) {
 		t.Fatal("no poll")
 	}
 }
+
+// otherDevice is a provider other than GitHub that offers a device flow. It
+// counts Start calls.
+type otherDevice struct {
+	identity.Provider
+	starts atomic.Int32
+}
+
+func (o *otherDevice) Name() string { return "other" }
+
+func (o *otherDevice) Start(context.Context) (identity.DeviceStart, error) {
+	o.starts.Add(1)
+	return identity.DeviceStart{}, errors.New("must not be started")
+}
+
+func (o *otherDevice) Poll(context.Context, string) (identity.Identity, bool, error) {
+	return identity.Identity{}, false, identity.ErrUnknownHandle
+}
+
+func TestSignIn_GitHubFormIsGitHubOnly(t *testing.T) {
+	flow := &otherDevice{Provider: identity.NewStatic(nil)}
+	tb := newTestBroker(t, withOAuth(""), withProvider(flow))
+	p := tb.startAuth(t)
+
+	r, _ := tb.roundTrip(t, http.MethodGet, "/oauth/authorize/wait?p="+url.QueryEscape(p.ID), nil, []*http.Cookie{p.cookie()}, "")
+	if text := wantPage(t, r, http.StatusOK); strings.Contains(text, "Sign in with GitHub") ||
+		strings.Contains(string(r.body), `action="/oauth/authorize/github"`) {
+		t.Errorf("the choose page offers GitHub on another provider:\n%s", text)
+	}
+
+	r = tb.postForm(t, "/oauth/authorize/github", p, nil)
+	wantPage(t, r, http.StatusBadRequest)
+	if r.header.Get("Location") != "" {
+		t.Errorf("redirected to %q", r.header.Get("Location"))
+	}
+	if n := flow.starts.Load(); n != 0 {
+		t.Errorf("Start was called %d times", n)
+	}
+	if got := tb.entry(t, p); got.Status != statusChoose {
+		t.Errorf("entry = %+v, want choose", got)
+	}
+}

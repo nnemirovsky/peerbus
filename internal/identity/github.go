@@ -2,7 +2,6 @@ package identity
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/wire"
@@ -28,12 +26,6 @@ const (
 )
 
 const (
-	// defaultPollInterval is the time between two token polls when GitHub
-	// names none (RFC 8628, section 3.2).
-	defaultPollInterval = 5 * time.Second
-	// slowDownStep is what a slow_down answer adds to the poll interval when
-	// it names no new one (RFC 8628, section 3.5).
-	slowDownStep = 5 * time.Second
 	// defaultGitHubTimeout bounds one request of the client that NewGitHub
 	// builds when GitHubConfig holds none.
 	defaultGitHubTimeout = 15 * time.Second
@@ -44,23 +36,12 @@ const (
 const (
 	// scopeReadOrg lets the user's token read the user's org memberships.
 	scopeReadOrg = "read:org"
-	// deviceGrantType is the grant type of a device-flow token request.
-	deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 	// gitHubAPIVersion is the version of GitHub's REST API the provider asks
 	// for.
 	gitHubAPIVersion = "2022-11-28"
 	// membershipActive is the state of an org membership the user has
 	// accepted.
 	membershipActive = "active"
-)
-
-// The error codes of a device-flow token poll that are not a failure of the
-// request (RFC 8628, section 3.5).
-const (
-	oauthAuthorizationPending = "authorization_pending"
-	oauthSlowDown             = "slow_down"
-	oauthExpiredToken         = "expired_token"
-	oauthAccessDenied         = "access_denied"
 )
 
 // GitHubConfig configures the GitHub provider.
@@ -106,28 +87,13 @@ type GitHub struct {
 	now      func() time.Time
 	log      *slog.Logger
 
-	mu      sync.Mutex
-	pending map[string]*pendingLogin // by handle
+	logins *deviceLogins[string] // the granted answer is the user's token
 }
 
 var (
 	_ Provider   = (*GitHub)(nil)
 	_ DeviceFlow = (*GitHub)(nil)
 )
-
-// pendingLogin is a started device-flow login the user has not completed
-// yet.
-type pendingLogin struct {
-	deviceCode string
-	// interval is the shortest time GitHub allows between two polls.
-	interval time.Duration
-	// nextPoll is the earliest time GitHub may be asked again.
-	nextPoll time.Time
-	expires  time.Time
-	// polling is set while a poll is on its way to GitHub, so a second
-	// caller does not send another one.
-	polling bool
-}
 
 // NewGitHub returns the GitHub provider for cfg. It fails on a missing
 // client id, a policy that Policy.Validate refuses and a URL that is not an
@@ -175,7 +141,7 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 		client:   &client,
 		now:      now,
 		log:      log,
-		pending:  make(map[string]*pendingLogin),
+		logins:   newDeviceLogins[string](now),
 	}, nil
 }
 
@@ -234,21 +200,7 @@ func (g *GitHub) Start(ctx context.Context) (DeviceStart, error) {
 	}
 	expiresIn := time.Duration(reply.ExpiresIn) * time.Second
 
-	handle := rand.Text()
-	now := g.now()
-	g.mu.Lock()
-	for h, p := range g.pending {
-		if !now.Before(p.expires) {
-			delete(g.pending, h)
-		}
-	}
-	g.pending[handle] = &pendingLogin{
-		deviceCode: reply.DeviceCode,
-		interval:   interval,
-		nextPoll:   now,
-		expires:    now.Add(expiresIn),
-	}
-	g.mu.Unlock()
+	handle := g.logins.add(reply.DeviceCode, interval, expiresIn)
 
 	g.log.Debug("github device login started", "expires_in", expiresIn)
 	return DeviceStart{
@@ -260,81 +212,20 @@ func (g *GitHub) Start(ctx context.Context) (DeviceStart, error) {
 	}, nil
 }
 
-// pollOutcome is what one token poll found out.
-type pollOutcome int
-
-// The outcomes of one token poll.
-const (
-	pollPending pollOutcome = iota
-	pollSlowDown
-	pollGone
-	pollGranted
-	pollFailed
-)
-
 // Poll asks GitHub whether the user has approved the login behind handle.
 //
-// GitHub is asked no more often than the interval it set: a poll that comes
-// early, or while another poll for the same handle is on its way, answers
-// pending without a request. A slow_down answer lengthens the interval.
-//
-// Once GitHub hands out a token the handle is spent, whatever happens next:
-// the provider reads the user and the memberships the policy needs, drops
-// the token and returns the identity, ErrNotAllowed when the policy refuses
-// the login, or the error that kept it from finding out. A code the user
-// refused or let expire answers ErrUnknownHandle, like a handle that was
-// never issued.
+// GitHub is asked no more often than the interval it set (see
+// deviceLogins.poll). Once GitHub hands out a token the handle is spent,
+// whatever happens next: the provider reads the user and the memberships the
+// policy needs, drops the token and returns the identity, ErrNotAllowed when
+// the policy refuses the login, or the error that kept it from finding out.
 func (g *GitHub) Poll(ctx context.Context, handle string) (Identity, bool, error) {
-	now := g.now()
-	g.mu.Lock()
-	p, ok := g.pending[handle]
-	if !ok {
-		g.mu.Unlock()
-		return Identity{}, false, ErrUnknownHandle
+	token, pending, err := g.logins.poll(ctx, handle, g.exchange)
+	if err != nil || pending {
+		return Identity{}, pending, err
 	}
-	if !now.Before(p.expires) {
-		delete(g.pending, handle)
-		g.mu.Unlock()
-		return Identity{}, false, fmt.Errorf("%w: the device code expired", ErrUnknownHandle)
-	}
-	if p.polling || now.Before(p.nextPoll) {
-		g.mu.Unlock()
-		return Identity{}, true, nil
-	}
-	p.polling = true
-	// The interval is counted from before the request, so a client that
-	// polls the broker at this interval is never early.
-	p.nextPoll = now.Add(p.interval)
-	deviceCode := p.deviceCode
-	g.mu.Unlock()
-
-	outcome, token, interval, err := g.exchange(ctx, deviceCode)
-
-	g.mu.Lock()
-	p.polling = false
-	switch outcome {
-	case pollSlowDown:
-		if interval <= p.interval {
-			interval = p.interval + slowDownStep
-		}
-		p.interval = interval
-		p.nextPoll = now.Add(interval)
-	case pollGone, pollGranted:
-		if g.pending[handle] == p {
-			delete(g.pending, handle)
-		}
-	}
-	g.mu.Unlock()
-
-	switch outcome {
-	case pollPending, pollSlowDown:
-		return Identity{}, true, nil
-	case pollGranted:
-		id, err := g.identify(ctx, token)
-		return id, false, err
-	default:
-		return Identity{}, false, err
-	}
+	id, err := g.identify(ctx, token)
+	return id, false, err
 }
 
 // exchange sends one token poll for deviceCode. It returns the outcome, the
@@ -370,21 +261,6 @@ func (g *GitHub) exchange(ctx context.Context, deviceCode string) (outcome pollO
 	default:
 		return pollFailed, "", 0, errors.New("github: token request: incomplete reply")
 	}
-}
-
-// oauthCode returns an OAuth error code for an error message. A value that
-// does not look like a code is not repeated: it comes from a reply that can
-// hold anything.
-func oauthCode(code string) string {
-	if len(code) > 64 {
-		return "an unrecognised error"
-	}
-	for i := 0; i < len(code); i++ {
-		if c := code[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
-			return "an unrecognised error"
-		}
-	}
-	return code
 }
 
 // identify turns a user's GitHub token into an identity: it reads the login

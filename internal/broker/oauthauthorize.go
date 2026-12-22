@@ -105,11 +105,17 @@ func (s *Service) pageData(p pendingAuth) oauth.PageData {
 	}
 }
 
+// isGitHub reports whether the broker runs the GitHub provider: the GitHub
+// sign-in of the facade is for it alone, whatever other provider offers a
+// device flow.
+func (s *Service) isGitHub() bool { return s.provider.Name() == identity.ProviderGitHub }
+
 // choosePageData returns the data of the choose page: the GitHub form only
-// with a device flow, and the read:org line only with an allowed org.
+// on a GitHub broker, and the read:org line only with an allowed org.
 func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d := s.pageData(p)
-	_, d.GitHub = s.provider.(identity.DeviceFlow)
+	_, device := s.provider.(identity.DeviceFlow)
+	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
 	return d
 }
@@ -487,6 +493,12 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := a.s
+	// A device flow of another provider is no GitHub sign-in: a hand-made
+	// POST must not start it under GitHub's wording.
+	if _, device := s.provider.(identity.DeviceFlow); device && !s.isGitHub() {
+		a.writeErrorPage(w, http.StatusBadRequest, noticeNoGitHub)
+		return
+	}
 	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
 	if p.Status != statusChoose {
 		seeOther(w, wait)
