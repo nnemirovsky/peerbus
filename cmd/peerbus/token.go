@@ -113,6 +113,9 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 		return tokenFailed(stderr, err)
 	}
 	_, _ = fmt.Fprintf(stdout, "login %s, provider %s, admitted via %s\n", id.Login, id.Provider, id.Via)
+	if err := listRefresh(st, id, stdout); err != nil {
+		return tokenFailed(stderr, err)
+	}
 	if len(tokens) == 0 {
 		_, _ = fmt.Fprintln(stdout, "no tokens")
 		return listGrants(stdout, stderr, grants)
@@ -139,6 +142,37 @@ func tokenList(st *store.Store, id store.Identity, stdout, stderr io.Writer) int
 		return tokenFailed(stderr, err)
 	}
 	return listGrants(stdout, stderr, grants)
+}
+
+// listRefresh prints what the broker keeps of the issuer's refresh token of an
+// OIDC login: when it was stored and last used, and, for a re-check that
+// stalled after a lost answer, until when the login can still log in again
+// before its tokens end. Never the token. A login of another provider has
+// none.
+func listRefresh(st *store.Store, id store.Identity, stdout io.Writer) error {
+	if id.Provider != store.ProviderOIDC {
+		return nil
+	}
+	rows, err := st.ListRefresh(id.Provider)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Login != id.Login {
+			continue
+		}
+		refreshed := "never"
+		if !row.Refreshed.IsZero() {
+			refreshed = row.Refreshed.UTC().Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(stdout, "oidc refresh token stored %s, last refreshed %s\n",
+			row.Created.UTC().Format(time.RFC3339), refreshed)
+		if row.State == store.RefreshStalled {
+			_, _ = fmt.Fprintf(stdout, "re-check stalled after a lost answer since %s: log in again before %s\n",
+				row.StateAt.UTC().Format(time.RFC3339), row.StateAt.Add(broker.StallLimit).UTC().Format(time.RFC3339))
+		}
+	}
+	return nil
 }
 
 // listGrants prints one line per live OAuth grant of the remote MCP, in
@@ -180,6 +214,10 @@ func tokenRevoke(st *store.Store, id store.Identity, stdout, stderr io.Writer) i
 	_, _ = fmt.Fprintf(stdout, "revoked %d token(s) of %s\n", result.Tokens, id.Login)
 	_, _ = fmt.Fprintf(stdout, "revoked %d OAuth grant(s) of %s and deleted %d unused authorization code(s)\n",
 		result.Grants, id.Login, result.Codes)
+	if result.Released {
+		_, _ = fmt.Fprintf(stdout, "released the login name %s: another account of the issuer may take it over "+
+			"at its next login\n", id.Login)
+	}
 	if result.Tokens+result.Grants > 0 {
 		_, _ = fmt.Fprintln(stdout, "a running broker refuses them from the next request on "+
 			"and ends their event streams within one keep-alive interval")

@@ -3,6 +3,7 @@ module github.com/nnemirovsky/peerbus
 go 1.26.0
 
 require (
+	github.com/go-jose/go-jose/v4 v4.1.9
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
 	lukechampine.com/blake3 v1.4.1

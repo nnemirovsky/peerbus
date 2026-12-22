@@ -1,6 +1,6 @@
 ---
 name: peerbus-setup
-description: "Use when peerbus needs installing, updating or configuring: the peerbus binary is missing or its version differs from the plugin, the peerbus MCP server failed to start, logging in to a broker (GitHub device flow or a token), binding a stable session, creating, publishing or pinning SSH signing keys, choosing or switching how messages arrive (channel push, drain, CLI follow, webhook, remote MCP), creating a webhook task, or installing peerbus for another agent such as Codex."
+description: "Use when peerbus needs installing, updating or configuring: the peerbus binary is missing or its version differs from the plugin, the peerbus MCP server failed to start, logging in to a broker (the GitHub or OIDC device flow, the OIDC browser login, or a token), binding a stable session, creating, publishing or pinning SSH signing keys, choosing or switching how messages arrive (channel push, drain, CLI follow, webhook, remote MCP), creating a webhook task, or installing peerbus for another agent such as Codex."
 ---
 
 # peerbus setup
@@ -29,7 +29,7 @@ With a static token, the user runs this in their own terminal, pastes the token,
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --token-stdin
 ```
 
-With GitHub, start the device flow, show the user `verification_uri` and `user_code`, and finish once they approve:
+With GitHub, or an OIDC broker that has a device flow, start the device flow, show the user `verification_uri` and `user_code`, and finish once they approve:
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --start --json
@@ -37,6 +37,14 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --finish --wait 90s
 ```
 
 Run the second command again on "not approved yet"; its wait stays under the Bash tool's two-minute limit. For GitHub Enterprise add `--github-api-url <api-url>` to both.
+
+An OIDC broker whose issuer has no device endpoint answers `--start` that the broker has no device-flow login. Then the user runs the browser login in their own terminal (it waits for the browser, so it does not fit the agent's Bash tool), opens the address it prints in a browser and signs in at the issuer:
+
+```sh
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --browser
+```
+
+When the browser is on another computer, the user copies the address the browser ended on and pastes it into `login --paste` on this computer (the line below).
 
 A token that the user has on one line (or an address that the broker's sign-in page showed, see section 9) goes in with `--paste`; the user runs it in their own terminal, so the token never enters the chat:
 
@@ -64,7 +72,7 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" key fetch <login>
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" key pins
 ```
 
-`key show` prints the public key to publish as a GitHub signing key; receivers without GitHub run `key pin`. Setting `PEERBUS_ACCEPT=signed` changes the environment: relaunch Claude Code.
+`key show` prints the public key to publish as a GitHub signing key; receivers without GitHub run `key pin`. On an OIDC broker receivers always pin the key, because the broker names no key server, and the operator may also list it for the broker's own check (a key list in the broker's own settings). Setting `PEERBUS_ACCEPT=signed` changes the environment: relaunch Claude Code.
 
 ## 5. Reconnect, once
 

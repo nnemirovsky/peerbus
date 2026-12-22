@@ -51,7 +51,7 @@ func TestHTTP_Info(t *testing.T) {
 	}
 	// The members a client reads, under their wire names.
 	for _, member := range []string{
-		`"protocol_version":"v2"`, `"broker_version":`, `"auth":{"provider":"static","device_flow":false}`,
+		`"protocol_version":"v2"`, `"broker_version":`, `"auth":{"provider":"static","device_flow":false,"browser_login":false}`,
 		`"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600}`,
 		`"retention_seconds":2592000`, `"session_ttl_seconds":2592000`, `"keepalive_seconds":20`,
 	} {

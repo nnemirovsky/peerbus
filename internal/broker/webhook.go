@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
@@ -35,7 +37,7 @@ type webhooks struct {
 	// is nil when the broker has none. on says that webhooks run: there is a
 	// key and an allowlist.
 	policy *webhook.Policy
-	key    *webhook.Key
+	key    *seal.Key
 	on     bool
 	// resolver is how the client looks host names up; nil means the system
 	// resolver.
@@ -46,7 +48,7 @@ type webhooks struct {
 }
 
 // init finishes the webhooks of a Service once its options have run.
-func (w *webhooks) init(policy *webhook.Policy, key *webhook.Key, now func() time.Time) {
+func (w *webhooks) init(policy *webhook.Policy, key *seal.Key, now func() time.Time) {
 	w.policy, w.key = policy, key
 	w.on = key != nil && !policy.Empty()
 	w.client = webhook.NewClient(policy, w.resolver)
@@ -98,10 +100,31 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	if err != nil || w.policy.AllowURL(u) != nil {
 		return rawURL, wire.InactiveDestination
 	}
+	if s.ownerOfOtherIssuer(row) {
+		return rawURL, wire.InactiveOtherIssuer
+	}
 	if ownerOf(row).Grant != "" && !s.cfg.OAuthEnabled() {
 		return rawURL, wire.InactiveOAuthOff
 	}
 	return rawURL, ""
+}
+
+// ownerOfOtherIssuer reports whether the session's login is held by an
+// account of another OIDC issuer than the one this broker runs now (the
+// operator changed PEERBUS_OIDC_ISSUER). Its webhook is inactive meanwhile:
+// no worker runs it and nothing is disabled, so running the first issuer
+// again brings it back. An identity of another provider is not one: its
+// webhook is handled as on any other provider switch (the deliverer disables
+// it on the refused token).
+func (s *Service) ownerOfOtherIssuer(row store.Webhook) bool {
+	if s.provider.Name() != identity.ProviderOIDC {
+		return false
+	}
+	id, err := s.store.GetIdentity(row.Login)
+	if err != nil {
+		return false
+	}
+	return id.Provider == identity.ProviderOIDC && !s.oidc.owns(id.Subject)
 }
 
 // loadWebhooks turns the active webhooks of the store into sinks of the hub,

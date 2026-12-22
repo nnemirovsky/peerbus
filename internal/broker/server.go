@@ -48,8 +48,31 @@ func (s *Service) httpServer(base context.Context) *http.Server {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
-		BaseContext:       func(net.Listener) context.Context { return base },
+		BaseContext:       func(net.Listener) context.Context { return context.WithValue(base, serverBaseKey{}, base) },
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelWarn),
+	}
+}
+
+// serverBaseKey is the context key under which a request carries the base
+// context of its server, which the shutdown cancels.
+type serverBaseKey struct{}
+
+// detach returns a context for work that a caller going away must not cut
+// short (once a provider granted a login its handle or code is spent, so a
+// poll or an exchange stopped half way would lose a login the user approved).
+// It keeps the values of ctx, ends after bound, and still ends with the
+// shutdown of the server that serves the request, so it never holds a
+// shutdown up.
+func detach(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	base, ok := ctx.Value(serverBaseKey{}).(context.Context)
+	if !ok {
+		return dctx, cancel
+	}
+	stop := context.AfterFunc(base, cancel)
+	return dctx, func() {
+		stop()
+		cancel()
 	}
 }
 

@@ -13,6 +13,7 @@ var (
 	inputRE = regexp.MustCompile(`(?is)<input\b([^>]*)>`)
 	attrRE  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9-]*)="([^"]*)"`)
 	metaRE  = regexp.MustCompile(`(?is)<meta\b([^>]*)>`)
+	linkRE  = regexp.MustCompile(`(?is)<a\b([^>]*)>`)
 	codeRE  = regexp.MustCompile(`(?is)<p class="code">(.*?)</p>`)
 	noteRE  = regexp.MustCompile(`(?is)<p class="notice">(.*?)</p>`)
 	h1RE    = regexp.MustCompile(`(?is)<h1>(.*?)</h1>`)
@@ -64,6 +65,22 @@ func findForm(forms []form, suffix string) (form, bool) {
 		}
 	}
 	return form{}, false
+}
+
+// findLink returns the href of the first link of a page whose path ends in
+// suffix.
+func findLink(body, suffix string) (string, bool) {
+	for _, m := range linkRE.FindAllStringSubmatch(body, -1) {
+		href := attrs(m[1])["href"]
+		path := href
+		if u, err := url.Parse(href); err == nil {
+			path = u.Path
+		}
+		if href != "" && strings.HasSuffix(path, suffix) {
+			return href, true
+		}
+	}
+	return "", false
 }
 
 // metaRefresh returns the seconds and the target of the meta refresh of a

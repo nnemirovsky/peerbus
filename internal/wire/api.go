@@ -11,6 +11,8 @@ const (
 	PathInfo          = "/v2/info"
 	PathDeviceStart   = "/v2/auth/device/start"
 	PathDevicePoll    = "/v2/auth/device/poll"
+	PathBrowserStart  = "/v2/auth/browser/start"
+	PathBrowserFinish = "/v2/auth/browser/finish"
 	PathWhoAmI        = "/v2/auth/whoami"
 	PathLogout        = "/v2/auth/logout"
 	PathSessionEnsure = "/v2/session/ensure"
@@ -51,11 +53,24 @@ const (
 	PathOAuthAuthorize       = "/oauth/authorize"
 	PathOAuthAuthorizeGitHub = "/oauth/authorize/github"
 	PathOAuthAuthorizeToken  = "/oauth/authorize/token"
+	// PathOAuthAuthorizeOIDCGo is the page the choose page of an OIDC broker
+	// links to: it starts the sign-in at the issuer and sends the browser
+	// there.
+	PathOAuthAuthorizeOIDCGo = "/oauth/authorize/oidc/go"
 	PathOAuthAuthorizeCancel = "/oauth/authorize/cancel"
 	PathOAuthAuthorizeWait   = "/oauth/authorize/wait"
 	PathOAuthAuthorizeReturn = "/oauth/authorize/return"
 	PathOAuthToken           = "/oauth/token"
 	PathOAuthRevoke          = "/oauth/revoke"
+)
+
+// The paths of the browser login of an OIDC broker, relative to its public
+// URL. PathOIDCLogin sends the browser to the issuer, and PathOIDCCallback is
+// where the issuer sends it back: the operator registers
+// <public URL>/oidc/callback at the issuer. Both sit outside the /v2 rules.
+const (
+	PathOIDCLogin    = "/oidc/login"
+	PathOIDCCallback = "/oidc/callback"
 )
 
 // The HTTP names the remote MCP endpoint and the webhook deliveries share.
@@ -191,6 +206,10 @@ type InfoReply struct {
 type InfoAuth struct {
 	Provider   string `json:"provider"`
 	DeviceFlow bool   `json:"device_flow"`
+	// BrowserLogin says the broker offers the browser login (the
+	// authorization code flow of an OIDC provider). It is false for every
+	// other provider.
+	BrowserLogin bool `json:"browser_login"`
 }
 
 // InfoLimits are the broker's limits on a send. RateLimit is the number of
@@ -234,6 +253,33 @@ type DevicePollReply struct {
 	Token     string     `json:"token,omitempty"`
 	Login     string     `json:"login,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// BrowserStartRequest is the request of auth/browser/start. RedirectURI is
+// the loopback address the client listens on, State its own state and
+// CodeChallenge the S256 challenge of the verifier it keeps.
+type BrowserStartRequest struct {
+	RedirectURI         string `json:"redirect_uri"`
+	State               string `json:"state"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method"`
+}
+
+// BrowserStartReply is the reply of auth/browser/start. The user opens URL in
+// a browser, and the client finishes the login (auth/browser/finish) with the
+// one-time code the loopback redirect brings, within ExpiresIn seconds.
+type BrowserStartReply struct {
+	Handle    string `json:"handle"`
+	URL       string `json:"url"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+// BrowserFinishRequest is the request of auth/browser/finish. The reply has
+// the shape of DevicePollReply.
+type BrowserFinishRequest struct {
+	Handle       string `json:"handle"`
+	Code         string `json:"code"`
+	CodeVerifier string `json:"code_verifier"`
 }
 
 // WhoAmIReply is the reply of auth/whoami.
@@ -505,6 +551,10 @@ const (
 	// InactiveOAuthOff: the webhook was set through a token of the OAuth
 	// facade, which is off on this broker now.
 	InactiveOAuthOff = "oauth_off"
+	// InactiveOtherIssuer: the webhook's owner was admitted by another OIDC
+	// issuer than the one this broker runs now. Nothing is disabled: running
+	// the first issuer again brings the webhook back.
+	InactiveOtherIssuer = "other_issuer"
 )
 
 // WebhookInfo describes the webhook of a session. URL is shortened: its query

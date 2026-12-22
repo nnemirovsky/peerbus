@@ -51,6 +51,10 @@ var (
 	ErrIssuer = errors.New("oauthtest: the redirect carries another iss")
 	// ErrDiscovery is a discovery step that a client must refuse.
 	ErrDiscovery = errors.New("oauthtest: discovery failed")
+	// ErrFormAction is a form post answered by a redirect to another origin:
+	// a browser checks each redirect that follows a form post against the
+	// form-action 'self' of the pages and blocks it.
+	ErrFormAction = errors.New("oauthtest: a form post was redirected to another origin, which form-action 'self' blocks")
 )
 
 // OAuthError is an error answer of an endpoint: the status and the OAuth
@@ -458,12 +462,23 @@ type How struct {
 	kind    string
 	approve func(userCode string)
 	token   string
+	// atIssuer is the Issuer approval, called before the browser goes to the
+	// issuer.
+	atIssuer func()
 }
 
 // GitHub signs in with GitHub: when the wait page shows the user code, the
 // harness calls approve with it (the test approves it at its fake GitHub),
 // and loads the page until the sign-in is done.
 func GitHub(approve func(userCode string)) How { return How{kind: "github", approve: approve} }
+
+// Issuer signs in at the identity provider of the broker: the harness follows
+// the issuer link of the choose page to the page that sends the browser away,
+// calls approve (the test arms its fake issuer to approve as the user) and
+// then goes to the issuer as a browser does. It follows the
+// issuer's redirect back to the broker and the meta refresh of the continue
+// page, and loads the wait page until the sign-in is done.
+func Issuer(approve func()) How { return How{kind: "issuer", atIssuer: approve} }
 
 // Paste signs in with a pasted peerbus token.
 func Paste(token string) How { return How{kind: "paste", token: token} }
@@ -528,8 +543,11 @@ type reply struct {
 }
 
 // walk sends a request and follows redirects to the same origin as base. A
-// redirect to another origin ends the walk with Leave set.
+// redirect to another origin ends the walk with Leave set, unless the walk
+// began with a form post: a browser checks every redirect of a form post
+// against form-action 'self', so that one is ErrFormAction.
 func (c *Client) walk(ctx context.Context, req *http.Request, base *url.URL) (*reply, error) {
+	formPost := req.Method == http.MethodPost
 	for hop := 0; hop < 8; hop++ {
 		resp, body, err := c.do(ctx, req)
 		if err != nil {
@@ -542,6 +560,9 @@ func (c *Client) walk(ctx context.Context, req *http.Request, base *url.URL) (*r
 				return nil, errors.New("oauthtest: a redirect without a usable Location")
 			}
 			if origin(loc) != origin(base) {
+				if formPost {
+					return nil, ErrFormAction
+				}
 				return &reply{URL: req.URL, Status: resp.StatusCode, Leave: loc.String()}, nil
 			}
 			req, err = http.NewRequest(http.MethodGet, loc.String(), nil)
@@ -662,11 +683,35 @@ func (c *Client) drive(ctx context.Context, page *reply, how How, base *url.URL)
 	acted, approved := false, false
 	for {
 		if page.Leave != "" {
-			return page.Leave, nil
+			if how.kind != "issuer" || approved {
+				return page.Leave, nil
+			}
+			// The browser leaves for the issuer, which answers with a redirect
+			// back to the broker.
+			approved = true
+			how.atIssuer()
+			req, err := http.NewRequest(http.MethodGet, page.Leave, nil)
+			if err != nil {
+				return "", errors.New("oauthtest: bad issuer address")
+			}
+			if page, err = c.walk(ctx, req, base); err != nil {
+				return "", err
+			}
+			continue
 		}
 		if page.Status == http.StatusOK {
 			if _, target, ok := metaRefresh(page.Body); ok && target != "" {
-				return target, nil
+				// A refresh to the broker's own origin is a page of the flow (the
+				// continue page of an issuer sign-in); any other is the browser
+				// leaving for the client.
+				next, err := page.URL.Parse(target)
+				if err != nil || origin(next) != origin(base) {
+					return target, nil
+				}
+				if page, err = c.loadPage(ctx, next.String(), base); err != nil {
+					return "", err
+				}
+				continue
 			}
 		}
 		forms := parseForms(page.Body)
@@ -728,6 +773,16 @@ func (c *Client) act(ctx context.Context, page *reply, forms []form, how How, ba
 			return nil, errors.New("oauthtest: the page offers no GitHub sign-in")
 		}
 		return c.submit(ctx, page, f, nil, base)
+	case "issuer":
+		href, ok := findLink(page.Body, wire.PathOAuthAuthorizeOIDCGo)
+		if !ok {
+			return nil, errors.New("oauthtest: the page offers no issuer sign-in")
+		}
+		next, err := page.URL.Parse(href)
+		if err != nil {
+			return nil, errors.New("oauthtest: bad link")
+		}
+		return c.loadPage(ctx, next.String(), base)
 	case "paste":
 		f, ok := findForm(forms, wire.PathOAuthAuthorizeToken)
 		if !ok {

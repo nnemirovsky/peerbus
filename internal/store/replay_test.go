@@ -475,7 +475,7 @@ func TestOpenAddsTables(t *testing.T) {
 	mustSession(t, s, "alice", "laptop")
 	mustSession(t, s, "bob", "desk")
 	postN(t, s, "bob/desk", "notes", 2)
-	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens"} {
+	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens", "oidc_refresh", "oidc_released"} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -489,7 +489,7 @@ func TestOpenAddsTables(t *testing.T) {
 		t.Fatalf("Open of the older database: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens"} {
+	for _, table := range []string{"replays", "retired_logs", "webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens", "oidc_refresh", "oidc_released"} {
 		if n := countRows(t, s, table); n != 0 {
 			t.Fatalf("%s holds %d row(s) in a database that just got it", table, n)
 		}

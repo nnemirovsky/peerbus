@@ -20,8 +20,8 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
-	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -1026,7 +1026,7 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 			}
 		}},
 		{"the membership is revoked", nil, func(t *testing.T, tb *testBroker, _ string) {
-			if _, err := tb.store.RevokeTokensOf(tb.identityOf(t, "alice")); err != nil {
+			if _, err := tb.store.RevokeTokensOf(tb.identityOf(t, "alice"), store.RevokedLeftOrg, ""); err != nil {
 				t.Fatalf("RevokeTokensOf: %v", err)
 			}
 		}},
@@ -1531,7 +1531,7 @@ func TestWorker_Branches(t *testing.T) {
 	})
 	t.Run("a key that no longer opens the row stops the worker and writes nothing", func(t *testing.T) {
 		tb, w, id, owner := setup(t)
-		other, err := webhook.ParseKey(webhookKeyText(9))
+		other, err := seal.ParseKey(webhookKeyText(9))
 		if err != nil {
 			t.Fatal(err)
 		}

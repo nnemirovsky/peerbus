@@ -34,8 +34,8 @@ type Identity struct {
 	// Subject is the login's stable id at the provider. A login that comes
 	// back with another subject belongs to someone else.
 	Subject string
-	// Via records how the login was admitted: "static", "user" or
-	// "org:<name>".
+	// Via records how the login was admitted: "static", "user",
+	// "org:<name>", "group:<name>" or "domain:<name>".
 	Via string
 	// FirstSeen is when the row was created. It never changes while the login
 	// stays with its holder.
@@ -102,7 +102,8 @@ func scanToken(row scanner) (Token, error) {
 // its identity row holds: whoever held it before is somebody else, so the
 // row, every token of the login (static ones included) and every session of
 // the login (with its cursors, its inbox and the messages in that inbox) are
-// deleted in the transaction that records the new holder.
+// deleted in the transaction that records the new holder, with the stored
+// refresh token of the login and the release of its name (see NameRule).
 type Handover struct {
 	// Previous is the identity row of the former holder.
 	Previous Identity
@@ -140,6 +141,12 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 	}
 	sessions, err := deleteSessionsOf(tx, login)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM oidc_refresh WHERE login = ?`, login); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM oidc_released WHERE login = ?`, login); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM identities WHERE login = ?`, login); err != nil {
@@ -211,12 +218,21 @@ func upsertIdentity(tx *sql.Tx, id Identity, now int64) (Identity, *Handover, er
 // would be one of the new holder's, in the hands of the former one. Inside
 // one transaction the token is created for exactly the holder the row was
 // just written for, and a hand-over that follows deletes it with the rest.
-func (s *Store) Login(id Identity, t Token) (Identity, Token, *Handover, error) {
+//
+// The login's refresh row after the transaction is exactly refresh: nil
+// deletes an older one, so a login that stores none never leaves the row of
+// an earlier login behind. With names.Protect set, a login name held by
+// another account of the protected issuer is ErrNameHeld and nothing is
+// written (see NameRule).
+func (s *Store) Login(id Identity, t Token, refresh *SealedRefresh, names NameRule) (Identity, Token, *Handover, error) {
 	if err := s.ready(); err != nil {
 		return Identity{}, Token{}, nil, err
 	}
 	if id.Login == "" || id.Provider == "" || t.Hash == "" {
 		return Identity{}, Token{}, nil, fmt.Errorf("login: login, provider and token hash are required")
+	}
+	if err := checkSealed(refresh); err != nil {
+		return Identity{}, Token{}, nil, fmt.Errorf("login: %w", err)
 	}
 	t.Login = id.Login
 	now := toNanos(s.now())
@@ -227,7 +243,7 @@ func (s *Store) Login(id Identity, t Token) (Identity, Token, *Handover, error) 
 	)
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		stored, handover, err = upsertIdentity(tx, id, now)
+		stored, handover, err = loginTx(tx, id, names, refresh, now)
 		if err != nil {
 			return err
 		}
@@ -397,10 +413,16 @@ type Revocation struct {
 	Grants int
 	// Codes is the number of unused authorization codes deleted.
 	Codes int
+	// Refresh is the number of stored refresh tokens deleted.
+	Refresh int
+	// Released reports that the login name of an OIDC holder was released:
+	// another account of the issuer may take it over at its next login.
+	Released bool
 }
 
 // revokeAccount revokes the login's tokens (the static ones left alone), its
-// active grants with the reason, and deletes its unused codes.
+// active grants with the reason, and deletes its unused codes and its stored
+// refresh token.
 func revokeAccount(tx *sql.Tx, login, reason string, now int64) (Revocation, error) {
 	var r Revocation
 	var err error
@@ -413,15 +435,20 @@ func revokeAccount(tx *sql.Tx, login, reason string, now int64) (Revocation, err
 	if r.Grants, err = revokeGrantsWhere(tx, reason, now, `login = ?`, login); err != nil {
 		return Revocation{}, err
 	}
-	r.Codes, err = execCount(tx, `DELETE FROM oauth_codes WHERE login = ? AND used = 0`, login)
+	if r.Codes, err = execCount(tx, `DELETE FROM oauth_codes WHERE login = ? AND used = 0`, login); err != nil {
+		return Revocation{}, err
+	}
+	r.Refresh, err = execCount(tx, `DELETE FROM oidc_refresh WHERE login = ?`, login)
 	return r, err
 }
 
 // RevokeTokensFor revokes every token of login that is not revoked yet,
 // except the ones labelled Static: those follow the static-token
 // configuration. It also revokes the login's OAuth grants (reason
-// RevokedOperator) and deletes its unused authorization codes, and reports
-// the counts, with the number of static tokens it skipped.
+// RevokedOperator), deletes its unused authorization codes and its stored
+// refresh token, releases its name when it is an OIDC identity (see
+// NameRule), and reports the counts, with the number of static tokens it
+// skipped.
 func (s *Store) RevokeTokensFor(login string) (Revocation, error) {
 	if err := s.ready(); err != nil {
 		return Revocation{}, err
@@ -434,6 +461,9 @@ func (s *Store) RevokeTokensFor(login string) (Revocation, error) {
 		if err != nil {
 			return err
 		}
+		if r.Released, err = releaseName(tx, login, now); err != nil {
+			return err
+		}
 		return tx.QueryRow(`SELECT COUNT(*) FROM tokens WHERE login = ? AND label = ?`,
 			login, Static).Scan(&r.SkippedStatic)
 	})
@@ -444,14 +474,21 @@ func (s *Store) RevokeTokensFor(login string) (Revocation, error) {
 }
 
 // RevokeTokensOf revokes the tokens of id.Login as RevokeTokensFor does, the
-// static ones left alone, and its OAuth grants (reason RevokedLeftOrg) and
-// unused codes with them, but only while the login is still held by id (the
-// same provider and subject), checked in the same transaction. A decision
-// taken about one account (a re-check that found it gone) never reaches the
-// next holder of its name, and a code approved just before it cannot be
-// exchanged after it. ErrUnknownIdentity when the login has no row or
-// another holder; nothing is revoked then.
-func (s *Store) RevokeTokensOf(id Identity) (Revocation, error) {
+// static ones left alone, and its OAuth grants (with reason) and unused codes
+// and stored refresh token with them, but only while the login is still held
+// by id (the same provider and subject), checked in the same transaction. A
+// decision taken about one account (a re-check that found it gone) never
+// reaches the next holder of its name, and a code approved just before it
+// cannot be exchanged after it. ErrUnknownIdentity when the login has no row
+// or another holder; nothing is revoked then.
+//
+// A generation names the stored refresh token the decision was taken with:
+// unless the login's refresh row still has it, nothing happens (ErrStale),
+// because a login in between proved the account again. An empty generation
+// asks for no such check (the GitHub re-check has no refresh row). The
+// reason RevokedAccountChanged also releases the name of an OIDC holder (see
+// NameRule), and no other reason does.
+func (s *Store) RevokeTokensOf(id Identity, reason, generation string) (Revocation, error) {
 	if err := s.ready(); err != nil {
 		return Revocation{}, err
 	}
@@ -467,10 +504,26 @@ func (s *Store) RevokeTokensOf(id Identity) (Revocation, error) {
 		if err != nil {
 			return err
 		}
-		r, err = revokeAccount(tx, id.Login, RevokedLeftOrg, now)
+		if generation != "" {
+			err = tx.QueryRow(`
+				SELECT 1 FROM oidc_refresh WHERE login = ? AND provider = ? AND subject = ? AND id = ?`,
+				id.Login, id.Provider, id.Subject, generation).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrStale
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if r, err = revokeAccount(tx, id.Login, reason, now); err != nil {
+			return err
+		}
+		if reason == RevokedAccountChanged {
+			r.Released, err = releaseName(tx, id.Login, now)
+		}
 		return err
 	})
-	if errors.Is(err, ErrUnknownIdentity) {
+	if errors.Is(err, ErrUnknownIdentity) || errors.Is(err, ErrStale) {
 		return Revocation{}, err
 	}
 	if err != nil {

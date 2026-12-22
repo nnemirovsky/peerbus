@@ -272,7 +272,7 @@ func TestLogin(t *testing.T) {
 
 	id, tok, handover, err := s.Login(
 		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"},
-		Token{Hash: "h1", Login: "somebody-else", Label: "login", Expires: expires})
+		Token{Hash: "h1", Login: "somebody-else", Label: "login", Expires: expires}, nil, NameRule{})
 	if err != nil || handover != nil {
 		t.Fatalf("Login = (_, _, %+v, %v), want no hand-over and no error", handover, err)
 	}
@@ -290,7 +290,7 @@ func TestLogin(t *testing.T) {
 
 	// The same holder again: a second token, the first one stays.
 	if _, _, handover, err := s.Login(
-		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "h2"}); err != nil || handover != nil {
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "h2"}, nil, NameRule{}); err != nil || handover != nil {
 		t.Fatalf("second Login = (_, _, %+v, %v), want no hand-over and no error", handover, err)
 	}
 	if toks, err := s.ListTokens("alice"); err != nil || len(toks) != 2 {
@@ -308,7 +308,7 @@ func TestLogin(t *testing.T) {
 	}
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, _, err := s.Login(tc.id, tc.tok); err == nil {
+			if _, _, _, err := s.Login(tc.id, tc.tok, nil, NameRule{}); err == nil {
 				t.Fatal("Login: want an error, got nil")
 			}
 			if _, err := s.GetIdentity("bob"); !errors.Is(err, ErrUnknownIdentity) {
@@ -324,13 +324,13 @@ func TestLogin(t *testing.T) {
 func TestLoginHandover(t *testing.T) {
 	s := openTemp(t)
 	if _, _, _, err := s.Login(
-		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}); err != nil {
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}, nil, NameRule{}); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
 	mustSession(t, s, "alice", "laptop")
 
 	id, tok, handover, err := s.Login(
-		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "new"})
+		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "new"}, nil, NameRule{})
 	if err != nil {
 		t.Fatalf("Login of the new holder: %v", err)
 	}
@@ -353,7 +353,7 @@ func TestLoginHandover(t *testing.T) {
 func TestLoginRollsBack(t *testing.T) {
 	s := openTemp(t)
 	if _, _, _, err := s.Login(
-		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}); err != nil {
+		Identity{Login: "alice", Provider: "github", Subject: "1001", Via: "user"}, Token{Hash: "old"}, nil, NameRule{}); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
 	mustSession(t, s, "alice", "laptop")
@@ -363,7 +363,7 @@ func TestLoginRollsBack(t *testing.T) {
 	mustIdentity(t, s, "bob", "github")
 	mustToken(t, s, Token{Hash: "taken", Login: "bob"})
 	if _, _, _, err := s.Login(
-		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "taken"}); err == nil {
+		Identity{Login: "alice", Provider: "github", Subject: "9009", Via: "user"}, Token{Hash: "taken"}, nil, NameRule{}); err == nil {
 		t.Fatal("Login with a hash that is stored already: want an error, got nil")
 	}
 	if id, err := s.GetIdentity("alice"); err != nil || id.Subject != "1001" {
@@ -709,7 +709,7 @@ func TestRevokeTokensOf(t *testing.T) {
 		{"a login without a row", Identity{Login: "carol", Provider: "github", Subject: "id-carol"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if n, err := s.RevokeTokensOf(tc.id); !errors.Is(err, ErrUnknownIdentity) || n != (Revocation{}) {
+			if n, err := s.RevokeTokensOf(tc.id, RevokedLeftOrg, ""); !errors.Is(err, ErrUnknownIdentity) || n != (Revocation{}) {
 				t.Fatalf("RevokeTokensOf = %+v, %v, want nothing and ErrUnknownIdentity", n, err)
 			}
 			if got := mustLookup(t, s, "a1"); got.Revoked() {
@@ -718,7 +718,7 @@ func TestRevokeTokensOf(t *testing.T) {
 		})
 	}
 
-	if n, err := s.RevokeTokensOf(alice); err != nil || n.Tokens != 1 {
+	if n, err := s.RevokeTokensOf(alice, RevokedLeftOrg, ""); err != nil || n.Tokens != 1 {
 		t.Fatalf("RevokeTokensOf(holder) = %+v, %v, want 1 revoked", n, err)
 	}
 	if got := mustLookup(t, s, "a1"); !got.RevokedAt.Equal(testEpoch.Add(time.Hour)) {
@@ -729,7 +729,7 @@ func TestRevokeTokensOf(t *testing.T) {
 			t.Fatalf("%s was revoked: %+v", hash, got)
 		}
 	}
-	if n, err := s.RevokeTokensOf(alice); err != nil || n.Tokens != 0 {
+	if n, err := s.RevokeTokensOf(alice, RevokedLeftOrg, ""); err != nil || n.Tokens != 0 {
 		t.Fatalf("RevokeTokensOf(holder) again = %+v, %v, want 0 revoked", n, err)
 	}
 }

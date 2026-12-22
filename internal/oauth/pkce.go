@@ -19,6 +19,12 @@ func ValidPKCE(s string) bool {
 	if len(s) < MinVerifierLen || len(s) > MaxVerifierLen {
 		return false
 	}
+	return Unreserved(s)
+}
+
+// Unreserved reports whether every byte of s is in the unreserved set
+// [A-Za-z0-9-._~] of RFC 3986.
+func Unreserved(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {

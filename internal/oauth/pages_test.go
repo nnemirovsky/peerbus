@@ -211,3 +211,95 @@ func TestSetPageHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestRender_LoginResult(t *testing.T) {
+	target := "http://127.0.0.1:51234/callback?code=pbbc_abc&state=s-1"
+	tests := []struct {
+		outcome string
+		want    []string
+		absent  []string
+	}{
+		{OutcomeOK, []string{"Signed in at idp.example as alice", "peerbus login --paste", "peerbus login --browser"}, []string{"not allowed", "cancelled"}},
+		{OutcomeDenied, []string{"not allowed on this broker", "Return to the terminal"}, []string{"Signed in at", "--paste"}},
+		{OutcomeCancelled, []string{"The sign-in was cancelled", "Return to the terminal"}, []string{"Signed in at"}},
+		{OutcomeFailed, []string{"could not be completed", "Return to the terminal"}, []string{"Signed in at"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.outcome, func(t *testing.T) {
+			d := PageData{Outcome: tc.outcome, Login: "alice", IssuerHost: "idp.example", Target: target}
+			body := renderOK(t, PageLoginResult, d)
+			text := textOf(body)
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("text lacks %q:\n%s", w, text)
+				}
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(text, a) {
+					t.Errorf("text holds %q:\n%s", a, text)
+				}
+			}
+			// The page sends the browser to the target, and to nothing else.
+			if !strings.Contains(body, `content="3;url=`+html.EscapeString(target)+`"`) {
+				t.Errorf("no meta refresh to the target:\n%s", body)
+			}
+			if !strings.Contains(body, `href="`+html.EscapeString(target)+`"`) {
+				t.Errorf("no link to the target:\n%s", body)
+			}
+			if strings.Contains(body, "<form") {
+				t.Errorf("the page has a form")
+			}
+		})
+	}
+}
+
+func TestRender_LoginResultEscapes(t *testing.T) {
+	d := PageData{Outcome: OutcomeOK, Login: `<b>alice</b>`, IssuerHost: `idp.example"><script>`, Target: "http://127.0.0.1:1/cb?code=x"}
+	body := renderOK(t, PageLoginResult, d)
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>alice") {
+		t.Fatalf("raw markup in the page:\n%s", body)
+	}
+}
+
+func TestRender_ChooseIssuerLink(t *testing.T) {
+	d := baseData()
+	d.OIDC, d.BasePath, d.IssuerHost, d.Scopes, d.Recheck = true, "/peerbus", "idp.example", "openid profile email", "1 hour"
+	d.PendingID = "a&b c"
+	body := renderOK(t, PageChoose, d)
+	text := textOf(body)
+	// A link, not a form: the redirects of a form post are checked against
+	// form-action 'self', and the issuer may redirect on to another host.
+	if strings.Contains(body, `action="/peerbus/oauth/authorize/oidc`) {
+		t.Errorf("the issuer sign-in is a form:\n%s", body)
+	}
+	for _, want := range []string{
+		`<a class="button" href="/peerbus/oauth/authorize/oidc/go?p=a%26b%20c">Sign in at idp.example</a>`,
+		"idp.example will ask you to let this broker read your profile (openid profile email)",
+		"keeps a refresh token to re-check your account every 1 hour",
+	} {
+		if !strings.Contains(body, want) && !strings.Contains(text, want) {
+			t.Errorf("page lacks %q:\n%s", want, text)
+		}
+	}
+	d.Recheck = ""
+	text = textOf(renderOK(t, PageChoose, d))
+	if !strings.Contains(text, "keeps no token") || strings.Contains(text, "refresh token") {
+		t.Errorf("the re-check off is not told:\n%s", text)
+	}
+	d.OIDC = false
+	if body = renderOK(t, PageChoose, d); strings.Contains(body, "/oauth/authorize/oidc") {
+		t.Errorf("the issuer form is shown without OIDC:\n%s", body)
+	}
+}
+
+func TestRender_Continue(t *testing.T) {
+	d := PageData{IssuerHost: `idp.example"><script>`, Target: "/peerbus/oauth/authorize/wait?p=a&b=c"}
+	body := renderOK(t, PageContinue, d)
+	if !strings.Contains(body, `content="0;url=/peerbus/oauth/authorize/wait?p=a&amp;b=c"`) ||
+		!strings.Contains(body, `href="/peerbus/oauth/authorize/wait?p=a&amp;b=c"`) {
+		t.Errorf("the page does not go to the wait page:\n%s", body)
+	}
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<form") {
+		t.Errorf("raw markup or a form in the page:\n%s", body)
+	}
+}

@@ -3,9 +3,11 @@ package broker
 import (
 	"context"
 	"errors"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/oauthtest"
 	"github.com/nnemirovsky/peerbus/internal/store"
@@ -1243,5 +1246,608 @@ func TestSignIn_DevicePollIsBounded(t *testing.T) {
 		}
 	case <-time.After(signinTimeout):
 		t.Fatal("no poll")
+	}
+}
+
+// otherDevice is a provider other than GitHub that offers a device flow. It
+// counts Start calls.
+type otherDevice struct {
+	identity.Provider
+	starts atomic.Int32
+}
+
+func (o *otherDevice) Name() string { return "other" }
+
+func (o *otherDevice) Start(context.Context) (identity.DeviceStart, error) {
+	o.starts.Add(1)
+	return identity.DeviceStart{}, errors.New("must not be started")
+}
+
+func (o *otherDevice) Poll(context.Context, string) (identity.Identity, bool, error) {
+	return identity.Identity{}, false, identity.ErrUnknownHandle
+}
+
+func TestSignIn_GitHubFormIsGitHubOnly(t *testing.T) {
+	flow := &otherDevice{Provider: identity.NewStatic(nil)}
+	tb := newTestBroker(t, withOAuth(""), withProvider(flow))
+	p := tb.startAuth(t)
+
+	r, _ := tb.roundTrip(t, http.MethodGet, "/oauth/authorize/wait?p="+url.QueryEscape(p.ID), nil, []*http.Cookie{p.cookie()}, "")
+	if text := wantPage(t, r, http.StatusOK); strings.Contains(text, "Sign in with GitHub") ||
+		strings.Contains(string(r.body), `action="/oauth/authorize/github"`) {
+		t.Errorf("the choose page offers GitHub on another provider:\n%s", text)
+	}
+
+	r = tb.postForm(t, "/oauth/authorize/github", p, nil)
+	wantPage(t, r, http.StatusBadRequest)
+	if r.header.Get("Location") != "" {
+		t.Errorf("redirected to %q", r.header.Get("Location"))
+	}
+	if n := flow.starts.Load(); n != 0 {
+		t.Errorf("Start was called %d times", n)
+	}
+	if got := tb.entry(t, p); got.Status != statusChoose {
+		t.Errorf("entry = %+v, want choose", got)
+	}
+}
+
+// issuerBroker is an OIDC broker with the facade on: the issuer has the users
+// alice and bob of eng, and carol of sales.
+func issuerBroker(t *testing.T, opts ...oidcfake.Option) *testBroker {
+	t.Helper()
+	tb := browserBroker(t, opts...)
+	tb.idp.AddUser("sub-carol", oidcfake.Claims{"preferred_username": "carol", "groups": []string{"sales"}})
+	return tb
+}
+
+// issuerStep is a sign-in at the issuer taken to the point where the issuer
+// has answered and the browser is about to deliver the answer to the broker.
+type issuerStep struct {
+	// auth is the authorization request the broker sent the browser to, cookie
+	// the upstream cookie it set, callback where the issuer sent the browser
+	// back to.
+	auth     *url.URL
+	cookie   *http.Cookie
+	callback *url.URL
+}
+
+// goPath is the issuer link of the choose page of entry p.
+func goPath(p pendingAuth) string {
+	return wire.PathOAuthAuthorizeOIDCGo + "?p=" + url.QueryEscape(p.ID)
+}
+
+// goIssuer follows the issuer link of the choose page of entry p.
+func (tb *testBroker) goIssuer(t *testing.T, p pendingAuth) reply {
+	t.Helper()
+	r, _ := tb.roundTrip(t, http.MethodGet, goPath(p), nil, []*http.Cookie{p.cookie()}, "")
+	return r
+}
+
+// beginIssuer follows the issuer link of the entry and the 302 to the issuer,
+// which answers as the account sub (as armed, when sub is empty).
+func (tb *testBroker) beginIssuer(t *testing.T, p pendingAuth, sub string) issuerStep {
+	t.Helper()
+	redirect, cookies := tb.roundTrip(t, http.MethodGet, goPath(p), nil, []*http.Cookie{p.cookie()}, "")
+	mustStatus(t, redirect, http.StatusFound)
+	var step issuerStep
+	for _, c := range cookies {
+		if strings.HasPrefix(c.Name, upstreamCookiePrefix) {
+			step.cookie = c
+		}
+	}
+	if step.cookie == nil {
+		t.Fatalf("no upstream cookie; cookies = %v", cookies)
+	}
+	var err error
+	if step.auth, err = url.Parse(redirect.header.Get("Location")); err != nil {
+		t.Fatalf("authorization address: %v", err)
+	}
+	if sub != "" {
+		tb.idp.AuthorizeAs(sub)
+	}
+	back := get(t, newHopBrowser(t), step.auth.String())
+	mustStatus(t, back, http.StatusFound)
+	if step.callback, err = url.Parse(back.header.Get("Location")); err != nil {
+		t.Fatalf("callback address: %v", err)
+	}
+	return step
+}
+
+// deliver sends the callback of a step with the cookies of the browser.
+func (tb *testBroker) deliver(t *testing.T, p pendingAuth, step issuerStep) (reply, []*http.Cookie) {
+	t.Helper()
+	return tb.roundTrip(t, http.MethodGet, step.callback.RequestURI(), nil, []*http.Cookie{step.cookie, p.cookie()}, "")
+}
+
+var continueRe = regexp.MustCompile(`<meta http-equiv="refresh" content="0;url=([^"]*)">`)
+
+// wantContinue checks that a callback answered the continue page, which goes
+// on to the wait page of the entry, and that the answer is no redirect.
+func wantContinue(t *testing.T, r reply, p pendingAuth) {
+	t.Helper()
+	mustStatus(t, r, http.StatusOK)
+	if r.header.Get("Location") != "" {
+		t.Errorf("the callback redirected to %q: the cookie of the entry would not follow", r.header.Get("Location"))
+	}
+	m := continueRe.FindSubmatch(r.body)
+	if m == nil {
+		t.Fatalf("no meta refresh in the continue page:\n%s", r.body)
+	}
+	if want := "/oauth/authorize/wait?p=" + url.QueryEscape(p.ID); html.UnescapeString(string(m[1])) != want {
+		t.Errorf("the continue page goes to %q, want %q", m[1], want)
+	}
+}
+
+func TestIssuerSignIn_WholeFlow(t *testing.T) {
+	tb := issuerBroker(t)
+	c := tb.oauthClient(t)
+	a, err := c.Authorize(testCtx(t), oauthtest.Issuer(func() { tb.idp.AuthorizeAs("sub-alice") }))
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if a.Code == "" {
+		t.Fatalf("no code, error %q", a.ErrorCode)
+	}
+	row := codeRow(t, tb, a.Code)
+	if row.Login != "alice" || row.Provider != "oidc" || row.Subject != tb.idp.URL()+"#sub-alice" || row.Method != "oidc" || row.Parent != "" {
+		t.Fatalf("code row = %+v", row)
+	}
+	// The sign-in kept the issuer's refresh token, sealed, for the account.
+	rows := tb.refreshRows(t)
+	if len(rows) != 1 || rows[0].Login != "alice" || rows[0].Subject != tb.idp.URL()+"#sub-alice" {
+		t.Fatalf("refresh rows = %+v", rows)
+	}
+	in := tb.exchanged(t, c, a)
+	if g := tb.grantOf(t, in.tokens.AccessToken); g.Method != "oidc" || g.Login != "alice" || g.Subject != row.Subject {
+		t.Errorf("grant = %+v", g)
+	}
+	mustStatus(t, tb.mcpAs(t, in.tokens.AccessToken), http.StatusOK)
+	events := strings.Join(tb.auditEvents(t), "\n")
+	for _, want := range []string{`"event":"login"`, `"provider":"oidc"`, `"event":"oauth_grant"`, `"method":"oidc"`} {
+		if !strings.Contains(events, want) {
+			t.Errorf("audit lacks %s:\n%s", want, events)
+		}
+	}
+}
+
+func TestIssuerSignIn_ChoosePage(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	r := tb.waitPage(t, p)
+	text := wantPage(t, r, http.StatusOK)
+	host := strings.TrimPrefix(tb.idp.URL(), "http://")
+	for _, want := range []string{
+		"Sign in at " + host, host + " will ask you to let this broker read your profile (openid ",
+		"re-check your account every 1 hour",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("choose page lacks %q:\n%s", want, text)
+		}
+	}
+	// The sign-in at the issuer is a link, not a form: a browser checks the
+	// redirects of a form post against form-action 'self', and the issuer may
+	// redirect on to another host before it answers.
+	link := `<a class="button" href="` + html.EscapeString(goPath(p)) + `">`
+	if !strings.Contains(string(r.body), link) || strings.Contains(string(r.body), `action="/oauth/authorize/oidc`) || strings.Contains(text, "GitHub") {
+		t.Errorf("the choose page lacks the issuer link %s or has a wrong form:\n%s", link, r.body)
+	}
+
+	off := newTestBroker(t, withOIDC(engPolicy), withOAuth(""), withConfig(func(c *Config) { c.DisableOIDCRecheck = true }))
+	if text := wantPage(t, off.waitPage(t, off.startAuth(t)), http.StatusOK); !strings.Contains(text, "keeps no token") {
+		t.Errorf("the re-check off is not told:\n%s", text)
+	}
+}
+
+func TestIssuerSignIn_AbsentWithoutTheCodeFlow(t *testing.T) {
+	for name, tb := range map[string]*testBroker{
+		"static broker":       newTestBroker(t, withOAuth("")),
+		"github broker":       githubBroker(t),
+		"issuer without S256": issuerBroker(t, oidcfake.WithS256Missing()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := tb.startAuth(t)
+			r := tb.waitPage(t, p)
+			if strings.Contains(string(r.body), "/oauth/authorize/oidc") {
+				t.Errorf("the choose page offers the issuer sign-in:\n%s", r.body)
+			}
+			mustStatus(t, tb.goIssuer(t, p), http.StatusNotFound)
+			if got := tb.entry(t, p); got.Status != statusChoose {
+				t.Errorf("entry = %+v", got)
+			}
+		})
+	}
+}
+
+func TestIssuerSignIn_Approval(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-alice")
+
+	// The entry waits for this sign-in, and the redirect to the issuer holds
+	// the state of the record.
+	rec := tb.onlyUpstream(t)
+	if rec.Kind != upstreamFacade || rec.Target != p.ID {
+		t.Fatalf("upstream record = %+v", rec)
+	}
+	if got := tb.entry(t, p); got.Status != statusUpstream || got.Upstream != rec.ID {
+		t.Fatalf("entry = %+v, want upstream bound to the record", got)
+	}
+	if got := step.auth.Query().Get("state"); got != rec.ID+"."+rec.Secret {
+		t.Errorf("state = %q, want the record's", got)
+	}
+	// The cookie of the sign-in is Lax and keeps to /oidc/, whatever the
+	// cookie of the entry is.
+	if step.cookie.Path != "/oidc/" || step.cookie.SameSite != http.SameSiteLaxMode || !step.cookie.HttpOnly {
+		t.Errorf("upstream cookie = %+v", step.cookie)
+	}
+
+	r, cleared := tb.deliver(t, p, step)
+	wantContinue(t, r, p)
+	if len(cleared) != 1 || cleared[0].MaxAge >= 0 {
+		t.Errorf("the callback did not clear the upstream cookie: %v", cleared)
+	}
+	got := tb.entry(t, p)
+	if got.Status != statusApproved || got.Login != "alice" || got.Code == "" || got.Upstream != "" {
+		t.Fatalf("entry after the callback = %+v", got)
+	}
+	// The continue page's refresh target shows the done page with the code.
+	done := tb.waitPage(t, p)
+	if text := wantPage(t, done, http.StatusOK); !strings.Contains(text, "alice") || !strings.Contains(html2(done.body), got.Code) {
+		t.Errorf("done page:\n%s", text)
+	}
+	// A replay of the callback finds nothing.
+	again, _ := tb.deliver(t, p, step)
+	wantPage(t, again, http.StatusForbidden)
+}
+
+func TestIssuerSignIn_SecondStartReplacesTheRecord(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	first := tb.beginIssuer(t, p, "sub-alice")
+	firstRec := tb.entry(t, p).Upstream
+	second := tb.beginIssuer(t, p, "sub-alice")
+	if got := tb.entry(t, p).Upstream; got == firstRec || got == "" {
+		t.Fatalf("the second start kept the record %q", got)
+	}
+
+	// The first callback finds the entry moved on: nothing is recorded.
+	r, _ := tb.deliver(t, p, first)
+	if text := wantPage(t, r, http.StatusBadRequest); !strings.Contains(text, msgExpired) {
+		t.Errorf("first callback page:\n%s", text)
+	}
+	if _, err := tb.store.GetIdentity("alice"); err == nil {
+		t.Error("the replaced sign-in recorded a login")
+	}
+	if got := tb.entry(t, p); got.Status != statusUpstream {
+		t.Fatalf("entry = %+v, want it still waiting for the second", got)
+	}
+	// The second one finishes.
+	r, _ = tb.deliver(t, p, second)
+	wantContinue(t, r, p)
+	if got := tb.entry(t, p); got.Status != statusApproved {
+		t.Fatalf("entry = %+v, want approved", got)
+	}
+	if n, err := tb.store.CountCodes("alice"); err != nil || n != 1 {
+		t.Errorf("%d codes for alice, %v, want one", n, err)
+	}
+}
+
+func TestIssuerSignIn_CancelledWhileAdmitRuns(t *testing.T) {
+	tb := issuerBroker(t)
+	bobToken := tb.oidcToken(t, "bob")
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-alice")
+
+	// A hold of another caller keeps admit waiting.
+	release, err := tb.svc.hold(Caller{Login: "bob", TokenHash: identity.HashToken(bobToken)})
+	if err != nil {
+		t.Fatalf("hold: %v", err)
+	}
+	var once sync.Once
+	releaseOnce := func() { once.Do(release) }
+	defer releaseOnce()
+	done := tb.goRoundTrip(http.MethodGet, step.callback.RequestURI(), nil, []*http.Cookie{step.cookie, p.cookie()}, "")
+	// A writer waiting on the lock is what makes a read lock unavailable.
+	waitUntil(t, "admit to wait for the hold", func() bool {
+		if tb.svc.holders.TryRLock() {
+			tb.svc.holders.RUnlock()
+			return false
+		}
+		return true
+	})
+	notYet(t, done, "the callback")
+
+	// The facade answers meanwhile: no map is locked across admit.
+	other := tb.startAuth(t)
+	wantPage(t, tb.waitPage(t, other), http.StatusOK)
+	mustStatus(t, tb.postForm(t, "/oauth/authorize/cancel", p, nil), http.StatusSeeOther)
+
+	releaseOnce()
+	r := await(t, done, "the callback")
+	if text := wantPage(t, r, http.StatusBadRequest); !strings.Contains(text, msgExpired) {
+		t.Errorf("callback page:\n%s", text)
+	}
+	// The login was recorded, and the cancelled entry has no code.
+	if _, err := tb.store.GetIdentity("alice"); err != nil {
+		t.Errorf("the login was not recorded: %v", err)
+	}
+	if n, err := tb.store.CountCodes("alice"); err != nil || n != 0 {
+		t.Errorf("%d codes for alice, %v, want none", n, err)
+	}
+	if got := tb.entry(t, p); got.Status != statusCancelled || got.Code != "" {
+		t.Errorf("entry = %+v", got)
+	}
+}
+
+func TestIssuerSignIn_NameHeldByAnotherAccountIsDenied(t *testing.T) {
+	tb := issuerBroker(t)
+	tb.oidcToken(t, "alice")
+	tb.idp.AddUser("sub-mallory", oidcfake.Claims{"preferred_username": "alice", "groups": []string{"eng"}})
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-mallory")
+	wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
+	if got := tb.entry(t, p); got.Status != statusDenied || got.Code != "" {
+		t.Fatalf("entry = %+v, want denied", got)
+	}
+	if n, err := tb.store.CountCodes("alice"); err != nil || n != 0 {
+		t.Errorf("%d codes for alice, %v", n, err)
+	}
+	id, err := tb.store.GetIdentity("alice")
+	if err != nil || id.Subject != tb.idp.URL()+"#sub-alice" {
+		t.Errorf("the holder of the name lost it: %+v, %v", id, err)
+	}
+}
+
+func firstOf(r reply, _ []*http.Cookie) reply { return r }
+
+func TestIssuerSignIn_PolicyRefusalLeadsToAccessDenied(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-carol")
+	wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
+	if got := tb.entry(t, p); got.Status != statusDenied {
+		t.Fatalf("entry = %+v, want denied", got)
+	}
+	tb.noIdentity(t, "carol")
+	denied := tb.waitPage(t, p)
+	text := wantPage(t, denied, http.StatusOK)
+	if !strings.Contains(text, "This account is not allowed on this broker.") || strings.Contains(text, "GitHub") {
+		t.Errorf("denied page:\n%s", text)
+	}
+	// Its return button ends the sign-in with access_denied to the client.
+	mustStatus(t, tb.postForm(t, "/oauth/authorize/cancel", p, nil), http.StatusSeeOther)
+	back, _ := tb.roundTrip(t, http.MethodGet, "/oauth/authorize/return?p="+url.QueryEscape(p.ID), nil, []*http.Cookie{p.cookie()}, "")
+	if !strings.Contains(html2(back.body), "error=access_denied") {
+		t.Errorf("return page:\n%s", back.body)
+	}
+}
+
+func TestIssuerSignIn_CancelAndFailureGoBackToChoose(t *testing.T) {
+	host := func(tb *testBroker) string { return strings.TrimPrefix(tb.idp.URL(), "http://") }
+	t.Run("cancelled at the issuer", func(t *testing.T) {
+		tb := issuerBroker(t)
+		p := tb.startAuth(t)
+		tb.idp.DenyAuthorize()
+		step := tb.beginIssuer(t, p, "")
+		wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
+		want := "The sign-in at " + host(tb) + " was cancelled."
+		if got := tb.entry(t, p); got.Status != statusChoose || got.Notice != want || got.Upstream != "" {
+			t.Fatalf("entry = %+v", got)
+		}
+		if text := wantPage(t, tb.waitPage(t, p), http.StatusOK); !strings.Contains(text, want) || !strings.Contains(text, "Sign in at") {
+			t.Errorf("choose page:\n%s", text)
+		}
+		// Another try works.
+		wantContinue(t, firstOf(tb.deliver(t, p, tb.beginIssuer(t, p, "sub-alice"))), p)
+		if got := tb.entry(t, p); got.Status != statusApproved {
+			t.Errorf("entry = %+v", got)
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		tb := issuerBroker(t)
+		p := tb.startAuth(t)
+		tb.idp.NextIDToken(func(c *oidcfake.Claims, _ *oidcfake.Header) { (*c)["nonce"] = "not-the-nonce" })
+		step := tb.beginIssuer(t, p, "sub-alice")
+		wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
+		want := "The sign-in at " + host(tb) + " could not be completed: try again."
+		if got := tb.entry(t, p); got.Status != statusChoose || got.Notice != want {
+			t.Fatalf("entry = %+v", got)
+		}
+		tb.noIdentity(t, "alice")
+	})
+}
+
+func TestIssuerSignIn_WaitPageOfAnEntryLeftAtTheIssuer(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-alice")
+	want := "The sign-in at " + strings.TrimPrefix(tb.idp.URL(), "http://") + " did not finish: try again."
+	if text := wantPage(t, tb.waitPage(t, p), http.StatusOK); !strings.Contains(text, want) || !strings.Contains(text, "Sign in at") {
+		t.Errorf("wait page of an upstream entry:\n%s", text)
+	}
+	if got := tb.entry(t, p); got.Status != statusUpstream {
+		t.Errorf("the page changed the entry: %+v", got)
+	}
+	// The sign-in still under way can end, and the link can be followed again,
+	// which replaces it.
+	wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
+	// An approved entry sends the link back to the wait page.
+	mustSeeWait(t, tb.goIssuer(t, p), p)
+}
+
+func TestIssuerSignIn_TheLinkAgainReplacesTheSignIn(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	first := tb.beginIssuer(t, p, "sub-alice")
+	second := tb.beginIssuer(t, p, "sub-alice")
+	// The older sign-in comes back to an entry that moved on.
+	wantPage(t, firstOf(tb.deliver(t, p, first)), http.StatusBadRequest)
+	wantContinue(t, firstOf(tb.deliver(t, p, second)), p)
+}
+
+func TestIssuerSignIn_PasteWorksOnAnEntryLeftAtTheIssuer(t *testing.T) {
+	tb := issuerBroker(t)
+	token := tb.oidcToken(t, "alice")
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-alice")
+	mustSeeWait(t, tb.postForm(t, "/oauth/authorize/token", p, url.Values{"token": {token}}), p)
+	if got := tb.entry(t, p); got.Status != statusApproved {
+		t.Fatalf("entry = %+v, want approved by the paste", got)
+	}
+	// The sign-in at the issuer comes back to an entry that moved on.
+	r, _ := tb.deliver(t, p, step)
+	wantPage(t, r, http.StatusBadRequest)
+	if n, err := tb.store.CountCodes("alice"); err != nil || n != 1 {
+		t.Errorf("%d codes for alice, %v, want the paste's alone", n, err)
+	}
+}
+
+func TestIssuerSignIn_TheLinkNeedsTheBrowser(t *testing.T) {
+	tb := issuerBroker(t)
+	f := startAuth(t, tb, authRedirect)
+	second := startAuth(t, tb, "https://client.example/cb").p
+	secondCookie := &http.Cookie{Name: "peerbus_oauth_" + second.ID, Value: second.Binding}
+	tests := []struct {
+		name    string
+		id      string
+		cookies []*http.Cookie
+		header  map[string]string
+		status  int
+	}{
+		{"no cookie", f.p.ID, nil, nil, http.StatusForbidden},
+		{"another entry's cookie", f.p.ID, []*http.Cookie{secondCookie}, nil, http.StatusForbidden},
+		// The cookie is SameSite=Strict, so a browser does not send it from
+		// another site; a request that says it comes from one is refused too.
+		{"cross-site", f.p.ID, f.cookies, map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"unknown entry", "nope", f.cookies, nil, http.StatusForbidden},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := tb.roundTrip(t, http.MethodGet, wire.PathOAuthAuthorizeOIDCGo+"?p="+url.QueryEscape(tc.id), tc.header, tc.cookies, "")
+			wantPage(t, r, tc.status)
+			if r.header.Get("Location") != "" {
+				t.Errorf("redirected to %q", r.header.Get("Location"))
+			}
+		})
+	}
+	if n := len(tb.svc.upstream.entries); n != 0 {
+		t.Errorf("%d sign-ins at the issuer were started by refused requests", n)
+	}
+	t.Run("methods and the form of old", func(t *testing.T) {
+		r, _ := tb.roundTrip(t, http.MethodPost, wire.PathOAuthAuthorizeOIDCGo, nil, f.cookies, "")
+		if r.status != http.StatusMethodNotAllowed || r.header.Get("Allow") != "GET" {
+			t.Errorf("POST go: %d %q", r.status, r.header.Get("Allow"))
+		}
+		mustStatus(t, f.post(t, "/oauth/authorize/oidc", f.cookies, f.form(f.p.ID, f.p.CSRF), nil), http.StatusNotFound)
+	})
+	t.Run("a same-origin navigation starts the sign-in", func(t *testing.T) {
+		r, _ := tb.roundTrip(t, http.MethodGet, goPath(f.p), map[string]string{"Sec-Fetch-Site": "same-origin"}, f.cookies, "")
+		mustStatus(t, r, http.StatusFound)
+	})
+	t.Run("a cancelled entry goes back to the wait page", func(t *testing.T) {
+		mustStatus(t, tb.postForm(t, "/oauth/authorize/cancel", f.p, nil), http.StatusSeeOther)
+		tb.svc.upstream.mu.Lock()
+		clear(tb.svc.upstream.entries)
+		tb.svc.upstream.mu.Unlock()
+		mustSeeWait(t, tb.goIssuer(t, f.p), f.p)
+		if n := len(tb.svc.upstream.entries); n != 0 {
+			t.Errorf("%d sign-ins at the issuer were started for a cancelled entry", n)
+		}
+	})
+}
+
+func TestIssuerSignIn_NothingSecretIsLoggedOrShown(t *testing.T) {
+	clientSecret := strings.Repeat("s", 40)
+	tb := issuerBroker(t, oidcfake.WithClientSecret(clientSecret))
+	p := tb.startAuth(t)
+	step := tb.beginIssuer(t, p, "sub-alice")
+	rec := tb.onlyUpstream(t)
+	issuerCode := step.callback.Query().Get("code")
+	if issuerCode == "" {
+		t.Fatal("the issuer sent no code")
+	}
+	page, _ := tb.deliver(t, p, step)
+	wantContinue(t, page, p)
+	got := tb.entry(t, p)
+	done := tb.waitPage(t, p)
+	rows := tb.refreshRows(t)
+	if len(rows) != 1 {
+		t.Fatalf("refresh rows = %d", len(rows))
+	}
+	refresh, err := tb.svc.openRefresh(rows[0])
+	if err != nil {
+		t.Fatalf("openRefresh: %v", err)
+	}
+	var audit strings.Builder
+	events, err := tb.store.AuditRows()
+	if err != nil {
+		t.Fatalf("AuditRows: %v", err)
+	}
+	for _, e := range events {
+		audit.Write(e.Event)
+	}
+	secrets := []string{rec.Secret, rec.Binding, rec.Nonce, rec.Verifier, rec.ID + "." + rec.Secret, issuerCode, refresh, tb.oidcKey, p.Binding, p.CSRF, clientSecret, "eyJ"}
+	if len(tb.idp.Issued()) < 3 {
+		t.Fatal("the issuer handed out no access, ID and refresh token")
+	}
+	secrets = append(secrets, tb.idp.Issued()...)
+	assertNoSecret(t, "log", tb.log.String(), append(secrets, got.Code)...)
+	assertNoSecret(t, "audit", audit.String(), append(secrets, got.Code)...)
+	assertNoSecret(t, "continue page", string(page.body)+headerText(page.header), append(secrets, got.Code)...)
+	// The done page holds the facade code and no other secret.
+	assertNoSecret(t, "done page", string(done.body), secrets...)
+	if !strings.Contains(html2(done.body), got.Code) {
+		t.Error("the done page lacks the code")
+	}
+}
+
+func TestPendingMap_UpstreamTransitions(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	var m pendingMap
+	p, err := m.create(now, pendingRequest{ClientID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.startUpstream(p.ID, "r1", now) || !m.startUpstream(p.ID, "r2", now) {
+		t.Fatal("a waiting entry refused a start")
+	}
+	if _, ok := m.upstreamEntry(p.ID, "r1", now); ok {
+		t.Error("the first record still owns the entry")
+	}
+	if got, ok := m.upstreamEntry(p.ID, "r2", now); !ok || got.Status != statusUpstream {
+		t.Errorf("upstreamEntry = %+v, %v", got, ok)
+	}
+	if m.endUpstream(p.ID, "r1", now, func(*pendingAuth) { t.Error("apply ran for a replaced record") }) {
+		t.Error("a replaced record ended the entry")
+	}
+	if !m.cancel(p.ID, now) || m.startUpstream(p.ID, "r3", now) {
+		t.Error("a cancelled entry took a start")
+	}
+	if m.endUpstream(p.ID, "r2", now, func(*pendingAuth) { t.Error("apply ran for a cancelled entry") }) {
+		t.Error("a cancelled entry took an outcome")
+	}
+
+	// A start extends the life of an entry to the sign-in's, within its longest.
+	q, _ := m.create(now, pendingRequest{})
+	late := now.Add(pendingLife - time.Minute)
+	if !m.startUpstream(q.ID, "r", late) {
+		t.Fatal("start refused")
+	}
+	if got, _ := m.snapshot(q.ID, late); !got.Expires.Equal(late.Add(upstreamLife)) {
+		t.Errorf("expires = %v, want %v", got.Expires, late.Add(upstreamLife))
+	}
+	if m.startUpstream(q.ID, "r", now.Add(pendingMaxLife+time.Second)) {
+		t.Error("an expired entry took a start")
+	}
+}
+
+func TestDurationText(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		time.Hour: "1 hour", 6 * time.Hour: "6 hours", 30 * time.Minute: "30 minutes", time.Minute: "1 minute",
+		90 * time.Second: "90 seconds", 45 * time.Second: "45 seconds",
+	} {
+		if got := durationText(d); got != want {
+			t.Errorf("durationText(%v) = %q, want %q", d, got, want)
+		}
 	}
 }

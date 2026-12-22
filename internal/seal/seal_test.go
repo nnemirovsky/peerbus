@@ -1,8 +1,9 @@
-package webhook
+package seal
 
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -107,5 +108,20 @@ func TestOpenRefuses(t *testing.T) {
 				t.Errorf("Open error = %v, want ErrOpen", err)
 			}
 		})
+	}
+}
+
+// TestOpenBlobOfPreviousBuild opens a blob made by the sealing code before it
+// moved out of the webhook package: the key bytes, the layout (nonce, then
+// ciphertext and tag) and the additional data are the stored format.
+func TestOpenBlobOfPreviousBuild(t *testing.T) {
+	const fixture = "0303030303030303030303034d8ad7732912716d122f2c3798799a748c519083d1baf55f4d82d1aa789ae8c742b2f7e9c6313adab6"
+	sealed, err := hex.DecodeString(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := testKey(t, 7).Open(sealed, []byte("id|alice/laptop|url"))
+	if err != nil || string(got) != "https://hooks.example/a/b" {
+		t.Fatalf("Open = %q, %v, want the sealed URL", got, err)
 	}
 }

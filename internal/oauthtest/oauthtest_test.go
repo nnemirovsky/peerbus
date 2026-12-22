@@ -30,6 +30,11 @@ type fakeAS struct {
 	wrongState         bool
 	wrongIss           bool
 	noIss              bool
+	// withIssuer offers the issuer form, and issuerVisits counts the browser's
+	// visits to the fake issuer.
+	withIssuer   bool
+	issuerVisits int
+	issuer2      *httptest.Server
 	// observations
 	csrfSeen   string
 	pasted     string
@@ -57,6 +62,8 @@ func newFakeAS(t *testing.T) *fakeAS {
 	mux.HandleFunc(wire.PathOAuthAuthorizeToken, f.pasteToken)
 	mux.HandleFunc(wire.PathOAuthAuthorizeGitHub, f.github)
 	mux.HandleFunc(wire.PathOAuthAuthorizeCancel, f.cancel)
+	mux.HandleFunc(wire.PathOAuthAuthorizeOIDCGo, f.oidcGo)
+	mux.HandleFunc(wire.PathOIDCCallback, f.oidcCallback)
 	mux.HandleFunc(wire.PathOAuthAuthorizeWait, f.wait)
 	mux.HandleFunc(wire.PathOAuthAuthorizeReturn, f.returnPage)
 	mux.HandleFunc(wire.PathOAuthToken, f.token)
@@ -65,6 +72,34 @@ func newFakeAS(t *testing.T) *fakeAS {
 }
 
 func (f *fakeAS) url() string { return f.srv.URL }
+
+// startIssuer runs a second server that stands for the identity provider: it
+// sends the browser straight back to the callback of the fake broker.
+func (f *fakeAS) startIssuer(t *testing.T) {
+	t.Helper()
+	f.issuer2 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.issuerVisits++
+		f.mu.Unlock()
+		http.Redirect(w, r, f.srv.URL+wire.PathOIDCCallback+"?code=up-1&state=up-state", http.StatusFound)
+	}))
+	t.Cleanup(f.issuer2.Close)
+	f.withIssuer = true
+}
+
+func (f *fakeAS) oidcGo(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, f.issuer2.URL+"/authorize", http.StatusFound)
+}
+
+// oidcCallback ends the sign-in with the continue page, as the broker does.
+func (f *fakeAS) oidcCallback(w http.ResponseWriter, _ *http.Request) {
+	f.mu.Lock()
+	f.approvedAt = "issuer"
+	f.mu.Unlock()
+	f.write(w, http.StatusOK, oauth.PageContinue, oauth.PageData{
+		IssuerHost: "idp.example", Target: wire.PathOAuthAuthorizeWait + "?p=entry1",
+	})
+}
 
 func (f *fakeAS) mcp(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
@@ -127,7 +162,8 @@ func (f *fakeAS) register(w http.ResponseWriter, r *http.Request) {
 func (f *fakeAS) pageData(r *http.Request) oauth.PageData {
 	d := oauth.PageData{
 		Issuer: f.srv.URL, PendingID: "entry1", CSRF: fakeCSRF, ClientName: "Test Client",
-		RedirectURI: r.URL.Query().Get("redirect_uri"), RedirectHost: "127.0.0.1", GitHub: true,
+		RedirectURI: r.URL.Query().Get("redirect_uri"), RedirectHost: "127.0.0.1", GitHub: !f.withIssuer,
+		OIDC: f.withIssuer, IssuerHost: "idp.example", Scopes: "openid profile",
 	}
 	return d
 }
@@ -435,6 +471,60 @@ func TestAuthorizeGitHubApprovesAndPolls(t *testing.T) {
 	}
 	if code != "ABCD-1234" || a.Code != "code-1" {
 		t.Fatalf("user code %q, code %q", code, a.Code)
+	}
+}
+
+func TestAuthorizeIssuerFollowsTheIssuerAndTheContinuePage(t *testing.T) {
+	f := newFakeAS(t)
+	f.startIssuer(t)
+	c := newClient(t, f)
+	approvals := 0
+	a, err := c.Authorize(ctx(t), Issuer(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.issuerVisits != 0 {
+			t.Errorf("the browser was at the issuer before the test approved")
+		}
+		approvals++
+	}))
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if a.Code != "code-1" || approvals != 1 || f.issuerVisits != 1 {
+		t.Fatalf("code %q, approvals %d, issuer visits %d", a.Code, approvals, f.issuerVisits)
+	}
+}
+
+// TestWalkRefusesAFormPostThatLeavesTheOrigin pins the form-action check: a
+// browser blocks a form post whose redirects leave the origin of the pages,
+// while a link that does so is an ordinary navigation.
+func TestWalkRefusesAFormPostThatLeavesTheOrigin(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/authorize", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.Client())
+	base, _ := url.Parse(srv.URL)
+	page := &reply{URL: base, Status: http.StatusOK}
+	if _, err := c.submit(ctx(t), page, form{Action: "/form"}, nil, base); !errors.Is(err, ErrFormAction) {
+		t.Fatalf("form post: %v, want ErrFormAction", err)
+	}
+	r, err := c.loadPage(ctx(t), srv.URL+"/link", base)
+	if err != nil || r.Leave != other.URL+"/authorize" {
+		t.Fatalf("link: %+v, %v", r, err)
+	}
+}
+
+func TestAuthorizeIssuerNeedsTheIssuerLink(t *testing.T) {
+	f := newFakeAS(t)
+	c := newClient(t, f)
+	_, err := c.Authorize(ctx(t), Issuer(func() { t.Error("approved without an issuer link") }))
+	if err == nil || !strings.Contains(err.Error(), "no issuer sign-in") {
+		t.Fatalf("Authorize error = %v, want the page offers no issuer sign-in", err)
 	}
 }
 

@@ -1,10 +1,10 @@
 package broker
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +47,7 @@ const (
 // The methods a code records: how its sign-in was proved.
 const (
 	methodGitHub = "github"
+	methodOIDC   = "oidc"
 	methodToken  = "token"
 )
 
@@ -105,13 +106,51 @@ func (s *Service) pageData(p pendingAuth) oauth.PageData {
 	}
 }
 
+// isGitHub reports whether the broker runs the GitHub provider: the GitHub
+// sign-in of the facade is for it alone, whatever other provider offers a
+// device flow.
+func (s *Service) isGitHub() bool { return s.provider.Name() == identity.ProviderGitHub }
+
 // choosePageData returns the data of the choose page: the GitHub form only
-// with a device flow, and the read:org line only with an allowed org.
+// on a GitHub broker, and the read:org line only with an allowed org.
 func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d := s.pageData(p)
-	_, d.GitHub = s.provider.(identity.DeviceFlow)
+	_, device := identity.DeviceFlowOf(s.provider)
+	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
+	if _, ok := identity.CodeFlowOf(s.provider); ok {
+		d.OIDC, d.IssuerHost = true, s.oidc.host
+		d.Scopes, d.Recheck = s.oidc.scopes, s.oidcRecheckText()
+	}
 	return d
+}
+
+// oidcRecheckText returns how often the broker re-checks an account of the
+// issuer, for the choose page, and "" when it keeps no token to do so.
+func (s *Service) oidcRecheckText() string {
+	if !s.cfg.OIDCRecheckOn() {
+		return ""
+	}
+	return durationText(s.cfg.OIDCRecheck)
+}
+
+// durationText writes d the way a person says it: "1 hour", "30 minutes".
+func durationText(d time.Duration) string {
+	unit := func(n int64, name string) string {
+		if n == 1 {
+			return "1 " + name
+		}
+		return strconv.FormatInt(n, 10) + " " + name + "s"
+	}
+	switch {
+	case d >= time.Hour && d%time.Hour == 0:
+		return unit(int64(d/time.Hour), "hour")
+	case d >= time.Minute && d%time.Minute == 0:
+		return unit(int64(d/time.Minute), "minute")
+	case d >= time.Second:
+		return unit(int64(d.Round(time.Second)/time.Second), "second")
+	}
+	return d.String()
 }
 
 // redirectHost returns the host of a redirect URI, for the pages, and whether
@@ -390,6 +429,13 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusChoose:
 		a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
+	case statusUpstream:
+		// The user came back without finishing at the issuer. The entry stays
+		// as it is, so a sign-in still under way can end.
+		if p.Notice == "" {
+			p.Notice = "The sign-in at " + s.oidc.host + " did not finish: try again."
+		}
+		a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
 	case statusDevice:
 		d.UserCode, d.VerificationURI = p.Device.UserCode, p.Device.VerificationURI
 		d.Interval = max(int(p.Device.Interval/time.Second), 1)
@@ -407,6 +453,9 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 	case statusUsed:
 		a.writePage(w, http.StatusOK, oauth.PageUsed, d)
 	case statusDenied:
+		if !s.isGitHub() {
+			d.Message = "This account is not allowed on this broker."
+		}
 		a.writePage(w, http.StatusOK, oauth.PageDenied, d)
 	case statusFailed:
 		a.writePage(w, http.StatusOK, oauth.PageFailed, d)
@@ -487,6 +536,12 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := a.s
+	// A device flow of another provider is no GitHub sign-in: a hand-made
+	// POST must not start it under GitHub's wording.
+	if _, device := identity.DeviceFlowOf(s.provider); device && !s.isGitHub() {
+		a.writeErrorPage(w, http.StatusBadRequest, noticeNoGitHub)
+		return
+	}
 	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
 	if p.Status != statusChoose {
 		seeOther(w, wait)
@@ -513,6 +568,43 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 	seeOther(w, wait)
 }
 
+// serveAuthorizeOIDCGo answers GET /oauth/authorize/oidc/go, the link of the
+// choose page: it creates the sign-in at the issuer for the entry, moves the
+// entry to upstream bound to it (a second start replaces the sign-in, so an
+// older callback finds the entry moved on) and sends the browser to the
+// issuer.
+//
+// It is a link and not a form on purpose: a browser checks every redirect
+// that follows a form post against form-action, and the issuer may redirect
+// on to another host (a login host, a federated provider) before it answers
+// with a page. A link is an ordinary navigation, so the pages keep
+// form-action 'self'. The SameSite=Strict cookie of the entry is not sent on
+// a navigation from another site, and a request that says it comes from one
+// is refused as well.
+func (a *api) serveAuthorizeOIDCGo(w http.ResponseWriter, r *http.Request) {
+	if !a.allowOAuthMethod(w, r, http.MethodGet) {
+		return
+	}
+	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		a.writeErrorPage(w, http.StatusForbidden, msgForeign)
+		return
+	}
+	p, ok := a.pageEntry(w, r)
+	if !ok {
+		return
+	}
+	// The route exists only while the provider has the code flow
+	// (addOIDCRoutes), and beginUpstream takes the flow from it.
+	s := a.s
+	if !choosing(p.Status) {
+		seeOther(w, s.pagePath(wire.PathOAuthAuthorizeWait, p.ID))
+		return
+	}
+	a.beginUpstream(w, upstreamFacade, p.ID, func(rec upstreamRecord) bool {
+		return s.pending.startUpstream(p.ID, rec.ID, s.now())
+	})
+}
+
 // pollDevice polls the device flow of p once, unless a poll of it is in
 // flight, and applies what it found to the entry: approved (the login is
 // recorded with the code of the sign-in), denied, back to choose when GitHub
@@ -522,7 +614,7 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 // and the provider throttles it, so reloads of the page cannot make the
 // broker ask GitHub more often than GitHub's interval.
 func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
-	flow, ok := s.provider.(identity.DeviceFlow)
+	flow, ok := identity.DeviceFlowOf(s.provider)
 	if !ok {
 		return
 	}
@@ -530,7 +622,7 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), devicePollTimeout)
+	ctx, cancel := detach(r.Context(), devicePollTimeout)
 	defer cancel()
 	id, pending, err := flow.Poll(ctx, handle)
 
@@ -541,6 +633,7 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 			e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCodeGone
 		})
 	case errors.Is(err, identity.ErrNotAllowed):
+		s.logNotAllowed(err)
 		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
 	case err != nil:
 		s.log.Warn("oauth device poll failed", "err", err)
@@ -548,33 +641,42 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 	case pending:
 		finish(func(e *pendingAuth) { e.Notice = "" })
 	default:
-		s.completeDevice(p, id, finish)
+		s.completeSignIn(p, id, methodGitHub, finish)
 	}
 }
 
-// completeDevice records the login the provider admitted together with the
-// code of the sign-in, and moves the entry to approved. The login was
-// approved even if the entry is gone by now: it is recorded, and the code is
-// deleted again.
-func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish func(func(*pendingAuth)) bool) {
-	failed := func(err error) {
+// completeSignIn records the login the provider admitted together with the
+// code of the sign-in (made with method), and moves the entry to approved.
+// finish applies a transition to the entry while it is still the one the
+// sign-in began on. The login was approved even if the entry is gone by now:
+// it is recorded, and the code is deleted again. admit takes the write side of
+// the hand-over lock and waits for every hold, so no map mutex is held across
+// it: the entry is changed only afterwards, under its own mutex. It reports
+// whether the entry took the outcome.
+func (s *Service) completeSignIn(p pendingAuth, id identity.Identity, method string, finish func(func(*pendingAuth)) bool) bool {
+	failed := func(err error) bool {
 		s.log.Error("oauth sign-in could not be recorded", "err", err)
-		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
+		return finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
 	}
-	plain, row, err := s.newCode(p, methodGitHub, "")
+	plain, row, err := s.newCode(p, method, "")
 	if err != nil {
-		failed(err)
-		return
+		return failed(err)
 	}
 	adm, err := s.admit(id, &row)
+	if errors.Is(err, store.ErrNameHeld) {
+		// Another account of the issuer holds the name: the same refusal as a
+		// policy deny. The code was never recorded.
+		return finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
+	}
 	if err != nil {
-		failed(err)
-		return
+		return failed(err)
 	}
 	s.recordLogin(adm.Identity)
 	if !finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) }) {
 		s.dropCode(row.Hash)
+		return false
 	}
+	return true
 }
 
 // serveAuthorizeToken answers POST /oauth/authorize/token: the user pastes a
@@ -593,7 +695,7 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s := a.s
 	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
-	if p.Status != statusChoose {
+	if !choosing(p.Status) {
 		seeOther(w, wait)
 		return
 	}

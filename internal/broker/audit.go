@@ -58,6 +58,12 @@ const (
 	// reasonLeftOrg: the membership re-check found that the login is in no
 	// allowed org any longer.
 	reasonLeftOrg = store.RevokedLeftOrg
+	// The OIDC re-check revokes with the reasons of its verdicts
+	// (identity.ReasonIssuerRefused, ReasonAccountChanged and
+	// ReasonPolicyDenied, the same words as the store's), and with
+	// reasonRecheckStalled: the OIDC re-check of the login stood stalled for
+	// the stall limit.
+	reasonRecheckStalled = store.RevokedRecheckStalled
 )
 
 // auditable is one audit event: a struct that holds the fields of the event
@@ -202,8 +208,8 @@ type webhookDisableEvent struct {
 func (webhookDisableEvent) kind() string { return auditWebhookDisable }
 
 // oauthGrantEvent records that an authorization code was exchanged for a new
-// grant of the MCP facade. Method is how the sign-in was proved ("github" or
-// "token"). It holds no token and no code.
+// grant of the MCP facade. Method is how the sign-in was proved ("github",
+// "oidc" or "token"). It holds no token and no code.
 type oauthGrantEvent struct {
 	Login    string `json:"login"`
 	ClientID string `json:"client_id"`

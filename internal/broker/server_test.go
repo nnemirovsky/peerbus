@@ -114,7 +114,14 @@ func TestHTTPServer(t *testing.T) {
 		t.Errorf("WriteTimeout = %s, ReadTimeout = %s, want none: a stream is one endless reply",
 			srv.WriteTimeout, srv.ReadTimeout)
 	}
-	if got := srv.BaseContext(nil); got != base {
+	got := srv.BaseContext(nil)
+	if b, _ := got.Value(serverBaseKey{}).(context.Context); b != base {
+		t.Error("the requests do not carry the base context for detach")
+	}
+	cancel()
+	select {
+	case <-got.Done():
+	default:
 		t.Error("the requests do not run under the base context")
 	}
 	if srv.Handler == nil || srv.ErrorLog == nil {
@@ -317,5 +324,34 @@ func TestListenAndServe_BadAddress(t *testing.T) {
 	err := tb.svc.ListenAndServe(context.Background(), "not an address")
 	if err == nil || !strings.Contains(err.Error(), `broker: listen on not an address`) {
 		t.Fatalf("ListenAndServe = %v, want a listen error", err)
+	}
+}
+
+// TestDetach: a detached context outlives the caller's context, ends with the
+// base context of the server and at its bound.
+func TestDetach(t *testing.T) {
+	base, stopServer := context.WithCancel(context.Background())
+	defer stopServer()
+	caller, callerGone := context.WithCancel(context.WithValue(base, serverBaseKey{}, base))
+	d, cancel := detach(caller, time.Hour)
+	defer cancel()
+	callerGone()
+	select {
+	case <-d.Done():
+		t.Fatal("the detached context ended with its caller")
+	default:
+	}
+	stopServer()
+	select {
+	case <-d.Done():
+	case <-time.After(streamTimeout):
+		t.Fatal("the detached context outlived the shutdown")
+	}
+	bounded, cancel2 := detach(context.Background(), time.Nanosecond)
+	defer cancel2()
+	select {
+	case <-bounded.Done():
+	case <-time.After(streamTimeout):
+		t.Fatal("the detached context outlived its bound")
 	}
 }

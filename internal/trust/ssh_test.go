@@ -439,7 +439,7 @@ func TestHMACNextToSSHVerifier(t *testing.T) {
 		t.Fatalf("ssh: tier %q source %q (note %q)", got.Tier, got.KeySource, got.Note)
 	}
 
-	// An hmac message with only an ssh verifier is unchecked, as in plan 1.
+	// An hmac message with only an ssh verifier is unchecked.
 	got = Classify(hmacMsg, bob, sv)
 	if got.Tier != TierAttested || got.Note != NoteSigUnchecked || got.Unchecked {
 		t.Fatalf("hmac with only an ssh verifier: %+v", got)

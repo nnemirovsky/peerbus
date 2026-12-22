@@ -394,3 +394,61 @@ func TestOAuthFlow_CIMD(t *testing.T) {
 	}
 	h.wantEnded(c.Tokens())
 }
+
+// TestOAuthFlow_OIDC: the facade on an OIDC broker. Discovery from a 401, DCR,
+// the sign-in at the issuer through the authorize page, the exchange, a tool
+// call, a refresh, and then the issuer refusing the refresh token of the
+// account: the re-check ends the grant.
+func TestOAuthFlow_OIDC(t *testing.T) {
+	b := brokertest.New(t,
+		brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}),
+		brokertest.WithOAuth())
+	h := newHost(t, b)
+	first := h.issuerSignIn("alice")
+	h.c.SetTokens(first)
+	if got := h.call(); got != http.StatusOK {
+		t.Fatalf("bus_peers: status %d", got)
+	}
+	// The login behind the grant is alice, as the issuer's claims say.
+	who, err := client.New(b.URL(), b.Token("alice")).WhoAmI(flowCtx(t))
+	if err != nil || who.Login != "alice" || who.Provider != identity.ProviderOIDC {
+		t.Fatalf("whoami = %+v, %v", who, err)
+	}
+
+	second, err := h.refresh(first.RefreshToken)
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	h.c.SetTokens(*second)
+	if got := h.call(); got != http.StatusOK {
+		t.Fatalf("bus_peers after the refresh: status %d", got)
+	}
+
+	// bob signs in too and is not touched by the refusal of alice's account
+	bobHost := newHost(t, b)
+	bob := bobHost.issuerSignIn("bob")
+
+	b.OIDC().Disable("sub-alice")
+	if err := b.Service().RecheckRefresh(flowCtx(t)); err != nil {
+		t.Fatalf("RecheckRefresh: %v", err)
+	}
+	h.wantEnded(*second)
+	bobHost.c.SetTokens(bob)
+	if got := bobHost.call(); got != http.StatusOK {
+		t.Fatalf("bob after the re-check: status %d", got)
+	}
+	wantAudit(t, b, "issuer_refused")
+}
+
+// issuerSignIn signs login in at the issuer of the broker through the authorize
+// page, with PKCE, and exchanges the code.
+func (h *host) issuerSignIn(login string) oauthtest.Tokens {
+	h.t.Helper()
+	a, err := h.c.Authorize(flowCtx(h.t), oauthtest.Issuer(func() {
+		h.b.OIDC().AuthorizeAs("sub-" + login)
+	}))
+	if err != nil || a.Code == "" {
+		h.t.Fatalf("Authorize as %s at the issuer: %v %+v", login, err, a)
+	}
+	return h.exchange(a)
+}

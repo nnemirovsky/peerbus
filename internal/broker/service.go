@@ -70,6 +70,13 @@ type Service struct {
 	maxGrants int
 	// pending holds the authorizations that wait for a sign-in.
 	pending pendingMap
+	// browsers holds the browser logins of the CLI, and upstream the sign-ins
+	// at the issuer they and the facade's pages send the browser to.
+	browsers browserMap
+	upstream upstreamMap
+	// upstreamStarts limits the sign-ins at the issuer the broker starts,
+	// over all callers.
+	upstreamStarts *bucket
 	// maxClients is the cap of the clients registered by DCR.
 	maxClients int
 	// cimd is the client metadata document machinery of the OAuth facade.
@@ -92,6 +99,13 @@ type Service struct {
 	holders sync.RWMutex
 	// hooks lets a test of this package watch an event stream from inside.
 	hooks streamHooks
+	// oidc is the state of an OIDC provider: the key that seals the stored
+	// refresh tokens and the issuer. It is zero for any other provider.
+	oidc oidcState
+	// stallLimit is how long the re-check leaves a login whose refresh answer
+	// was lost stalled before it revokes the login (recheck_stalled). Tests
+	// shorten it.
+	stallLimit time.Duration
 }
 
 // Option configures a Service at NewService.
@@ -202,7 +216,9 @@ const brokerKeyTTL = 10 * time.Minute
 // with another name has no key source, and the resolver is then nil.
 func (s *Service) defaultKeyResolver() (keys.Prober, error) {
 	switch s.provider.Name() {
-	case identity.ProviderStatic:
+	case identity.ProviderStatic, identity.ProviderOIDC:
+		// An OIDC broker has no login list to compare the keys with; they are
+		// the broker's own source of sig_check, and no client takes them.
 		static, err := keys.ParseStatic(s.cfg.StaticKeys)
 		if err != nil {
 			return nil, fmt.Errorf("broker: %s: %w", EnvStaticKeys, err)
@@ -258,11 +274,16 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		log:      slog.New(slog.DiscardHandler),
 		deliver:  defaultDeliverTiming(),
 
+		stallLimit: StallLimit,
+
 		maxClients: maxDCRClients,
 		maxGrants:  maxGrantsPerLogin,
 	}
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.oidc, err = newOIDCState(cfg, provider); err != nil {
+		return nil, err
 	}
 	if s.keys == nil {
 		r, err := s.defaultKeyResolver()
@@ -272,6 +293,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		s.keys = r
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.upstreamStarts = newBucket(upstreamStartLimit, upstreamStartWindow, s.now())
 	s.registrations = newBucket(registerLimit, registerWindow, s.now())
 	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
 	s.pasteFailures = newBucket(pasteBrokerLimit, pasteBrokerWindow, s.now())
@@ -312,13 +334,15 @@ type Caller struct {
 
 // Info describes the broker to a client that has no token yet.
 func (s *Service) Info() wire.InfoReply {
-	_, deviceFlow := s.provider.(identity.DeviceFlow)
+	_, deviceFlow := identity.DeviceFlowOf(s.provider)
+	_, browserLogin := identity.CodeFlowOf(s.provider)
 	return wire.InfoReply{
 		ProtocolVersion: wire.ProtocolVersion,
 		BrokerVersion:   version.Version,
 		Auth: wire.InfoAuth{
-			Provider:   s.provider.Name(),
-			DeviceFlow: deviceFlow,
+			Provider:     s.provider.Name(),
+			DeviceFlow:   deviceFlow,
+			BrowserLogin: browserLogin,
 		},
 		Signing: wire.InfoSigning{
 			Algorithms:    []string{wire.AlgHMAC, wire.AlgSSHSig},

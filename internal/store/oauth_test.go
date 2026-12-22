@@ -241,7 +241,7 @@ func TestLoginWithCode(t *testing.T) {
 	// code carries the account of the row, whatever the argument says.
 	code := testCode("k1")
 	code.Login, code.Provider, code.Subject = "mallory", "static", "9"
-	stored, row, handover, err := f.s.LoginWithCode(id, code)
+	stored, row, handover, err := f.s.LoginWithCode(id, code, nil, NameRule{})
 	if err != nil || handover != nil {
 		t.Fatalf("LoginWithCode(new) = %v, %+v", err, handover)
 	}
@@ -254,7 +254,7 @@ func TestLoginWithCode(t *testing.T) {
 
 	// The same holder keeps what it has.
 	f.exec(`INSERT INTO tokens (hash, login, label, created, expires, revoked) VALUES ('t1', 'alice', 'user', 1, 0, 0)`)
-	_, _, handover, err = f.s.LoginWithCode(id, testCode("k2"))
+	_, _, handover, err = f.s.LoginWithCode(id, testCode("k2"), nil, NameRule{})
 	if err != nil || handover != nil {
 		t.Fatalf("LoginWithCode(same holder) = %v, %+v", err, handover)
 	}
@@ -267,7 +267,7 @@ func TestLoginWithCode(t *testing.T) {
 	// hand-over counts the grants.
 	f.grant("alice", "g1", "")
 	f.issue("alice", "k3", "")
-	_, row, handover, err = f.s.LoginWithCode(Identity{Login: "alice", Provider: "github", Subject: "2", Via: "user"}, testCode("k4"))
+	_, row, handover, err = f.s.LoginWithCode(Identity{Login: "alice", Provider: "github", Subject: "2", Via: "user"}, testCode("k4"), nil, NameRule{})
 	if err != nil || handover == nil {
 		t.Fatalf("LoginWithCode(new holder) = %v, %+v", err, handover)
 	}
@@ -283,10 +283,10 @@ func TestLoginWithCode(t *testing.T) {
 	if f.rows("oauth_grants") != 0 || f.rows("oauth_tokens") != 0 {
 		t.Fatal("grants or grant tokens of the former holder remain")
 	}
-	if _, _, _, err := f.s.LoginWithCode(Identity{Login: "alice"}, testCode("k5")); err == nil {
+	if _, _, _, err := f.s.LoginWithCode(Identity{Login: "alice"}, testCode("k5"), nil, NameRule{}); err == nil {
 		t.Fatal("LoginWithCode without a provider succeeded")
 	}
-	if _, _, _, err := f.s.LoginWithCode(id, Code{}); err == nil {
+	if _, _, _, err := f.s.LoginWithCode(id, Code{}, nil, NameRule{}); err == nil {
 		t.Fatal("LoginWithCode without a code succeeded")
 	}
 }
@@ -1131,7 +1131,7 @@ func TestRevokeTokensOfChecksTheAccount(t *testing.T) {
 	// The re-check judged an account that no longer holds the name.
 	other := alice
 	other.Subject = "somebody-else"
-	if r, err := f.s.RevokeTokensOf(other); !errors.Is(err, ErrUnknownIdentity) || r != (Revocation{}) {
+	if r, err := f.s.RevokeTokensOf(other, RevokedLeftOrg, ""); !errors.Is(err, ErrUnknownIdentity) || r != (Revocation{}) {
 		t.Fatalf("RevokeTokensOf(other subject) = %+v, %v, want ErrUnknownIdentity", r, err)
 	}
 	if got := f.getGrant("g1"); !got.Revoked.IsZero() {
@@ -1141,7 +1141,7 @@ func TestRevokeTokensOfChecksTheAccount(t *testing.T) {
 		t.Fatalf("the code of the holder was deleted: %v", err)
 	}
 
-	r, err := f.s.RevokeTokensOf(alice)
+	r, err := f.s.RevokeTokensOf(alice, RevokedLeftOrg, "")
 	if err != nil || r.Grants != 1 || r.Codes != 1 {
 		t.Fatalf("RevokeTokensOf(holder) = %+v, %v, want one grant and one code", r, err)
 	}

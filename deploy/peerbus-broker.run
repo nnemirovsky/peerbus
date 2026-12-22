@@ -28,11 +28,18 @@
 #   static:  PEERBUS_STATIC_TOKENS=alice:<token>,bob:<token>   (>= 32 chars each)
 #   github:  PEERBUS_GITHUB_CLIENT_ID=<oauth app client id>
 #            PEERBUS_GITHUB_ALLOWED_ORGS=example-org            (and/or ..._USERS)
+#   oidc:    PEERBUS_OIDC_ISSUER=https://idp.example
+#            PEERBUS_OIDC_CLIENT_ID=<client id>
+#            PEERBUS_OIDC_ALLOWED_GROUPS=eng                    (and/or ..._USERS, ..._DOMAINS)
+#            PEERBUS_OIDC_KEY=<32 random bytes, base64>         (seals the refresh tokens)
+#            PEERBUS_PUBLIC_URL=https://broker.example          (the browser login: register
+#                                                                <it>/oidc/callback at the issuer)
+#          See docs/integrations/oidc.md for the rest of the PEERBUS_OIDC_* variables.
 #
 # It can also set the tuning variables of the README (PEERBUS_RETENTION,
 # PEERBUS_SESSION_TTL, PEERBUS_RATE_LIMIT, ...).
 #
-# Both or neither, a token shorter than 32 characters, and the v1 variable
+# More than one, or none, a token shorter than 32 characters, and the v1 variable
 # PEERBUS_TOKENS all make the broker exit with code 2; s6 keeps restarting it
 # (intended: misconfiguration is loud, not silent). Do not give the broker
 # PEERBUS_HMAC_SECRET: only clients sign and verify.
