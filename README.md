@@ -18,8 +18,9 @@ What v2 gives you:
 - **Sessions that outlive a process.** A session is a named object on the
   broker. It holds subscriptions and read positions (cursors), so an agent
   that stopped on Monday continues on Tuesday where it stopped.
-- **Real identity.** Log in with GitHub (device flow, org and user allowlists)
-  or with a static `login:token` list. The broker binds the sender of every
+- **Real identity.** Log in with GitHub (device flow, org and user allowlists),
+  with any OpenID Connect issuer (groups, users, email domains) or with a
+  static `login:token` list. The broker binds the sender of every
   message to the authenticated login. Peer names are `<login>/<session>`.
 - **One broker API** (HTTP/JSON plus a Server-Sent Events stream) under every
   client, so the surfaces cannot drift apart.
@@ -57,7 +58,7 @@ flowchart TB
         DB[("SQLite<br/>logs, cursors, tokens,<br/>blake3 audit chain")]
         API --> SVC --> DB
     end
-    IDP["identity provider<br/>github (device flow) or static tokens"]
+    IDP["identity provider<br/>github (device flow), oidc or static tokens"]
     SVC --- IDP
     CLI["peerbus CLI<br/>send, pull, follow"]
     CC["adapter cc<br/>claude/channel MCP, push"]
@@ -93,7 +94,8 @@ flowchart TB
   session use NAME` first, or `webhook set` answers `unknown_session`. Guide:
   [`docs/integrations/webhooks.md`](docs/integrations/webhooks.md).
 - **Remote MCP.** The broker serves the `bus_*` tools itself at `/mcp`, for an
-  agent with nothing installed: a bearer token and a session name, no push
+  agent with nothing installed: a bearer token, or an OAuth sign-in by the host
+  when the operator sets `PEERBUS_PUBLIC_URL`, and a session name; no push
   except through a webhook, unsigned sends only. Guide:
   [`docs/integrations/remote-mcp.md`](docs/integrations/remote-mcp.md).
 
@@ -224,6 +226,38 @@ The broker asks GitHub for the `read:org` scope when org allowlists are set
 and for no scope otherwise. It reads the login and the membership, then
 throws the GitHub token away. A GitHub token never reaches a client.
 
+**OIDC** lets people log in at any OpenID Connect issuer, here the example
+`https://idp.example`:
+
+1. At the issuer, register a client for the broker with the redirect URI
+   `https://broker.example/oidc/callback` (`<PEERBUS_PUBLIC_URL>/oidc/callback`),
+   the device grant when the issuer offers it, and refresh tokens.
+2. Start the broker with the issuer, the client and an allowlist of users,
+   groups, email domains or any of them, and a key that seals the stored
+   refresh tokens:
+
+   ```sh
+   export PEERBUS_OIDC_ISSUER=https://idp.example
+   export PEERBUS_OIDC_CLIENT_ID=<client id>
+   export PEERBUS_OIDC_CLIENT_SECRET=<secret>        # a confidential client only
+   export PEERBUS_OIDC_ALLOWED_GROUPS=eng
+   export PEERBUS_OIDC_ALLOWED_USERS=alice,bob
+   export PEERBUS_OIDC_KEY=$(head -c 32 /dev/urandom | base64)
+   export PEERBUS_PUBLIC_URL=https://broker.example  # the browser login and the MCP sign-in
+   peerbus serve
+   ```
+
+3. People run `peerbus login --url https://broker.example`. An issuer with a
+   device endpoint works as GitHub does, from any terminal. Without one the
+   login is `peerbus login --browser`: the browser signs in at the issuer and
+   ends on the user's own machine.
+
+The broker keeps the issuer's refresh token, sealed, and uses it every hour
+(`PEERBUS_OIDC_RECHECK`) to ask the issuer whether the account still holds, so
+an account disabled there loses its access here. The scopes, the groups claim,
+the login claim, the tenant pin of a shared issuer and the stalled re-check are
+in [`docs/integrations/oidc.md`](docs/integrations/oidc.md).
+
 From a container or a supervisor: [`deploy/compose.yml`](deploy/compose.yml),
 [`deploy/peerbus-broker.run`](deploy/peerbus-broker.run) and the repo-root
 `Dockerfile` (a static distroless image, `serve` by default).
@@ -232,7 +266,8 @@ From a container or a supervisor: [`deploy/compose.yml`](deploy/compose.yml),
 
 ```sh
 peerbus login --url http://broker.example:47821 --token-stdin < alice.token   # static
-peerbus login --url http://broker.example:47821                               # github
+peerbus login --url http://broker.example:47821                               # github, or oidc with a device endpoint
+peerbus login --url https://broker.example --browser                          # oidc without one (or when you prefer it)
 peerbus session use laptop        # this directory is now alice/laptop
 peerbus subscribe conflict/widgets/12+15
 peerbus send --topic conflict/widgets/12+15 "taking the parser change, rebasing after yours"
@@ -293,7 +328,8 @@ receiver reads the sender's keys from the GitHub API (signing keys, and
 authentication keys only when the account has no signing key). On a GitHub
 Enterprise broker log in with `--github-api-url` set to the instance's API, or
 set `PEERBUS_GITHUB_API_URL` (see [key sources](#the-tiers)). On a **static
-broker** there is no GitHub account, so the receiver pins the sender's key:
+or an oidc broker** there is no GitHub account (an oidc broker names no key
+server), so the receiver pins the sender's key:
 
 ```
 $ peerbus key pin alice @alice.pub
@@ -584,7 +620,7 @@ the code enforces, no more.
 
 ### Who can do what
 
-- Every call except `info` and the two device-flow calls needs a bearer token.
+- Every call except `info` and the four device-flow and browser-login calls needs a bearer token.
   The broker checks the caller against the access policy on every request and
   on every stream keep-alive. A revocation takes effect on the next call, and
   for an open stream within one keep-alive interval (20 s).
@@ -594,7 +630,8 @@ the code enforces, no more.
 - A login token is opaque and stored hashed. It does not expire unless
   `PEERBUS_TOKEN_TTL` is set. It ends by `peerbus logout`, by the operator
   command `peerbus token revoke`, by the denied list, and, with
-  `PEERBUS_GITHUB_ORG_TOKEN`, by leaving the org. Static tokens end only when
+  `PEERBUS_GITHUB_ORG_TOKEN`, by leaving the org, and on an OIDC broker by the
+  issuer's re-check. Static tokens end only when
   they are removed from `PEERBUS_STATIC_TOKENS`.
 - The stored token is sent only to the broker it was issued for. A different
   `--url` or `PEERBUS_URL` never receives it.
@@ -630,6 +667,112 @@ the code enforces, no more.
   DNS rebinding. It answers no CORS preflight, so no browser page can call it,
   even from a listed `Origin`: the list is for clients outside a browser that
   send an `Origin` header.
+
+### OAuth for the remote MCP
+
+With `PEERBUS_PUBLIC_URL` set the broker is the OAuth authorization server of
+its own `/mcp` (section 18 of the wire protocol, and the
+[guide](docs/integrations/remote-mcp.md#sign-in-with-oauth)).
+
+- **The audience is `/mcp`.** A token is issued for `<public URL>/mcp`. `/v2`
+  refuses it, so a host's OAuth token grants no streams, no signed sends and no
+  logout of a login token. `/mcp` takes it and login tokens.
+- **Tokens are hashed at rest.** Codes, access tokens and refresh tokens are
+  stored as SHA-256 hashes. A code lives 5 minutes and is used once, an access
+  token an hour and a refresh token 30 days. A refresh replaces the refresh
+  token. A replaced one presented again within 30 seconds is refused and changes
+  nothing (two refreshes that raced), and after that it **revokes the whole
+  grant**, however many refreshes came since: every refresh token carries a
+  secret of its grant, so the broker knows a replaced one after it deleted its
+  row. A code redeemed twice revokes the grant issued from it, but only for
+  a request that proved the verifier.
+- **The sign-in page is the consent, every time.** The broker signs everyone in
+  through one GitHub OAuth app, so for each client the page names the client (a
+  name a client chose is labelled as not verified), shows the full address the
+  sign-in returns to and asks, with a CSRF field and a cookie bound to the
+  browser that started it. It has no script and a strict
+  `Content-Security-Policy`, and every client-supplied string is escaped, the
+  client name inside `<bdi>`.
+- **No automatic redirect to an `https` client before a user action.** Before the
+  user acts on the page the broker redirects automatically only to a loopback
+  address. An `https` redirect address is shown and reached by a click. It only
+  ever redirects to an address that matched one the client registered, and
+  every form answers a same-origin `303`.
+  On an OIDC broker the sign-in at the issuer is a link, not a form: a browser
+  checks the redirects of a form post against `form-action 'self'`, and the
+  issuer may send the browser on to another host before it shows a page.
+- **The device flow has a phishing limit, as `peerbus login` has.** A user who
+  types a code that someone else started gives that person a grant. The page
+  shows the client and the address, so read them.
+- **Client metadata documents are outbound requests.** A client may use a URL as
+  its id, and the broker fetches that URL when someone opens the authorize
+  address: a request to a public address chosen by that person, bounded (16 KiB,
+  5 s, no redirect, 30 a minute) and refused for a private or loopback address.
+  `PEERBUS_OAUTH_CIMD=off` turns it off.
+- **No secret in a log, an audit row or an error.** No code, token, verifier,
+  `state` or client name is logged or audited, and a redirect address is
+  logged by its scheme and host only. The client id is logged and audited (the
+  grant and revocation rows name it), and a client that uses a metadata
+  document chose that id: its URL, path included.
+- **A grant follows its login.** It ends with the client's revocation, the
+  logout of the token it was pasted from (or that token's expiry or removal
+  from the configuration), `peerbus token revoke`, the GitHub or the OIDC re-check and a
+  hand-over, and it is refused while the policy denies the login.
+
+### The OIDC provider
+
+With `PEERBUS_OIDC_ISSUER` the broker trusts an OpenID Connect issuer for who
+people are (section 12 of the wire protocol and the
+[guide](docs/integrations/oidc.md)).
+
+- **The account is the issuer and `sub`.** A login name is a claim the issuer
+  controls, so it is validated (it must already be a valid peer login) and
+  never rewritten, and the account is `<issuer>#<sub>`. Another `sub` is
+  another account. A login name held by another account of the same issuer is
+  never handed over at login: the newcomer is refused until the operator
+  releases the name with `peerbus token revoke --login`, or a re-check finds
+  that the issuer now gives the holder another name (an issuer's username claim
+  need not be unique and may be editable, and a hand-over would delete the
+  holder's sessions and inbox). Pick a login claim that is unique and that users
+  cannot edit.
+- **ID token rules.** A token is accepted only with `RS256`, `ES256` or
+  `EdDSA` (never `none` or an `HS*`), signed by a key of the issuer's JWKS, and
+  only after `iss`, `aud` (the client id and no other member), `azp`, the times
+  (60 s of skew) and, in the code flow, the nonce check out. Every endpoint the
+  broker calls comes from the issuer's discovery document, which must name the
+  configured issuer byte for byte. No request follows a redirect, every reply
+  is size-bounded, and no error quotes a reply.
+- **The refresh token is sealed and bound to the account.** It is encrypted
+  with AES-256-GCM under `PEERBUS_OIDC_KEY` (the generation, provider and
+  subject are the associated data, so a row opens for no other account), written
+  in the transaction that records the login, and deleted with a hand-over, a
+  revocation, and when the login has nothing live. It never reaches a client, a
+  log, an audit row or an error. With the re-check on, a login without a
+  refresh token is refused: its access could not be re-checked.
+- **The re-check revokes only on a definitive answer.** `invalid_grant`,
+  another `sub` or login, or a present claim that fails the policy or a pin ends
+  the login's tokens and grants. An absent claim, an invalid token, an outage
+  and every other answer revoke nothing. Each verdict applies only to the account
+  and the refresh token generation it was taken about.
+- **The browser login sends the browser only to the CLI's own loopback.** The
+  CLI names a checked loopback address and a PKCE challenge, the issuer's
+  request carries a `state`, a nonce and a PKCE challenge of the broker's own,
+  and a cookie (`SameSite=Lax`, since the callback is a cross-site navigation)
+  binds the sign-in to its browser. The broker records the login only when the
+  CLI redeems the one-time code with its verifier (`auth/browser/finish`), so a
+  link opened by somebody else ends on that person's own loopback and a code
+  useless without the verifier. A sign-in that is never finished leaves nothing
+  behind.
+- **The device-code phishing limit is the one of GitHub.** A user who types a
+  device code that someone else started gives that person a login, whatever
+  the provider.
+- **Domain admission trusts the issuer's `email_verified`.** On an issuer
+  shared by many tenants any account that verified an address in your domain
+  passes, so admit by group or user, or pin the tenant with
+  `PEERBUS_OIDC_REQUIRED_CLAIMS` (for example a tenant id claim).
+- **Keys.** `PEERBUS_STATIC_KEYS` is the broker's own `sig_check` source on an
+  OIDC broker. A receiver takes no key from it: it pins the keys of its
+  senders.
 
 ### The tiers
 
@@ -683,8 +826,8 @@ message is not lost across versions.
    `attested` (dropped under `PEERBUS_ACCEPT=signed`), and receivers of such a
    broker have pins only: pin your senders' keys with `peerbus key pin`. The
    broker still checks keys there with `PEERBUS_GITHUB_ORG_TOKEN`.
-3. On a **static broker**, `PEERBUS_STATIC_KEYS` is the broker's own list. It
-   serves the broker's verification only; receivers use pins.
+3. On a **static or an oidc broker**, `PEERBUS_STATIC_KEYS` is the broker's own
+   list. It serves the broker's verification only; receivers use pins.
 
 With neither a pin nor a recorded GitHub provider (credentials from before
 SSH signing, a client configured only by environment, a broker other than the
@@ -815,8 +958,8 @@ set.
 - The broker has fixed limits that are not configurable: 10 s for a request
   header, 30 s plus 30 s per MiB for a request body, a reply or an event of
   a stream, an idle connection closed after 2 minutes, and 4096 bytes for the
-  body of the two
-  unauthenticated device-flow calls. A page of unread records holds 100
+  body of the four
+  unauthenticated device-flow and browser-login calls. A page of unread records holds 100
   records unless the request asks for another number, 500 at most, and ends
   at 1 MiB whatever the number. Only the `more` member of a `pull` reply says
   whether everything was returned; a short page does not.
@@ -874,7 +1017,7 @@ set.
   and otherwise shows them `attested` with the reason. The key cache (1 hour,
   and 10 minutes before a miss asks again) keeps a steady set of senders well
   under the limit.
-- The device-flow start limit (30 per minute) is shared by the whole broker.
+- The sign-in start limit (30 per minute, device and browser logins together) is shared by the whole broker.
   Anyone who can reach the broker can use it up and block logins for a minute.
 - A reverse proxy in front of the broker must not buffer the event stream.
   The broker sends `X-Accel-Buffering: no`. Other proxies need an equivalent
@@ -885,6 +1028,30 @@ set.
   receiver refuses for good (a permanent `4xx`) holds back the later ones
   until the webhook is disabled (20 consecutive failures over at least an
   hour, or a `410`); the messages stay in the log for `pull`.
+- **OAuth for the remote MCP keeps some state in memory and has whole-broker
+  limits.** Pending sign-ins and cached client metadata documents do not
+  survive a restart (a sign-in starts again). The rate limits (registration,
+  authorize, token, revoke, device starts, pastes) are for the whole broker, so
+  whoever can reach it can use them up and delay sign-ins and refreshes. A user
+  cannot list or revoke their own grants: the client, the operator, a logout of
+  the pasted token or the GitHub re-check can. Revoking the OAuth app on
+  github.com does not touch grants the broker issued. Browser-based MCP clients
+  are not supported (no CORS). The broker serves no OpenID Connect discovery.
+- **The OIDC provider has limits of its own.** The issuer's discovery document is
+  read at start, so a changed endpoint needs a restart (the JWKS is refreshed).
+  A login keeps one refresh token, the latest login's. Distributed claims (a
+  groups claim the issuer gives as a reference) are not followed and count as
+  absent. `email-local` takes one allowed domain only. The re-check keeps the
+  issuer's offline session alive while the login has a live token or grant, and
+  the issuer's own session and refresh lifetimes must outlive the re-check
+  interval. A rotated `PEERBUS_OIDC_KEY` stops the re-check of the stored logins
+  until they log in again (nothing is revoked). A refresh answer lost on the way
+  back (a timeout) on an issuer that rotates refresh tokens stalls the re-check
+  of that login: it keeps access for up to 24 hours unchecked by the issuer,
+  then its tokens and grants end (`recheck_stalled`) unless it logged in again.
+  A name conflict between two accounts of the issuer needs the operator. The
+  webhooks of logins of a previous issuer are inactive (`other_issuer`) until the
+  broker runs that issuer again.
 - **The remote MCP has fixed limits and sends unsigned only.** A request body
   has the limit of a `send`; a JSON-RPC batch has at most 32 members, and its
   members stop running once their replies reach 4 MiB. Its sends are unsigned:
@@ -896,7 +1063,10 @@ An append-only chain. The broker appends a row for each login, token
 revocation, session and topic change, post, delivery, ack and migration, and
 for webhooks `webhook_set` (the session, the host only and the format),
 `webhook_clear` and `webhook_disable` (with the classified reason); a webhook
-delivery is a `deliver` row with `via: "webhook"`, before its `ack`. Each
+delivery is a `deliver` row with `via: "webhook"`, before its `ack`. For OAuth
+it appends `oauth_grant` (the login, the client id, the grant and how the
+sign-in was proved) and `oauth_revoke` (the login, the reason, and the grant
+or a count of grants). Each
 row's hash is `blake3(prev_hash || canonical_event)`. A post row carries the
 blake3 of the payload, so the chain commits to what was posted, and the
 signature algorithm, the broker's `sig_check` and the fingerprint of the key
@@ -913,8 +1083,8 @@ Exit 0 means intact, 1 a break, 2 an operational error. The command also works o
 
 ## Broker configuration
 
-Environment variables override defaults. Exactly one of `PEERBUS_STATIC_TOKENS`
-and `PEERBUS_GITHUB_CLIENT_ID` is required.
+Environment variables override defaults. Exactly one of `PEERBUS_STATIC_TOKENS`,
+`PEERBUS_GITHUB_CLIENT_ID` and `PEERBUS_OIDC_ISSUER` is required.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -926,7 +1096,21 @@ and `PEERBUS_GITHUB_CLIENT_ID` is required.
 | `PEERBUS_GITHUB_ALLOWED_USERS` | | comma-separated logins admitted directly |
 | `PEERBUS_GITHUB_DENIED_USERS` | | comma-separated logins refused |
 | `PEERBUS_GITHUB_ORG_TOKEN` | | token for the membership re-check, and for the broker's lookups of a sender's SSH keys (without one the broker is limited to 60 GitHub requests an hour and warns at start) |
-| `PEERBUS_STATIC_KEYS` | | static provider only: `login=<type> <base64> [comment];...`, the SSH public keys the broker verifies a login's signatures against. A login must be in `PEERBUS_STATIC_TOKENS`; several keys per login are allowed; a GitHub broker refuses the variable |
+| `PEERBUS_OIDC_ISSUER` | | the issuer URL, selects the oidc provider: an `https` URL (`http` on a loopback host for development) with no query or fragment, equal byte for byte to the `issuer` of its discovery document |
+| `PEERBUS_OIDC_CLIENT_ID` | | the broker's client id at the issuer; required with the issuer |
+| `PEERBUS_OIDC_CLIENT_SECRET` | | a confidential client's secret (`client_secret_basic`, or `client_secret_post` when only that is listed); unset is a public client |
+| `PEERBUS_OIDC_SCOPES` | `profile,email` | comma-separated scopes added after `openid`; `offline_access` is added while the re-check is on and the issuer lists it |
+| `PEERBUS_OIDC_AUTH_PARAMS` | | extra authorization parameters in query form (`a=b&c=d`), for an issuer that grants offline access by its own parameter; one the broker sets itself is fatal |
+| `PEERBUS_OIDC_LOGIN_CLAIM` | `preferred_username` | the claim that names the login, or `email-local` (the part of a verified `email` before the `@`, with exactly one allowed domain) |
+| `PEERBUS_OIDC_GROUPS_CLAIM` | `groups` | the claim that lists the groups |
+| `PEERBUS_OIDC_ALLOWED_USERS` | | comma-separated logins admitted directly |
+| `PEERBUS_OIDC_DENIED_USERS` | | comma-separated logins refused |
+| `PEERBUS_OIDC_ALLOWED_GROUPS` | | comma-separated groups whose members are admitted, compared exactly |
+| `PEERBUS_OIDC_ALLOWED_DOMAINS` | | comma-separated lowercase domains of a verified `email` that are admitted |
+| `PEERBUS_OIDC_REQUIRED_CLAIMS` | | comma-separated `claim=value` pins that must hold at every admission and re-check (the tenant pin of a shared issuer) |
+| `PEERBUS_OIDC_RECHECK` | `1h` | time between re-checks of the stored refresh tokens, or `off` (no refresh tokens; needs `PEERBUS_TOKEN_TTL`) |
+| `PEERBUS_OIDC_KEY` | | 32-byte base64 key that seals the stored refresh tokens; required while the re-check is on (fatal otherwise) |
+| `PEERBUS_STATIC_KEYS` | | static or oidc provider: `login=<type> <base64> [comment];...`, the SSH public keys the broker verifies a login's signatures against. On the static provider a login must be in `PEERBUS_STATIC_TOKENS` and several keys per login are allowed; on the oidc provider only the syntax is checked; a GitHub broker refuses the variable |
 | `PEERBUS_REQUIRE_SIGNED` | off | `1`/`true`/`on` or `0`/`false`/`off`: refuse a post that has no SSH signature verified by the broker. Any other value is a fatal error |
 | `PEERBUS_GITHUB_RECHECK` | `1h` | time between re-checks |
 | `PEERBUS_GITHUB_URL`, `PEERBUS_GITHUB_API_URL` | `https://github.com`, `https://api.github.com` | for GitHub Enterprise |
@@ -940,8 +1124,12 @@ and `PEERBUS_GITHUB_CLIENT_ID` is required.
 | `PEERBUS_WEBHOOK_KEY` | | 32-byte base64 key that seals webhook URLs and secrets; required when the allowlist is set (fatal otherwise) |
 | `PEERBUS_MCP` | `1` | serve the remote MCP at `/mcp`; `1`/`true`/`on` or `0`/`false`/`off`, in any case; any other value is fatal |
 | `PEERBUS_MCP_ALLOWED_ORIGINS` | | `Origin` values the remote MCP accepts, for clients outside a browser that send one (it answers no CORS preflight); empty refuses any `Origin` |
+| `PEERBUS_PUBLIC_URL` | | the broker's external base URL, `https` (or `http` on a loopback host for development), no query or fragment, no `;` in the path. Setting it turns on OAuth for the remote MCP: it is the issuer and `<it>/mcp` the resource. On an oidc broker it also turns on the browser login, whose callback `<it>/oidc/callback` you register at the issuer. Anything else is fatal; with `PEERBUS_MCP=off` OAuth stays off |
+| `PEERBUS_OAUTH_CIMD` | `on` | `1`/`true`/`on` or `0`/`false`/`off`: let clients use a URL as their id and publish a metadata document there, which the broker fetches. Off refuses URL client ids. Any other value is fatal |
 
-At least one allowed org or user is required with the github provider.
+At least one allowed org or user is required with the github provider, and at
+least one allowed user, group or domain with the oidc provider. A variable of
+another provider is ignored with a start warning.
 `PEERBUS_TOKENS` (v1) is a fatal error. The operator commands `peerbus token
 list|revoke` and `peerbus audit verify` read `--db` (default `peerbus.db`) and
 not `PEERBUS_DB`.
@@ -986,7 +1174,8 @@ arm64 on GHCR. There is no cgo.
 to write a client in any language: names, payload and signature, the message
 record, the tier check, every operation with examples, the error table, the
 event stream and its rules for client and broker, delivery semantics, limits,
-a minimal client checklist, webhooks and the remote MCP.
+a minimal client checklist, webhooks, the remote MCP and its OAuth facade
+(section 18).
 
 ## Inspired by
 

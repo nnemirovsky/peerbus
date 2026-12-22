@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -65,7 +66,7 @@ func tokenDB(t *testing.T) (path string, live, revoked, expired string) {
 			t.Fatalf("CreateToken: %v", err)
 		}
 	}
-	if err := st.RevokeToken(revoked); err != nil {
+	if _, err := st.RevokeToken(revoked); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	return path, live, revoked, expired
@@ -344,5 +345,228 @@ func TestAuditVerify_V1Database(t *testing.T) {
 	// It is still a v1 database for everything else.
 	if _, err := store.Open(v1); !errors.Is(err, store.ErrNeedsMigration) {
 		t.Errorf("store.Open after audit verify = %v, want ErrNeedsMigration", err)
+	}
+}
+
+// grantDB adds two facade grants to alice in the database of tokenDB: one
+// pasted from her live token, one from a GitHub sign-in, and one unused
+// authorization code. The name of the second grant's client holds a line
+// break and an escape written straight into its row. It returns the ids.
+func grantDB(t *testing.T, path, parent string) (pasted, signedIn string) {
+	t.Helper()
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	expires := time.Now().Add(5 * time.Minute)
+	for i, g := range []struct{ id, code, parent, method string }{
+		{"pbgr_pasted", "code-1", parent, "token"},
+		{"pbgr_github", "code-2", "", "github"},
+	} {
+		if _, err := st.IssueCode("alice", store.Code{
+			Hash: g.code, ClientID: "client-1", ClientName: "Example Client", RedirectURI: "http://127.0.0.1/cb",
+			Challenge: "challenge-" + g.code, Resource: "https://broker.example/mcp", Scope: "bus",
+			Parent: g.parent, Method: g.method, Expires: expires,
+		}); err != nil {
+			t.Fatalf("IssueCode %d: %v", i, err)
+		}
+		if _, _, err := st.ExchangeCode(store.CodeExchange{
+			CodeHash: g.code, ClientID: "client-1", RedirectURI: "http://127.0.0.1/cb", Challenge: "challenge-" + g.code,
+			GrantID: g.id, AccessHash: "acc-" + g.id, RefreshHash: "ref-" + g.id, FamilyHash: "fam-" + g.id,
+			AccessTTL: time.Hour, RefreshTTL: 30 * 24 * time.Hour, MaxGrants: 50,
+		}, nil); err != nil {
+			t.Fatalf("ExchangeCode %d: %v", i, err)
+		}
+	}
+	if _, err := st.IssueCode("alice", store.Code{
+		Hash: "code-3", ClientID: "client-1", RedirectURI: "http://127.0.0.1/cb", Challenge: "challenge-3",
+		Resource: "https://broker.example/mcp", Scope: "bus", Method: "github", Expires: expires,
+	}); err != nil {
+		t.Fatalf("IssueCode unused: %v", err)
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`UPDATE oauth_grants SET client_name = ? WHERE id = ?`,
+		"Evil\nCLIENT\x1b[31m", "pbgr_github"); err != nil {
+		t.Fatalf("write the client name: %v", err)
+	}
+	return "pbgr_pasted", "pbgr_github"
+}
+
+// TestTokenList_Grants: `token list` adds one line per live grant, with the
+// name of its client made safe for one line. A revoked grant is not listed.
+func TestTokenList_Grants(t *testing.T) {
+	db, live, _, _ := tokenDB(t)
+	pasted, signedIn := grantDB(t, db, live)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RevokeGrant(pasted, store.RevokedClient); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errb := run("token", "list", "--login", "alice", "--db", db)
+	if code != 0 || errb != "" {
+		t.Fatalf("token list exit %d (stderr=%q)", code, errb)
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if strings.HasPrefix(l, "oauth") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("grant lines = %q, want one:\n%s", lines, out)
+	}
+	want := "oauth  " + signedIn + `  client client-1 "Evil CLIENT [31m"  created `
+	if !strings.HasPrefix(lines[0], want) || !strings.Contains(lines[0], "  expires ") {
+		t.Errorf("grant line = %q, want it to start with %q", lines[0], want)
+	}
+	if strings.ContainsAny(out, "\x1b\r") || strings.Count(out, "\n") != 6 {
+		t.Errorf("stdout holds a control character or a stray line:\n%q", out)
+	}
+}
+
+// TestTokenRevoke_Grants: `token revoke` ends the facade grants and deletes
+// the unused codes of the login, says how many, and writes no audit row.
+func TestTokenRevoke_Grants(t *testing.T) {
+	db, live, _, _ := tokenDB(t)
+	grantDB(t, db, live)
+
+	code, out, errb := run("token", "revoke", "--login", "alice", "--db", db)
+	if code != 0 || errb != "" {
+		t.Fatalf("token revoke exit %d (stdout=%q stderr=%q)", code, out, errb)
+	}
+	if !strings.Contains(out, "revoked 2 OAuth grant(s) of alice and deleted 1 unused authorization code(s)") {
+		t.Errorf("stdout = %q, want the grant and code counts", out)
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if grants, err := st.ListGrants("alice"); err != nil || len(grants) != 0 {
+		t.Errorf("live grants after = %v, %v, want none", grants, err)
+	}
+	if _, err := st.GetCode("code-3"); !errors.Is(err, store.ErrGrantInvalid) {
+		t.Errorf("unused code after = %v, want it gone", err)
+	}
+	if n := auditCount(t, db); n != 0 {
+		t.Errorf("token revoke appended %d audit rows", n)
+	}
+
+	code, out, _ = run("token", "revoke", "--login", "alice", "--db", db)
+	if code != 0 || !strings.Contains(out, "revoked 0 OAuth grant(s) of alice and deleted 0 unused") {
+		t.Errorf("second token revoke = exit %d with %q", code, out)
+	}
+}
+
+// TestTokenRevoke_OIDC: revoking an OIDC login deletes its stored refresh
+// token and releases its name, and says so.
+func TestTokenRevoke_OIDC(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "peerbus.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	alice := store.Identity{Login: "alice", Provider: store.ProviderOIDC, Subject: "https://idp.example#1", Via: "user"}
+	if _, _, _, err := st.Login(alice, store.Token{Hash: issuedHash("oidc"), Label: "login"},
+		&store.SealedRefresh{ID: "g1", Sealed: []byte("sealed")}, store.NameRule{}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	code, out, errb := run("token", "revoke", "--login", "alice", "--db", db)
+	if code != 0 || errb != "" {
+		t.Fatalf("token revoke exit %d (stdout=%q stderr=%q)", code, out, errb)
+	}
+	if !strings.Contains(out, "released the login name alice") {
+		t.Errorf("stdout = %q, want the release", out)
+	}
+	if st, err = store.Open(db); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if rows, err := st.ListRefresh(store.ProviderOIDC); err != nil || len(rows) != 0 {
+		t.Errorf("refresh rows after = %+v, %v, want none", rows, err)
+	}
+	// Another account of the issuer takes the name now.
+	bob := alice
+	bob.Subject = "https://idp.example#2"
+	if _, _, handover, err := st.Login(bob, store.Token{Hash: issuedHash("oidc-2"), Label: "login"},
+		nil, store.NameRule{Protect: "https://idp.example#"}); err != nil || handover == nil {
+		t.Errorf("Login of another account = %+v, %v, want a hand-over", handover, err)
+	}
+
+	// A GitHub login has nothing to release.
+	gh, _, _, _ := tokenDB(t)
+	if _, out, _ := run("token", "revoke", "--login", "alice", "--db", gh); strings.Contains(out, "released") {
+		t.Errorf("stdout = %q, a GitHub login released a name", out)
+	}
+}
+
+// TestTokenList_OIDCRefresh: the list of an OIDC login shows its stored
+// refresh token (never the token), its last use, and a stalled re-check with
+// the time the login has to log in again before its tokens end.
+func TestTokenList_OIDCRefresh(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "peerbus.db")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	st, err := store.Open(db, store.WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	alice := store.Identity{Login: "alice", Provider: store.ProviderOIDC, Subject: "https://idp.example#1", Via: "user"}
+	sealed := &store.SealedRefresh{ID: "g1", Sealed: []byte("sealed-value-that-must-not-print")}
+	if _, _, _, err := st.Login(alice, store.Token{Hash: issuedHash("oidc"), Label: "login"}, sealed, store.NameRule{}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	_, out, errb := run("token", "list", "--login", "alice", "--db", db)
+	if errb != "" || !strings.Contains(out, "oidc refresh token stored 2026-12-22T10:00:00Z, last refreshed never") {
+		t.Fatalf("list = %q (stderr %q), want the refresh line", out, errb)
+	}
+	if strings.Contains(out, "stalled") || strings.Contains(out, "sealed-value") {
+		t.Errorf("list = %q, want no stall line and no token", out)
+	}
+
+	// A re-check that stalled after a lost answer.
+	later := now.Add(time.Hour)
+	st, err = store.Open(db, store.WithClock(func() time.Time { return later }))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rows, err := st.ListRefresh(store.ProviderOIDC)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListRefresh = %+v, %v", rows, err)
+	}
+	if err := st.RotateRefresh(rows[0], store.RefreshUpdate{State: store.RefreshStalled}, later); err != nil {
+		t.Fatalf("RotateRefresh: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_, out, _ = run("token", "list", "--login", "alice", "--db", db)
+	want := "re-check stalled after a lost answer since 2026-12-22T11:00:00Z: log in again before 2026-12-23T11:00:00Z"
+	if !strings.Contains(out, want) {
+		t.Errorf("list = %q, want %q", out, want)
+	}
+
+	// A GitHub login has no such line.
+	gh, _, _, _ := tokenDB(t)
+	if _, out, _ := run("token", "list", "--login", "alice", "--db", gh); strings.Contains(out, "refresh") {
+		t.Errorf("list = %q, a GitHub login shows a refresh token", out)
 	}
 }

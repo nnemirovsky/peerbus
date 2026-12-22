@@ -1,0 +1,16 @@
+{
+  "issuer": "https://idp.example",
+  "authorization_endpoint": "https://idp.example/authorize",
+  "token_endpoint": "https://idp.example/token",
+  "jwks_uri": "https://idp.example/keys",
+  "device_authorization_endpoint": "https://idp.example/device",
+  "userinfo_endpoint": "https://idp.example/userinfo",
+  "response_types_supported": ["code", "id_token", "code id_token"],
+  "subject_types_supported": ["public"],
+  "id_token_signing_alg_values_supported": ["RS256", "ES256", "HS256", "none"],
+  "scopes_supported": ["openid", "profile", "email", "offline_access"],
+  "code_challenge_methods_supported": ["plain", "S256"],
+  "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+  "authorization_response_iss_parameter_supported": true,
+  "claims_supported": ["sub", "name"]
+}

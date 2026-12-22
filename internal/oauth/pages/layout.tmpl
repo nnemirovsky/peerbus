@@ -1,0 +1,34 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{block "title" .}}peerbus sign-in{{end}}</title>
+{{block "head" .}}{{end}}
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f5f5f5;color:#1a1a1a}
+main{max-width:34rem;margin:2rem auto;padding:1.5rem;background:#fff;border:1px solid #ddd;border-radius:8px}
+h1{font-size:1.25rem;margin-top:0}
+code{word-break:break-all;background:#f0f0f0;padding:0 .25rem}
+.code{font-size:2rem;letter-spacing:.15em;font-family:monospace}
+.notice{padding:.5rem .75rem;background:#fff4d6;border:1px solid #e6c36a}
+.note{font-size:.9rem;color:#444}
+input[type=password],input[type=text]{width:100%;box-sizing:border-box;margin:.25rem 0 .5rem}
+button{font:inherit;padding:.4rem .9rem;margin:.25rem 0}
+a.button{display:inline-block;padding:.4rem .9rem;margin:.25rem 0;border:1px solid #767676;border-radius:3px;background:#efefef;color:inherit;text-decoration:none}
+form{margin:.75rem 0}
+</style>
+</head>
+<body>
+<main>
+{{template "body" .}}
+</main>
+</body>
+</html>
+{{end}}
+{{define "client"}}{{if .ClientName}}<bdi>{{.ClientName}}</bdi>{{if .DocumentHost}} (metadata published at <strong>{{.DocumentHost}}</strong>){{else}} (name chosen by the client, not verified){{end}}{{else}}an application that gave no name{{end}}{{end}}
+{{define "redirect"}}<strong>{{.RedirectHost}}</strong> (<code>{{.RedirectURI}}</code>){{end}}
+{{define "loopback"}}{{if .Loopback}}<p class="note">The code goes to a program on the computer where you started the sign-in.</p>{{end}}{{end}}
+{{define "notice"}}{{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}{{end}}
+{{define "cancel"}}<form method="post" action="{{.BasePath}}/oauth/authorize/cancel"><input type="hidden" name="p" value="{{.PendingID}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Cancel and go back</button></form>{{end}}

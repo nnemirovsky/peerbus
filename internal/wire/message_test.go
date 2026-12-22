@@ -222,7 +222,7 @@ func TestAPIShapes(t *testing.T) {
 				Signing:          InfoSigning{Algorithms: []string{AlgHMAC, AlgSSHSig}, RequireSigned: true},
 				RetentionSeconds: 2592000, SessionTTLSeconds: 2592000, KeepaliveSeconds: 20,
 			},
-			`{"protocol_version":"v2","broker_version":"2.0.0","auth":{"provider":"github","device_flow":true},` +
+			`{"protocol_version":"v2","broker_version":"2.0.0","auth":{"provider":"github","device_flow":true,"browser_login":false},` +
 				`"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},` +
 				`"signing":{"algorithms":["hmac-sha256","sshsig"],"require_signed":true},` +
 				`"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}`,

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -109,10 +111,15 @@ type testBroker struct {
 	// gh is the fake GitHub of a broker that runs the GitHub provider, nil
 	// for a static one.
 	gh *githubfake.Server
+	// idp is the fake issuer of a broker that runs the OIDC provider, nil for
+	// any other.
+	idp *oidcfake.Server
+	// oidcKey is the key the broker seals the stored refresh tokens with.
+	oidcKey string
 	// tokens holds the token of every static login.
 	tokens map[string]string
-	// handovers is what SyncStaticTokens reported when the broker was built.
-	handovers []store.Handover
+	// staticSync is what SyncStaticTokens reported when the broker was built.
+	staticSync store.StaticSync
 
 	dbPath    string
 	closeOnce sync.Once
@@ -128,6 +135,19 @@ type brokerOptions struct {
 	noAudit  bool
 	config   Config
 	options  []Option
+	// oauth is set by withOAuth: the public URL, "" for the address of the
+	// test server itself.
+	oauth *string
+	// oidc is set by withOIDC.
+	oidc *oidcOptions
+}
+
+// oidcOptions is what withOIDC and its companions fill in.
+type oidcOptions struct {
+	policy identity.OIDCPolicy
+	// fake is the issuer to run against, nil for a new one.
+	fake     *oidcfake.Server
+	fakeOpts []oidcfake.Option
 }
 
 type brokerOption func(*brokerOptions)
@@ -142,6 +162,24 @@ func withStatic(logins ...string) brokerOption {
 // admitting by policy.
 func withGitHub(policy identity.Policy) brokerOption {
 	return func(o *brokerOptions) { o.policy, o.static = &policy, nil }
+}
+
+// withOIDC makes the broker run the OIDC provider against a fake issuer,
+// admitting by policy. The issuer has the users alice and bob (subjects
+// "sub-alice" and "sub-bob", groups eng and ops, a verified address at
+// example.org) and refresh tokens; the re-check is on and the stored refresh
+// tokens are sealed with a key built by the test. With withOAuth the broker
+// has a public URL and so a browser login.
+func withOIDC(policy identity.OIDCPolicy, opts ...oidcfake.Option) brokerOption {
+	return func(o *brokerOptions) {
+		o.oidc = &oidcOptions{policy: policy, fakeOpts: opts}
+		o.policy, o.static = nil, nil
+	}
+}
+
+// withOIDCFake runs the OIDC broker against this issuer instead of a new one.
+func withOIDCFake(f *oidcfake.Server) brokerOption {
+	return func(o *brokerOptions) { o.oidc.fake = f }
 }
 
 // withOrgToken gives the GitHub provider a token for the membership
@@ -166,6 +204,15 @@ func withProvider(p identity.Provider) brokerOption {
 // withConfig edits the configuration before the service is built.
 func withConfig(edit func(*Config)) brokerOption {
 	return func(o *brokerOptions) { edit(&o.config) }
+}
+
+// withOAuth turns the OAuth facade on with the given public URL. An empty URL
+// means the address of the test server itself: the server is created first,
+// its listener's address becomes the public URL, the service is built and
+// the server is started. The URL is the one of the Config, so a test that
+// passes another one gets a facade whose issuer is not the server's address.
+func withOAuth(publicURL string) brokerOption {
+	return func(o *brokerOptions) { o.oauth = &publicURL }
 }
 
 // withoutAudit builds the service without an audit appender.
@@ -206,6 +253,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	if o.previous != nil {
 		o.previous.close()
 		tb.dbPath, tb.clock, tb.gh = o.previous.dbPath, o.previous.clock, o.previous.gh
+		tb.idp = o.previous.idp
 	} else {
 		tb.dbPath, tb.clock = filepath.Join(t.TempDir(), "peerbus.db"), newTestClock()
 	}
@@ -217,8 +265,22 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	tb.store = st
 	t.Cleanup(tb.close)
 
+	// The test server is created before the provider: with withOAuth its
+	// address is the public URL, which the callback of the OIDC provider is
+	// built from.
+	var srv *httptest.Server
+	if o.oauth != nil {
+		o.config.PublicURL = *o.oauth
+		if o.config.PublicURL == "" {
+			srv = httptest.NewUnstartedServer(nil)
+			o.config.PublicURL = "http://" + srv.Listener.Addr().String()
+		}
+	}
+
 	var provider identity.Provider
-	if o.policy != nil {
+	if o.oidc != nil {
+		provider = tb.buildOIDC(t, &o)
+	} else if o.policy != nil {
 		if tb.gh == nil {
 			tb.gh = githubfake.New(t)
 		}
@@ -242,7 +304,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 			tb.tokens[login] = staticToken(login)
 		}
 		static := identity.NewStatic(tb.tokens)
-		tb.handovers, err = st.SyncStaticTokens(static.Hashes())
+		tb.staticSync, err = st.SyncStaticTokens(static.Hashes())
 		if err != nil {
 			t.Fatalf("SyncStaticTokens: %v", err)
 		}
@@ -263,9 +325,18 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 	tb.svc, err = NewService(o.config, st, provider, appender,
 		append([]Option{WithClock(tb.clock.Now), WithLogger(tb.log.logger())}, o.options...)...)
 	if err != nil {
+		if srv != nil {
+			srv.Close()
+		}
 		t.Fatalf("NewService: %v", err)
 	}
-	tb.srv = httptest.NewServer(tb.svc.Handler())
+	tb.svc.AuditStaticSync(tb.staticSync)
+	if srv == nil {
+		srv = httptest.NewUnstartedServer(nil)
+	}
+	srv.Config.Handler = tb.svc.Handler()
+	srv.Start()
+	tb.srv = srv
 	return tb
 }
 
@@ -712,4 +783,86 @@ func idsOf(msgs []wire.Message) []string {
 		ids = append(ids, msg.ID)
 	}
 	return ids
+}
+
+// testOIDCKey returns the key a test broker seals refresh tokens with, in the
+// form of PEERBUS_OIDC_KEY: 32 bytes that a test builds and never writes.
+func testOIDCKey() string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x5a}, 32))
+}
+
+// buildOIDC makes the OIDC provider of a test broker over a fake issuer: the
+// one the options name, the one of the broker this one is rebuilt from, or a
+// new one with the users alice and bob.
+func (tb *testBroker) buildOIDC(t *testing.T, o *brokerOptions) identity.Provider {
+	t.Helper()
+	redirect := o.config.OIDCRedirectURL()
+	switch {
+	case o.oidc.fake != nil:
+		tb.idp = o.oidc.fake
+	case tb.idp == nil:
+		opts := []oidcfake.Option{oidcfake.WithClock(tb.clock.Now)}
+		if redirect != "" {
+			opts = append(opts, oidcfake.WithRedirectURI(redirect))
+		}
+		tb.idp = oidcfake.New(t, append(opts, o.oidc.fakeOpts...)...)
+		for _, name := range []string{"alice", "bob"} {
+			tb.idp.AddUser("sub-"+name, oidcfake.Claims{
+				"preferred_username": name,
+				"groups":             []string{"eng", "ops"},
+				"email":              name + "@example.org",
+				"email_verified":     true,
+			})
+		}
+	}
+	if o.config.OIDCKey == "" {
+		o.config.OIDCKey = testOIDCKey()
+	}
+	tb.oidcKey = o.config.OIDCKey
+	o.config.OIDCIssuer = tb.idp.URL()
+	authParams, err := o.config.OIDCAuthValues()
+	if err != nil {
+		t.Fatalf("OIDCAuthValues: %v", err)
+	}
+	cfg := identity.OIDCConfig{
+		AuthParams:   authParams,
+		Issuer:       tb.idp.URL(),
+		ClientID:     tb.idp.ClientID(),
+		ClientSecret: tb.idp.ClientSecret(),
+		Scopes:       []string{"profile", "email"},
+		Policy:       o.oidc.policy,
+		RedirectURL:  redirect,
+		Recheck:      o.config.OIDCRecheckOn(),
+		Clock:        tb.clock.Now,
+		Logger:       tb.log.logger(),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	provider, err := identity.NewOIDC(ctx, cfg)
+	if err != nil {
+		t.Fatalf("identity.NewOIDC: %v", err)
+	}
+	return provider
+}
+
+// oidcLoginSub runs the device login of an account of the fake issuer through
+// the broker's API and returns the poll reply.
+func (tb *testBroker) oidcLoginSub(t *testing.T, sub string) reply {
+	t.Helper()
+	start := decodeReply[wire.DeviceStartReply](t, tb.post(t, wire.PathDeviceStart, "", wire.Empty{}))
+	tb.idp.ApproveDevice(start.UserCode, sub)
+	return tb.post(t, wire.PathDevicePoll, "", wire.DevicePollRequest{Handle: start.Handle})
+}
+
+// oidcToken logs the account "sub-<login>" of the fake issuer in and returns
+// its token, which it also files as the token of the login, so the helpers of
+// the static logins work for it.
+func (tb *testBroker) oidcToken(t *testing.T, login string) string {
+	t.Helper()
+	r := decodeReply[wire.DevicePollReply](t, tb.oidcLoginSub(t, "sub-"+login))
+	if r.Status != wire.DeviceStatusOK || r.Token == "" {
+		t.Fatalf("login of %s: status %q", login, r.Status)
+	}
+	tb.tokens[r.Login] = r.Token
+	return r.Token
 }

@@ -63,3 +63,19 @@ func TestBodyLimitCoversWorstCaseEscaping(t *testing.T) {
 		t.Fatalf("request body is %d bytes, over BodyLimit(%d) = %d", len(body), maxMessage, BodyLimit(maxMessage))
 	}
 }
+
+// TestOAuthPaths: the OAuth paths are the ones the metadata documents and the
+// pages name, and the two metadata paths follow RFC 9728 and RFC 8414.
+func TestOAuthPaths(t *testing.T) {
+	if PathPRM != "/.well-known/oauth-protected-resource/mcp" {
+		t.Errorf("PathPRM = %q", PathPRM)
+	}
+	for _, p := range []string{
+		PathOAuthRegister, PathOAuthAuthorize, PathOAuthAuthorizeGitHub, PathOAuthAuthorizeToken,
+		PathOAuthAuthorizeCancel, PathOAuthAuthorizeWait, PathOAuthAuthorizeReturn, PathOAuthToken, PathOAuthRevoke,
+	} {
+		if !strings.HasPrefix(p, "/oauth/") || strings.HasSuffix(p, "/") {
+			t.Errorf("path %q is not a /oauth/ path without a trailing slash", p)
+		}
+	}
+}

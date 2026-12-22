@@ -1,0 +1,8 @@
+{{define "title"}}Signed in{{end}}
+{{define "head"}}<meta http-equiv="refresh" content="3;url={{.Target}}">{{end}}
+{{define "body"}}<h1>Signed in</h1>
+<p>Signed in as <strong>{{.Login}}</strong>. Returning to {{template "client" .}}&hellip;</p>
+<p><a href="{{.Target}}">Continue</a></p>
+<p class="note">If this browser is not on the computer that runs the client, copy this address and open it there: Claude Code asks for it at its prompt, and for another client run <code>peerbus login --paste</code> on that computer and paste it.</p>
+<input type="text" readonly value="{{.Target}}">
+{{end}}

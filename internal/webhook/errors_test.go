@@ -40,6 +40,7 @@ func TestErrorClass(t *testing.T) {
 		{"hostname", wrap(x509.HostnameError{Host: "hooks.example"}), 0, "tls handshake failed"},
 		{"verification", wrap(&tls.CertificateVerificationError{Err: errors.New("bad")}), 0, "tls handshake failed"},
 		{"record header", wrap(tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), 0, "tls handshake failed"},
+		{"response too large", wrap(ErrResponseTooLarge), 0, "response too large"},
 		{"other", wrap(errors.New("connection reset: " + secretURL)), 0, "connection failed"},
 	}
 	for _, tc := range tests {

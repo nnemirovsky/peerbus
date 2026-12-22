@@ -59,6 +59,8 @@ peerbus: adapter: not logged in to http://other.example:1: the stored login is f
 
 ```
 peerbus login [--url URL] [--token-stdin] [--github-api-url URL]
+peerbus login --browser [--url URL] [--github-api-url URL]
+peerbus login --paste [--url URL] [--github-api-url URL]
 peerbus login --start [--url URL] [--json] [--github-api-url URL]
 peerbus login --finish [--wait DURATION] [--github-api-url URL]
 peerbus logout
@@ -83,6 +85,41 @@ logged in to http://broker.example:47821 as alice
 
 The example text shows the shape of the message; the code is not real.
 
+**OIDC broker.** The default depends on what the broker offers (`info`'s
+`auth.device_flow` and `auth.browser_login`): `--token-stdin` as always, else
+the device flow when the broker has one (the same as on a GitHub broker, with
+the issuer's verification address and code, and `--start` and `--finish`
+work), else the browser login when the broker has that, else a token from
+stdin. There is no flag to force the device flow: it is the default wherever
+it exists. `peerbus login --browser` forces the browser login, for an issuer
+without a device endpoint (or when you prefer it), and exits 1 with `this
+broker has no browser login` on a broker that has none. On a broker with the
+browser login only, `--start` exits 1 with `this broker has no device-flow
+login: run peerbus login --browser in a terminal`.
+
+`--browser` listens on a loopback port of `127.0.0.1` (`[::1]` when that is
+unavailable), starts the login at the broker with that address, a state and a
+PKCE challenge, and prints to stderr
+
+```
+Open this address in a browser to sign in: https://broker.example/oidc/login?b=<handle>
+The sign-in expires at 2026-12-22T12:10:00Z.
+If the browser is on another computer, copy the address it ends on and run `peerbus login --paste` on this computer.
+```
+
+The browser signs in at the issuer and the broker's result page sends it to the
+client's loopback address with a one-time code, which the client redeems with
+its verifier (the login is recorded only then). Only a request that carries the
+login's own state is taken; any other gets a plain `400` and the wait goes on.
+It ends at the expiry (10 minutes) or on an interrupt. A refused account exits
+1 with `this login is not allowed on this broker, or the sign-in was cancelled`,
+and any other failure with `the sign-in could not be completed: run peerbus
+login --browser again`. It never prints the code, the state or the verifier. A
+browser on another machine ends on an address that leads nowhere there: copy it
+into `peerbus login --paste` on the client's machine, as for the MCP sign-in.
+`--browser` excludes `--token-stdin`, `--paste`, `--start`, `--finish`, `--json`
+and `--wait` (exit 2).
+
 For a shell that cannot wait (an agent harness, a script), split the login in
 two. `--start` prints the URL and code and saves the pending login. `--finish`
 completes it once the code was approved. It polls the broker for up to
@@ -91,11 +128,45 @@ again. `--wait 0` asks once and returns at once, for a caller that must not
 block. `--start --json` prints one JSON object with `verification_uri`,
 `user_code`, `expires_at` and `expires_in`.
 
+**One pasted line.** `peerbus login --paste` prints `paste a peerbus token, or
+the address the broker's sign-in page showed, and press Enter:` to stderr and
+reads one line from stdin (at most 4096 bytes, surrounding spaces and the line
+end dropped). Then:
+
+- A **token** goes through exactly the `--token-stdin` path: the same checks,
+  `whoami`, messages and exit codes, and `--url` or the stored address as there.
+  An empty line is exit 2 with `no token pasted: paste a token, or the address
+  the sign-in page showed`.
+- A **sign-in address** is the final address of the broker's OAuth sign-in page
+  (see [`remote-mcp.md`](remote-mcp.md#sign-in-with-oauth)): an `http` URL whose
+  host is `127.0.0.1`, `[::1]` or `localhost`, with an explicit port and a
+  `code` or `error` in its query. For a browser on another machine, it hands the
+  sign-in to the MCP client that waits on this machine's loopback: one `GET` to
+  exactly that URL (no proxy, no redirect followed, 10 s, at most 4 KiB read,
+  the dialed address checked to be loopback). It stores nothing, needs no broker
+  address and never prints the query. It prints `delivered the sign-in to the
+  client on localhost:<port> (HTTP <status>)` and exits 0 for a `2xx` or `3xx`.
+  Otherwise it exits 1 with `the client on localhost:<port> answered HTTP
+  <status>`, `the client on localhost:<port> took the connection and gave no
+  answer: is it still waiting?` (it closed the connection or let the 10 s
+  pass), `nobody listens on localhost:<port>: is the client still waiting?`, or
+  `the sign-in address does not lead to this machine: nothing was sent` (a
+  host name that resolves to an address that is not loopback). A
+  `curl '<the address>'` on that machine does the same.
+- Any other line that holds `://` is exit 2 with `not a token and not a
+  sign-in address: paste the address from the field of the sign-in page, or a
+  token alone`, and neither a broker nor a client is contacted. A token that
+  contains `://` still goes in through `--token-stdin`.
+
+`--paste` excludes `--token-stdin`, `--start`, `--finish`, `--json` and
+`--wait` (exit 2).
+
 Every login records the broker's provider next to the URL. On a `github`
 broker it also records the GitHub API address that receivers look sender keys
 up at: `--github-api-url`, else `PEERBUS_GITHUB_API_URL`; a login again to the
 same broker without either keeps the recorded one. It is never read from the
-broker. **On a GitHub Enterprise broker give the instance's API address**
+broker. On an `oidc` broker it records the provider `oidc` and no GitHub API
+address, and receivers use pins only. **On a GitHub Enterprise broker give the instance's API address**
 (`--github-api-url https://github.example/api/v3`): without it the client
 checks a sender's keys on github.com, against the account of the same name
 there, and `status` and the adapters warn about it. The client asks that
@@ -140,7 +211,11 @@ sender keys: pins only (the static provider recorded at login has no key server:
 pins:     none
 ```
 
-On a `github` broker the `sender keys:` line reads `pins, then GitHub (URL)`,
+On an `oidc` broker `provider:` reads `oidc (recorded at login)` and the
+`sender keys:` line reads `pins only (the oidc provider recorded at login has no
+key server: pin the keys of your senders with `peerbus key pin`, and ask the
+operator to list yours for the broker's own check)`, with no warning. On a
+`github` broker the `sender keys:` line reads `pins, then GitHub (URL)`,
 and a `warning:` line follows when that URL is github.com (see the login
 above). Without a recorded provider it says to run `peerbus login`. The
 `pins:` line reads `2 keys for alice, bob`, or `none`.
@@ -251,7 +326,9 @@ peerbus verify ID [--json]
 - `key show` prints the configured key, where it is held (ssh-agent or a key
   file), its fingerprint and, when the recorded provider is `github`, whether
   it is published for your login. On a static broker it says that receivers
-  need a pin.
+  need a pin, and on an oidc broker that it has no key server: receivers pin the
+  key (`peerbus key pin LOGIN @FILE.pub`) and the operator may list it for the
+  broker's own check.
 - `key fetch LOGIN` prints the keys a receiver would use for LOGIN on the
   resolved broker, and where each comes from (`pinned`, `github-signing`,
   `github-auth`). `--fresh` asks the key source again instead of its cache.
@@ -480,7 +557,7 @@ broker. See [`webhooks.md`](webhooks.md).
 ## MCP config
 
 ```
-peerbus mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]
+peerbus mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME] [--oauth]
 ```
 
 Prints one MCP server config for a host to stdout and nothing else; it changes
@@ -497,6 +574,21 @@ link survives an upgrade). `--name` is the server key (default `peerbus`,
 | `codex` | a `[mcp_servers.peerbus]` block for `~/.codex/config.toml` with the `generic` adapter | required |
 | `stdio` | the `mcpServers` shape with the `generic` adapter, for any other MCP host | required |
 | `remote` | the `http` entry of the broker's remote MCP, with `Authorization: Bearer ${PEERBUS_TOKEN}` (a reference the host expands) and `X-Peerbus-Session`. The `url` is built like every other broker URL of the client: `/mcp` goes under the broker address's own path (less a trailing slash), and its query and fragment are dropped | required, and a broker address |
+
+`--oauth` (with `remote` only, exit 2 for another host) prints the `remote`
+entry without the `Authorization` header, for a host that signs in by itself
+when the broker has `PEERBUS_PUBLIC_URL` set, and keeps `X-Peerbus-Session`
+(with OAuth the session must be a header, never the `?session=` query). The
+`url` comes from this CLI's broker address, and the host signs in only when it
+is the broker's public URL (`PEERBUS_PUBLIC_URL`) followed by `/mcp`: the
+broker's metadata names that resource, and a host refuses metadata for another
+address or is refused with `invalid_target`. Replace the `url` when this CLI
+reaches the broker by another address (an internal or loopback one). Stderr
+says so (`the url <url> must be the broker's public URL followed by /mcp, ...`)
+and adds `sign in from the host: in Claude Code run /mcp and choose
+Authenticate, or claude mcp login peerbus`. It stays offline: a broker without OAuth answers
+the host with a plain `401`, and the token way is the fallback. See
+[`remote-mcp.md`](remote-mcp.md).
 
 Exit 2 for an unknown host, a missing or invalid session or name, or (for
 `remote`) a missing broker address or one that is no http or https URL with a
@@ -532,7 +624,23 @@ HASH           LABEL   CREATED               EXPIRES  STATE
 a3c62fd0f995…  static  2026-11-27T11:17:44Z  never    active
 ```
 
-`token revoke` revokes the broker-issued tokens of a login and prints how many.
+For an `oidc` login `token list` also prints, after the first line, `oidc
+refresh token stored <created>, last refreshed <t or never>` (never the token)
+and, for a re-check that stalled after a lost answer, `re-check stalled after a
+lost answer since <t>: log in again before <t + 24h>`. The admission shows as
+`via user`, `via group:<name>` or `via domain:<name>`.
+
+`token list` adds one line per live OAuth grant of the remote MCP, in aligned
+columns:
+`oauth  <grant id>  client <client id> "<client name>"  created <t>  expires <t>`
+(the name is the client's own word, shown with control characters replaced).
+`token revoke` revokes the broker-issued tokens of a login and prints how many,
+then how many OAuth grants it revoked and unused authorization codes it deleted
+(a revoked grant counts as something revoked for the exit status). For an `oidc`
+login it also deletes the stored refresh token and releases the login name, so
+another account of the issuer may take it over at its next login, and prints
+`released the login name <login>: another account of the issuer may take it over
+at its next login`.
 It refuses `static` tokens and names `PEERBUS_STATIC_TOKENS`; it exits 1 when
 static tokens are all the login has:
 

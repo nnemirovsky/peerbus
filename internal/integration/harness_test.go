@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,7 +45,9 @@ type fixture struct {
 }
 
 // newFixture starts a broker with the static logins alice and bob, or what
-// the options say.
+// the options say. The OAuth facade is off, as in the default deployment (no
+// PEERBUS_PUBLIC_URL), unless the options turn it on: facadeFor does for the
+// rows of the remote MCP drivers that sign in through it.
 func newFixture(t testing.TB, opts ...brokertest.Option) *fixture {
 	t.Helper()
 	f := &fixture{t: t, b: brokertest.New(t, opts...)}
@@ -59,6 +62,43 @@ func newFixture(t testing.TB, opts ...brokertest.Option) *fixture {
 		}
 	})
 	return f
+}
+
+// facadeFor returns the option that turns the OAuth facade on when one of the
+// surfaces signs in through it, and none otherwise, so every other row runs
+// as the default deployment does.
+func facadeFor(fs ...factory) []brokertest.Option {
+	if slices.ContainsFunc(fs, usesFacade) {
+		return []brokertest.Option{brokertest.WithOAuth()}
+	}
+	return nil
+}
+
+// wantFacade fails the test unless the OAuth facade of the broker is on or
+// off as on says: its protected resource metadata is served, or the path is
+// not_found like any other.
+func (f *fixture) wantFacade(t testing.TB, on bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.b.URL()+wire.PathPRM, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", wire.PathPRM, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	want := http.StatusNotFound
+	if on {
+		want = http.StatusOK
+	}
+	if resp.StatusCode != want {
+		t.Fatalf("GET %s answered %d, want %d: the facade is not %s", wire.PathPRM, resp.StatusCode, want,
+			map[bool]string{true: "on", false: "off"}[on])
+	}
 }
 
 // client returns an API client with the token of login.

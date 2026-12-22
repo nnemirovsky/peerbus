@@ -1,0 +1,6 @@
+{{define "title"}}Signed in{{end}}
+{{define "head"}}<meta http-equiv="refresh" content="0;url={{.Target}}">{{end}}
+{{define "body"}}<h1>Signed in</h1>
+<p>Signed in at <strong>{{.IssuerHost}}</strong>. Finishing the sign-in&hellip;</p>
+<p><a href="{{.Target}}">Continue</a></p>
+{{end}}

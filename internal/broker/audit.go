@@ -24,6 +24,9 @@ const (
 	auditWebhookSet     = "webhook_set"
 	auditWebhookClear   = "webhook_clear"
 	auditWebhookDisable = "webhook_disable"
+
+	auditOAuthGrant  = "oauth_grant"
+	auditOAuthRevoke = "oauth_revoke"
 )
 
 // The ways a message reaches a session, as a deliver event names them.
@@ -36,10 +39,12 @@ const (
 	viaWebhook = "webhook"
 )
 
-// The reasons of a token_revoke and of a session_delete event.
+// The reasons of a token_revoke and of a session_delete event. The two that
+// also revoke OAuth grants are the store's words for it (store.Revoked*), so
+// a token_revoke and the oauth_revoke next to it name one reason.
 const (
 	// reasonLogout: the holder of a token logged out.
-	reasonLogout = "logout"
+	reasonLogout = store.RevokedLogout
 	// reasonSubjectChanged: the login came back with another subject, so it
 	// belongs to somebody else now.
 	reasonSubjectChanged = "subject_changed"
@@ -52,7 +57,13 @@ const (
 	reasonExpired = "expired"
 	// reasonLeftOrg: the membership re-check found that the login is in no
 	// allowed org any longer.
-	reasonLeftOrg = "left_org"
+	reasonLeftOrg = store.RevokedLeftOrg
+	// The OIDC re-check revokes with the reasons of its verdicts
+	// (identity.ReasonIssuerRefused, ReasonAccountChanged and
+	// ReasonPolicyDenied, the same words as the store's), and with
+	// reasonRecheckStalled: the OIDC re-check of the login stood stalled for
+	// the stall limit.
+	reasonRecheckStalled = store.RevokedRecheckStalled
 )
 
 // auditable is one audit event: a struct that holds the fields of the event
@@ -196,6 +207,39 @@ type webhookDisableEvent struct {
 
 func (webhookDisableEvent) kind() string { return auditWebhookDisable }
 
+// oauthGrantEvent records that an authorization code was exchanged for a new
+// grant of the MCP facade. Method is how the sign-in was proved ("github",
+// "oidc" or "token"). It holds no token and no code.
+type oauthGrantEvent struct {
+	Login    string `json:"login"`
+	ClientID string `json:"client_id"`
+	Grant    string `json:"grant"`
+	Method   string `json:"method"`
+}
+
+func (oauthGrantEvent) kind() string { return auditOAuthGrant }
+
+// oauthRevokeEvent records that facade grants of a login stopped working
+// for good: one grant (Grant and ClientID) or several (Grants, a count).
+// Reason is the store's reason of the revocation (store.Revoked*), or, for
+// the grants a hand-over deleted, the reason of its token_revoke
+// (reasonSubjectChanged, reasonProviderChanged).
+type oauthRevokeEvent struct {
+	Login    string `json:"login"`
+	Reason   string `json:"reason"`
+	Grant    string `json:"grant,omitempty"`
+	ClientID string `json:"client_id,omitempty"`
+	Grants   int    `json:"grants,omitempty"`
+}
+
+func (oauthRevokeEvent) kind() string { return auditOAuthRevoke }
+
+// auditGrantRevoked records the permanent revocation of one grant.
+func (s *Service) auditGrantRevoked(g store.Grant, reason string) {
+	s.auditEvent(oauthRevokeEvent{Login: g.Login, Reason: reason, Grant: g.ID, ClientID: g.ClientID})
+	s.log.Info("oauth grant revoked", "login", g.Login, "grant", g.ID, "client_id", g.ClientID, "reason", reason)
+}
+
 // auditEvent appends one event to the audit log through the broker's single
 // appender. The event is a compact JSON object: the member "event" with the
 // kind of ev, then the members of ev in the order its struct declares them.
@@ -254,11 +298,14 @@ func (s *Service) recordHandover(h store.Handover, provider string) {
 		reason = reasonProviderChanged
 	}
 	s.auditEvent(tokenRevokeEvent{Login: h.Previous.Login, Reason: reason})
+	if h.Grants > 0 {
+		s.auditEvent(oauthRevokeEvent{Login: h.Previous.Login, Reason: reason, Grants: h.Grants})
+	}
 	for _, session := range h.Sessions {
 		s.auditEvent(sessionDeleteEvent{Session: session.Peer(), Reason: reason})
 	}
 	s.log.Info("login changed hands", "login", h.Previous.Login, "reason", reason,
-		"tokens_deleted", h.Tokens, "sessions_deleted", len(h.Sessions))
+		"tokens_deleted", h.Tokens, "grants_deleted", h.Grants, "sessions_deleted", len(h.Sessions))
 }
 
 // AuditMigration records in the audit log, through appender, that the
@@ -290,13 +337,17 @@ func AuditMigration(appender *audit.Appender, res store.MigrationResult) error {
 	return nil
 }
 
-// AuditHandovers records the hand-overs that happened before this service
-// was built: the ones store.SyncStaticTokens reports when a login of the
-// static configuration was held under another provider. Each is recorded as
-// a hand-over at a login is: one token_revoke and one session_delete per
-// deleted session.
-func (s *Service) AuditHandovers(handovers []store.Handover) {
-	for _, h := range handovers {
+// AuditStaticSync records what store.SyncStaticTokens changed before this
+// service was built. A hand-over (a login of the static configuration was
+// held under another provider) is recorded as a hand-over at a login is: one
+// token_revoke and one session_delete per deleted session. A grant revoked
+// because its static token left the configuration or moved to another login
+// is an oauth_revoke with the reason parent_gone, as the sweep records one.
+func (s *Service) AuditStaticSync(sync store.StaticSync) {
+	for _, h := range sync.Handovers {
 		s.recordHandover(h, s.provider.Name())
+	}
+	for _, g := range sync.Orphaned {
+		s.auditGrantRevoked(g, store.RevokedParentGone)
 	}
 }

@@ -1,0 +1,1 @@
+{"resource":"https://broker.example/mcp","authorization_servers":["https://broker.example"],"bearer_methods_supported":["header"],"scopes_supported":["bus"],"resource_name":"peerbus"}

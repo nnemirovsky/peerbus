@@ -271,8 +271,8 @@ func TestPushScenarioWebhookStopsWhenTheTokenStops(t *testing.T) {
 			}
 		}},
 		{"tokens revoked", func(t *testing.T, f *fixture) {
-			if revoked, _, err := f.b.Store().RevokeTokensFor("bob"); err != nil || revoked == 0 {
-				t.Fatalf("revoke the tokens of bob: revoked %d, %v", revoked, err)
+			if revoked, err := f.b.Store().RevokeTokensFor("bob"); err != nil || revoked.Tokens == 0 {
+				t.Fatalf("revoke the tokens of bob: revoked %+v, %v", revoked, err)
 			}
 		}},
 	}
@@ -420,9 +420,10 @@ func TestPushScenarioWebhookStandardFormatAndTest(t *testing.T) {
 // on the webhook and the remote MCP, so it drops a record that fails rule 1
 // (a record no API call could have made) before it shows it, and acks it.
 func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
-	for _, rf := range []factory{webhookFactory, mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range append([]factory{webhookFactory}, remoteFactories...) {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			alice := sender(t, f)
 			r := bobSession(t, f, rf, "recv")
 			mustSubscribe(t, r, scenarioTopic, "")
@@ -456,9 +457,10 @@ func TestPushScenarioBrokerCheckSurfacesDropInvalid(t *testing.T) {
 // returns the same messages again, and the one that passes it moves on, in
 // both protocol shapes.
 func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
-	for _, rf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			alice := sender(t, f)
 			r := bobSession(t, f, rf, "recv").(*mcpDriver)
 			if err := alice.Direct("bob/recv", text("once")); err != nil {
@@ -478,9 +480,10 @@ func TestPushScenarioRemoteMCPDrainIsAtLeastOnce(t *testing.T) {
 // TestPushScenarioRemoteMCPSendsUnsigned: what the remote MCP sends is
 // unsigned, and every other surface shows it as attested.
 func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
-	for _, sf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, sf := range remoteFactories {
 		t.Run(sf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(sf)...)
+			f.wantFacade(t, usesFacade(sf))
 			s := sf.start(t, f.b, driverConfig{login: "alice", session: "send"})
 			r := apiFactory.start(t, f.b, driverConfig{login: "bob", session: "recv"})
 			if err := s.Direct("bob/recv", text("from the remote mcp")); err != nil {
@@ -498,14 +501,15 @@ func TestPushScenarioRemoteMCPSendsUnsigned(t *testing.T) {
 // TestPushScenarioRemoteMCPStopsWithTheToken: a revoked token is refused on
 // the next call to the remote MCP, in both protocol shapes.
 func TestPushScenarioRemoteMCPStopsWithTheToken(t *testing.T) {
-	for _, rf := range []factory{mcpClassicFactory, mcpStatelessFactory} {
+	for _, rf := range remoteFactories {
 		t.Run(rf.name, func(t *testing.T) {
-			f := hookFixture(t)
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
 			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
 			if err := d.Post(scenarioTopic, text("before")); err != nil {
 				t.Fatalf("a post before the revocation: %v", err)
 			}
-			if err := f.b.Store().RevokeToken(identity.HashToken(f.b.Token("alice"))); err != nil {
+			if _, err := f.b.Store().RevokeToken(identity.HashToken(f.b.Token("alice"))); err != nil {
 				t.Fatal(err)
 			}
 			for name, call := range map[string]func() error{
@@ -548,5 +552,26 @@ func quietFor(t *testing.T, window time.Duration, what string, count func() int)
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestPushScenarioOAuthDriverRefreshesAnExpiredToken: the OAuth drivers of
+// the remote MCP refresh on a 401 invalid_token and retry, as a host does, so
+// a fixture that moves the clock by hours keeps working in both shapes.
+func TestPushScenarioOAuthDriverRefreshesAnExpiredToken(t *testing.T) {
+	for _, rf := range []factory{mcpOAuthClassicFactory, mcpOAuthStatelessFactory} {
+		t.Run(rf.name, func(t *testing.T) {
+			f := hookFixture(t, facadeFor(rf)...)
+			f.wantFacade(t, usesFacade(rf))
+			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"}).(*mcpDriver)
+			before := d.oc.Tokens().AccessToken
+			f.b.Advance(2 * time.Hour)
+			if err := d.Post(scenarioTopic, text("after the expiry")); err != nil {
+				t.Fatalf("a post after the access token expired: %v", err)
+			}
+			if after := d.oc.Tokens().AccessToken; after == before || after == "" {
+				t.Fatalf("the access token was not refreshed")
+			}
+		})
 	}
 }

@@ -55,6 +55,9 @@ func DescribeKeys(r Resolved, sshFingerprint, sshSource string) KeyDescription {
 		if strings.TrimRight(r.GitHubAPIURL, "/") == keys.DefaultGitHubAPIURL {
 			d.Warning = warnGitHubDotCom
 		}
+	case providerOIDC:
+		d.SenderKeys = "pins only (the oidc provider recorded at login has no key server: " +
+			"pin the keys of your senders with `peerbus key pin`, and ask the operator to list yours for the broker's own check)"
 	default:
 		d.SenderKeys = "pins only (the " + r.Provider + " provider recorded at login has no key server: " +
 			"pin the keys of your senders with `peerbus key pin`)"

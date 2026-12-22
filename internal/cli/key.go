@@ -95,7 +95,7 @@ func (a *app) keyInit(ctx context.Context, args []string) error {
 	}
 	_, _ = fmt.Fprintf(w, "created the signing key %s\nfingerprint: %s\npublic key:  %s\n\n", path, sshsig.Fingerprint(pub), line)
 	_, _ = fmt.Fprintf(w, "Add it to your GitHub account as a signing key so receivers can check it:\n  gh ssh-key add --type signing %s.pub\nor paste the public key at %s and choose the key type \"Signing Key\".\n", path, githubKeysURL)
-	_, _ = fmt.Fprintf(w, "On a broker that does not use GitHub, receivers need a pin: peerbus key pin YOUR-LOGIN @%s.pub\n", path)
+	_, _ = fmt.Fprintf(w, "On a broker that does not use GitHub (an oidc broker, for one), receivers need a pin: peerbus key pin YOUR-LOGIN @%s.pub\n", path)
 	if v := a.getenv(EnvSSHKey); v != "" && v != path {
 		_, _ = fmt.Fprintf(w, "note: %s is set and takes precedence over the stored key\n", EnvSSHKey)
 	}
@@ -190,7 +190,10 @@ func (a *app) keyShow(ctx context.Context, args []string) error {
 func (a *app) keyPublished(ctx context.Context, r Resolved, fp string) string {
 	if r.Provider != providerGitHub {
 		hint := "a recorded github provider is needed to look the key up on GitHub (run `peerbus login`)"
-		if r.Provider != "" {
+		if r.Provider == providerOIDC {
+			hint = "the broker uses the oidc provider, which has no key server: receivers need a pin " +
+				"(`peerbus key pin LOGIN @FILE.pub`), and the operator may list the key for the broker's own check"
+		} else if r.Provider != "" {
 			hint = "the broker uses the " + r.Provider + " provider, so receivers need a pin: `peerbus key pin LOGIN @FILE.pub`"
 		}
 		return "not checked: " + hint

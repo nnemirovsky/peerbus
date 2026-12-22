@@ -63,6 +63,7 @@ func TestMCPConfigGolden(t *testing.T) {
 		{"codex", "codex-session", []string{"codex", "--session", "codex"}, false},
 		{"stdio", "stdio-session", []string{"stdio", "--session", "agent"}, false},
 		{"remote", "remote-session", []string{"remote", "--session", "remote"}, false},
+		{"remote with oauth", "remote-oauth", []string{"remote", "--session", "remote", "--oauth"}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -180,6 +181,9 @@ func TestMCPConfigRefusals(t *testing.T) {
 		{"no host", nil, nil, "usage:"},
 		{"codex without a session", nil, []string{"codex"}, "no session is set"},
 		{"stdio without a session", nil, []string{"stdio"}, "no session is set"},
+		{"oauth with claude", nil, []string{"claude", "--oauth"}, "--oauth belongs to the remote host"},
+		{"oauth with codex", nil, []string{"codex", "--session", "c", "--oauth"}, "--oauth belongs to the remote host"},
+		{"oauth with stdio", nil, []string{"stdio", "--session", "c", "--oauth"}, "--oauth belongs to the remote host"},
 		{"remote without a session", nil, []string{"remote"}, "no session is set"},
 		{"invalid session", nil, []string{"claude", "--session", "Bad Name"}, "session name"},
 		{"invalid session of the environment", func(e *cliEnv) { e.set(EnvSession, "UPPER") }, []string{"stdio"}, "session name"},
@@ -379,4 +383,31 @@ func mapValues(m map[string]string) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+// the oauth entry has no Authorization header, keeps the session header and
+// says how to sign in
+func TestMCPConfigRemoteOAuth(t *testing.T) {
+	res := runMCPConfig(t, mcpEnv(t), fakeBinary, notOnPath, "remote", "--session", "laptop", "--oauth", "--name", "bus-2")
+	if res.code != ExitOK {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+	if strings.Contains(res.stdout, "Authorization") || strings.Contains(res.stdout, EnvToken) {
+		t.Errorf("stdout names a token: %q", res.stdout)
+	}
+	if !strings.Contains(res.stdout, `"X-Peerbus-Session": "laptop"`) {
+		t.Errorf("stdout = %q", res.stdout)
+	}
+	for _, want := range []string{
+		"sign in from the host: in Claude Code run /mcp and choose Authenticate, or claude mcp login bus-2",
+		"the url https://broker.example/mcp must be the broker's public URL followed by /mcp",
+	} {
+		if !strings.Contains(res.stderr, want) {
+			t.Errorf("stderr = %q, want %q", res.stderr, want)
+		}
+	}
+	plain := runMCPConfig(t, mcpEnv(t), fakeBinary, notOnPath, "remote", "--session", "laptop")
+	if strings.Contains(plain.stderr, "sign in") {
+		t.Errorf("a config without --oauth says to sign in: %q", plain.stderr)
+	}
 }

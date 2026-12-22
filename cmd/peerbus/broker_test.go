@@ -46,7 +46,7 @@ var brokerEnv = []string{
 	broker.EnvGitHubOrgToken, broker.EnvGitHubRecheck, broker.EnvGitHubURL, broker.EnvGitHubAPIURL,
 	broker.EnvTokenTTL, broker.EnvRetention, broker.EnvSessionTTL, broker.EnvRateLimit,
 	broker.EnvRateWindow, broker.EnvMaxMessageBytes, broker.EnvLegacyTokens, cli.EnvHMACSecret,
-	broker.EnvStaticKeys, broker.EnvRequireSigned,
+	broker.EnvStaticKeys, broker.EnvRequireSigned, broker.EnvMCP, broker.EnvPublicURL, broker.EnvOAuthCIMD,
 }
 
 // setBrokerEnv clears the broker's variables and sets the given ones, until
@@ -115,7 +115,7 @@ func assemble(t *testing.T, db string, env map[string]string) (*assembledBroker,
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	log := &syncBuffer{}
-	b, err := assembleBroker(cfg, slog.New(slog.NewTextHandler(log, nil)))
+	b, err := assembleBroker(context.Background(), cfg, slog.New(slog.NewTextHandler(log, nil)))
 	if err != nil {
 		t.Fatalf("assembleBroker: %v", err)
 	}
@@ -491,6 +491,36 @@ func TestAssembledBroker_StaticOnFreshDatabase(t *testing.T) {
 	}
 }
 
+// TestAssembledBroker_OAuthLogLine: the start says whether the OAuth facade
+// is on, with the issuer, or off, with the reason.
+func TestAssembledBroker_OAuthLogLine(t *testing.T) {
+	tokens := "alice:" + staticToken("alice")
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want []string
+	}{
+		"on":            {map[string]string{broker.EnvPublicURL: "https://broker.example/"}, []string{`msg="oauth on"`, "issuer=https://broker.example"}},
+		"no public url": {nil, []string{`msg="oauth off"`, `reason="no ` + broker.EnvPublicURL + `"`}},
+		"mcp off": {
+			map[string]string{broker.EnvPublicURL: "https://broker.example", broker.EnvMCP: "off"},
+			[]string{`msg="oauth off"`, "the remote MCP is off"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{broker.EnvStaticTokens: tokens}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			_, log := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"), env)
+			for _, want := range tc.want {
+				if !strings.Contains(log.String(), want) {
+					t.Errorf("the log lacks %q:\n%s", want, log.String())
+				}
+			}
+		})
+	}
+}
+
 // TestAssembledBroker_GitHub: the GitHub provider is built from the
 // configuration, device flow included.
 func TestAssembledBroker_GitHub(t *testing.T) {
@@ -515,7 +545,7 @@ func TestAssembledBroker_GitHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if _, err := assembleBroker(cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
+	if _, err := assembleBroker(context.Background(), cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
 		t.Errorf("assembleBroker with a bad GitHub URL = %v, want an error of the provider", err)
 	}
 }
@@ -538,7 +568,7 @@ func TestAssembledBroker_MigrationIsAuditedThoughTheStartFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if _, err := assembleBroker(cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
+	if _, err := assembleBroker(context.Background(), cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
 		t.Fatalf("assembleBroker = %v, want it to fail at the provider", err)
 	}
 	st, err := store.OpenAudit(db)

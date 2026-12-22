@@ -53,6 +53,7 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 	fs := a.commandFlags("mcp-config")
 	session := fs.String("session", "", "session name (default: the resolved session)")
 	name := fs.String("name", version.DefaultServerName, "key of the server in the config")
+	oauth := fs.Bool("oauth", false, "with remote: leave the Authorization header out, the host signs in with OAuth (the url must be the broker's public URL)")
 	pos, err := parseMixed(fs, args, 1)
 	if err != nil {
 		return err
@@ -62,6 +63,9 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 	case hostClaude, hostCodex, hostStdio, hostRemote:
 	default:
 		return usagef("unknown host %q: usage: %s %s", host, programName, usageOf("mcp-config"))
+	}
+	if *oauth && host != hostRemote {
+		return usagef("--oauth belongs to the remote host")
 	}
 	if !serverNamePattern.MatchString(*name) {
 		return usagef("--name %q must match %s", *name, serverNamePattern)
@@ -118,16 +122,22 @@ func (a *app) mcpConfig(_ context.Context, args []string) error {
 		if err != nil {
 			return usagef("%v", err)
 		}
-		out, err = jsonServers(*name, mcpServer{
-			Type: "http",
-			URL:  target,
-			Headers: map[string]string{
-				"Authorization":    "Bearer ${" + EnvToken + "}",
-				wire.HeaderSession: r.Session,
-			},
-		})
+		headers := map[string]string{wire.HeaderSession: r.Session}
+		if !*oauth {
+			headers["Authorization"] = "Bearer ${" + EnvToken + "}"
+		}
+		out, err = jsonServers(*name, mcpServer{Type: "http", URL: target, Headers: headers})
 		if err != nil {
 			return failWrap(err, "cannot encode the config")
+		}
+		if *oauth {
+			// The url comes from this CLI's broker address, which need not be
+			// the public URL the broker signs in for (an internal or loopback
+			// address, say): the host's sign-in fails on any other.
+			_, _ = fmt.Fprintf(a.stderr(), "%s: note: the url %s must be the broker's public URL followed by /mcp, or the host cannot sign in: replace it when this CLI reaches the broker by another address\n",
+				programName, target)
+			_, _ = fmt.Fprintf(a.stderr(), "%s: note: sign in from the host: in Claude Code run /mcp and choose Authenticate, or claude mcp login %s\n",
+				programName, *name)
 		}
 	}
 	_, err = a.stdout().Write(out)

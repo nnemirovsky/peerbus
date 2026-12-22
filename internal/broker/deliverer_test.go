@@ -20,8 +20,8 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
-	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -924,7 +924,7 @@ func TestDeliverer_DisableThatIsNotStoredIsTriedAgain(t *testing.T) {
 				t.Fatalf("IssueToken: %v", err)
 			}
 			decodeReply[wire.WebhookReply](t, tb.setHook(t, token, key.Name, func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() }))
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Fatalf("RevokeToken: %v", err)
 			}
 			return tb.mailTo(t, "for a revoked owner")
@@ -1016,7 +1016,7 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 		after func(t *testing.T, tb *testBroker, token string)
 	}{
 		{"the token is revoked", nil, func(t *testing.T, tb *testBroker, token string) {
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Fatalf("RevokeToken: %v", err)
 			}
 		}},
@@ -1026,7 +1026,7 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 			}
 		}},
 		{"the membership is revoked", nil, func(t *testing.T, tb *testBroker, _ string) {
-			if _, err := tb.store.RevokeTokensOf(tb.identityOf(t, "alice")); err != nil {
+			if _, err := tb.store.RevokeTokensOf(tb.identityOf(t, "alice"), store.RevokedLeftOrg, ""); err != nil {
 				t.Fatalf("RevokeTokensOf: %v", err)
 			}
 		}},
@@ -1406,7 +1406,7 @@ func TestDeliverer_TokenRevokedDuringThePost(t *testing.T) {
 	var once sync.Once
 	hooks := streamHooks{posting: func(store.SessionKey) {
 		once.Do(func() {
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Errorf("RevokeToken: %v", err)
 			}
 		})
@@ -1531,7 +1531,7 @@ func TestWorker_Branches(t *testing.T) {
 	})
 	t.Run("a key that no longer opens the row stops the worker and writes nothing", func(t *testing.T) {
 		tb, w, id, owner := setup(t)
-		other, err := webhook.ParseKey(webhookKeyText(9))
+		other, err := seal.ParseKey(webhookKeyText(9))
 		if err != nil {
 			t.Fatal(err)
 		}

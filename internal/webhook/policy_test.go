@@ -178,3 +178,41 @@ func TestPolicyEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicOnly(t *testing.T) {
+	p := PublicOnly()
+	if p.Empty() {
+		t.Error("PublicOnly().Empty() = true")
+	}
+	for _, raw := range []string{"https://client.example/id", "https://a.b.c.example/x", "http://localhost/x"} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AllowURL(u); err != nil {
+			t.Errorf("AllowURL(%s) = %v, want a host name allowed", raw, err)
+		}
+	}
+	for _, raw := range []string{"https://203.0.113.5/x", "https://8.8.8.8/x", "https://[2606:4700::1]/x", "ftp://client.example/x", "https://u@client.example/x", "https://client.example/x#f"} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AllowURL(u); err == nil {
+			t.Errorf("AllowURL(%s) = nil, want a refusal", raw)
+		}
+	}
+	for _, s := range []string{"8.8.8.8", "2606:4700::1"} {
+		if err := p.AllowAddr(netip.MustParseAddr(s), true); err != nil {
+			t.Errorf("AllowAddr(%s, byName) = %v, want a public address allowed", s, err)
+		}
+	}
+	for _, s := range []string{"127.0.0.1", "::1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "203.0.113.5", "224.0.0.1"} {
+		if err := p.AllowAddr(netip.MustParseAddr(s), true); err == nil {
+			t.Errorf("AllowAddr(%s, byName) = nil, want a refusal", s)
+		}
+	}
+	if err := p.AllowAddr(netip.MustParseAddr("8.8.8.8"), false); err == nil {
+		t.Error("a literal address is allowed")
+	}
+}

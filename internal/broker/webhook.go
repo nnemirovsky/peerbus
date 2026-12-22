@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
@@ -35,7 +37,7 @@ type webhooks struct {
 	// is nil when the broker has none. on says that webhooks run: there is a
 	// key and an allowlist.
 	policy *webhook.Policy
-	key    *webhook.Key
+	key    *seal.Key
 	on     bool
 	// resolver is how the client looks host names up; nil means the system
 	// resolver.
@@ -46,7 +48,7 @@ type webhooks struct {
 }
 
 // init finishes the webhooks of a Service once its options have run.
-func (w *webhooks) init(policy *webhook.Policy, key *webhook.Key, now func() time.Time) {
+func (w *webhooks) init(policy *webhook.Policy, key *seal.Key, now func() time.Time) {
 	w.policy, w.key = policy, key
 	w.on = key != nil && !policy.Empty()
 	w.client = webhook.NewClient(policy, w.resolver)
@@ -80,7 +82,8 @@ func sealAAD(id string, key store.SessionKey, field sealField) []byte {
 // inspectWebhook decides whether this broker can run the stored webhook now.
 // It returns the URL when the key opens it, and the reason it is inactive
 // (one of wire.Inactive*), or "" when it is not. It does not look at the
-// disabled state of the row.
+// disabled state of the row. A webhook owned by a grant of the OAuth facade
+// is inactive while the facade is off: no worker runs it, and show says so.
 func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	w := &s.webhooks
 	if w.key != nil {
@@ -97,7 +100,31 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	if err != nil || w.policy.AllowURL(u) != nil {
 		return rawURL, wire.InactiveDestination
 	}
+	if s.ownerOfOtherIssuer(row) {
+		return rawURL, wire.InactiveOtherIssuer
+	}
+	if ownerOf(row).Grant != "" && !s.cfg.OAuthEnabled() {
+		return rawURL, wire.InactiveOAuthOff
+	}
 	return rawURL, ""
+}
+
+// ownerOfOtherIssuer reports whether the session's login is held by an
+// account of another OIDC issuer than the one this broker runs now (the
+// operator changed PEERBUS_OIDC_ISSUER). Its webhook is inactive meanwhile:
+// no worker runs it and nothing is disabled, so running the first issuer
+// again brings it back. An identity of another provider is not one: its
+// webhook is handled as on any other provider switch (the deliverer disables
+// it on the refused token).
+func (s *Service) ownerOfOtherIssuer(row store.Webhook) bool {
+	if s.provider.Name() != identity.ProviderOIDC {
+		return false
+	}
+	id, err := s.store.GetIdentity(row.Login)
+	if err != nil {
+		return false
+	}
+	return id.Provider == identity.ProviderOIDC && !s.oidc.owns(id.Subject)
 }
 
 // loadWebhooks turns the active webhooks of the store into sinks of the hub,
@@ -119,7 +146,7 @@ func (s *Service) loadWebhooks() error {
 			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactive)
 			continue
 		}
-		s.hub.setWebhook(row.Key(), row.ID, Caller{Login: row.Login, TokenHash: row.TokenHash})
+		s.hub.setWebhook(row.Key(), row.ID, ownerOf(row))
 	}
 	return nil
 }
@@ -295,11 +322,12 @@ func (s *Service) WebhookSet(caller Caller, req wire.WebhookSetRequest) (wire.We
 	if err != nil {
 		return wire.WebhookReply{}, fmt.Errorf("webhook set: %w", err)
 	}
-	row, err := s.putWebhook(key, store.Webhook{
-		Login: key.Login, Session: key.Name, ID: id, TokenHash: caller.TokenHash,
+	fresh := store.Webhook{
+		Login: key.Login, Session: key.Name, ID: id, TokenHash: ownerHash(caller),
 		URLEnc: urlEnc, SecretEnc: secretEnc,
 		Format: spec.sig.Format, Header: spec.sig.Header, Prefix: spec.sig.Prefix, Encoding: spec.sig.Encoding,
-	}, caller)
+	}
+	row, err := s.putWebhook(key, fresh, ownerOf(fresh))
 	if errors.Is(err, store.ErrUnknownSession) {
 		return wire.WebhookReply{}, unknownSession(key.Name)
 	}

@@ -258,7 +258,7 @@ func TestSweep_Tokens(t *testing.T) {
 	}
 	revoke := func(hash string) {
 		t.Helper()
-		if err := tb.store.RevokeToken(hash); err != nil {
+		if _, err := tb.store.RevokeToken(hash); err != nil {
 			t.Fatalf("RevokeToken: %v", err)
 		}
 	}
@@ -326,8 +326,8 @@ func TestSweep_StoreFailure(t *testing.T) {
 	if !errors.Is(err, store.ErrClosed) {
 		t.Fatalf("Sweep on a closed store = %v, want ErrClosed", err)
 	}
-	if n := strings.Count(err.Error(), "sweep: "); n != 4 {
-		t.Errorf("the error names %d failed steps, want 4: %v", n, err)
+	if n := strings.Count(err.Error(), "sweep: "); n != 6 {
+		t.Errorf("the error names %d failed steps, want 6: %v", n, err)
 	}
 }
 
@@ -476,7 +476,7 @@ func TestRecheckMembership_HolderChangedDuringTheCheck(t *testing.T) {
 			raw := TokenPrefix + strings.Repeat(string(rune('k'+i)), 43)
 			_, _, _, err := tb.store.Login(
 				store.Identity{Login: login, Provider: identity.ProviderGitHub, Subject: "9" + login, Via: "org:example-org"},
-				store.Token{Hash: identity.HashToken(raw), Login: login, Label: "device"})
+				store.Token{Hash: identity.HashToken(raw), Login: login, Label: "device"}, nil, store.NameRule{})
 			if err != nil {
 				t.Errorf("Login(%s): %v", login, err)
 			}
@@ -774,4 +774,33 @@ func TestRunBackground_NoRecheck(t *testing.T) {
 	// still ends with its context.
 	static := newTestBroker(t, withConfig(func(c *Config) { c.GitHubRecheck = interval }))
 	static.runBackground(t)()
+}
+
+// TestSweep_RefreshTokens: the sweep deletes the stored refresh token of a
+// login that has nothing live (the broker keeps no issuer session alive for
+// nobody) and keeps one that still has a live token.
+func TestSweep_RefreshTokens(t *testing.T) {
+	tb := newTestBroker(t)
+	tokens := map[string]string{}
+	for _, login := range []string{"carol", "dave"} {
+		hash := identity.HashToken("token-" + login + strings.Repeat("x", 32))
+		_, _, _, err := tb.store.Login(
+			store.Identity{Login: login, Provider: store.ProviderOIDC, Subject: "https://idp.example#" + login, Via: "user"},
+			store.Token{Hash: hash, Label: labelLogin},
+			&store.SealedRefresh{ID: "g-" + login, Sealed: []byte("sealed")}, store.NameRule{})
+		if err != nil {
+			t.Fatalf("Login(%s): %v", login, err)
+		}
+		tokens[login] = hash
+	}
+	// Carol's only token is revoked: nothing of hers is live.
+	if _, err := tb.store.RevokeToken(tokens["carol"]); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+
+	tb.sweep(t)
+	rows, err := tb.store.ListRefresh(store.ProviderOIDC)
+	if err != nil || len(rows) != 1 || rows[0].Login != "dave" {
+		t.Fatalf("refresh rows after the sweep = %+v, %v, want dave's only", rows, err)
+	}
 }
