@@ -441,7 +441,9 @@ func (r *recheckRound) warn(log *slog.Logger, host string) {
 //     revocation when the request before it got no answer: the issuer may
 //     have rotated the token without us hearing, so the row is stalled, not
 //     asked again, and revoked as recheck_stalled once it has been stalled
-//     for the stall limit.
+//     for the stall limit. An answer that lacks nothing but the groups claim
+//     is a policy_denied when an earlier answer about the same login carried
+//     that claim: the account is in no group any more.
 //   - Undecided: nothing is revoked and a warning says so once per round and
 //     kind. The rotated token of any 200 answer is stored all the same, with
 //     the stored via and check time, because the issuer spent the old one,
@@ -498,10 +500,16 @@ func (s *Service) recheckRow(ctx context.Context, checker identity.RefreshChecke
 
 // applyRecheck applies the verdict about row to the store.
 func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, result identity.RefreshResult, round *recheckRound) error {
+	if result.Verdict == identity.Undecided && result.LacksGroups != "" && result.LacksGroups == row.GroupsClaim {
+		// An earlier answer about this login carried the groups claim, so the
+		// issuer sends it on a refresh and leaves it out for an account with
+		// no group.
+		result.Verdict, result.Reason = identity.Revoke, identity.ReasonPolicyDenied
+	}
 	switch result.Verdict {
 	case identity.Confirmed:
 		return s.storeRotation(id, row, result.Rotated,
-			store.RefreshUpdate{Via: result.Via, Checked: true, State: store.RefreshNormal})
+			store.RefreshUpdate{Via: result.Via, Checked: true, State: store.RefreshNormal, GroupsClaim: result.SentGroups})
 	case identity.Revoke:
 		if result.Reason == identity.ReasonIssuerRefused && row.State == store.RefreshUnanswered {
 			// The request before this one got no answer, so the token may
@@ -524,7 +532,8 @@ func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, resul
 		// clears unanswered: the token the row then holds is the live one, so
 		// a later invalid_grant is the issuer's word again. It revokes
 		// nothing.
-		err = s.storeRotation(id, row, result.Rotated, store.RefreshUpdate{State: store.RefreshNormal})
+		err = s.storeRotation(id, row, result.Rotated,
+			store.RefreshUpdate{State: store.RefreshNormal, GroupsClaim: result.SentGroups})
 	case result.NoAnswer:
 		err = s.storeRotation(id, row, nil, store.RefreshUpdate{State: store.RefreshUnanswered})
 	}

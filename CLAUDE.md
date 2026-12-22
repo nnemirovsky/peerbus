@@ -96,7 +96,8 @@ before changing behaviour. Do not duplicate the protocol here.
   account checked in the transaction), the revocations with their reasons, and
   `PruneOAuth`. `oidc.go` holds the `oidc_refresh` table (the sealed refresh
   token of an OIDC login, one row, its generation `id`, a `state` for the
-  re-check) and `oidc_released` (a released login name), and their calls:
+  re-check), `oidc_groups_seen` (the groups claim a re-check of that login
+  carried) and `oidc_released` (a released login name), and their calls:
   `SealedRefresh`, `NameRule` and `ErrNameHeld` (passed to `Login` and
   `LoginWithCode`), `ListRefresh`, `RotateRefresh`, `PruneRefresh`, and the
   revocation reasons of the OIDC re-check. It imports no `identity` and never
@@ -766,7 +767,11 @@ launcher does.
 - **The OIDC re-check revokes only on a definitive answer.** `invalid_grant`,
   another `sub` or login, or a present claim that fails the policy or a pin
   revoke. An absent claim, an invalid token and every other answer decide
-  nothing. Each verdict applies only to the account (provider and subject) and
+  nothing, with one exception: a groups claim that is gone
+  (`RefreshResult.LacksGroups`) although an earlier re-check of the same login
+  carried it (`oidc_groups_seen`, deleted with the refresh row, so a new login
+  starts over) revokes as `policy_denied`. A userinfo answer that was ignored
+  and a claim given in `_claim_names` never count as gone. Each verdict applies only to the account (provider and subject) and
   the refresh generation it was taken about (`store.ErrStale` means the login
   moved on and is no error).
 - **The rotated refresh token of every `200` is stored unless the verdict

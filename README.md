@@ -758,8 +758,10 @@ people are (section 12 of the wire protocol and the
   refresh token is refused: its access could not be re-checked.
 - **The re-check revokes only on a definitive answer.** `invalid_grant`,
   another `sub` or login, or a present claim that fails the policy or a pin ends
-  the login's tokens and grants. An absent claim, an invalid token, an outage
-  and every other answer revoke nothing. Each verdict applies only to the account
+  the login's tokens and grants. So does a groups claim that is gone although an
+  earlier re-check of the login carried it (the user left the last group). Any
+  other absent claim, an invalid token, an outage and every other answer revoke
+  nothing. Each verdict applies only to the account
   and the refresh token generation it was taken about.
 - **The browser login sends the browser only to the CLI's own loopback.** The
   CLI names a checked loopback address and a PKCE challenge, the issuer's

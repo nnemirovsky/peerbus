@@ -401,7 +401,18 @@ func (p OIDCPolicy) Check(id Identity) error {
 //   - when no path admits it: Undecided if a claim a path needs is absent
 //     (the groups claim while groups are allowed, email or email_verified
 //     while domains are), otherwise Revoke, ReasonPolicyDenied.
+//
+// SentGroups and LacksGroups of the result say whether the groups claim was
+// there and whether its absence is all that kept the policy from refusing.
 func (p OIDCPolicy) Recheck(id Identity, claims oidc.Claims) RefreshResult {
+	result := p.recheck(id, claims)
+	if len(p.AllowedGroups) > 0 && claims.Has(p.groupsClaim()) {
+		result.SentGroups = p.groupsClaim()
+	}
+	return result
+}
+
+func (p OIDCPolicy) recheck(id Identity, claims oidc.Claims) RefreshResult {
 	if login, err := p.Login(claims); err == nil && login != id.Login {
 		return RefreshResult{Verdict: Revoke, Reason: ReasonAccountChanged}
 	}
@@ -415,13 +426,13 @@ func (p OIDCPolicy) Recheck(id Identity, claims oidc.Claims) RefreshResult {
 	if contains(p.AllowedUsers, id.Login) {
 		return RefreshResult{Verdict: Confirmed, Via: ViaUser}
 	}
-	undecided := false
+	undecided, noGroups := false, false
 	if len(p.AllowedGroups) > 0 {
 		via, present := p.groupVia(claims)
 		if via != "" {
 			return RefreshResult{Verdict: Confirmed, Via: via}
 		}
-		undecided = undecided || !present
+		noGroups = !present
 	}
 	if len(p.AllowedDomains) > 0 {
 		via, decided := p.domainVia(claims)
@@ -430,8 +441,12 @@ func (p OIDCPolicy) Recheck(id Identity, claims oidc.Claims) RefreshResult {
 		}
 		undecided = undecided || !decided
 	}
-	if undecided {
-		return RefreshResult{Err: errors.New("identity: oidc re-check: a claim the policy needs is absent")}
+	if undecided || noGroups {
+		result := RefreshResult{Err: errors.New("identity: oidc re-check: a claim the policy needs is absent")}
+		if !undecided && !claims.References(p.groupsClaim()) {
+			result.LacksGroups = p.groupsClaim()
+		}
+		return result
 	}
 	return RefreshResult{Verdict: Revoke, Reason: ReasonPolicyDenied}
 }

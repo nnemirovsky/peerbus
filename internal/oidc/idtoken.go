@@ -241,6 +241,22 @@ func (c Claims) Has(name string) bool {
 	return there && !isNull(raw)
 }
 
+// References reports whether the claim set names a claim of that name in
+// _claim_names (OpenID Connect Core section 5.6.2): the issuer has a value for
+// it and gives it as a reference, which is not followed. A _claim_names that is
+// no object counts as a reference to every name.
+func (c Claims) References(name string) bool {
+	if !c.Has("_claim_names") {
+		return false
+	}
+	names, err := parseObject(c.obj["_claim_names"])
+	if err != nil {
+		return true
+	}
+	_, there := names[name]
+	return there
+}
+
 // The address claims, which are one statement of the issuer: whether an
 // address was verified is said of that address alone.
 const (

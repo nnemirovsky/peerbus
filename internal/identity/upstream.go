@@ -120,6 +120,16 @@ type RefreshResult struct {
 	// the one presented when it carried none, is the live one, so an earlier
 	// request that got no answer no longer matters.
 	Answered bool
+	// SentGroups is the name of the groups claim when the answer carried it
+	// and the policy allows groups, with any verdict; empty otherwise.
+	SentGroups string
+	// LacksGroups is the name of the groups claim when the verdict is
+	// Undecided for the want of that claim alone, in an answer that was read
+	// in full and does not name the claim as a reference. An issuer may leave
+	// the claim out of every refresh answer, or only for an account with no
+	// group: the caller knows which, by whether an earlier answer about the
+	// same login carried it (SentGroups).
+	LacksGroups string
 	// Err says why an Undecided decided nothing. It never quotes a reply.
 	Err error
 }

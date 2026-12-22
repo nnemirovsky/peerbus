@@ -1429,9 +1429,11 @@ Connect Core 1.0 and Discovery 1.0, RFC 6749, 7636, 8252, 8628 and 9207.
   `account_changed` (another `sub`, or the login claim naming another login,
   which also releases the name), `policy_denied` (a pinned claim present with
   another value, or the present claims admit through no allowed user, group or
-  domain). A confirmed account gets its new `via` and the rotated refresh token
-  (the rotated token of every `200` is stored, unless the verdict revokes). An
-  absent claim, an ID token that fails validation, a network error, `429`,
+  domain. A groups claim that is absent counts as empty once an earlier re-check
+  of the same login carried it, unless the userinfo answer that may hold it was
+  not usable or the issuer gives it as a reference in `_claim_names`). A confirmed account gets its new `via` and the rotated refresh token
+  (the rotated token of every `200` is stored, unless the verdict revokes). Any
+  other absent claim, an ID token that fails validation, a network error, `429`,
   `5xx`, `invalid_client` and every other answer decide nothing: the broker
   logs and revokes nothing. Each verdict applies only to the account (provider
   and subject) and the refresh generation it was taken about, so a login in
