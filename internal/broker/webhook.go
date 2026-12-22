@@ -27,11 +27,6 @@ const (
 	maxWebhookURLBytes = 2048
 	// webhookIDBytes is the number of random bytes of a webhook generation id.
 	webhookIDBytes = 16
-
-	// inactiveOAuthOff is the reason, in the broker's log alone, why a
-	// webhook set with a facade token is not loaded at start while the
-	// facade is off. The reasons the API reports are wire.Inactive*.
-	inactiveOAuthOff = "oauth_off"
 )
 
 // webhooks is the webhook machinery of a Service.
@@ -85,7 +80,8 @@ func sealAAD(id string, key store.SessionKey, field sealField) []byte {
 // inspectWebhook decides whether this broker can run the stored webhook now.
 // It returns the URL when the key opens it, and the reason it is inactive
 // (one of wire.Inactive*), or "" when it is not. It does not look at the
-// disabled state of the row.
+// disabled state of the row. A webhook owned by a grant of the OAuth facade
+// is inactive while the facade is off: no worker runs it, and show says so.
 func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	w := &s.webhooks
 	if w.key != nil {
@@ -101,6 +97,9 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	u, err := url.Parse(rawURL)
 	if err != nil || w.policy.AllowURL(u) != nil {
 		return rawURL, wire.InactiveDestination
+	}
+	if ownerOf(row).Grant != "" && !s.cfg.OAuthEnabled() {
+		return rawURL, wire.InactiveOAuthOff
 	}
 	return rawURL, ""
 }
@@ -124,12 +123,7 @@ func (s *Service) loadWebhooks() error {
 			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactive)
 			continue
 		}
-		owner := ownerOf(row)
-		if owner.Grant != "" && !s.cfg.OAuthEnabled() {
-			s.log.Warn("webhook inactive", "session", row.Key().Peer(), "reason", inactiveOAuthOff)
-			continue
-		}
-		s.hub.setWebhook(row.Key(), row.ID, owner)
+		s.hub.setWebhook(row.Key(), row.ID, ownerOf(row))
 	}
 	return nil
 }

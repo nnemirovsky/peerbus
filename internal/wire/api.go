@@ -502,6 +502,9 @@ const (
 	InactiveKey = "key"
 	// InactiveDestination: the current allowlist refuses the URL.
 	InactiveDestination = "destination"
+	// InactiveOAuthOff: the webhook was set through a token of the OAuth
+	// facade, which is off on this broker now.
+	InactiveOAuthOff = "oauth_off"
 )
 
 // WebhookInfo describes the webhook of a session. URL is shortened: its query

@@ -272,6 +272,10 @@ func TestMCPFacade_WebhookAcrossRestarts(t *testing.T) {
 	if row := off.hookRow(t, "alice", "laptop"); !row.Disabled.IsZero() {
 		t.Errorf("the webhook was disabled: %+v", row)
 	}
+	// Its owner's login token at /v2 is told so, not shown an active webhook.
+	if got := off.hookInfo(t, "alice", "laptop"); got.State != wire.WebhookStateInactive || got.InactiveReason != wire.InactiveOAuthOff {
+		t.Errorf("show without the facade = %+v, want inactive for %s", got, wire.InactiveOAuthOff)
+	}
 	stopOff()
 
 	// With it back it delivers again, as the same grant.

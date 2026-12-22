@@ -725,7 +725,8 @@ launcher does.
 - **A webhook set through a facade token is owned by the grant**
   (`token_hash` holds `oauth:<grant id>`, read through `ownerOf` by `WebhookSet`
   and `loadWebhooks`), so it outlives the hour of an access token. A broker
-  with the facade off leaves it inactive and logs it.
+  with the facade off leaves it inactive (`inspectWebhook`, reason
+  `oauth_off`), logs it and shows it so.
 - **Broker tests of OAuth use `newTestBroker` with `withOAuth`**, never
   `brokertest` (an import cycle), and `internal/oauthtest` as the client.
   `brokertest.WithOAuth()` is for `internal/integration` and other packages.
