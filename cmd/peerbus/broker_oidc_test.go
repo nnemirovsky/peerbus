@@ -177,7 +177,7 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		fake := oidcfake.New(t, oidcfake.WithDiscoveryIssuer("https://other.example"))
 		setBrokerEnv(t, oidcEnv(fake, nil))
 		var out, errb bytes.Buffer
-		if code := serveWith(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
+		if code := serveUntil(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
 			t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
 		}
 		if strings.Contains(errb.String(), "other.example") || strings.Contains(errb.String(), fake.URL()) {
@@ -188,7 +188,7 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		fake := oidcfake.New(t, oidcfake.WithoutDevice())
 		setBrokerEnv(t, oidcEnv(fake, nil))
 		var out, errb bytes.Buffer
-		if code := serveWith(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
+		if code := serveUntil(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
 			t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
 		}
 		for _, want := range []string{broker.EnvPublicURL, "/oidc/callback"} {
@@ -201,7 +201,7 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		fake := oidcfake.New(t, oidcfake.WithoutDevice(), oidcfake.WithS256Missing())
 		setBrokerEnv(t, oidcEnv(fake, map[string]string{broker.EnvPublicURL: "https://broker.example"}))
 		var out, errb bytes.Buffer
-		if code := serveWith(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
+		if code := serveUntil(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb); code != 2 {
 			t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
 		}
 		if !strings.Contains(errb.String(), "S256") {
@@ -222,8 +222,9 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		})
 		var out, errb bytes.Buffer
 		start := time.Now()
-		code := serveWith(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb,
-			withDiscoveryBound(300*time.Millisecond))
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		code := serveUntil(ctx, []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb)
 		if code != 1 {
 			t.Fatalf("exit %d, want 1 (stderr=%q)", code, errb.String())
 		}
@@ -238,7 +239,7 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		fake := oidcfake.New(t, oidcfake.WithDiscoveryIssuer("https://other.example"), oidcfake.WithClientSecret("client-secret-value"))
 		setBrokerEnv(t, oidcEnv(fake, map[string]string{broker.EnvOIDCClientSecret: "client-secret-value"}))
 		var out, errb bytes.Buffer
-		serveWith(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb)
+		serveUntil(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb)
 		for _, secret := range []string{"client-secret-value", oidcTestKey(7)} {
 			if strings.Contains(errb.String(), secret) || strings.Contains(out.String(), secret) {
 				t.Errorf("the output repeats a secret: %q", errb.String())
@@ -250,7 +251,7 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 		db := filepath.Join(t.TempDir(), "peerbus.db")
 		setBrokerEnv(t, oidcEnv(fake, map[string]string{broker.EnvOIDCKey: ""}))
 		var out, errb bytes.Buffer
-		if code := serveWith(context.Background(), []string{"--db", db}, &out, &errb); code != 2 {
+		if code := serveUntil(context.Background(), []string{"--db", db}, &out, &errb); code != 2 {
 			t.Fatalf("exit %d, want 2 (stderr=%q)", code, errb.String())
 		}
 		if _, err := os.Stat(db); err == nil {
@@ -271,7 +272,7 @@ func TestBrokerServe_OIDCWarningsOfTheConfiguration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var out, errb bytes.Buffer
-	serveWith(ctx, []string{"--db", db}, &out, &errb)
+	serveUntil(ctx, []string{"--db", db}, &out, &errb)
 	for _, want := range []string{"re-check is off", broker.EnvOIDCKey + " is set but", broker.EnvGitHubOrgToken} {
 		if !strings.Contains(errb.String(), want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errb.String())

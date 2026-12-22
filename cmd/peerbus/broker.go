@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/audit"
 	"github.com/nnemirovsky/peerbus/internal/broker"
@@ -37,11 +36,6 @@ const defaultDBPath = broker.DefaultDBPath
 // broker.LoadConfig); --db is the base of the database path and PEERBUS_DB
 // overrides it. The broker's log goes to stderr.
 func serveUntil(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	return serveWith(ctx, args, stdout, stderr)
-}
-
-// serveWith is serveUntil with the knobs of the tests of the start.
-func serveWith(ctx context.Context, args []string, stdout, stderr io.Writer, opts ...assembleOption) int {
 	fs := flag.NewFlagSet("peerbus serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	showVersion := fs.Bool("version", false, "print version and exit")
@@ -84,7 +78,7 @@ func serveWith(ctx context.Context, args []string, stdout, stderr io.Writer, opt
 	}
 
 	log := slog.New(slog.NewTextHandler(stderr, nil))
-	b, err := assembleBroker(ctx, cfg, log, opts...)
+	b, err := assembleBroker(ctx, cfg, log)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "peerbus: serve: %v\n", err)
 		if isConfigFailure(err) {
@@ -133,11 +127,7 @@ func (b *assembledBroker) close() { _ = b.store.Close() }
 //     static provider it makes the token rows match the configuration, which
 //     takes a configured login over from a holder another provider admitted;
 //   - it builds the service and records the hand-overs in the audit log.
-func assembleBroker(ctx context.Context, cfg broker.Config, log *slog.Logger, opts ...assembleOption) (*assembledBroker, error) {
-	var ao assembleOptions
-	for _, opt := range opts {
-		opt(&ao)
-	}
+func assembleBroker(ctx context.Context, cfg broker.Config, log *slog.Logger) (*assembledBroker, error) {
 	migration, err := store.Migrate(cfg.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("migrate the database %q: %w", cfg.DBPath, err)
@@ -157,7 +147,7 @@ func assembleBroker(ctx context.Context, cfg broker.Config, log *slog.Logger, op
 		_ = st.Close()
 		return nil, err
 	}
-	provider, sync, err := buildProvider(ctx, cfg, st, log, ao)
+	provider, sync, err := buildProvider(ctx, cfg, st, log)
 	if err != nil {
 		_ = st.Close()
 		return nil, err
@@ -180,47 +170,27 @@ func assembleBroker(ctx context.Context, cfg broker.Config, log *slog.Logger, op
 	return &assembledBroker{store: st, svc: svc}, nil
 }
 
-// assembleOptions are the knobs of the tests of assembleBroker.
-type assembleOptions struct {
-	// discoveryBound shortens the time an OIDC broker waits for its issuer at
-	// start; zero keeps the provider's 30 seconds.
-	discoveryBound time.Duration
-}
-
-type assembleOption func(*assembleOptions)
-
-// withDiscoveryBound bounds the wait for the issuer's discovery document.
-func withDiscoveryBound(d time.Duration) assembleOption {
-	return func(o *assembleOptions) { o.discoveryBound = d }
-}
-
-// configFailure marks a start-up failure that is the operator's configuration
-// and not a fault of the moment: `serve` exits with the usage code, and the
+// isConfigFailure reports whether err is a start-up failure that is the
+// operator's configuration and not a fault of the moment (an
+// *identity.ConfigError: an OIDC setting, a discovery document or an issuer
+// that leaves no way to sign in): `serve` exits with the usage code, and the
 // supervisor does not restart a broker that would only fail again.
-type configFailure struct{ err error }
-
-func (e *configFailure) Error() string { return e.err.Error() }
-func (e *configFailure) Unwrap() error { return e.err }
-
-// isConfigFailure reports whether err is a configuration failure: a
-// configFailure, or an OIDC setting or discovery document that cannot be used.
 func isConfigFailure(err error) bool {
-	var cf *configFailure
 	var oc *identity.ConfigError
-	return errors.As(err, &cf) || errors.As(err, &oc)
+	return errors.As(err, &oc)
 }
 
 // buildProvider returns the identity provider the configuration selects. For
 // the static provider it also syncs the token rows of the store with the
 // configuration and returns what that changed (hand-overs, orphaned grants).
-func buildProvider(ctx context.Context, cfg broker.Config, st *store.Store, log *slog.Logger, ao assembleOptions) (identity.Provider, store.StaticSync, error) {
+func buildProvider(ctx context.Context, cfg broker.Config, st *store.Store, log *slog.Logger) (identity.Provider, store.StaticSync, error) {
 	name, err := cfg.Provider()
 	if err != nil {
 		return nil, store.StaticSync{}, err
 	}
 	switch name {
 	case identity.ProviderOIDC:
-		oidc, err := buildOIDC(ctx, cfg, log, ao)
+		oidc, err := buildOIDC(ctx, cfg, log)
 		return oidc, store.StaticSync{}, err
 	case identity.ProviderGitHub:
 		github, err := identity.NewGitHub(identity.GitHubConfig{
@@ -254,15 +224,11 @@ func buildProvider(ctx context.Context, cfg broker.Config, st *store.Store, log 
 // (exit 1: the supervisor restarts the broker); a document that cannot be used,
 // or an issuer with no way to sign users in, is a configuration failure
 // (exit 2).
-func buildOIDC(ctx context.Context, cfg broker.Config, log *slog.Logger, ao assembleOptions) (*identity.OIDC, error) {
+func buildOIDC(ctx context.Context, cfg broker.Config, log *slog.Logger) (*identity.OIDC, error) {
+	// LoadConfig refused parameters that do not parse; this only converts.
 	params, err := cfg.OIDCAuthValues()
 	if err != nil {
-		return nil, &configFailure{err: err}
-	}
-	if ao.discoveryBound > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, ao.discoveryBound)
-		defer cancel()
+		return nil, &identity.ConfigError{Err: err}
 	}
 	oidc, err := identity.NewOIDC(ctx, identity.OIDCConfig{
 		Issuer:       cfg.OIDCIssuer,
@@ -281,25 +247,25 @@ func buildOIDC(ctx context.Context, cfg broker.Config, log *slog.Logger, ao asse
 	_, device := identity.DeviceFlowOf(oidc)
 	_, browser := identity.CodeFlowOf(oidc)
 	if !device && !browser {
-		return nil, &configFailure{err: noLoginFlow(cfg, oidc)}
+		return nil, noLoginFlow(cfg)
 	}
 	return oidc, nil
 }
 
 // noLoginFlow explains why the issuer and the configuration leave no way to
 // sign in: the issuer has no device authorization endpoint, and the browser
-// login is off. The message names the setting that turns it on.
-func noLoginFlow(cfg broker.Config, oidc *identity.OIDC) error {
+// login is off, for want of the public URL or, with it, of PKCE S256 at the
+// issuer (the browser login needs nothing else). The message names the
+// setting that turns it on.
+func noLoginFlow(cfg broker.Config) error {
 	if cfg.PublicURL == "" {
-		return fmt.Errorf("the oidc provider has no way to sign users in: the issuer has no device authorization endpoint, "+
-			"so the broker needs the browser login: set %s to the broker's external URL and register "+
-			"<that URL>%s at the issuer as the redirect URI of the client", broker.EnvPublicURL, wire.PathOIDCCallback)
+		return &identity.ConfigError{Err: fmt.Errorf("the oidc provider has no way to sign users in: the issuer has no "+
+			"device authorization endpoint, so the broker needs the browser login: set %s to the broker's external URL "+
+			"and register <that URL>%s at the issuer as the redirect URI of the client", broker.EnvPublicURL, wire.PathOIDCCallback)}
 	}
-	if !oidc.Discovery().CodeFlowS256() {
-		return errors.New("the oidc provider has no way to sign users in: the issuer has no device authorization endpoint " +
-			"and does not list PKCE S256 in code_challenge_methods_supported, which the browser login needs")
-	}
-	return errors.New("the oidc provider has no way to sign users in")
+	return &identity.ConfigError{Err: errors.New("the oidc provider has no way to sign users in: the issuer has no " +
+		"device authorization endpoint and does not list PKCE S256 in code_challenge_methods_supported, which the " +
+		"browser login needs")}
 }
 
 // logOIDC writes the start log lines of an OIDC broker: the issuer, which
