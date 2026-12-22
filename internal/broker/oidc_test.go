@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -518,6 +519,17 @@ func TestOIDC_AnotherIssuerIsRefusedAndNothingIsRevoked(t *testing.T) {
 	if !strings.Contains(e.Message, "another identity provider") {
 		t.Errorf("message = %q", e.Message)
 	}
+	// A grant of the facade is checked by checkAccount (the refresh, /mcp,
+	// a webhook's owner): it is refused the same way, as unauthorized.
+	held, err := second.store.GetIdentity("alice")
+	if err != nil {
+		t.Fatalf("GetIdentity: %v", err)
+	}
+	var we *wire.Error
+	if err := second.svc.checkAccount(held); !errors.As(err, &we) || we.Code != wire.CodeUnauthorized ||
+		!strings.Contains(we.Message, "another identity provider") {
+		t.Errorf("checkAccount under another issuer = %v, want unauthorized", err)
+	}
 	// Nothing was revoked or deleted.
 	tok, err := second.store.LookupToken(identity.HashToken(token))
 	if err != nil || tok.Revoked() {
@@ -542,6 +554,9 @@ func TestOIDC_AnotherIssuerIsRefusedAndNothingIsRevoked(t *testing.T) {
 	back := newTestBroker(t, rebuiltFrom(second), withOIDC(engPolicy), withLoopbackWebhooks(), withOIDCFake(first.idp))
 	if who := decodeReply[wire.WhoAmIReply](t, back.whoami(t, token)); who.Login != "alice" {
 		t.Errorf("whoami after switching back = %+v", who)
+	}
+	if err := back.svc.checkAccount(held); err != nil {
+		t.Errorf("checkAccount after switching back = %v", err)
 	}
 	if got := back.svc.hub.sink(key); got != wire.SinkWebhook {
 		t.Errorf("sink after switching back = %q, want webhook", got)
