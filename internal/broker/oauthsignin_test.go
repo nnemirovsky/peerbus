@@ -904,6 +904,58 @@ func failCodeInserts(t *testing.T, tb *testBroker) {
 // pasteBudgetFull reports whether the broker-wide paste budget is untouched.
 func (tb *testBroker) pasteBudgetFull() bool { return tb.svc.pasteFailures.full(tb.clock.Now()) }
 
+// pasteBudgetUsed is how much of the broker-wide paste budget is used, on a
+// clock that has not moved since it was full.
+func (tb *testBroker) pasteBudgetUsed() float64 {
+	b := tb.svc.pasteFailures
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.capacity - b.tokens
+}
+
+// TestSignIn_PastesInFlightCount: pastes sent at once all find the entry in
+// choose, and the entry still checks at most pasteFailureLimit tokens, the
+// ones in flight counted. A refused paste keeps its cost of the broker-wide
+// budget when another one ended the entry meanwhile.
+func TestSignIn_PastesInFlightCount(t *testing.T) {
+	gate := &gateProvider{}
+	tb := newTestBroker(t, withOAuth(""), withProvider(gate))
+	p := tb.startAuth(t)
+	alice := tb.token(t, "alice")
+	entered, release := gate.stopAt(t, 2)
+	ch := tb.goPostForm("/oauth/authorize/token", p, url.Values{"token": {alice}})
+	awaitSignal(t, entered, "the hold's check")
+
+	// One paste is in flight: four more are checked, a fifth is not.
+	for i := range pasteFailureLimit - 1 {
+		if got := tb.pasteOn(t, p, "wrong"); got.Status != statusChoose || got.PasteFailures != i+1 {
+			t.Fatalf("paste %d: %+v", i+1, got)
+		}
+	}
+	got := tb.pasteOn(t, p, "wrong")
+	if got.Status != statusChoose || got.PasteFailures != pasteFailureLimit-1 || got.PastesInFlight != 1 {
+		t.Fatalf("a paste past the limit of the entry was checked: %+v", got)
+	}
+	if used := tb.pasteBudgetUsed(); used != pasteFailureLimit {
+		t.Fatalf("budget used %v, want %d: one per check", used, pasteFailureLimit)
+	}
+
+	// The paste in flight is refused under the hold: it is the fifth
+	// failure, ends the entry and keeps its cost.
+	if _, err := tb.store.RevokeToken(identity.HashToken(alice)); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	release()
+	mustSeeWait(t, await(t, ch, "the paste in flight"), p)
+	got = tb.entry(t, p)
+	if got.Status != statusFailed || got.PasteFailures != pasteFailureLimit || got.PastesInFlight != 0 {
+		t.Fatalf("entry = %+v, want failed after %d refused pastes", got, pasteFailureLimit)
+	}
+	if used := tb.pasteBudgetUsed(); used != pasteFailureLimit {
+		t.Errorf("budget used %v, want %d", used, pasteFailureLimit)
+	}
+}
+
 // TestSignIn_PageFormBodies: a form that carries a token of 4096 bytes (the
 // most `login --paste` reads) fits the limit of a page form and is checked
 // like any token; a body past the limit and one that is no form are the 400

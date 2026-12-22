@@ -91,8 +91,11 @@ type pendingAuth struct {
 	Notice string
 	Device pendingDevice
 	// Polling is set while a poll of the device flow is in flight.
-	Polling       bool
-	PasteFailures int
+	Polling bool
+	// PasteFailures counts the refused token pastes, PastesInFlight the
+	// pasted tokens being checked (startPaste to pasteFailed or pasteDone).
+	PasteFailures  int
+	PastesInFlight int
 	// Code is the plain code, from approved until it expires or is used.
 	Code    string
 	Login   string
@@ -327,11 +330,36 @@ func (m *pendingMap) markUsed(code string) bool {
 	return false
 }
 
-// pasteFailed counts a failed token paste of an entry in status choose with
-// notice, and moves the entry to failed at pasteFailureLimit. It reports
-// whether the entry could take the failure.
+// startPaste reserves the check of a pasted token for an entry in status
+// choose, while its refused pastes and the checks in flight are fewer than
+// pasteFailureLimit, so pastes sent at once cannot check more tokens than an
+// entry allows. It reports whether it reserved one. A reservation ends with
+// pasteFailed (the token was refused) or pasteDone (anything else).
+func (m *pendingMap) startPaste(id string, now time.Time) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusChoose || p.PasteFailures+p.PastesInFlight >= pasteFailureLimit {
+			return false
+		}
+		p.PastesInFlight++
+		return true
+	})
+}
+
+// pasteDone ends a reservation of startPaste whose token was not refused.
+func (m *pendingMap) pasteDone(id string, now time.Time) {
+	m.update(id, now, func(p *pendingAuth) bool {
+		p.PastesInFlight = max(p.PastesInFlight-1, 0)
+		return true
+	})
+}
+
+// pasteFailed ends a reservation of startPaste whose token was refused: it
+// counts the failure on an entry in status choose with notice, and moves the
+// entry to failed at pasteFailureLimit. It reports whether the entry could
+// take the failure.
 func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
+		p.PastesInFlight = max(p.PastesInFlight-1, 0)
 		if p.Status != statusChoose {
 			return false
 		}

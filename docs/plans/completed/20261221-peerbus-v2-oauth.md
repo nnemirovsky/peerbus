@@ -279,7 +279,7 @@ The cookie: `peerbus_oauth_<id>=<binding>; Path=<p>/oauth/; HttpOnly; SameSite=S
 ### Completing a sign-in
 
 - **GitHub** (`status device`): as above. `admit` is generalized: `Service.admit(id identity.Identity, cred credential)` where `credential` is a login token (today's `store.Login`) or a facade code (`store.LoginWithCode(identity, codeRow)`): identity upsert, the hand-over and the code insert in one transaction, with `holders` locked; the `login` audit event and the hand-over handling as today. `store.Login` and `store.LoginWithCode` are called by `admit` alone.
-- **Token paste** (`POST …/token`, fields `p`, `csrf`, `token`): the token is looked up **only among login tokens** (`authenticate` of the `/v2` kind; a facade token is "this token does not work on this broker"); the caller is then held (`hold`), and under the hold `store.IssueCode(codeRow)` inserts the code for the caller's identity (login, provider and subject read from the identity row in the same transaction) with `parent` = the caller's token hash. A failure sets the notice and counts a failure (5 per entry; a whole-broker limit of 30 failures a minute answers the notice "too many failed tries on this broker: try again in a minute" without checking the token). The token is never echoed, logged or kept.
+- **Token paste** (`POST …/token`, fields `p`, `csrf`, `token`): the token is looked up **only among login tokens** (`authenticate` of the `/v2` kind; a facade token is "this token does not work on this broker"); the caller is then held (`hold`), and under the hold `store.IssueCode(codeRow)` inserts the code for the caller's identity (login, provider and subject read from the identity row in the same transaction) with `parent` = the caller's token hash. A failure sets the notice and counts a failure (5 per entry, the pastes being checked counted: `pendingMap.startPaste` reserves a check, `pasteFailed` or `pasteDone` ends it, so pastes sent at once with one cookie check no more than 5 tokens; a whole-broker limit of 30 failures a minute answers the notice "too many failed tries on this broker: try again in a minute" without checking the token, and a refused token keeps its cost of it even when the entry left choose meanwhile). The token is never echoed, logged or kept.
 - **The code**: `pbac_` + 32 random bytes base64url. Stored row: hash, client id, client name, `redirect_uri` (as matched), challenge, resource, scope, login, provider, subject, parent (empty for GitHub), method (`github` or `token`), created, expires (5 minutes), used (0 or the time).
 
 ### Token endpoint
@@ -448,7 +448,7 @@ Every write that names an identity checks its provider and subject in the transa
 | `GET /oauth/authorize` creating a pending authorization | 60 a minute for the broker |
 | CIMD fetches (a fresh cached document costs nothing) | 30 a minute for the broker, a bucket of its own taken before the authorize limit (the fetch is step 1 of the request) |
 | device-flow starts (page and `/v2/auth/device/start` together) | 30 a minute for the broker (the existing limiter) |
-| failed token pastes | 5 per pending authorization; 30 a minute for the broker |
+| failed token pastes | 5 per pending authorization, pastes in flight counted; 30 a minute for the broker |
 | `POST /oauth/token` | 300 failed requests a minute for the broker (successes refunded) |
 | `POST /oauth/revoke` | 300 a minute for the broker |
 

@@ -603,10 +603,18 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 		seeOther(w, wait)
 		return
 	}
-	// A failed paste costs the broker-wide budget, a good one gives it back,
+	// The entry checks at most pasteFailureLimit tokens, those in flight
+	// counted: pastes sent at once wait for none of the others and would all
+	// pass the status check above.
+	if !s.pending.startPaste(p.ID, s.now()) {
+		seeOther(w, wait)
+		return
+	}
+	// A refused paste costs the broker-wide budget, a good one gives it back,
 	// so the budget bounds how fast tokens can be tried, not how many users
 	// sign in. An empty budget answers without looking at the token.
 	if ok, _ := s.pasteFailures.take(s.now()); !ok {
+		s.pending.pasteDone(p.ID, s.now())
 		s.pending.setNotice(p.ID, s.now(), noticePasteBusy)
 		seeOther(w, wait)
 		return
@@ -618,12 +626,14 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 		if !s.pending.approve(p.ID, s.now(), pasted.login, pasted.plain, pasted.row.Expires) {
 			s.dropCode(pasted.row.Hash)
 		}
+		s.pending.pasteDone(p.ID, s.now())
 	case pasteRefused:
-		if !s.pending.pasteFailed(p.ID, s.now(), noticeBadToken) {
-			s.pasteFailures.refund()
-		}
+		// The token was checked: the budget keeps the cost even when the
+		// entry left choose meanwhile and does not count the failure.
+		s.pending.pasteFailed(p.ID, s.now(), noticeBadToken)
 	default:
 		s.pasteFailures.refund()
+		s.pending.pasteDone(p.ID, s.now())
 		s.pending.setNotice(p.ID, s.now(), noticeCouldNotSign)
 	}
 	seeOther(w, wait)

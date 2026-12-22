@@ -2306,7 +2306,7 @@ writes no audit row.
 | `GET /oauth/authorize` that creates a pending authorization | 60 a minute for the broker |
 | metadata document fetches (a fresh cached document costs nothing) | 30 a minute for the broker, a bucket of its own, taken before the authorize limit |
 | device-flow starts (the page and `/v2/auth/device/start` together) | 30 a minute for the broker |
-| failed token pastes | 5 per pending authorization, 30 a minute for the broker |
+| failed token pastes | 5 per pending authorization (a paste being checked counts, so pastes sent at once check no more), 30 a minute for the broker (every refused token counts, a good one gives its share back) |
 | `POST /oauth/token` | 300 failed requests a minute for the broker |
 | `POST /oauth/revoke` | 300 a minute for the broker |
 | registered clients | 1000 |
