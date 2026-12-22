@@ -118,21 +118,22 @@ func authorityEnd(rest string) int {
 	return len(rest)
 }
 
-// loopbackParts splits an http URI of a loopback host into the host and what
-// follows the authority, the port taken out. ok is
-// false for anything else: another scheme, another host, an empty or non-numeric
+// loopbackParts splits an http URI of a loopback host into the host, the
+// port (0 when it names none) and what follows the authority. ok is false
+// for anything else: another scheme, another host, an empty or non-numeric
 // port, user info, and brackets around anything but the IPv6 address ::1.
-func loopbackParts(uri string) (host, rest string, ok bool) {
+func loopbackParts(uri string) (host string, port int, rest string, ok bool) {
 	after, found := strings.CutPrefix(uri, "http://")
 	if !found {
-		return "", "", false
+		return "", 0, "", false
 	}
 	end := authorityEnd(after)
 	auth, rest := after[:end], after[end:]
 	if i := strings.LastIndexByte(auth, ':'); i >= 0 && !strings.HasSuffix(auth, "]") {
 		if !ValidPort(auth[i+1:]) {
-			return "", "", false
+			return "", 0, "", false
 		}
+		port, _ = strconv.Atoi(auth[i+1:])
 		host = auth[:i]
 	} else {
 		host = auth
@@ -141,16 +142,28 @@ func loopbackParts(uri string) (host, rest string, ok bool) {
 		// Brackets hold an IPv6 address, and the only loopback one is ::1:
 		// [localhost] or [127.0.0.1] is no address at all.
 		if inner != "::1]" {
-			return "", "", false
+			return "", 0, "", false
 		}
 		host = "::1"
 	} else if strings.Contains(host, ":") {
-		return "", "", false
+		return "", 0, "", false
 	}
 	if !IsLoopbackHost(host) {
-		return "", "", false
+		return "", 0, "", false
 	}
-	return host, rest, true
+	return host, port, rest, true
+}
+
+// loopbackURI is the inverse of loopbackParts: the http URI of a loopback
+// host, with the port when it is not 0.
+func loopbackURI(host string, port int, rest string) string {
+	if host == "::1" {
+		host = "[::1]"
+	}
+	if port != 0 {
+		host += ":" + strconv.Itoa(port)
+	}
+	return "http://" + host + rest
 }
 
 // ValidPort reports whether p is a port as a URL writes it: a number from 1
@@ -169,21 +182,23 @@ func ValidPort(p string) bool {
 // localhost does not match 127.0.0.1. Nothing else is relaxed: the case of
 // the path, a trailing slash, percent-encoding and the query must be
 // identical, and an https URI never has its port relaxed. The returned URI
-// is the requested one, with its port.
+// is the requested one, with its port, built from the registered URI it
+// matched and the port number of the request: no other byte of the request
+// reaches it.
 func MatchRedirect(registered []string, requested string) (string, bool) {
 	for _, r := range registered {
 		if r == requested {
-			return requested, true
+			return r, true
 		}
 	}
-	host, rest, ok := loopbackParts(requested)
+	host, port, rest, ok := loopbackParts(requested)
 	if !ok {
 		return "", false
 	}
 	for _, r := range registered {
-		h, restR, ok := loopbackParts(r)
+		h, _, restR, ok := loopbackParts(r)
 		if ok && h == host && restR == rest {
-			return requested, true
+			return loopbackURI(h, port, restR), true
 		}
 	}
 	return "", false

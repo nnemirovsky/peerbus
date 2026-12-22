@@ -166,6 +166,30 @@ func TestMatchRedirect(t *testing.T) {
 	}
 }
 
+// TestLoopbackURI checks that loopbackURI puts back together what
+// loopbackParts took apart, byte for byte: MatchRedirect builds the URI it
+// returns that way, from the registered URI and the requested port.
+func TestLoopbackURI(t *testing.T) {
+	for _, uri := range []string{
+		"http://localhost/cb",
+		"http://localhost:53682/cb",
+		"http://127.0.0.1:1/cb?a=1&b=%2F",
+		"http://[::1]/cb",
+		"http://[::1]:65535/",
+		"http://localhost",
+		"http://localhost:8080?a=1",
+	} {
+		host, port, rest, ok := loopbackParts(uri)
+		if !ok {
+			t.Errorf("loopbackParts(%q) refused it", uri)
+			continue
+		}
+		if got := loopbackURI(host, port, rest); got != uri {
+			t.Errorf("loopbackURI(loopbackParts(%q)) = %q", uri, got)
+		}
+	}
+}
+
 func TestValidPort(t *testing.T) {
 	for p, want := range map[string]bool{
 		"1": true, "443": true, "65535": true,
