@@ -2162,9 +2162,10 @@ grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<
    sweep of expired rows) is still known by the family secret it carries, and
    it revokes the grant whenever it is presented, since when it was rotated is
    no longer known;
-3. a revoked or expired token or grant, or a lasting refusal (the identity row
-   gone or held by another subject, the pasted token gone, another resource,
-   OAuth off), is `invalid_grant`;
+3. a revoked or expired token or grant, a grant `PEERBUS_TOKEN_TTL` or more
+   after its creation (a TTL lowered since its last refresh), or a lasting
+   refusal (the identity row gone or held by another subject, the pasted token
+   gone, another resource, OAuth off), is `invalid_grant`;
 4. a passing refusal (the policy denies the login, or the identity row belongs
    to another provider) is `invalid_grant` and changes nothing: like a login
    token, the grant and its refresh token work again once the deny is lifted or

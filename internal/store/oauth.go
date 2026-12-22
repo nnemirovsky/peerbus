@@ -839,7 +839,9 @@ type RefreshExchange struct {
 //  3. a token rotated already is ErrGrantInvalid inside the grace and, later,
 //     reuse: the grant is revoked (RevokedRefreshReuse) and ErrTokenReused
 //     returned with that grant;
-//  4. a revoked or expired token or grant is ErrGrantInvalid; an account that
+//  4. a revoked or expired token or grant, or a grant TokenTTL after its
+//     creation (a TokenTTL lowered since its last rotation), is
+//     ErrGrantInvalid; an account that
 //     does not hold, a parent token that is gone or another resource is
 //     ErrGrantRefused;
 //  5. check refuses the identity: ErrGrantRefused and nothing changes, so the
@@ -942,6 +944,13 @@ func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchang
 	if !token.Revoked.IsZero() || token.Expired(time.Unix(0, now)) || !grant.Live(time.Unix(0, now)) {
 		return ErrGrantInvalid, nil
 	}
+	// A TokenTTL lowered since the last rotation can put the end of the grant
+	// in the past: the grant is over, and no pair that is born expired is
+	// handed out.
+	expires := grantExpiry(toNanos(grant.Created), now, r.RefreshTTL, r.TokenTTL)
+	if expires <= now {
+		return ErrGrantInvalid, nil
+	}
 	if r.CurrentResource != "" && grant.Resource != r.CurrentResource {
 		return ErrGrantRefused, nil
 	}
@@ -957,7 +966,6 @@ func refreshChecked(tx *sql.Tx, token GrantToken, grant *Grant, r RefreshExchang
 			return refuse(err), nil
 		}
 	}
-	expires := grantExpiry(toNanos(grant.Created), now, r.RefreshTTL, r.TokenTTL)
 	accessExpires := min(now+int64(r.AccessTTL), expires)
 	if _, err := tx.Exec(`UPDATE oauth_tokens SET used = ? WHERE hash = ?`, now, token.Hash); err != nil {
 		return nil, err

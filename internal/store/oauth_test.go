@@ -549,6 +549,44 @@ func TestExchangeCodeCapsTheGrantByTheTokenTTL(t *testing.T) {
 	}
 }
 
+// TestRefreshAfterTheTokenTTLWasLowered: a grant made with no TokenTTL and
+// refreshed after the operator set one that its age passes is over: the
+// refresh is ErrGrantInvalid and changes nothing, instead of a pair that is
+// born expired.
+func TestRefreshAfterTheTokenTTLWasLowered(t *testing.T) {
+	f := newOAuthFixture(t)
+	f.account("alice")
+	f.grant("alice", "g1", "")
+	f.clock.Advance(2 * time.Hour)
+	r := testRefresh("ref-g1", "acc2", "ref2")
+	r.TokenTTL = time.Hour
+	if _, err := f.s.Refresh(r, nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("Refresh past the lowered TTL: err = %v, want ErrGrantInvalid", err)
+	}
+	if rt, _, err := f.s.LookupFacadeToken("ref-g1"); err != nil || !rt.Used.IsZero() {
+		t.Fatalf("the refresh token = %+v, %v, want it unused", rt, err)
+	}
+	for _, hash := range []string{"acc2", "ref2"} {
+		if _, _, err := f.s.LookupFacadeToken(hash); !errors.Is(err, ErrUnknownToken) {
+			t.Fatalf("token %s was stored: %v", hash, err)
+		}
+	}
+	// Exactly at the end of the TTL the grant is over too; with the TTL a
+	// little longer the same token rotates.
+	r.TokenTTL = 2 * time.Hour
+	if _, err := f.s.Refresh(r, nil); !errors.Is(err, ErrGrantInvalid) {
+		t.Fatalf("Refresh at the TTL: err = %v, want ErrGrantInvalid", err)
+	}
+	r.TokenTTL = 3 * time.Hour
+	g, err := f.s.Refresh(r, nil)
+	if err != nil {
+		t.Fatalf("Refresh inside the TTL: %v", err)
+	}
+	if want := testEpoch.Add(3 * time.Hour); !g.Expires.Equal(want) {
+		t.Fatalf("grant expires %v, want %v", g.Expires, want)
+	}
+}
+
 func TestExchangeCodeReuse(t *testing.T) {
 	f := newOAuthFixture(t)
 	f.account("alice")
