@@ -36,7 +36,7 @@ start. The `issuer` member must equal `PEERBUS_OIDC_ISSUER` byte for byte (a
 trailing slash included), and the document must offer `code`, an `RS256`,
 `ES256` or `EdDSA` signing algorithm and a subject type. A document that
 cannot be used ends `serve` with exit 2. An issuer that cannot be reached for
-30 seconds ends it with exit 1, so a supervisor starts it again. A changed
+30 seconds (a transport error, a 5xx, a 408 or a 429 each time) ends it with exit 1, so a supervisor starts it again. A changed
 endpoint at the issuer needs a restart of the broker, because the document is
 read once.
 
@@ -243,7 +243,7 @@ so.
 ```
 broker ready database=... provider=oidc
 oidc issuer=https://idp.example device_flow=true browser_login=true login_claim=preferred_username callback=https://broker.example/oidc/callback
-oidc re-check every 1h0m0s
+oidc re-check on every=1h0m0s
 ```
 
 `callback` appears only when the browser login is on: it is the address to
