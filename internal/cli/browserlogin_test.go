@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"html"
 	"io"
 	"net"
@@ -18,6 +19,8 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 var (
@@ -61,6 +64,12 @@ type browserRun struct {
 // the sign-in address. The listener is recorded and the expiry is the test's.
 func startBrowserLogin(t *testing.T, b *brokertest.Broker, args ...string) *browserRun {
 	t.Helper()
+	return startBrowserLoginAt(t, b.URL(), args...)
+}
+
+// startBrowserLoginAt is startBrowserLogin against the broker at brokerURL.
+func startBrowserLoginAt(t *testing.T, brokerURL string, args ...string) *browserRun {
+	t.Helper()
 	env := newCLIEnv(t)
 	run := &browserRun{t: t, env: env, expire: make(chan time.Time), asked: make(chan time.Duration, 1)}
 	addr := make(chan string, 1)
@@ -78,7 +87,7 @@ func startBrowserLogin(t *testing.T, b *brokertest.Broker, args ...string) *brow
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	run.cancel = cancel
-	run.cmd = startCLI(ctx, env, append([]string{"login", "--url", b.URL()}, args...)...)
+	run.cmd = startCLI(ctx, env, append([]string{"login", "--url", brokerURL}, args...)...)
 	brokertest.Eventually(t, 20*time.Second, "the sign-in address", func() bool {
 		if m := signInPattern.FindStringSubmatch(run.cmd.stderr.String()); m != nil {
 			run.signIn = m[1]
@@ -451,6 +460,217 @@ func TestLoginBrowserPolicyRefusal(t *testing.T) {
 	}
 	if got := mustCreds(t, run.env); got.Token != "" {
 		t.Errorf("a refused login stored %+v", got)
+	}
+}
+
+// TestLoginBrowserNameTakenByAnotherAccount: the issuer admits an account
+// whose login name another account of the same issuer holds on the broker,
+// so the finish is not_allowed. The login ends with the not-allowed message of
+// the finish (not the one of a sign-in refused at the issuer), nothing is
+// stored, and the name stays with its holder.
+func TestLoginBrowserNameTakenByAnotherAccount(t *testing.T) {
+	b := oidcBroker(t, true, true)
+	b.Token("alice") // the account sub-alice holds the name alice
+	b.OIDC().AddUser("sub-alice2", oidcfake.Claims{"preferred_username": "alice", "groups": []string{"eng"}})
+	b.OIDC().AuthorizeAs("sub-alice2")
+	run := startBrowserLogin(t, b, "--browser")
+	target, page := browse(t, run.signIn)
+	if target.Query().Get("code") == "" {
+		t.Fatalf("the issuer did not admit the account: the page is\n%s", page)
+	}
+	reach(t, target.String())
+	r := run.cmd.wait(t).wantCode(t, 1)
+	if !strings.Contains(r.stderr, errLoginDenied.Error()) || strings.Contains(r.stderr, msgBrowserDenied) {
+		t.Errorf("stderr = %q, want the not-allowed message of the finish", r.stderr)
+	}
+	if got := mustCreds(t, run.env); got.Token != "" {
+		t.Errorf("a refused login stored %+v", got)
+	}
+	id, err := b.Store().GetIdentity("alice")
+	if err != nil || !strings.HasSuffix(id.Subject, "#sub-alice") {
+		t.Errorf("identity = %+v, %v: the newcomer took the name", id, err)
+	}
+}
+
+// TestLoginBrowserFinishAfterTheLoginExpired: the broker forgets the approved
+// login before the browser reaches the loopback, so the finish is
+// unknown_handle and the login ends with the expired-or-used message.
+func TestLoginBrowserFinishAfterTheLoginExpired(t *testing.T) {
+	b := oidcBroker(t, false, true)
+	b.OIDC().AuthorizeAs("sub-alice")
+	run := startBrowserLogin(t, b)
+	target, _ := browse(t, run.signIn)
+	// past the longest life of a browser login on the broker (its pending
+	// and approved lives, 15 minutes from its start); the client's own
+	// expiry is the test's and stays off
+	b.Advance(16 * time.Minute)
+	reach(t, target.String())
+	r := run.cmd.wait(t).wantCode(t, 1)
+	if !strings.Contains(r.stderr, msgBrowserGone) {
+		t.Errorf("stderr = %q, want %q", r.stderr, msgBrowserGone)
+	}
+	if got := mustCreds(t, run.env); got.Token != "" {
+		t.Errorf("an expired login stored %+v", got)
+	}
+}
+
+// TestLoginBrowserStartRefused: a broker that refuses the start (here its
+// limit of started logins is used up) ends the login with the refusal, and
+// the loopback listener is closed.
+func TestLoginBrowserStartRefused(t *testing.T) {
+	b := oidcBroker(t, false, true)
+	req := wire.BrowserStartRequest{
+		RedirectURI: "http://127.0.0.1:1" + callbackPath, State: strings.Repeat("s", 32),
+		CodeChallenge: oauth.S256(strings.Repeat("v", 43)), CodeChallengeMethod: oauth.MethodS256,
+	}
+	// the clock of the broker stands still, so the limit does not refill
+	for i := 0; ; i++ {
+		_, err := b.Service().BrowserStart(req)
+		if wire.IsCode(err, wire.CodeRateLimited) {
+			break
+		}
+		if err != nil || i == 1000 {
+			t.Fatalf("start %d: %v, want the limit to be reached", i, err)
+		}
+	}
+	env := newCLIEnv(t)
+	listened := make(chan string, 1)
+	env.listen = func(network, address string) (net.Listener, error) {
+		ln, err := net.Listen(network, address)
+		if err == nil {
+			listened <- ln.Addr().String()
+		}
+		return ln, err
+	}
+	r := runCLI(t, env, "login", "--url", b.URL()).wantCode(t, 1)
+	if !strings.Contains(r.stderr, "cannot start the login") || !strings.Contains(r.stderr, wire.CodeRateLimited) {
+		t.Errorf("stderr = %q", r.stderr)
+	}
+	if strings.Contains(r.stderr, "Open this address") {
+		t.Errorf("a refused start printed a sign-in address:\n%s", r.stderr)
+	}
+	if got := mustCreds(t, env); got.Token != "" {
+		t.Errorf("a refused login stored %+v", got)
+	}
+	select {
+	case addr := <-listened:
+		if conn, err := net.DialTimeout("tcp", addr, 2*time.Second); err == nil {
+			_ = conn.Close()
+			t.Error("the loopback listener is still open")
+		}
+	default:
+		t.Error("the login did not listen on the loopback address")
+	}
+}
+
+// fakeBrowserBroker is a broker that offers only the browser login: it takes
+// any start, keeps the request, and answers every finish with finish.
+type fakeBrowserBroker struct {
+	*httptest.Server
+	started  chan wire.BrowserStartRequest
+	finished chan wire.BrowserFinishRequest
+}
+
+func newFakeBrowserBroker(t *testing.T, finish http.HandlerFunc) *fakeBrowserBroker {
+	t.Helper()
+	f := &fakeBrowserBroker{
+		started:  make(chan wire.BrowserStartRequest, 1),
+		finished: make(chan wire.BrowserFinishRequest, 1),
+	}
+	reply := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", wire.ContentTypeJSON)
+		if err := json.NewEncoder(w).Encode(v); err != nil {
+			t.Errorf("the fake broker: %v", err)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+wire.PathInfo, func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, wire.InfoReply{ProtocolVersion: wire.ProtocolVersion, Auth: wire.InfoAuth{Provider: "oidc", BrowserLogin: true}})
+	})
+	mux.HandleFunc("POST "+wire.PathBrowserStart, func(w http.ResponseWriter, r *http.Request) {
+		var req wire.BrowserStartRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("the start request: %v", err)
+		}
+		f.started <- req
+		reply(w, wire.BrowserStartReply{Handle: "the-handle", URL: "https://broker.example/oidc/login?b=the-handle", ExpiresIn: 600})
+	})
+	mux.HandleFunc("POST "+wire.PathBrowserFinish, func(w http.ResponseWriter, r *http.Request) {
+		var req wire.BrowserFinishRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("the finish request: %v", err)
+		}
+		f.finished <- req
+		finish(w, r)
+	})
+	f.Server = httptest.NewServer(mux)
+	t.Cleanup(f.Close)
+	return f
+}
+
+// TestLoginBrowserFinishAnswers: what the client makes of the broker's answer
+// to the finish of a browser login. The fake broker hands out the sign-in, the
+// test delivers the callback with the state the client started with, and the
+// finish answer decides the message; nothing is stored.
+func TestLoginBrowserFinishAnswers(t *testing.T) {
+	jsonReply := func(status int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", wire.ContentTypeJSON)
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}
+	}
+	tests := []struct {
+		name   string
+		finish http.HandlerFunc
+		want   string
+		absent string
+	}{
+		{
+			"a broker error", jsonReply(http.StatusInternalServerError, `{"error":{"code":"internal","message":"the store failed"}}`),
+			"cannot complete the login", msgBrowserFailed,
+		},
+		{
+			"not allowed", jsonReply(http.StatusForbidden, `{"error":{"code":"not_allowed","message":"no"}}`),
+			errLoginDenied.Error(), "cannot complete the login",
+		},
+		{
+			"unknown handle", jsonReply(http.StatusNotFound, `{"error":{"code":"unknown_handle","message":"no"}}`),
+			msgBrowserGone, "cannot complete the login",
+		},
+		{
+			"ok without a token", jsonReply(http.StatusOK, `{"status":"ok","token":"","login":"alice"}`),
+			msgBrowserFailed, "cannot complete the login",
+		},
+		{
+			"a token that is not ok", jsonReply(http.StatusOK, `{"status":"pending","token":"a-token","login":"alice"}`),
+			msgBrowserFailed, "cannot complete the login",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeBrowserBroker(t, tt.finish)
+			run := startBrowserLoginAt(t, f.URL)
+			started := <-f.started
+			callback := "http://" + run.listener + callbackPath + "?code=the-code&state=" + url.QueryEscape(started.State)
+			if started.RedirectURI != "http://"+run.listener+callbackPath {
+				t.Fatalf("the redirect is %q, the client listens on %s", started.RedirectURI, run.listener)
+			}
+			if status, body := reach(t, callback); status != http.StatusOK || body != msgCallbackDone {
+				t.Fatalf("the loopback answered %d %q", status, body)
+			}
+			r := run.cmd.wait(t).wantCode(t, 1)
+			if !strings.Contains(r.stderr, tt.want) || strings.Contains(r.stderr, tt.absent) {
+				t.Errorf("stderr = %q, want %q and not %q", r.stderr, tt.want, tt.absent)
+			}
+			finished := <-f.finished
+			if finished.Handle != "the-handle" || finished.Code != "the-code" || oauth.S256(finished.CodeVerifier) != started.CodeChallenge {
+				t.Errorf("the finish request = %+v, the start request = %+v", finished, started)
+			}
+			if got := mustCreds(t, run.env); got.Token != "" {
+				t.Errorf("a failed login stored %+v", got)
+			}
+		})
 	}
 }
 
