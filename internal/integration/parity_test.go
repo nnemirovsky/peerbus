@@ -96,8 +96,8 @@ func mustSubscribe(t testing.TB, d Driver, topic, from string) {
 // the remote MCP sends unsigned messages only (it builds the payload on the
 // broker, which holds no key of the caller).
 var (
-	matrixReceivers = append(slices.Clone(receivers), mcpClassicFactory, mcpStatelessFactory, webhookFactory)
-	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory)
+	matrixReceivers = append(slices.Clone(receivers), append(slices.Clone(remoteFactories), webhookFactory)...)
+	matrixSenders   = append(slices.Clone(receivers), mcpClassicFactory, mcpOAuthClassicFactory)
 )
 
 // TestParityMatrix sends every kind of message from every surface that sends
@@ -122,7 +122,7 @@ func TestParityMatrix(t *testing.T) {
 	for _, sf := range matrixSenders {
 		for _, rf := range matrixReceivers {
 			for _, sg := range signings {
-				if sf.name == mcpClassicFactory.name && sg.name != "unsigned" {
+				if remoteSendsUnsigned(sf) && sg.name != "unsigned" {
 					continue
 				}
 				for _, k := range matrixKinds {
@@ -137,7 +137,12 @@ func TestParityMatrix(t *testing.T) {
 							rcfg.pins = map[string][]ssh.PublicKey{"alice": {key.pub}}
 							scfg.ssh = key
 						}
-						f := newFixture(t, opts...)
+						f := newFixture(t, append(opts, facadeFor(sf, rf)...)...)
+						// The facade is on only for a row with a surface that
+						// signs in through it: the others are the default
+						// deployment, the login-token /mcp and webhook rows
+						// among them.
+						f.wantFacade(t, usesFacade(sf) || usesFacade(rf))
 						r := rf.start(t, f.b, rcfg)
 						s := sf.start(t, f.b, scfg)
 						if k.prepare != nil {
@@ -163,8 +168,7 @@ func TestParityMatrix(t *testing.T) {
 						if m.Topic != k.topic {
 							t.Errorf("topic = %q, want %q", m.Topic, k.topic)
 						}
-						brokerChecked := rf.name == mcpClassicFactory.name || rf.name == mcpStatelessFactory.name ||
-							rf.name == webhookFactory.name
+						brokerChecked := brokerChecked(rf)
 						if brokerChecked {
 							// the broker's word, shown as such in place of a
 							// tier: the receiver has no keys

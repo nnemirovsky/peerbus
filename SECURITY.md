@@ -45,6 +45,7 @@ peerbus moves messages between AI agents that act on what they receive, so who m
 - a message that fails the broker's basic checks (an `invalid` record) delivered to a webhook or returned by the remote MCP
 - the plugin's install script (`scripts/install.sh`) installing a binary that does not match the entry of `checksums.txt` of the same release, installing outside its install directory, or using `sudo`; the launcher (`scripts/peerbus`) downloading anything
 - the remote MCP accepting a request without a valid bearer token, an `Origin` that is not allowed, or acting on a session or ack token of another login
+- the OAuth facade of the remote MCP (`PEERBUS_PUBLIC_URL`): a token, code, verifier or `state` appearing in a log, an audit row or an error, a token issued for `/mcp` accepted on `/v2`, a code that is exchanged twice or for another client, redirect URI, challenge or resource, a rotated refresh token that works after its grace without revoking its grant, a redirect to an address the client did not register (or an automatic one to an `https` address before a user action), a sign-in page that renders a client-supplied string unescaped or runs a script, a CSRF-free form, a grant that outlives its login's revocation, hand-over or re-check, or a webhook owned by a grant that keeps delivering after it
 
 Out of scope:
 
@@ -62,6 +63,9 @@ Out of scope:
 - a webhook receiver that refuses a record for good blocking the later records of its session until the webhook is disabled (head of line, by design; the messages stay in the log).
 - message bodies being readable by the broker host and in the database. Bodies are signed, not encrypted.
 - an operator revocation (`peerbus token revoke`) missing from the audit log. It runs in a second process and the chain has one writer, the broker.
+- the two limits of the OAuth facade that README lists under known limits: a user cannot list or revoke their own grants (the client, the operator, a logout of the pasted token or the re-check can), and revoking the broker's OAuth app on github.com does not touch grants the broker issued
+- a user who types a device-flow code that someone else started and so gives that person a grant, as with `peerbus login`. The sign-in page shows the client and where it returns to, and that is the user's check
+- an outbound request that the broker makes to a public address chosen by whoever opens the authorize address (a client metadata document), within its bounds. `PEERBUS_OAUTH_CIMD=off` switches it off
 - one user using up the global device-flow start limit (30 per minute) to block logins for a minute, and any other limit that the README lists under known limits. The rate limit is a loop backstop, not a quota.
 - any identity reading or posting to any topic. Topics have no access control by design.
 - what an agent does with a genuine message it receives, including instructions in the message body. Escalation and trust policy belong to the consuming agent's prompt.

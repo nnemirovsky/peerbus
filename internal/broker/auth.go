@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -46,13 +47,22 @@ func (s *Service) Authenticate(ctx context.Context, bearer string) (Caller, erro
 	if bearer == "" {
 		return Caller{}, wire.Unauthorized("a bearer token is required")
 	}
-	return s.authenticate(identity.HashToken(bearer))
+	hash := identity.HashToken(bearer)
+	caller, err := s.authenticate(hash)
+	if err != nil && wire.IsCode(err, wire.CodeUnauthorized) && s.isFacadeToken(hash) {
+		// The token was issued for /mcp only (see authenticateMCP).
+		return Caller{}, errFacadeOnly()
+	}
+	return caller, err
 }
 
 // recheck runs the checks of Authenticate again for a caller that passed
 // them before. An event stream calls it on every keep-alive, with the hash
 // of its token: the token itself is not kept for the life of the stream.
 func (s *Service) recheck(caller Caller) error {
+	if caller.Grant != "" {
+		return s.recheckGrant(caller)
+	}
 	again, err := s.authenticate(caller.TokenHash)
 	if err != nil {
 		return err
@@ -122,6 +132,54 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 	return Caller{Login: id.Login, TokenHash: hash}, nil
 }
 
+// checkAccount is the part of grantUsable that needs the broker and not the
+// store: the identity row a grant or a code belongs to was admitted by the
+// provider this broker runs ("unauthorized" otherwise, as for a login token),
+// and that provider's policy still serves it ("forbidden" otherwise). It
+// asks nobody. The token endpoint passes it to the store as the check of a
+// transaction.
+func (s *Service) checkAccount(id store.Identity) error {
+	if id.Provider != s.provider.Name() {
+		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
+	}
+	err := s.provider.Allowed(providerIdentity(id))
+	if errors.Is(err, identity.ErrNotAllowed) {
+		return wire.Forbidden("this login is not allowed on this broker")
+	}
+	if err != nil {
+		return fmt.Errorf("check account: %w", err)
+	}
+	return nil
+}
+
+// grantUsable is the one check of whether a grant of the MCP facade may be
+// used: the facade is on, the grant is not revoked and not expired, its
+// resource is the current "<public URL>/mcp", the identity row of its login
+// is held by the grant's account, the parent token (when it has one) is
+// alive, the identity row's provider is the broker's and the provider's
+// policy admits the login. It reads the store and makes no call. The errors
+// are the ones a login token's check gives: "unauthorized" for what is gone
+// or lasting, "forbidden" for a policy that denies the login.
+func (s *Service) grantUsable(g store.Grant) error {
+	if !s.cfg.OAuthEnabled() {
+		return wire.Unauthorized("unknown token")
+	}
+	if !g.Live(s.now()) {
+		return wire.Unauthorized("the grant was revoked or has expired")
+	}
+	if g.Resource != oauth.Resource(s.cfg.PublicURL) {
+		return wire.Unauthorized("the grant was issued for another resource: sign in again")
+	}
+	id, err := s.store.GrantAccount(g)
+	if errors.Is(err, store.ErrGrantRefused) {
+		return wire.Unauthorized("the account of the grant changed: sign in again")
+	}
+	if err != nil {
+		return fmt.Errorf("grant usable: %w", err)
+	}
+	return s.checkAccount(id)
+}
+
 // providerIdentity returns a stored identity as the identity provider takes
 // it: the four members that say who it is and how it was admitted.
 func providerIdentity(row store.Identity) identity.Identity {
@@ -134,16 +192,25 @@ func storeIdentity(id identity.Identity) store.Identity {
 	return store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
 }
 
+// randomID returns prefix followed by n random bytes in unpadded base64url:
+// the form of every token, code and id the broker makes up.
+func randomID(prefix string, n int) (string, error) {
+	raw := make([]byte, n)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
 // newToken makes a login token and the row that stores it: "pbt_" followed
 // by 32 random bytes in unpadded base64url, and its hash. Only the hash is
 // stored, so the returned string is the one copy there is. With a token
 // lifetime configured the token expires after it; otherwise it never does.
 func (s *Service) newToken(login, label string) (string, store.Token, error) {
-	raw := make([]byte, tokenBytes)
-	if _, err := rand.Read(raw); err != nil {
+	token, err := randomID(TokenPrefix, tokenBytes)
+	if err != nil {
 		return "", store.Token{}, err
 	}
-	token := TokenPrefix + base64.RawURLEncoding.EncodeToString(raw)
 	row := store.Token{Hash: identity.HashToken(token), Login: login, Label: label}
 	if s.cfg.TokenTTL > 0 {
 		row.Expires = s.now().Add(s.cfg.TokenTTL)
@@ -167,39 +234,64 @@ func (s *Service) IssueToken(login, label string) (string, store.Token, error) {
 	return token, stored, nil
 }
 
-// admit records the login the provider admitted and issues its token, and
-// returns the token with the two rows as stored.
+// admission is what admit recorded: the identity as stored and, by the
+// credential asked for, the login token (its plain value and row) or the code
+// row as stored.
+type admission struct {
+	Identity store.Identity
+	Token    string
+	Row      store.Token
+	Code     store.Code
+}
+
+// admit records the login the provider admitted and issues its credential,
+// and returns the credential with the identity row as stored.
 //
-// The store does both in one transaction, so the token is one of exactly the
-// holder that was recorded: a second login of the same name with another
-// subject, running next to this one, comes before both or after both.
+// The credential is a login token (code nil) or the authorization code row
+// code of the OAuth facade; the store records it in the transaction that
+// records the identity, so it belongs to exactly the holder that was
+// recorded: a second login of the same name with another subject, running
+// next to this one, comes before both or after both. admit is the one caller
+// of Store.Login and Store.LoginWithCode.
 //
 // A login that comes back with another subject or under another provider
 // than its stored identity has changed hands. The same transaction then
-// deletes every token and session of the former holder, and admit writes the
-// audit rows of the hand-over and ends the event streams of the deleted
-// sessions. All of that happens with every caller shut out (see hold): no
-// request that was let in for the former holder is still at work when the
-// login is somebody else's, and none is let in until the streams are ended.
-func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Token, error) {
-	// Made before the callers are shut out: nothing that can wait runs there.
-	token, row, err := s.newToken(id.Login, labelLogin)
-	if err != nil {
-		return "", store.Identity{}, store.Token{}, err
+// deletes every token, grant, code and session of the former holder, and
+// admit writes the audit rows of the hand-over and ends the event streams of
+// the deleted sessions. All of that happens with every caller shut out (see
+// hold): no request that was let in for the former holder is still at work
+// when the login is somebody else's, and none is let in until the streams are
+// ended.
+func (s *Service) admit(id identity.Identity, code *store.Code) (admission, error) {
+	var (
+		out admission
+		row store.Token
+	)
+	if code == nil {
+		// Made before the callers are shut out: nothing that can wait runs there.
+		var err error
+		out.Token, row, err = s.newToken(id.Login, labelLogin)
+		if err != nil {
+			return admission{}, err
+		}
 	}
 	s.holders.Lock()
 	defer s.holders.Unlock()
-	stored, row, handover, err := s.store.Login(store.Identity{
-		Login:    id.Login,
-		Provider: id.Provider,
-		Subject:  id.Subject,
-		Via:      id.Via,
-	}, row)
+	in := store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
+	var (
+		handover *store.Handover
+		err      error
+	)
+	if code != nil {
+		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code)
+	} else {
+		out.Identity, out.Row, handover, err = s.store.Login(in, row)
+	}
 	if err != nil {
-		return "", store.Identity{}, store.Token{}, err
+		return admission{}, err
 	}
 	if handover != nil {
-		s.recordHandover(*handover, stored.Provider)
+		s.recordHandover(*handover, out.Identity.Provider)
 		// The former holder's sessions are gone and so are its tokens: a
 		// stream that still follows one of them ends here.
 		for _, session := range handover.Sessions {
@@ -207,7 +299,7 @@ func (s *Service) admit(id identity.Identity) (string, store.Identity, store.Tok
 				"this login belongs to another holder now: log in again"))
 		}
 	}
-	return token, stored, row, nil
+	return out, nil
 }
 
 // deviceFlow returns the device flow of the provider, or the error
@@ -269,18 +361,23 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{Status: wire.DeviceStatusPending}, nil
 	}
 
-	token, stored, row, err := s.admit(id)
+	adm, err := s.admit(id, nil)
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}
-	s.auditEvent(loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
-	s.log.Info("login", "login", stored.Login, "provider", stored.Provider, "via", stored.Via)
+	s.recordLogin(adm.Identity)
 	return wire.DevicePollReply{
 		Status:    wire.DeviceStatusOK,
-		Token:     token,
-		Login:     stored.Login,
-		ExpiresAt: timeOrNil(row.Expires),
+		Token:     adm.Token,
+		Login:     adm.Identity.Login,
+		ExpiresAt: timeOrNil(adm.Row.Expires),
 	}, nil
+}
+
+// recordLogin writes the audit event and the log line of an admitted login.
+func (s *Service) recordLogin(stored store.Identity) {
+	s.auditEvent(loginEvent{Login: stored.Login, Provider: stored.Provider, Via: stored.Via})
+	s.log.Info("login", "login", stored.Login, "provider", stored.Provider, "via", stored.Via)
 }
 
 // WhoAmI describes the caller's identity and the token it presented.
@@ -329,13 +426,17 @@ func (s *Service) Logout(caller Caller) error {
 		return wire.Unsupported("a static token cannot be revoked by a logout: " +
 			"it stays valid until it is removed from " + EnvStaticTokens)
 	}
-	if err := s.store.RevokeToken(caller.TokenHash); err != nil {
+	grants, err := s.store.RevokeToken(caller.TokenHash)
+	if err != nil {
 		if errors.Is(err, store.ErrUnknownToken) {
 			return wire.Unauthorized("unknown token")
 		}
 		return fmt.Errorf("logout: %w", err)
 	}
 	s.auditEvent(tokenRevokeEvent{Login: caller.Login, Reason: reasonLogout})
+	if grants > 0 {
+		s.auditEvent(oauthRevokeEvent{Login: caller.Login, Reason: reasonLogout, Grants: grants})
+	}
 	s.log.Info("logout", "login", caller.Login)
 	return nil
 }

@@ -38,6 +38,12 @@ sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --finish --wait 90s
 
 Run the second command again on "not approved yet"; its wait stays under the Bash tool's two-minute limit. For GitHub Enterprise add `--github-api-url <api-url>` to both.
 
+A token that the user has on one line (or an address that the broker's sign-in page showed, see section 9) goes in with `--paste`; the user runs it in their own terminal, so the token never enters the chat:
+
+```sh
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" login --url <url> --paste
+```
+
 ## 3. Session
 
 Bind the project to a stable session; its messages, subscriptions and cursors then outlive restarts:
@@ -113,6 +119,14 @@ When the receiver is a scheduled task in the agent harness, make the hex secret 
 The task expects the default github format, so run `webhook set` with the session prefix, the task's URL and no `--format`, reading the secret from the same file, and remove the directory.
 
 ## 9. Remote MCP
+
+When the user says the broker's operator turned on OAuth for the remote MCP (set the broker's public URL), or as the first try, use the OAuth way: the host signs in by itself and no token is pasted into its config.
+
+```sh
+sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" mcp-config remote --session <name> --oauth
+```
+
+Put the printed config in the host, then the user signs in from the host: in Claude Code, `/mcp` and Authenticate, or `claude mcp login <server>` (`--no-browser` over SSH). The session stays a header; never put `?session=` in the address with OAuth. A browser on another machine pastes the address it ended on into Claude Code's prompt, or into `login --paste` on the host's machine (section 2). When the host reports that it cannot sign in, most likely the broker has OAuth off (a proxy that does not forward the broker's metadata, or a refused sign-in, fail the same way): use the token way, which is also the way for a headless host (`claude -p` cannot sign in):
 
 ```sh
 sh "${CLAUDE_PLUGIN_ROOT}/scripts/peerbus" mcp-config remote --session <name>

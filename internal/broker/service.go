@@ -53,6 +53,27 @@ type Service struct {
 	// deviceStarts limits how many device-flow logins are started, over all
 	// callers.
 	deviceStarts *bucket
+	// registrations limits POST /oauth/register, over all callers.
+	registrations *bucket
+	// authorizes limits the pending authorizations GET /oauth/authorize
+	// creates, over all callers.
+	authorizes *bucket
+	// pasteFailures limits the failed token pastes of the authorize page,
+	// over all callers.
+	pasteFailures *bucket
+	// tokenFailures limits the failed requests to POST /oauth/token, over
+	// all callers. A success refunds its token.
+	tokenFailures *bucket
+	// revocations limits POST /oauth/revoke, over all callers.
+	revocations *bucket
+	// maxGrants is the number of live grants a login keeps.
+	maxGrants int
+	// pending holds the authorizations that wait for a sign-in.
+	pending pendingMap
+	// maxClients is the cap of the clients registered by DCR.
+	maxClients int
+	// cimd is the client metadata document machinery of the OAuth facade.
+	cimd cimdClients
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
 	// keyLookups is the lookup budget of each login (keyLookupBudget).
@@ -161,6 +182,18 @@ func WithDeliveryBackoff(d time.Duration) Option {
 	}
 }
 
+// WithCIMDClient replaces the client that fetches client metadata documents,
+// which is otherwise a webhook.Client that dials public addresses only (with
+// the resolver of WithWebhookResolver). Tests inject one that reaches a
+// loopback document server. A nil client changes nothing.
+func WithCIMDClient(f DocumentFetcher) Option {
+	return func(s *Service) {
+		if f != nil {
+			s.cimd.fetcher = f
+		}
+	}
+}
+
 // brokerKeyTTL is how long the broker serves an answer with keys: shorter than
 // a client's, so a key removed from GitHub stops verifying sooner.
 const brokerKeyTTL = 10 * time.Minute
@@ -208,6 +241,10 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	if err := cfg.checkLimits(); err != nil {
 		return nil, err
 	}
+	cfg, err := cfg.withPublicURL()
+	if err != nil {
+		return nil, err
+	}
 	policy, key, err := cfg.webhookSetup()
 	if err != nil {
 		return nil, err
@@ -220,6 +257,9 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
 		deliver:  defaultDeliverTiming(),
+
+		maxClients: maxDCRClients,
+		maxGrants:  maxGrantsPerLogin,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -232,6 +272,12 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		s.keys = r
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.registrations = newBucket(registerLimit, registerWindow, s.now())
+	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
+	s.pasteFailures = newBucket(pasteBrokerLimit, pasteBrokerWindow, s.now())
+	s.tokenFailures = newBucket(tokenFailureLimit, tokenFailureWindow, s.now())
+	s.revocations = newBucket(revokeLimit, revokeWindow, s.now())
+	s.cimd.init(s.now(), s.webhooks.resolver)
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
@@ -259,6 +305,9 @@ type Caller struct {
 	Login string
 	// TokenHash is the hash of the token the caller presented.
 	TokenHash string
+	// Grant is the id of the OAuth grant behind the token, "" for a login
+	// token. A grant's webhook owner has a TokenHash of "oauth:<Grant>".
+	Grant string
 }
 
 // Info describes the broker to a client that has no token yet.

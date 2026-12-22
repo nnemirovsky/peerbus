@@ -509,3 +509,46 @@ func TestWebhooks(t *testing.T) {
 	b.ClearWebhook("alice", "laptop")
 	attach(t, b, alice, "laptop")
 }
+
+// TestWithOAuth: a broker started with WithOAuth has its own address as its
+// public URL and serves its metadata there, before and after a restart.
+func TestWithOAuth(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOAuth())
+	check := func(when string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.URL()+wire.PathPRM, nil)
+		if err != nil {
+			t.Fatalf("%s: new request: %v", when, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: GET %s: %v", when, wire.PathPRM, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("%s: read: %v", when, err)
+		}
+		var prm struct {
+			Resource string `json:"resource"`
+		}
+		if err := json.Unmarshal(body, &prm); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, body %s, err %v", when, resp.StatusCode, body, err)
+		}
+		if want := b.URL() + wire.PathMCP; prm.Resource != want {
+			t.Errorf("%s: resource = %q, want %q", when, prm.Resource, want)
+		}
+	}
+	check("before a restart")
+	b.Restart()
+	check("after a restart")
+
+	// Without the option the metadata is not served.
+	plain := brokertest.New(t)
+	status, body := post(t, plain, wire.PathPRM, "", struct{}{})
+	if status == http.StatusOK {
+		t.Errorf("a broker without WithOAuth answered %s: %s", wire.PathPRM, body)
+	}
+}

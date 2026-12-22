@@ -924,7 +924,7 @@ func TestDeliverer_DisableThatIsNotStoredIsTriedAgain(t *testing.T) {
 				t.Fatalf("IssueToken: %v", err)
 			}
 			decodeReply[wire.WebhookReply](t, tb.setHook(t, token, key.Name, func(req *wire.WebhookSetRequest) { req.URL = rcv.hookURL() }))
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Fatalf("RevokeToken: %v", err)
 			}
 			return tb.mailTo(t, "for a revoked owner")
@@ -1016,7 +1016,7 @@ func TestDeliverer_OwnerGone(t *testing.T) {
 		after func(t *testing.T, tb *testBroker, token string)
 	}{
 		{"the token is revoked", nil, func(t *testing.T, tb *testBroker, token string) {
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Fatalf("RevokeToken: %v", err)
 			}
 		}},
@@ -1406,7 +1406,7 @@ func TestDeliverer_TokenRevokedDuringThePost(t *testing.T) {
 	var once sync.Once
 	hooks := streamHooks{posting: func(store.SessionKey) {
 		once.Do(func() {
-			if err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
+			if _, err := tb.store.RevokeToken(identity.HashToken(token)); err != nil {
 				t.Errorf("RevokeToken: %v", err)
 			}
 		})

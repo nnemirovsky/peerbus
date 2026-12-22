@@ -28,12 +28,17 @@ type membershipChecker interface {
 //     "expired"); an event stream that follows such a session ends with the
 //     error "unknown_session";
 //   - the tokens that have expired, and the ones revoked more than a day
-//     ago.
+//     ago;
+//   - the OAuth rows that ended (see store.PruneOAuth), after it revokes the
+//     grants pasted from a login token that is gone or revoked (audit event
+//     oauth_revoke with the reason "parent_gone"), and the cached client
+//     metadata documents that are no longer fresh.
 //
 // A step that fails does not stop the steps behind it. The error joins the
 // failures.
 func (s *Service) Sweep(now time.Time) error {
 	var errs []error
+	s.pending.sweep(now)
 
 	messages, err := s.store.PruneMessages(now.Add(-s.cfg.Retention))
 	if err != nil {
@@ -62,6 +67,19 @@ func (s *Service) Sweep(now time.Time) error {
 		errs = append(errs, fmt.Errorf("sweep: %w", err))
 	}
 
+	s.cimd.cache.prune(now)
+	pruned, err := s.store.PruneOAuth(now)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("sweep: %w", err))
+	}
+	for _, g := range pruned.Orphaned {
+		s.auditGrantRevoked(g, store.RevokedParentGone)
+	}
+
+	if oauthRows := pruned.Codes + pruned.Grants + pruned.Tokens + pruned.Clients; oauthRows > 0 {
+		s.log.Info("oauth sweep", "codes", pruned.Codes, "grants", pruned.Grants,
+			"tokens", pruned.Tokens, "clients", pruned.Clients)
+	}
 	if messages+len(topics)+len(sessions)+tokens > 0 {
 		s.log.Info("retention sweep", "messages", messages, "topics", len(topics),
 			"sessions", len(sessions), "tokens", tokens)
@@ -130,7 +148,7 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		}
 	}
 	for _, id := range revoke {
-		revoked, err := s.store.RevokeTokensOf(storeIdentity(id))
+		result, err := s.store.RevokeTokensOf(storeIdentity(id))
 		if errors.Is(err, store.ErrUnknownIdentity) {
 			continue
 		}
@@ -141,9 +159,13 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 		// The login stays in the list until it logs in again, so it comes
 		// back on every re-check; only the one that revoked something is an
 		// event.
-		if revoked > 0 {
+		if revoked := result.Tokens; revoked > 0 {
 			s.auditEvent(tokenRevokeEvent{Login: id.Login, Reason: reasonLeftOrg})
 			s.log.Info("tokens revoked", "login", id.Login, "reason", reasonLeftOrg, "tokens", revoked)
+		}
+		if result.Grants > 0 {
+			s.auditEvent(oauthRevokeEvent{Login: id.Login, Reason: reasonLeftOrg, Grants: result.Grants})
+			s.log.Info("oauth grants revoked", "login", id.Login, "reason", reasonLeftOrg, "grants", result.Grants)
 		}
 	}
 	return true, errors.Join(errs...)

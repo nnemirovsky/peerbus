@@ -214,6 +214,8 @@ func inactiveText(reason string) string {
 		return "this broker's key cannot open the stored webhook"
 	case wire.InactiveDestination:
 		return "this broker's allowlist refuses the destination now"
+	case wire.InactiveOAuthOff:
+		return "it was set through an OAuth sign-in and this broker has OAuth turned off"
 	}
 	return reason
 }

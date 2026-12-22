@@ -194,7 +194,7 @@ func TestRecheck(t *testing.T) {
 	if got := codeOf(tb.svc.recheck(Caller{Login: "alice", TokenHash: identity.HashToken("pbt_unknown")})); got != wire.CodeUnauthorized {
 		t.Errorf("recheck with an unknown token = %s, want unauthorized", got)
 	}
-	if err := tb.store.RevokeToken(alice.TokenHash); err != nil {
+	if _, err := tb.store.RevokeToken(alice.TokenHash); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	if got := codeOf(tb.svc.recheck(alice)); got != wire.CodeUnauthorized {
@@ -209,7 +209,7 @@ func TestBearer_Refused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}
-	if err := tb.store.RevokeToken(row.Hash); err != nil {
+	if _, err := tb.store.RevokeToken(row.Hash); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
@@ -267,8 +267,8 @@ func TestBearer_Refused(t *testing.T) {
 
 func TestStaticToken_FreshDatabase(t *testing.T) {
 	tb := newTestBroker(t)
-	if len(tb.handovers) != 0 {
-		t.Fatalf("SyncStaticTokens on a fresh database reported hand-overs: %+v", tb.handovers)
+	if len(tb.staticSync.Handovers) != 0 || len(tb.staticSync.Orphaned) != 0 {
+		t.Fatalf("SyncStaticTokens on a fresh database reported changes: %+v", tb.staticSync)
 	}
 	for _, login := range []string{"alice", "bob"} {
 		r := tb.whoami(t, tb.token(t, login))

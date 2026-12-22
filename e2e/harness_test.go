@@ -311,6 +311,9 @@ type broker struct {
 type brokerConfig struct {
 	env []string
 	db  string
+	// oauth turns the OAuth facade on: the public URL is the broker's own
+	// address, known only once a free port was picked.
+	oauth bool
 }
 
 // brokerOption changes a brokerConfig.
@@ -346,6 +349,12 @@ func withGitHub(gh *githubfake.Server) brokerOption {
 // withEnv adds one environment variable to the broker.
 func withEnv(key, value string) brokerOption {
 	return func(c *brokerConfig) { c.env = append(c.env, key+"="+value) }
+}
+
+// withOAuth turns on the OAuth facade of the remote MCP, with the address of
+// the broker as its public URL.
+func withOAuth() brokerOption {
+	return func(c *brokerConfig) { c.oauth = true }
 }
 
 // withDB makes the broker use an existing database path.
@@ -389,6 +398,9 @@ func startBroker(t testing.TB, opts ...brokerOption) *broker {
 		cfg.db = filepath.Join(t.TempDir(), "peerbus.db")
 	}
 	addr := freeAddr(t)
+	if cfg.oauth {
+		cfg.env = append(cfg.env, "PEERBUS_PUBLIC_URL=http://"+addr)
+	}
 	b := &broker{
 		t: t, addr: addr, url: "http://" + addr, db: cfg.db,
 		env: append(cfg.env, "PEERBUS_LISTEN="+addr, "PEERBUS_DB="+cfg.db),

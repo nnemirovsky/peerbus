@@ -242,6 +242,7 @@ func TestWebhookStateWords(t *testing.T) {
 		{wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: wire.InactiveWebhooksOff}, "turned off"},
 		{wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: wire.InactiveKey}, "key cannot open"},
 		{wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: wire.InactiveDestination}, "allowlist"},
+		{wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: wire.InactiveOAuthOff}, "OAuth turned off"},
 		{wire.WebhookInfo{State: wire.WebhookStateInactive, InactiveReason: "other"}, "other"},
 	}
 	for _, tt := range tests {

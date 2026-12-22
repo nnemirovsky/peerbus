@@ -7,6 +7,28 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
+// The whole-broker limits of the OAuth facade, per minute. The broker usually
+// sits behind a proxy and sees one address, so these are not per caller:
+// whoever can reach the broker can use one up, which delays sign-ins and never
+// exposes anything, and the work and memory a stranger can cost stay bounded.
+const (
+	// registerLimit bounds POST /oauth/register.
+	registerLimit  = 30
+	registerWindow = time.Minute
+	// cimdFetchLimit bounds the fetches of client metadata documents. A
+	// fresh cached document costs nothing.
+	cimdFetchLimit  = 30
+	cimdFetchWindow = time.Minute
+	// tokenFailureLimit bounds the failed requests to POST /oauth/token. A
+	// successful request gives its token back, so only failures use the
+	// budget up.
+	tokenFailureLimit  = 300
+	tokenFailureWindow = time.Minute
+	// revokeLimit bounds POST /oauth/revoke, whatever its answer.
+	revokeLimit  = 300
+	revokeWindow = time.Minute
+)
+
 // limitKey names one bucket of the send limit: the messages one peer posts
 // to one log. The key lookup budget names a login by peer alone.
 type limitKey struct {

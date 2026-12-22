@@ -1,0 +1,9 @@
+{{define "title"}}Sign in with GitHub{{end}}
+{{define "head"}}<meta http-equiv="refresh" content="{{.Interval}}">{{end}}
+{{define "body"}}<h1>Sign in with GitHub</h1>
+<p>Open <a href="{{.VerificationURI}}" target="_blank" rel="noopener noreferrer">{{.VerificationURI}}</a> in a new tab and enter this code there. Keep this page open: it finishes the sign-in.</p>
+<p class="code">{{.UserCode}}</p>
+<p class="note">This page checks again every {{.Interval}} seconds.</p>
+{{template "notice" .}}
+{{template "cancel" .}}
+{{end}}

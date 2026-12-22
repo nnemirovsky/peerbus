@@ -63,6 +63,8 @@ type options struct {
 	sweepInterval time.Duration
 	pageBytes     int
 	hookBackoff   time.Duration
+	oauth         bool
+	service       []broker.Option
 }
 
 // Option configures the broker New builds.
@@ -129,6 +131,20 @@ func WithPageBytes(n int) Option {
 // minutes. A test that takes a webhook through many failures needs it.
 func WithDeliveryBackoff(d time.Duration) Option {
 	return func(o *options) { o.hookBackoff = d }
+}
+
+// WithOAuth turns the OAuth facade of the remote MCP on. The public URL is the
+// address the broker listens on, which is taken before the service is built
+// and is the same after a Restart.
+func WithOAuth() Option {
+	return func(o *options) { o.oauth = true }
+}
+
+// WithServiceOptions passes options to broker.NewService, after the ones the
+// harness sets: a test injects what the service takes (a client metadata
+// document fetcher that reaches a loopback server, for one).
+func WithServiceOptions(opts ...broker.Option) Option {
+	return func(o *options) { o.service = append(o.service, opts...) }
 }
 
 // logBuffer collects the log of the broker.
@@ -222,7 +238,7 @@ func (b *Broker) start() {
 	logger := slog.New(slog.NewTextHandler(b.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	var provider identity.Provider
-	var handovers []store.Handover
+	var staticSync store.StaticSync
 	if b.opts.policy != nil {
 		gh, err := identity.NewGitHub(identity.GitHubConfig{
 			ClientID: githubfake.ClientID,
@@ -240,7 +256,7 @@ func (b *Broker) start() {
 	} else {
 		static := identity.NewStatic(b.tokens)
 		var err error
-		if handovers, err = b.store.SyncStaticTokens(static.Hashes()); err != nil {
+		if staticSync, err = b.store.SyncStaticTokens(static.Hashes()); err != nil {
 			b.t.Fatalf("brokertest: sync the static tokens: %v", err)
 		}
 		provider = static
@@ -258,18 +274,9 @@ func (b *Broker) start() {
 			Clock:  b.clock.Now,
 		})
 	}
-	svc, err := broker.NewService(b.opts.config, b.store, provider, b.appender,
-		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
-		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
-		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver),
-		broker.WithDeliveryBackoff(b.opts.hookBackoff))
-	if err != nil {
-		b.t.Fatalf("brokertest: the service: %v", err)
-	}
-	svc.AuditHandovers(handovers)
-
 	// The first start takes a free port; a restart takes the same one, so
-	// the address a client holds stays good.
+	// the address a client holds stays good. The broker listens before it is
+	// built: with the OAuth facade on, its public URL is that address.
 	addr := b.addr
 	if addr == "" {
 		addr = "127.0.0.1:0"
@@ -279,6 +286,22 @@ func (b *Broker) start() {
 		b.t.Fatalf("brokertest: listen on %s: %v", addr, err)
 	}
 	b.addr = ln.Addr().String()
+
+	cfg := b.opts.config
+	if b.opts.oauth {
+		cfg.PublicURL = "http://" + b.addr
+	}
+	svc, err := broker.NewService(cfg, b.store, provider, b.appender, append([]broker.Option{
+		broker.WithClock(b.clock.Now), broker.WithLogger(logger),
+		broker.WithKeepAlive(b.opts.keepAlive), broker.WithSweepInterval(b.opts.sweepInterval),
+		broker.WithPageBytes(b.opts.pageBytes), broker.WithKeyResolver(resolver),
+		broker.WithDeliveryBackoff(b.opts.hookBackoff),
+	}, b.opts.service...)...)
+	if err != nil {
+		_ = ln.Close()
+		b.t.Fatalf("brokertest: the service: %v", err)
+	}
+	svc.AuditStaticSync(staticSync)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup

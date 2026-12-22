@@ -104,6 +104,11 @@ services:
       # it accepts.
       PEERBUS_MCP: "${PEERBUS_MCP:-}"
       PEERBUS_MCP_ALLOWED_ORIGINS: "${PEERBUS_MCP_ALLOWED_ORIGINS:-}"
+      # OAuth for the remote MCP (a host signs in by itself) turns on when the
+      # broker's external address is set, for example https://broker.example.
+      # PEERBUS_OAUTH_CIMD=off refuses clients that use a URL as their id.
+      PEERBUS_PUBLIC_URL: "${PEERBUS_PUBLIC_URL:-}"
+      PEERBUS_OAUTH_CIMD: "${PEERBUS_OAUTH_CIMD:-}"
       #
       # Tuning. Every broker variable of the README is passed through, so what
       # you put into the .env file reaches the broker; one that is not set

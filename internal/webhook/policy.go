@@ -18,11 +18,21 @@ type Policy struct {
 	names    map[string]struct{}
 	suffixes []string
 	nets     []netip.Prefix
+	// anyName allows every host name, whose address is still checked when it
+	// is dialed: see PublicOnly.
+	anyName bool
+}
+
+// PublicOnly returns the policy of a fetch of a URL that anybody chose: any
+// host name is allowed, and the address the connection goes to must be public
+// global unicast, with no exception. A literal address in the URL is refused.
+func PublicOnly() *Policy {
+	return &Policy{anyName: true}
 }
 
 // Empty reports whether the policy lists nothing, so it allows nothing.
 func (p *Policy) Empty() bool {
-	return len(p.names) == 0 && len(p.suffixes) == 0 && len(p.nets) == 0
+	return !p.anyName && len(p.names) == 0 && len(p.suffixes) == 0 && len(p.nets) == 0
 }
 
 // notPublic holds the ranges a host allowed only by name may not reach, on top
@@ -173,6 +183,9 @@ func (p *Policy) AllowURL(u *url.URL) error {
 }
 
 func (p *Policy) matchesName(host string) bool {
+	if p.anyName {
+		return true
+	}
 	if _, ok := p.names[host]; ok {
 		return true
 	}

@@ -44,6 +44,8 @@ func ErrorClass(err error, status int) string {
 	switch {
 	case errors.Is(err, ErrDestinationNotAllowed):
 		return "destination not allowed"
+	case errors.Is(err, ErrResponseTooLarge):
+		return "response too large"
 	case errors.Is(err, context.DeadlineExceeded),
 		errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"

@@ -1,8 +1,9 @@
 -- Tables added to schema version 2 after databases of that version existed.
 --
--- Every statement here is CREATE TABLE IF NOT EXISTS, and Open runs this file
--- on every database at version 2 (createSchema runs it for a new one, right
--- after schema.sql). A database made by a build that did not know these
+-- Every statement here is CREATE TABLE IF NOT EXISTS, or CREATE INDEX IF NOT
+-- EXISTS on a table of this file, and Open runs this file on every database
+-- at version 2 (createSchema runs it for a new one, right after
+-- schema.sql). A database made by a build that did not know these
 -- tables gets them empty, which is the state they have in a database where
 -- no log was removed and no cursor placed yet. Nothing here may change or
 -- read an existing table: that would be a migration, and needs a version.
@@ -74,3 +75,80 @@ CREATE TABLE IF NOT EXISTS placements (
     rewinds  INTEGER NOT NULL,
     PRIMARY KEY (login, session, log_id)
 );
+
+-- OAuth clients of the MCP facade registered by DCR. redirect_uris is a JSON
+-- array. last_used is set by an authorization request and a code exchange,
+-- exchanged is 1 once a code of the client was exchanged.
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL DEFAULT '',
+    redirect_uris    TEXT NOT NULL,
+    application_type TEXT NOT NULL DEFAULT '',
+    created          INTEGER NOT NULL,
+    last_used        INTEGER NOT NULL DEFAULT 0,
+    exchanged        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_clients_last_used ON oauth_clients (last_used);
+
+-- Authorization codes, by hash. used is 0 until the exchange. parent is the
+-- hash of the login token the code was pasted from, '' for a GitHub sign-in.
+-- grant_id is the grant made from the code once it is used.
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    hash           TEXT PRIMARY KEY,
+    client_id      TEXT NOT NULL,
+    client_name    TEXT NOT NULL DEFAULT '',
+    redirect_uri   TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource       TEXT NOT NULL,
+    scope          TEXT NOT NULL,
+    login          TEXT NOT NULL,
+    provider       TEXT NOT NULL,
+    subject        TEXT NOT NULL,
+    parent         TEXT NOT NULL DEFAULT '',
+    method         TEXT NOT NULL,
+    created        INTEGER NOT NULL,
+    expires        INTEGER NOT NULL,
+    used           INTEGER NOT NULL DEFAULT 0,
+    grant_id       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_codes_login ON oauth_codes (login);
+CREATE INDEX IF NOT EXISTS idx_oauth_codes_client ON oauth_codes (client_id);
+
+-- A grant: one refresh family. revoked is 0 while active. expires is the
+-- expiry of its current refresh token, capped by the token TTL. family is the
+-- hash of the family secret every refresh token of the grant carries, so a
+-- rotated token whose row is gone is still known as one of the grant's.
+CREATE TABLE IF NOT EXISTS oauth_grants (
+    id             TEXT PRIMARY KEY,
+    client_id      TEXT NOT NULL,
+    client_name    TEXT NOT NULL DEFAULT '',
+    login          TEXT NOT NULL,
+    provider       TEXT NOT NULL,
+    subject        TEXT NOT NULL,
+    parent         TEXT NOT NULL DEFAULT '',
+    resource       TEXT NOT NULL,
+    scope          TEXT NOT NULL,
+    method         TEXT NOT NULL,
+    created        INTEGER NOT NULL,
+    expires        INTEGER NOT NULL,
+    revoked        INTEGER NOT NULL DEFAULT 0,
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    family         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_family ON oauth_grants (family);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_login ON oauth_grants (login);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_parent ON oauth_grants (parent);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants (client_id);
+
+-- Access and refresh tokens of the grants, by hash. used is when a refresh
+-- token was rotated.
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    hash     TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    created  INTEGER NOT NULL,
+    expires  INTEGER NOT NULL,
+    used     INTEGER NOT NULL DEFAULT 0,
+    revoked  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens (grant_id);

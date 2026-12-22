@@ -38,6 +38,16 @@ before changing behaviour. Do not duplicate the protocol here.
   (`IsCode` matches one), and every constant both sides of the API need (the
   paths, the header values, the limits, `DefaultSource`, the `from` words).
   A value the broker and a client must agree on is defined here, once.
+- `internal/oauth` — the pure protocol pieces of the OAuth facade of the remote
+  MCP (no I/O, no state): `ValidPublicURL` and `CanonicalResource`,
+  `ValidateRedirectURI` and `MatchRedirect` (RFC 8252 loopback ports), the S256
+  PKCE checks, `ValidScope` and `ValidClientName`, the parsers of the
+  registration, authorization, token and revocation requests, the metadata
+  documents (`NewProtectedResource`, `NewAuthorizationServer`), `Error` and the
+  codes, `AppendQuery`, and the client ID metadata document rules
+  (`ValidCIMDClientID`, `ParseClientDocument`, `CacheLifetime`), and the page templates
+  (`pages/*.tmpl`, `html/template`, embedded). No error of it
+  quotes its input: a value may hold a code, a token or a verifier.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
   -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
   `Dev`, the version of an unstamped build) and the launch variables the CLI
@@ -68,7 +78,12 @@ before changing behaviour. Do not duplicate the protocol here.
   identities, tokens, sessions, logs, messages, subscriptions and cursors,
   the `webhooks` table (one sealed webhook per session, its generation `id`)
   and the `placements` table (the rewind counts of `delivery_id`), retention,
-  the explicit v1 migration (`Migrate`, `OpenAudit`).
+  the explicit v1 migration (`Migrate`, `OpenAudit`). `oauth.go` holds the
+  tables of the OAuth facade (`oauth_clients`, `oauth_codes`, `oauth_grants`,
+  `oauth_tokens`, in `schema_added.sql`) and their calls: registration and
+  eviction, `IssueCode` and `LoginWithCode`, `ExchangeCode` and `Refresh` (the
+  account checked in the transaction), the revocations with their reasons, and
+  `PruneOAuth`.
 - `internal/identity` — the `Provider` interface, the allow/deny policy, the
   `static` provider, the `github` provider and `githubfake` (a fake GitHub for
   tests).
@@ -80,6 +95,13 @@ before changing behaviour. Do not duplicate the protocol here.
   from `PEERBUS_*`. Webhooks: `webhook.go` (the API and the sink rules),
   `webhooksink.go` (the hub's webhook sinks, their workers' lifecycle and the
   per-session change lock), `deliverer.go` (one worker per webhook sink).
+  The OAuth facade (on with `PEERBUS_PUBLIC_URL`): `oauth.go` (config, routes,
+  metadata, the challenge), `oauthclients.go` (registration, the CIMD fetch and
+  its LRU), `oauthpending.go` (the pending authorizations), `oauthauthorize.go`
+  (the authorize request, the pages' handlers, the sign-in), `oauthtoken.go`
+  (the token and revoke endpoints) and `oauthauth.go` (`authenticateMCP`,
+  `authenticateFacade`, `recheckGrant`, `ownerOf`); `grantUsable` and
+  `checkAccount` are in `auth.go`; its tables and calls are `internal/store/oauth.go`.
   Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side
@@ -88,7 +110,10 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/brokertest` — a real broker inside a test, with a controllable
   clock, probes of a session's state and the one polling wait
   (`Eventually`); `WithWebhooks` (webhooks on for the loopback network),
-  `SetWebhook`, `ClearWebhook` and `WithDeliveryBackoff` for webhook tests.
+  `SetWebhook`, `ClearWebhook` and `WithDeliveryBackoff` for webhook tests;
+  `WithOAuth` (the facade on, with the broker's own address as the public
+  URL) and `WithServiceOptions` (a `broker.Option` passed through, such as
+  `broker.WithCIMDClient`).
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`
   (which treats `webhook_active` as final, like a refused token),
   `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
@@ -117,9 +142,19 @@ before changing behaviour. Do not duplicate the protocol here.
   destination policy
   (`PEERBUS_WEBHOOK_ALLOW`),
   the guarded dialer and HTTP client, the sealing of URL and secret
-  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). No network
-  call of its own besides the client it builds.
+  (`PEERBUS_WEBHOOK_KEY`) and the classified errors (`ErrorClass`). The same
+  client makes the broker's fetch of a client metadata document of the OAuth
+  facade: `PublicOnly` (any host name, the dialed address public global
+  unicast only) and `Client.Get` (a `Response` of status, headers and body,
+  `ErrResponseTooLarge` past its limit). No network call of its own besides
+  the client it builds.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
+- `internal/oauthtest` — the one OAuth client for tests of the MCP facade:
+  `Client` (`Discover` from a 401, `Register` or `UseCIMD`, `Authorize` with a
+  `How` of `GitHub`, `Paste` or `Cancel`, `Exchange`, `Refresh`, `Revoke`,
+  `CallMCP`), the options that make a request wrong in one way, and
+  `DocumentServer` for CIMD. It imports `oauth` and `wire` and no broker
+  package; tests only.
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
   the adapter's own notices.
 - `internal/adapter` — the cc and generic modes, the mode registry, the
@@ -147,20 +182,23 @@ before changing behaviour. Do not duplicate the protocol here.
   branches on.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
-Import graph (no cycles): `wire` ← `keys`; `sshsig`, `keys`, `wire` ←
+Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
-`mcp`, `framing`, `trust`, `webhook`, `version` ← `broker`; `framing`, `wire`,
+`mcp`, `framing`, `trust`, `webhook`, `oauth`, `version` ← `broker`; `framing`, `wire`,
 `version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
 `claudeplugin/gen`;
-`mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
-`adapter`; `client`, `framing`, `keys`, `sshsig` ← `cli`; `cli`, `adapter`,
-`broker` ← `cmd/peerbus`; the tests of `cmd/peerbus` (the skills drift test)
+`oauth`, `wire` ← `oauthtest`; `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
+`adapter`; `client`, `framing`, `keys`, `sshsig`, `oauth` ← `cli`; `cli`,
+`adapter`, `broker`, `framing` ← `cmd/peerbus` (`framing` for the grant list
+of `token list`); the tests of `cmd/peerbus` (the skills drift test)
 also import `cli`, `mcp`, `adapter`, `claudeplugin`, `version`, `webhook` and
 `wire`, and the tests of `cli` and `e2e` import `claudeplugin` (for its path
 constants and `ReadManifests`). `sshsig` imports no package of this module.
 `broker` never imports `client`. `mcp` never imports `broker`, so the broker
-can serve it. `mcptest` is imported by tests only.
+can serve it. `mcptest` and `oauthtest` are imported by tests only. `oauth`
+imports `wire` alone (no `framing`: a client name is refused, not rewritten);
+`cli` takes `IsLoopbackHost` and `ValidPort` from it for `login --paste`.
 
 ## Build / test / run
 
@@ -217,7 +255,12 @@ bytes, base64; required with the allowlist, fatal otherwise), `PEERBUS_MCP`
 (on by default; `1`/`true`/`on` or `0`/`false`/`off` in any case, anything
 else is fatal) and `PEERBUS_MCP_ALLOWED_ORIGINS` (the `Origin` values `/mcp`
 accepts; empty refuses any; no CORS preflight is answered, so the list is for
-clients outside a browser). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
+clients outside a browser), `PEERBUS_PUBLIC_URL` (the external base URL: an
+absolute `https` URL, or `http` on a loopback host, no query, fragment or user
+info, path segments plain (no `;`, which a cookie path drops), canonicalized; it is the OAuth issuer, `<it>/mcp` the resource, setting it
+turns the OAuth facade on while the remote MCP is on, anything else is fatal; the
+broker learns its URL from it only) and `PEERBUS_OAUTH_CIMD` (on by default,
+the same switch syntax as `PEERBUS_MCP`; off refuses URL client ids). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
 `PEERBUS_GITHUB_ORG_TOKEN` (`serve` warns when it is unset; a 401, or a 403
 that is no rate limit, of a lookup with the token is a refused token, not
 final, logged at Warn like a final lookup failure). Both providers or neither,
@@ -507,17 +550,72 @@ launcher does.
 - **Login reuse is handled inside the store call** that records the new holder
   (`Login`, `UpsertIdentity`, `SyncStaticTokens`): tokens, sessions, cursors
   and inbox of the former holder are deleted in the same transaction.
-- **A login and its token are one transaction** (`store.Login`, called by
-  `Service.admit` alone). Never record an identity and create its token in two
-  calls: a hand-over between them gives the former holder a token of the new
-  one.
+- **A login and its credential are one transaction** (`store.Login` for a
+  login token and `store.LoginWithCode` for an OAuth authorization code, called
+  by `Service.admit` alone, which takes the credential the login ends with).
+  Never record an identity and create its token or code in two calls: a
+  hand-over between them gives the former holder a credential of the new one.
 - **Every authenticated operation runs under `Service.hold`**, and a hand-over
   (`Service.admit`) waits for all of them. The check of the token that counts
   is the one after the body was read; the one before only refuses early. A
   new entry point of the API (another transport, a new handler) authenticates
   and does its store work under a hold (one per operation; the remote MCP
   takes one per tool call), and holds nothing while it reads a request,
-  writes a reply or makes a network call.
+  writes a reply or makes a network call. A hold of the remote MCP that
+  refuses the caller (`unauthorized`, `forbidden`) is kept on the `mcpBus`
+  (`refused`), and the later calls of the request run nothing. When no hold
+  of the request was granted before it (`held`), nothing changed and
+  `serveMCP` answers the whole request with it (a `401` with the challenge,
+  so a host refreshes and sends it again, or a `403`). After a granted hold,
+  a member may have changed state that a retry must not repeat (a subscribe
+  from the end skips what arrived meanwhile): the request is a `200`, the
+  members that ran keep their replies, and the rest are in-band tool errors.
+  Every change of state of a tool call runs under its hold, or that rule
+  does not hold.
+
+- **Facade tokens have the audience `/mcp`.** `/v2` refuses them
+  (`unauthorized`, a message that names `/mcp`), and `/mcp` takes them and login
+  tokens. Nothing else accepts one.
+- **A code, a grant and its tokens are bound to the account.** They are issued
+  under `admit` or a hold, exchanged and refreshed under the read side of
+  `Service.holders` with the provider and subject checked in the transaction,
+  and deleted on a hand-over. `RevokeTokensOf` and `RevokeTokensFor` revoke the
+  grants and delete the unused codes with the tokens.
+- **`grantUsable` is the one check of a grant outside the token endpoint.**
+  `/mcp` (`authenticateMCP`), `recheck` and the owner of a webhook
+  (`oauth:<grant>` through `ownerOf`) all call it: the facade is on, the grant
+  active and unexpired, its resource the current one, the identity row held by
+  the grant's account under the broker's provider, the pasted parent token
+  alive, the policy admits the login. A lasting refusal is `unauthorized` and
+  a policy deny `forbidden`, as for a login token, and neither revokes
+  anything. A refresh checks the same conditions inside its transaction:
+  `store.Refresh` (the grant live, its resource, `accountHolds`) with
+  `checkAccount`, the part of `grantUsable` that needs the broker, as its
+  check, and the token endpoint exists only while the facade is on. A change
+  to one of them is a change to the other.
+- **A rotated refresh token presented again after the 30 second grace revokes
+  its grant, and a reused code revokes only after its bindings and verifier
+  passed.** A request that is not the client's own (another client id, a wrong
+  verifier) revokes nothing. Every refresh token carries its grant's family
+  secret (`oauth_grants.family` holds its hash), so a rotated token whose row
+  the bound of 10 deleted is still reuse (`prunedRefreshToken`): never bound
+  the rows in a way that forgets a family.
+- **The token and revoke endpoints never read the client table or the CIMD
+  cache.** The code and the grant carry the client id and name, and the check is
+  equality with the request's `client_id`.
+- **No token, code, verifier, `state` or client-chosen string in a log, an audit
+  row or an error, the client id apart.** No code wraps or prints a `url.Parse`
+  or `url.ParseQuery` error of such a value, which quotes its input. Logs name
+  the client id, the login and the grant id, and a redirect URI by scheme and
+  host only. The client id is logged and audited although a metadata document
+  client chose it (its URL, path included): the README says so.
+- **The authorize page redirects only to a matched registered `redirect_uri`.**
+  Before a user action it does so automatically only to a loopback one (an
+  `https` one is an error page with a link), and every form POST answers a
+  same-origin `303`. Nothing else in a request picks a redirect target.
+- **No network call (GitHub, a CIMD fetch) under a hold.** The authorize
+  handlers hold nothing while they call the provider or fetch a document, and
+  the device-flow poll runs on a context a closed tab does not cancel.
 
 - **One push sink per session, held by the hub.** A session has an attached
   stream or an active webhook, never both (`hub.streams`, `hub.webhooks`, both
@@ -609,7 +707,8 @@ launcher does.
   `broker.WithPageBytes` / `brokertest.WithPageBytes`.
 - **Deadlines live in the HTTP layer.** The read deadline of a request body is
   set in `api.ServeHTTP` before the path is looked at, and the write deadline
-  in `api.writeJSON` and, for an event of a stream, in `eventWriter.send`; all
+  in `api.writeReply` (behind `writeJSON` and the pages of the OAuth facade)
+  and, for an event of a stream, in `eventWriter.send`; all
   three scale with size (`transferTimeout`). A handler adds none of its own.
   The client's stream watchdog counts every part of a line that arrives
   (`EventStream.readLine`), or a large record over a slow line looks idle.
@@ -620,17 +719,39 @@ launcher does.
   before the store write until `subscriptionChanged` has told the stream, or
   the stream resends records that were already acked.
 - **A table that joins schema version 2 goes into `schema_added.sql`**, as
-  `CREATE TABLE IF NOT EXISTS`, and starts empty: `store.Open` runs that file
+  `CREATE TABLE IF NOT EXISTS` (or `CREATE INDEX IF NOT EXISTS` on a table of
+  that file), and starts empty: `store.Open` runs that file
   on every database at version 2. A change to an existing table is a
   migration and needs a schema version.
+- **The authorize pages have no script and come from `html/template` only.**
+  Every client-supplied value is escaped by the template (the client name in
+  `<bdi>`, refused when it holds a Cc or Cf character, and also Zl, Zp, U+FFFD
+  or only spaces; a body that is not valid UTF-8 is refused before it is
+  decoded, because `encoding/json` would rewrite it). Pages are kept fresh by `<meta http-equiv="refresh">`, bound to the
+  browser by a cookie and protected by a CSRF field, under a strict
+  `Content-Security-Policy`.
+- **A webhook set through a facade token is owned by the grant**
+  (`token_hash` holds `oauth:<grant id>`, read through `ownerOf` by `WebhookSet`
+  and `loadWebhooks`), so it outlives the hour of an access token. A broker
+  with the facade off leaves it inactive (`inspectWebhook`, reason
+  `oauth_off`), logs it and shows it so.
+- **Broker tests of OAuth use `newTestBroker` with `withOAuth`**, never
+  `brokertest` (an import cycle), and `internal/oauthtest` as the client.
+  `brokertest.WithOAuth()` is for `internal/integration` and other packages.
+  The secret scans split every captured output into the places a secret is meant
+  to be (the code in the done page and the client's redirect, tokens in a
+  successful token answer) and the rest, and allow the intended occurrences only.
 - **Test knobs are unexported or injected, never environment variables.**
   `broker.Config` timing fields, `Service.deliver` (`deliverTiming`: the POST
   timeout, the wait and the jitter of a webhook worker), the stream hooks
   (`streamHooks`: among them `posting`, `webhookWaits`, `webhookStored`,
   `leaving`), `broker.WithDeliveryBackoff`, `broker.WithWebhookResolver`,
+  `broker.WithCIMDClient` (the fetcher of client metadata documents),
   `client.Client.CallTimeout` and `StreamIdle`, `cli.Env.Clock`,
-  `cli.Env.Sleep`, and `cli.Env.Executable` and `cli.Env.LookPath` (the
-  binary path `mcp-config` prints). A test never waits on real
+  `cli.Env.Sleep`, `cli.Env.Executable` and `cli.Env.LookPath` (the
+  binary path `mcp-config` prints), and `cli.Env.LookupIP` and the unexported
+  `cli.Env.pasteTimeout` (the resolver and the bound of a `login --paste`
+  delivery). A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.
@@ -696,6 +817,9 @@ launcher does.
   never with a loop of its own.
 - MCP hosts in tests are `internal/mcptest` (handshake in two steps, every
   wait bounded, a write to a server that has ended fails instead of hanging).
+- OAuth clients in tests are `internal/oauthtest` (every wait bounded by
+  `Client.Timeout`; it drives the authorize pages as a browser does and
+  checks `state` and `iss`). Its errors never hold a code or a token.
 - The real-binary suite is `e2e/` behind `-tags e2e` (`make e2e`). With
   `-race` its `TestMain` builds the binary with the race detector too.
 - A test must be able to fail: when you fix or add one for a behaviour, break

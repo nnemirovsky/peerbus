@@ -37,6 +37,27 @@ const (
 // of the /v2 API: it speaks JSON-RPC, as the Model Context Protocol asks.
 const PathMCP = "/mcp"
 
+// The paths of the OAuth facade of the remote MCP endpoint, which a broker
+// serves only when its public URL is set. They are the paths of the broker,
+// that is, relative to the public URL. PathPRM is the protected resource
+// metadata of PathMCP (RFC 9728) and PathASMetadataPrefix the front of the
+// authorization server metadata (RFC 8414), to which the path of the issuer
+// is appended; both are well-known paths.
+const (
+	PathPRMPrefix            = "/.well-known/oauth-protected-resource"
+	PathPRM                  = PathPRMPrefix + PathMCP
+	PathASMetadataPrefix     = "/.well-known/oauth-authorization-server"
+	PathOAuthRegister        = "/oauth/register"
+	PathOAuthAuthorize       = "/oauth/authorize"
+	PathOAuthAuthorizeGitHub = "/oauth/authorize/github"
+	PathOAuthAuthorizeToken  = "/oauth/authorize/token"
+	PathOAuthAuthorizeCancel = "/oauth/authorize/cancel"
+	PathOAuthAuthorizeWait   = "/oauth/authorize/wait"
+	PathOAuthAuthorizeReturn = "/oauth/authorize/return"
+	PathOAuthToken           = "/oauth/token"
+	PathOAuthRevoke          = "/oauth/revoke"
+)
+
 // The HTTP names the remote MCP endpoint and the webhook deliveries share.
 // HeaderSession carries the session name of a remote MCP request and, on a
 // webhook delivery, the peer name of the session it is for. HeaderDelivery
@@ -481,6 +502,9 @@ const (
 	InactiveKey = "key"
 	// InactiveDestination: the current allowlist refuses the URL.
 	InactiveDestination = "destination"
+	// InactiveOAuthOff: the webhook was set through a token of the OAuth
+	// facade, which is off on this broker now.
+	InactiveOAuthOff = "oauth_off"
 )
 
 // WebhookInfo describes the webhook of a session. URL is shortened: its query

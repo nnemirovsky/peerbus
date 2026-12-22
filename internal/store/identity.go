@@ -108,6 +108,9 @@ type Handover struct {
 	Previous Identity
 	// Tokens is the number of token rows deleted.
 	Tokens int
+	// Grants is the number of OAuth grants that were not revoked and are
+	// deleted with their tokens and the login's authorization codes.
+	Grants int
 	// Sessions are the deleted sessions, ordered by name.
 	Sessions []DeletedSession
 }
@@ -131,6 +134,10 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 	if err != nil {
 		return nil, err
 	}
+	grants, err := deleteOAuthOf(tx, login)
+	if err != nil {
+		return nil, err
+	}
 	sessions, err := deleteSessionsOf(tx, login)
 	if err != nil {
 		return nil, err
@@ -138,7 +145,7 @@ func handOver(tx *sql.Tx, login, provider, subject string) (*Handover, error) {
 	if _, err := tx.Exec(`DELETE FROM identities WHERE login = ?`, login); err != nil {
 		return nil, err
 	}
-	return &Handover{Previous: previous, Tokens: tokens, Sessions: sessions}, nil
+	return &Handover{Previous: previous, Tokens: tokens, Grants: grants, Sessions: sessions}, nil
 }
 
 // UpsertIdentity records a login. A new row gets the store's current time as
@@ -347,61 +354,110 @@ func (s *Store) LookupToken(hash string) (Token, error) {
 	return t, nil
 }
 
-// RevokeToken revokes the token with the given hash, whatever its label.
-// Revoking a token that is already revoked keeps the first revocation time.
+// RevokeToken revokes the token with the given hash, whatever its label, and
+// in the same transaction the OAuth grants that were pasted from it (reason
+// RevokedLogout). Revoking a token that is already revoked keeps the first
+// revocation time. It returns the number of grants it revoked.
 // ErrUnknownToken when the hash has no row.
-func (s *Store) RevokeToken(hash string) error {
+func (s *Store) RevokeToken(hash string) (grants int, err error) {
 	if err := s.ready(); err != nil {
+		return 0, err
+	}
+	now := toNanos(s.now())
+	err = withTx(s.db, func(tx *sql.Tx) error {
+		n, err := execCount(tx, `
+			UPDATE tokens SET revoked = CASE WHEN revoked = 0 THEN ? ELSE revoked END
+			WHERE hash = ?`, now, hash)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrUnknownToken
+		}
+		grants, err = revokeGrantsWhere(tx, RevokedLogout, now, `parent = ?`, hash)
 		return err
+	})
+	if errors.Is(err, ErrUnknownToken) {
+		return 0, err
 	}
-	n, err := execCount(s.db, `
-		UPDATE tokens SET revoked = CASE WHEN revoked = 0 THEN ? ELSE revoked END
-		WHERE hash = ?`, toNanos(s.now()), hash)
 	if err != nil {
-		return fmt.Errorf("revoke token: %w", err)
+		return 0, fmt.Errorf("revoke token: %w", err)
 	}
-	if n == 0 {
-		return ErrUnknownToken
+	return grants, nil
+}
+
+// Revocation reports what RevokeTokensFor and RevokeTokensOf revoked.
+type Revocation struct {
+	// Tokens is the number of login tokens revoked.
+	Tokens int
+	// SkippedStatic is the number of static tokens left alone (RevokeTokensFor
+	// only).
+	SkippedStatic int
+	// Grants is the number of OAuth grants revoked.
+	Grants int
+	// Codes is the number of unused authorization codes deleted.
+	Codes int
+}
+
+// revokeAccount revokes the login's tokens (the static ones left alone), its
+// active grants with the reason, and deletes its unused codes.
+func revokeAccount(tx *sql.Tx, login, reason string, now int64) (Revocation, error) {
+	var r Revocation
+	var err error
+	r.Tokens, err = execCount(tx, `
+		UPDATE tokens SET revoked = ?
+		WHERE login = ? AND revoked = 0 AND label <> ?`, now, login, Static)
+	if err != nil {
+		return Revocation{}, err
 	}
-	return nil
+	if r.Grants, err = revokeGrantsWhere(tx, reason, now, `login = ?`, login); err != nil {
+		return Revocation{}, err
+	}
+	r.Codes, err = execCount(tx, `DELETE FROM oauth_codes WHERE login = ? AND used = 0`, login)
+	return r, err
 }
 
 // RevokeTokensFor revokes every token of login that is not revoked yet,
 // except the ones labelled Static: those follow the static-token
-// configuration. It reports how many tokens it revoked and how many static
-// ones it skipped.
-func (s *Store) RevokeTokensFor(login string) (revoked, skippedStatic int, err error) {
+// configuration. It also revokes the login's OAuth grants (reason
+// RevokedOperator) and deletes its unused authorization codes, and reports
+// the counts, with the number of static tokens it skipped.
+func (s *Store) RevokeTokensFor(login string) (Revocation, error) {
 	if err := s.ready(); err != nil {
-		return 0, 0, err
+		return Revocation{}, err
 	}
-	err = withTx(s.db, func(tx *sql.Tx) error {
+	var r Revocation
+	now := toNanos(s.now())
+	err := withTx(s.db, func(tx *sql.Tx) error {
 		var err error
-		revoked, err = execCount(tx, `
-			UPDATE tokens SET revoked = ?
-			WHERE login = ? AND revoked = 0 AND label <> ?`, toNanos(s.now()), login, Static)
+		r, err = revokeAccount(tx, login, RevokedOperator, now)
 		if err != nil {
 			return err
 		}
 		return tx.QueryRow(`SELECT COUNT(*) FROM tokens WHERE login = ? AND label = ?`,
-			login, Static).Scan(&skippedStatic)
+			login, Static).Scan(&r.SkippedStatic)
 	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("revoke tokens for %q: %w", login, err)
+		return Revocation{}, fmt.Errorf("revoke tokens for %q: %w", login, err)
 	}
-	return revoked, skippedStatic, nil
+	return r, nil
 }
 
 // RevokeTokensOf revokes the tokens of id.Login as RevokeTokensFor does, the
-// static ones left alone, but only while the login is still held by id (the
+// static ones left alone, and its OAuth grants (reason RevokedLeftOrg) and
+// unused codes with them, but only while the login is still held by id (the
 // same provider and subject), checked in the same transaction. A decision
 // taken about one account (a re-check that found it gone) never reaches the
-// next holder of its name. ErrUnknownIdentity when the login has no row or
+// next holder of its name, and a code approved just before it cannot be
+// exchanged after it. ErrUnknownIdentity when the login has no row or
 // another holder; nothing is revoked then.
-func (s *Store) RevokeTokensOf(id Identity) (revoked int, err error) {
+func (s *Store) RevokeTokensOf(id Identity) (Revocation, error) {
 	if err := s.ready(); err != nil {
-		return 0, err
+		return Revocation{}, err
 	}
-	err = withTx(s.db, func(tx *sql.Tx) error {
+	var r Revocation
+	now := toNanos(s.now())
+	err := withTx(s.db, func(tx *sql.Tx) error {
 		var one int
 		err := tx.QueryRow(`SELECT 1 FROM identities WHERE login = ? AND provider = ? AND subject = ?`,
 			id.Login, id.Provider, id.Subject).Scan(&one)
@@ -411,18 +467,16 @@ func (s *Store) RevokeTokensOf(id Identity) (revoked int, err error) {
 		if err != nil {
 			return err
 		}
-		revoked, err = execCount(tx, `
-			UPDATE tokens SET revoked = ?
-			WHERE login = ? AND revoked = 0 AND label <> ?`, toNanos(s.now()), id.Login, Static)
+		r, err = revokeAccount(tx, id.Login, RevokedLeftOrg, now)
 		return err
 	})
 	if errors.Is(err, ErrUnknownIdentity) {
-		return 0, err
+		return Revocation{}, err
 	}
 	if err != nil {
-		return 0, fmt.Errorf("revoke tokens of %q: %w", id.Login, err)
+		return Revocation{}, fmt.Errorf("revoke tokens of %q: %w", id.Login, err)
 	}
-	return revoked, nil
+	return r, nil
 }
 
 // ListTokens returns every token row of login, revoked and expired ones
@@ -466,21 +520,25 @@ func (s *Store) PruneTokens(now time.Time) (int, error) {
 //   - a configured hash that is missing is inserted with the label Static,
 //     and one that is present becomes a live static token of its configured
 //     login again (revoked is cleared);
-//   - a token labelled Static whose hash is not configured is deleted.
+//   - a token labelled Static whose hash is not configured is deleted;
+//   - the OAuth grants pasted from a token that is deleted, or that moves to
+//     another login, are revoked (RevokedParentGone) and the unused codes
+//     pasted from it are deleted, in the same transaction: a grant never
+//     outlives its token, even when the token comes back later.
 //
 // A configured login whose identity row came from another provider changes
 // hands here: the tokens and the sessions of its former holder are deleted
 // before the static row is written. The hand-overs are returned ordered by
 // login.
-func (s *Store) SyncStaticTokens(tokens map[string]string) ([]Handover, error) {
+func (s *Store) SyncStaticTokens(tokens map[string]string) (StaticSync, error) {
 	if err := s.ready(); err != nil {
-		return nil, err
+		return StaticSync{}, err
 	}
 	logins := make([]string, 0, len(tokens))
 	owner := make(map[string]string, len(tokens))
 	for login, hash := range tokens {
 		if login == "" || hash == "" {
-			return nil, fmt.Errorf("sync static tokens: empty login or token hash")
+			return StaticSync{}, fmt.Errorf("sync static tokens: empty login or token hash")
 		}
 		logins = append(logins, login)
 	}
@@ -488,36 +546,75 @@ func (s *Store) SyncStaticTokens(tokens map[string]string) ([]Handover, error) {
 	for _, login := range logins {
 		hash := tokens[login]
 		if other, dup := owner[hash]; dup {
-			return nil, fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
+			return StaticSync{}, fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
 		}
 		owner[hash] = login
 	}
 
 	now := toNanos(s.now())
-	var handovers []Handover
+	var out StaticSync
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		for _, login := range logins {
-			handover, err := syncStaticLogin(tx, login, tokens[login], now)
+			handover, err := syncStaticLogin(tx, login, tokens[login], now, &out.Orphaned)
 			if err != nil {
 				return err
 			}
 			if handover != nil {
-				handovers = append(handovers, *handover)
+				out.Handovers = append(out.Handovers, *handover)
 			}
 		}
-		return deleteUnconfiguredStatic(tx, owner)
+		return deleteUnconfiguredStatic(tx, owner, now, &out.Orphaned)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("sync static tokens: %w", err)
+		return StaticSync{}, fmt.Errorf("sync static tokens: %w", err)
 	}
-	return handovers, nil
+	return out, nil
+}
+
+// StaticSync is what SyncStaticTokens changed besides the configured rows.
+type StaticSync struct {
+	// Handovers are the hand-overs, ordered by login.
+	Handovers []Handover
+	// Orphaned are the grants revoked because the static token they were
+	// pasted from was deleted or moved to another login (reason
+	// RevokedParentGone), as stored.
+	Orphaned []Grant
+}
+
+// orphanPasted revokes the active grants pasted from the login token hash
+// whose login is not keep (all of them for an empty keep) with the reason
+// RevokedParentGone, appends them to orphaned, and deletes the unused codes
+// pasted from it that are not keep's.
+func orphanPasted(tx *sql.Tx, hash, keep string, now int64, orphaned *[]Grant) error {
+	ids, err := queryStrings(tx, `
+		SELECT id FROM oauth_grants WHERE revoked = 0 AND parent = ? AND login <> ?
+		ORDER BY created ASC, rowid ASC`, hash, keep)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := revokeGrant(tx, id, RevokedParentGone, now); err != nil {
+			return err
+		}
+		g, err := getGrant(tx, id)
+		if err != nil {
+			return err
+		}
+		*orphaned = append(*orphaned, g)
+	}
+	_, err = tx.Exec(`DELETE FROM oauth_codes WHERE parent = ? AND login <> ? AND used = 0`, hash, keep)
+	return err
 }
 
 // syncStaticLogin writes the identity row and the token row of one configured
 // login, after taking the login over from a holder another provider admitted.
-func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, error) {
+// A hash that belonged to another login orphans what was pasted from it.
+func syncStaticLogin(tx *sql.Tx, login, hash string, now int64, orphaned *[]Grant) (*Handover, error) {
 	handover, err := handOver(tx, login, Static, login)
 	if err != nil {
+		return nil, err
+	}
+	if err := orphanPasted(tx, hash, login, now, orphaned); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`
@@ -540,8 +637,8 @@ func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, erro
 }
 
 // deleteUnconfiguredStatic deletes the static tokens whose hash is not a key
-// of configured.
-func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
+// of configured, and orphans what was pasted from them.
+func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string, now int64, orphaned *[]Grant) error {
 	hashes, err := queryStrings(tx, `SELECT hash FROM tokens WHERE label = ?`, Static)
 	if err != nil {
 		return err
@@ -551,6 +648,9 @@ func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
 			continue
 		}
 		if _, err := tx.Exec(`DELETE FROM tokens WHERE hash = ?`, hash); err != nil {
+			return err
+		}
+		if err := orphanPasted(tx, hash, "", now, orphaned); err != nil {
 			return err
 		}
 	}

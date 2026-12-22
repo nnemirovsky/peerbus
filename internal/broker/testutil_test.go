@@ -111,8 +111,8 @@ type testBroker struct {
 	gh *githubfake.Server
 	// tokens holds the token of every static login.
 	tokens map[string]string
-	// handovers is what SyncStaticTokens reported when the broker was built.
-	handovers []store.Handover
+	// staticSync is what SyncStaticTokens reported when the broker was built.
+	staticSync store.StaticSync
 
 	dbPath    string
 	closeOnce sync.Once
@@ -128,6 +128,9 @@ type brokerOptions struct {
 	noAudit  bool
 	config   Config
 	options  []Option
+	// oauth is set by withOAuth: the public URL, "" for the address of the
+	// test server itself.
+	oauth *string
 }
 
 type brokerOption func(*brokerOptions)
@@ -166,6 +169,15 @@ func withProvider(p identity.Provider) brokerOption {
 // withConfig edits the configuration before the service is built.
 func withConfig(edit func(*Config)) brokerOption {
 	return func(o *brokerOptions) { edit(&o.config) }
+}
+
+// withOAuth turns the OAuth facade on with the given public URL. An empty URL
+// means the address of the test server itself: the server is created first,
+// its listener's address becomes the public URL, the service is built and
+// the server is started. The URL is the one of the Config, so a test that
+// passes another one gets a facade whose issuer is not the server's address.
+func withOAuth(publicURL string) brokerOption {
+	return func(o *brokerOptions) { o.oauth = &publicURL }
 }
 
 // withoutAudit builds the service without an audit appender.
@@ -242,7 +254,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 			tb.tokens[login] = staticToken(login)
 		}
 		static := identity.NewStatic(tb.tokens)
-		tb.handovers, err = st.SyncStaticTokens(static.Hashes())
+		tb.staticSync, err = st.SyncStaticTokens(static.Hashes())
 		if err != nil {
 			t.Fatalf("SyncStaticTokens: %v", err)
 		}
@@ -260,12 +272,29 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 		// The keys of an account come from the fake, never from github.com.
 		o.config.GitHubAPIURL = tb.gh.URL()
 	}
+	var srv *httptest.Server
+	if o.oauth != nil {
+		o.config.PublicURL = *o.oauth
+		if o.config.PublicURL == "" {
+			srv = httptest.NewUnstartedServer(nil)
+			o.config.PublicURL = "http://" + srv.Listener.Addr().String()
+		}
+	}
 	tb.svc, err = NewService(o.config, st, provider, appender,
 		append([]Option{WithClock(tb.clock.Now), WithLogger(tb.log.logger())}, o.options...)...)
 	if err != nil {
+		if srv != nil {
+			srv.Close()
+		}
 		t.Fatalf("NewService: %v", err)
 	}
-	tb.srv = httptest.NewServer(tb.svc.Handler())
+	tb.svc.AuditStaticSync(tb.staticSync)
+	if srv == nil {
+		srv = httptest.NewUnstartedServer(nil)
+	}
+	srv.Config.Handler = tb.svc.Handler()
+	srv.Start()
+	tb.srv = srv
 	return tb
 }
 

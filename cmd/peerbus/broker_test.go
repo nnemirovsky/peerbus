@@ -46,7 +46,7 @@ var brokerEnv = []string{
 	broker.EnvGitHubOrgToken, broker.EnvGitHubRecheck, broker.EnvGitHubURL, broker.EnvGitHubAPIURL,
 	broker.EnvTokenTTL, broker.EnvRetention, broker.EnvSessionTTL, broker.EnvRateLimit,
 	broker.EnvRateWindow, broker.EnvMaxMessageBytes, broker.EnvLegacyTokens, cli.EnvHMACSecret,
-	broker.EnvStaticKeys, broker.EnvRequireSigned,
+	broker.EnvStaticKeys, broker.EnvRequireSigned, broker.EnvMCP, broker.EnvPublicURL, broker.EnvOAuthCIMD,
 }
 
 // setBrokerEnv clears the broker's variables and sets the given ones, until
@@ -488,6 +488,36 @@ func TestAssembledBroker_StaticOnFreshDatabase(t *testing.T) {
 	}
 	if strings.Contains(log.String(), staticToken("alice")) {
 		t.Errorf("the log holds a token:\n%s", log.String())
+	}
+}
+
+// TestAssembledBroker_OAuthLogLine: the start says whether the OAuth facade
+// is on, with the issuer, or off, with the reason.
+func TestAssembledBroker_OAuthLogLine(t *testing.T) {
+	tokens := "alice:" + staticToken("alice")
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		want []string
+	}{
+		"on":            {map[string]string{broker.EnvPublicURL: "https://broker.example/"}, []string{`msg="oauth on"`, "issuer=https://broker.example"}},
+		"no public url": {nil, []string{`msg="oauth off"`, `reason="no ` + broker.EnvPublicURL + `"`}},
+		"mcp off": {
+			map[string]string{broker.EnvPublicURL: "https://broker.example", broker.EnvMCP: "off"},
+			[]string{`msg="oauth off"`, "the remote MCP is off"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{broker.EnvStaticTokens: tokens}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			_, log := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"), env)
+			for _, want := range tc.want {
+				if !strings.Contains(log.String(), want) {
+					t.Errorf("the log lacks %q:\n%s", want, log.String())
+				}
+			}
+		})
 	}
 }
 

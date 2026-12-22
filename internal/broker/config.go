@@ -10,6 +10,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/keys"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -40,6 +41,8 @@ const (
 	EnvWebhookKey         = "PEERBUS_WEBHOOK_KEY"
 	EnvMCP                = "PEERBUS_MCP"
 	EnvMCPAllowedOrigins  = "PEERBUS_MCP_ALLOWED_ORIGINS"
+	EnvPublicURL          = "PEERBUS_PUBLIC_URL"
+	EnvOAuthCIMD          = "PEERBUS_OAUTH_CIMD"
 )
 
 // EnvLegacyTokens is the v1 name of the static-token list. A broker that
@@ -162,6 +165,16 @@ type Config struct {
 	// request without an Origin header is always fine; with this list empty,
 	// one that has an Origin is refused.
 	MCPAllowedOrigins []string
+	// PublicURL is the external base URL of the broker, which is its OAuth
+	// issuer (<PublicURL>/mcp is the protected resource). Set, it turns the
+	// OAuth facade of the remote MCP on, as long as the remote MCP is on:
+	// see OAuthEnabled. LoadConfig and NewService refuse a value that
+	// oauth.ValidPublicURL refuses and use it in its one form.
+	PublicURL string
+	// DisableOAuthCIMD makes the facade refuse client ids that are URLs
+	// (client ID metadata documents) and say so in its metadata. The zero
+	// value serves them; PEERBUS_OAUTH_CIMD=0 sets this.
+	DisableOAuthCIMD bool
 
 	// keepAlive, sweepInterval, writeTimeout, readTimeout and pageBytes are
 	// knobs for tests, fixed in a real broker: the time between two
@@ -198,6 +211,9 @@ func LoadConfig(base Config) (Config, error) {
 	if err := loadMCP(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := loadOAuth(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurations(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -207,6 +223,10 @@ func LoadConfig(base Config) (Config, error) {
 
 	cfg = cfg.withDefaults()
 	if err := cfg.checkLimits(); err != nil {
+		return Config{}, err
+	}
+	cfg, err := cfg.withPublicURL()
+	if err != nil {
 		return Config{}, err
 	}
 	if err := cfg.checkProvider(); err != nil {
@@ -283,6 +303,54 @@ func loadMCP(c *Config) error {
 	}
 	c.DisableMCP = !on
 	return nil
+}
+
+// loadOAuth replaces the public URL and the client metadata document switch
+// of c with their variables, when they are set and not empty.
+func loadOAuth(c *Config) error {
+	if s := os.Getenv(EnvPublicURL); s != "" {
+		c.PublicURL = s
+	}
+	s := os.Getenv(EnvOAuthCIMD)
+	if s == "" {
+		return nil
+	}
+	on, err := ParseSwitch(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvOAuthCIMD, err)
+	}
+	c.DisableOAuthCIMD = !on
+	return nil
+}
+
+// withPublicURL returns c with its public URL in its one form, or an error
+// that names the variable (and not the value) when the URL cannot be used.
+func (c Config) withPublicURL() (Config, error) {
+	if c.PublicURL == "" {
+		return c, nil
+	}
+	u, err := oauth.ValidPublicURL(c.PublicURL)
+	if err != nil {
+		return c, fmt.Errorf("broker config: %s: %w", EnvPublicURL, err)
+	}
+	c.PublicURL = u
+	return c, nil
+}
+
+// OAuthEnabled reports whether the OAuth facade is on: the public URL is set
+// and the remote MCP is on. The facade serves nothing else, so a public URL
+// with the remote MCP off switches it off without an error.
+func (c Config) OAuthEnabled() bool { return c.PublicURL != "" && !c.DisableMCP }
+
+// OAuthOffReason says why the facade is off, and is empty when it is on.
+func (c Config) OAuthOffReason() string {
+	switch {
+	case c.OAuthEnabled():
+		return ""
+	case c.PublicURL == "":
+		return "no " + EnvPublicURL
+	}
+	return "the remote MCP is off (" + EnvMCP + ")"
 }
 
 // ParseSwitch parses an on/off value: 1, true or on, and 0, false or off, in
