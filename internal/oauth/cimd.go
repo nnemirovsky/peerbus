@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,12 +35,20 @@ var (
 	ErrDocumentAuthMethod = errors.New("the document asks for client authentication: the broker takes public clients only")
 )
 
+// cimdClientIDShape is the outline of a client id that names a metadata
+// document: https, an authority with no user info and no port, then a path,
+// and no query or fragment. ValidCIMDClientID checks the parts in detail. The
+// broker fetches this address, so its form is checked by a pattern before
+// anything else: a match on the address is what code scanning takes as the
+// check of a fetched URL.
+var cimdClientIDShape = regexp.MustCompile(`^https://[^/?#@:]+/[^?#]*$`)
+
 // ValidCIMDClientID reports whether id is a client id that names a metadata
 // document: an https URL of at most 512 bytes with a path, no explicit port,
 // no dot segment in the path, no query, no fragment and no user info, and
 // nothing but RFC 3986 characters.
 func ValidCIMDClientID(id string) bool {
-	if len(id) > MaxClientIDBytes || !strings.HasPrefix(id, "https://") || !uriChars(id) || strings.ContainsAny(id, "#?") {
+	if len(id) > MaxClientIDBytes || !cimdClientIDShape.MatchString(id) || !uriChars(id) {
 		return false
 	}
 	u, err := url.Parse(id)
