@@ -10,7 +10,7 @@
       "source": {
         "source": "github",
         "repo": "nnemirovsky/peerbus",
-        "ref": "v0.4.0"
+        "ref": "v0.5.0"
       },
       "description": "Durable message bus for agents: the peerbus MCP server (channel push or drain) and skills to send, receive, sign and set it up"
     }
