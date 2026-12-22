@@ -397,19 +397,32 @@ func (o *OIDC) tokenRequest(ctx context.Context, form url.Values) (*oidc.TokenAn
 	return answer, err
 }
 
-// tokenRequestRotated is tokenRequest that also returns the refresh token of
-// a 200 answer, which it has even when the answer is refused: the issuer may
-// have rotated the token presented, and the old one is then spent.
-func (o *OIDC) tokenRequestRotated(ctx context.Context, form url.Values) (*oidc.TokenAnswer, string, error) {
+// tokenReply is what tokenRequestRotated read of a 200 answer, whether or not
+// the answer is a usable grant.
+type tokenReply struct {
+	// ok is set when the answer is a 200 that is a JSON object
+	// (oidc.RotatedRefreshToken): the issuer's own answer.
+	ok bool
+	// rotated is the refresh token of that answer, "" when it holds none.
+	rotated string
+}
+
+// tokenRequestRotated is tokenRequest that also returns what it read of a
+// 200 answer, which it has even when the answer is refused: the issuer may
+// have rotated the token presented, and the old one is then spent. A reply
+// over the bound is no answer read.
+func (o *OIDC) tokenRequestRotated(ctx context.Context, form url.Values) (*oidc.TokenAnswer, tokenReply, error) {
 	status, body, err := o.postForm(ctx, o.disco.TokenEndpoint, form, oidc.MaxTokenAnswerBytes)
 	if errors.Is(err, errTooLarge) {
-		return nil, "", oidc.ErrTokenAnswer
+		return nil, tokenReply{}, oidc.ErrTokenAnswer
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, tokenReply{}, err
 	}
 	answer, err := oidc.ParseTokenAnswer(status, body)
-	return answer, oidc.RotatedRefreshToken(status, body), err
+	var reply tokenReply
+	reply.rotated, reply.ok = oidc.RotatedRefreshToken(status, body)
+	return answer, reply, err
 }
 
 // Start asks the issuer for a device code and returns the code the user has
@@ -821,18 +834,19 @@ func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string)
 //     Revoke, ReasonAccountChanged.
 //
 // The refresh token of any 200 answer is in Rotated, whatever the verdict,
-// also when the answer is no usable grant (oidc.RotatedRefreshToken).
+// also when the answer is no usable grant (oidc.RotatedRefreshToken), and
+// Answered is set for any 200 that is a JSON object.
 func (o *OIDC) CheckRefresh(ctx context.Context, id Identity, refreshToken string) RefreshResult {
 	if id.Provider != ProviderOIDC || !strings.HasPrefix(id.Subject, o.issuer+"#") {
 		return RefreshResult{Err: ErrForeign}
 	}
-	answer, next, err := o.tokenRequestRotated(ctx, url.Values{
+	answer, reply, err := o.tokenRequestRotated(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
 	})
 	var rotated *Upstream
-	if next != "" {
-		rotated = &Upstream{RefreshToken: next}
+	if reply.rotated != "" {
+		rotated = &Upstream{RefreshToken: reply.rotated}
 	}
 	if err != nil {
 		var te *transportError
@@ -845,10 +859,11 @@ func (o *OIDC) CheckRefresh(ctx context.Context, id Identity, refreshToken strin
 			return RefreshResult{Verdict: Revoke, Reason: ReasonIssuerRefused}
 		}
 		// A 200 that is no usable grant still carries the rotated token.
-		return RefreshResult{Err: o.refused("refresh", err), Rotated: rotated}
+		return RefreshResult{Err: o.refused("refresh", err), Rotated: rotated, Answered: reply.ok}
 	}
 	result := o.judgeRefresh(ctx, id, answer)
 	result.Rotated = rotated
+	result.Answered = true
 	return result
 }
 

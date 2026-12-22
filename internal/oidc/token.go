@@ -149,21 +149,22 @@ func ParseTokenAnswer(status int, body []byte) (*TokenAnswer, error) {
 // RotatedRefreshToken returns the refresh_token member of a 200 answer of a
 // token endpoint whatever else the answer holds, so that a grant
 // ParseTokenAnswer refuses still gives up the token the issuer may have
-// rotated to: the one presented is then already spent. It is "" when the
-// status is not 200, the body is no JSON object of at most
-// MaxTokenAnswerBytes, or the member is absent, empty, not a string or over
-// MaxRefreshTokenBytes.
-func RotatedRefreshToken(status int, body []byte) string {
+// rotated to: the one presented is then already spent. answered is set when
+// the answer is a 200 whose body is a JSON object of at most
+// MaxTokenAnswerBytes, the issuer's own answer to the token presented. token
+// is "" when answered is not set, or the member is absent, empty, not a
+// string or over MaxRefreshTokenBytes.
+func RotatedRefreshToken(status int, body []byte) (token string, answered bool) {
 	if status != 200 || len(body) > MaxTokenAnswerBytes {
-		return ""
+		return "", false
 	}
 	obj, err := parseObject(body)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	token, _, ok := obj.str("refresh_token")
 	if !ok || len(token) > MaxRefreshTokenBytes {
-		return ""
+		return "", true
 	}
-	return token
+	return token, true
 }

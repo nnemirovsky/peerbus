@@ -436,8 +436,9 @@ func (r *recheckRound) warn(log *slog.Logger, host string) {
 //     for the stall limit.
 //   - Undecided: nothing is revoked and a warning says so once per round and
 //     kind. The rotated token of any 200 answer is stored all the same, with
-//     the stored via and check time, because the issuer spent the old one. A
-//     request that got no answer marks the row unanswered.
+//     the stored via and check time, because the issuer spent the old one,
+//     and any 200 clears the unanswered mark. A request that got no answer
+//     marks the row unanswered.
 //
 // The error joins the failures of the store.
 func (s *Service) RecheckRefresh(ctx context.Context) error {
@@ -514,7 +515,11 @@ func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, resul
 	}
 	var err error
 	switch {
-	case result.Rotated != nil:
+	case result.Rotated != nil || result.Answered:
+		// A 200 that decides nothing still stores the token it rotated to and
+		// clears unanswered: the token the row then holds is the live one, so
+		// a later invalid_grant is the issuer's word again. It revokes
+		// nothing.
 		err = s.storeRotation(id, row, result.Rotated, store.RefreshUpdate{State: store.RefreshNormal})
 	case result.NoAnswer:
 		err = s.storeRotation(id, row, nil, store.RefreshUpdate{State: store.RefreshUnanswered})

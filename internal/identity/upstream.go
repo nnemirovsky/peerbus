@@ -120,6 +120,11 @@ type RefreshResult struct {
 	// NoAnswer is set when the request was sent and no answer came (a network
 	// error or a timeout): the issuer may have rotated the token.
 	NoAnswer bool
+	// Answered is set when the answer is a 200 that is a JSON object, the
+	// issuer's own answer, with any verdict: the refresh token it carried, or
+	// the one presented when it carried none, is the live one, so an earlier
+	// request that got no answer no longer matters.
+	Answered bool
 	// Err says why an Undecided decided nothing. It never quotes a reply.
 	Err error
 }

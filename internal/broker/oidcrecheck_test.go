@@ -387,6 +387,38 @@ func TestRecheck_LostAnswerWithoutRotationIsClearedByTheNext200(t *testing.T) {
 	tb.wantKept(t, "alice", token)
 }
 
+// TestRecheck_UndecidedAnswerClearsTheLostAnswer: a 200 that decides nothing
+// and carries no rotated token still is the issuer's answer, so it clears
+// unanswered and revokes nothing; an invalid_grant after it then revokes as
+// issuer_refused at once instead of stalling the row for the stall limit.
+func TestRecheck_UndecidedAnswerClearsTheLostAnswer(t *testing.T) {
+	tb := recheckBroker(t, []oidcfake.Option{oidcfake.WithoutUserinfo()})
+	token := tb.oidcToken(t, "alice")
+	tb.clock.Advance(time.Minute)
+	tb.idp.DropNextAnswer()
+	tb.recheckRefresh(t)
+	if got := tb.refreshOf(t, "alice").State; got != store.RefreshUnanswered {
+		t.Fatalf("state = %q, want unanswered", got)
+	}
+	auditBefore := len(tb.auditEvents(t))
+
+	tb.clock.Advance(time.Minute)
+	tb.idp.NextIDToken(func(c *oidcfake.Claims, _ *oidcfake.Header) { delete(*c, "groups") })
+	tb.recheckRefresh(t)
+	if row := tb.refreshOf(t, "alice"); row.State != store.RefreshNormal || !row.StateAt.IsZero() {
+		t.Fatalf("row after an undecided 200 = %+v, want the normal state", row)
+	}
+	tb.wantKept(t, "alice", token)
+	if got := tb.auditAfter(t, auditBefore); len(got) != 0 {
+		t.Fatalf("an undecided answer wrote %v", got)
+	}
+
+	tb.idp.Disable("sub-alice")
+	tb.clock.Advance(time.Minute)
+	tb.recheckRefresh(t)
+	tb.wantRevoked(t, "alice", token, "issuer_refused", auditBefore)
+}
+
 // TestRecheck_IssuerRefusedReleasesNoName: a refusal of the token on a row
 // that was answered revokes (issuer_refused) and keeps the name held.
 func TestRecheck_IssuerRefusedReleasesNoName(t *testing.T) {

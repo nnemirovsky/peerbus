@@ -1040,7 +1040,7 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 	t.Run("confirmed without rotation carries no token", func(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy())
 		res := ot.check(t, id)
-		if res.Verdict != Confirmed || res.Rotated != nil {
+		if res.Verdict != Confirmed || res.Rotated != nil || !res.Answered {
 			t.Fatalf("result %+v", res)
 		}
 	})
@@ -1074,7 +1074,7 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 			ot, id := refreshFixture(t, usersPolicy())
 			ot.fake.Outage(status)
 			res := ot.check(t, id)
-			if res.Verdict != Undecided || res.NoAnswer || res.Err == nil || res.Rotated != nil {
+			if res.Verdict != Undecided || res.NoAnswer || res.Err == nil || res.Rotated != nil || res.Answered {
 				t.Fatalf("result %+v", res)
 			}
 			ot.fake.Heal()
@@ -1086,14 +1086,15 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 	t.Run("invalid_client", func(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy())
 		ot.fake.NextTokenAnswer(401, `{"error":"invalid_client"}`)
-		if res := ot.check(t, id); res.Verdict != Undecided || res.Err == nil || !strings.Contains(res.Err.Error(), "invalid_client") {
+		if res := ot.check(t, id); res.Verdict != Undecided || res.Err == nil || !strings.Contains(res.Err.Error(), "invalid_client") || res.Answered {
 			t.Fatalf("result %+v", res)
 		}
 	})
 	t.Run("an answer that is no JSON", func(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy())
 		ot.fake.NextTokenAnswer(200, `<html>maintenance</html>`)
-		if res := ot.check(t, id); res.Verdict != Undecided || res.NoAnswer {
+		// A page in front of the issuer is not its answer.
+		if res := ot.check(t, id); res.Verdict != Undecided || res.NoAnswer || res.Answered {
 			t.Fatalf("result %+v", res)
 		}
 	})
@@ -1150,11 +1151,19 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 			t.Fatalf("result %+v", res)
 		}
 	})
+	t.Run("an absent claim without rotation is an answer that decides nothing", func(t *testing.T) {
+		ot, id := refreshFixture(t, groupPolicy, oidcfake.WithoutUserinfo())
+		ot.fake.NextIDToken(func(c *oidcfake.Claims, _ *oidcfake.Header) { delete(*c, "groups") })
+		res := ot.check(t, id)
+		if res.Verdict != Undecided || res.Err == nil || res.NoAnswer || res.Rotated != nil || !res.Answered {
+			t.Fatalf("result %+v", res)
+		}
+	})
 	t.Run("an ID token that fails validation still carries the rotated token", func(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy(), oidcfake.WithRefreshRotation())
 		ot.fake.NextIDToken(func(c *oidcfake.Claims, _ *oidcfake.Header) { (*c)["aud"] = "someone-else" })
 		res := ot.check(t, id)
-		if res.Verdict != Undecided || !errors.Is(res.Err, oidc.ErrTokenAudience) || res.Rotated == nil {
+		if res.Verdict != Undecided || !errors.Is(res.Err, oidc.ErrTokenAudience) || res.Rotated == nil || !res.Answered {
 			t.Fatalf("result %+v", res)
 		}
 	})
@@ -1172,7 +1181,7 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 			ot.fake.NextGrant(edit)
 			res := ot.check(t, id)
 			if res.Verdict != Undecided || res.NoAnswer || !errors.Is(res.Err, oidc.ErrTokenAnswer) ||
-				res.Rotated == nil || res.Rotated.RefreshToken == id.Upstream.RefreshToken {
+				res.Rotated == nil || res.Rotated.RefreshToken == id.Upstream.RefreshToken || !res.Answered {
 				t.Fatalf("result %+v", res)
 			}
 			if res := ot.o.CheckRefresh(testContext(t), id, res.Rotated.RefreshToken); res.Verdict != Confirmed {
@@ -1187,7 +1196,7 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy(), oidcfake.WithRefreshRotation())
 		ot.fake.DropNextAnswer()
 		res := ot.check(t, id)
-		if res.Verdict != Undecided || !res.NoAnswer || res.Err == nil {
+		if res.Verdict != Undecided || !res.NoAnswer || res.Err == nil || res.Answered {
 			t.Fatalf("result %+v", res)
 		}
 		// The issuer rotated the token meanwhile: the old one is dead.
