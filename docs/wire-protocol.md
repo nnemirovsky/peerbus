@@ -1668,8 +1668,10 @@ the path is `not_found`).
   state, and sending the batch again would repeat it (a `bus_subscribe` with
   `from` placed again at a later head skips what arrived meanwhile): the batch
   is a `200`, the members that ran keep their replies, and the refused member
-  and each member after it are an in-band tool error (`isError`, the text
-  starting with `unauthorized` or `forbidden`) that ran nothing. The host's
+  and each later `tools/call` that reaches the bus are an in-band tool error
+  (`isError`, the text starting with `unauthorized` or `forbidden`) that ran
+  nothing; a later `ping`, `tools/list` or `initialize` is answered as usual,
+  and a malformed call keeps its own validation error. The host's
   next request meets the check before the body and gets the `401` or `403`.
   `/v2` refuses a facade token. An `Origin`
   header is refused (`403`) unless it is listed in `PEERBUS_MCP_ALLOWED_ORIGINS`
