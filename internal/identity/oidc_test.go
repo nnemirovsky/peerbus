@@ -872,6 +872,33 @@ func TestOIDCClientAuthentication(t *testing.T) {
 	}
 }
 
+// TestOIDCDeviceClientID: the device authorization request names the client in
+// its form under every client authentication, because an issuer may not take
+// the id from a Basic header there.
+func TestOIDCDeviceClientID(t *testing.T) {
+	secret := strings.Repeat("s3", 12)
+	for _, tc := range []struct {
+		name string
+		opts []oidcfake.Option
+		auth string
+	}{
+		{"public", nil, "none"},
+		{"basic", []oidcfake.Option{oidcfake.WithClientSecret(secret)}, "basic"},
+		{"post", []oidcfake.Option{
+			oidcfake.WithClientSecret(secret),
+			oidcfake.WithAuthMethods("client_secret_post"),
+		}, "post"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ot := newOIDCTest(t, usersPolicy(), append(tc.opts, oidcfake.WithDeviceClientIDRequired()), nil)
+			ot.mustLogin(t, "sub-alice")
+			if got := ot.fake.LastClientAuth(); got != tc.auth {
+				t.Fatalf("client authentication %q, want %q", got, tc.auth)
+			}
+		})
+	}
+}
+
 func TestOIDCKeyRotation(t *testing.T) {
 	ot := newOIDCTest(t, usersPolicy(), nil, nil)
 	ot.mustLogin(t, "sub-alice")

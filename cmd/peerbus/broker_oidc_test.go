@@ -118,15 +118,17 @@ func TestAssembledBroker_OIDCStartLog(t *testing.T) {
 func TestAssembledBroker_OIDCWarnings(t *testing.T) {
 	t.Run("the issuer lists no offline_access", func(t *testing.T) {
 		fake := oidcfake.New(t, oidcfake.WithScopesSupported("openid", "profile", "email"))
-		_, log := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"), oidcEnv(fake, nil))
+		_, log := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"),
+			oidcEnv(fake, map[string]string{broker.EnvPublicURL: "https://broker.example"}))
 		if !strings.Contains(log.String(), "lacks offline_access") {
 			t.Errorf("no warning:\n%s", log.String())
 		}
 	})
-	t.Run("not with the auth params set or the re-check off", func(t *testing.T) {
+	t.Run("not without a browser login, with the auth params set or the re-check off", func(t *testing.T) {
 		for _, extra := range []map[string]string{
-			{broker.EnvOIDCAuthParams: "access_type=offline"},
-			{broker.EnvOIDCRecheck: "off", broker.EnvTokenTTL: "1h"},
+			nil,
+			{broker.EnvPublicURL: "https://broker.example", broker.EnvOIDCAuthParams: "access_type=offline"},
+			{broker.EnvPublicURL: "https://broker.example", broker.EnvOIDCRecheck: "off", broker.EnvTokenTTL: "1h"},
 		} {
 			fake := oidcfake.New(t, oidcfake.WithScopesSupported("openid", "profile", "email"))
 			_, log := assemble(t, filepath.Join(t.TempDir(), "peerbus.db"), oidcEnv(fake, extra))
