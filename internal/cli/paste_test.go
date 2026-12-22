@@ -121,6 +121,9 @@ func TestPasteDeliversTheRedirect(t *testing.T) {
 		{"error response", "127.0.0.1", "/cb?error=access_denied&state=x"},
 		{"localhost", "localhost", "/callback?code=abc&state=s"},
 		{"path with escapes", "127.0.0.1", "/a%2Fb/c?code=x%3Dy&z=%E2%9C%93"},
+		// A registered query the broker kept byte for byte: a pair Go's
+		// query parser refuses does not hide the code the broker added.
+		{"a registered query with a semicolon", "127.0.0.1", "/callback?tenant=a;b&code=abc&state=s"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

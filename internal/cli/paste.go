@@ -119,6 +119,9 @@ func (a *app) readLine(ctx context.Context, limit int) (string, error) {
 // signInAddress reports whether line is the final redirect URL of an
 // authorize page: an http URL on 127.0.0.1, [::1] or localhost with an
 // explicit port and a query that holds code or error. It returns the URL.
+// The query is the client's registered one (any bytes a registration takes,
+// a ";" among them) with the broker's parameters after it, so a pair that
+// url.ParseQuery refuses is skipped, not taken for the whole query.
 func signInAddress(line string) (*url.URL, bool) {
 	if !strings.Contains(line, "://") {
 		return nil, false
@@ -130,8 +133,8 @@ func signInAddress(line string) (*url.URL, bool) {
 	if !oauth.IsLoopbackHost(strings.ToLower(u.Hostname())) || !oauth.ValidPort(u.Port()) {
 		return nil, false
 	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil || (!q.Has(oauth.ParamCode) && !q.Has(oauth.ParamError)) {
+	q, _ := url.ParseQuery(u.RawQuery) // the pairs that parse are kept; the error is dropped
+	if !q.Has(oauth.ParamCode) && !q.Has(oauth.ParamError) {
 		return nil, false
 	}
 	return u, true
