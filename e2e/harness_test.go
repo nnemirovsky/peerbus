@@ -25,6 +25,7 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity/githubfake"
+	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -314,6 +315,10 @@ type brokerConfig struct {
 	// oauth turns the OAuth facade on: the public URL is the broker's own
 	// address, known only once a free port was picked.
 	oauth bool
+	// addr is the address to listen on, when a test needs it before the
+	// broker starts (an issuer that must know the callback). Empty picks a
+	// free one.
+	addr string
 }
 
 // brokerOption changes a brokerConfig.
@@ -346,6 +351,28 @@ func withGitHub(gh *githubfake.Server) brokerOption {
 	}
 }
 
+// oidcKey is the PEERBUS_OIDC_KEY of the brokers of these tests, built here so
+// that no literal key stands in the source.
+func oidcKey() string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x2b}, 32))
+}
+
+// withOIDC selects the oidc provider, pointed at the fake issuer, for the
+// members of the group eng, with the refresh tokens sealed by a key built here.
+func withOIDC(idp *oidcfake.Server) brokerOption {
+	return func(c *brokerConfig) {
+		c.env = append(c.env,
+			"PEERBUS_OIDC_ISSUER="+idp.URL(),
+			"PEERBUS_OIDC_CLIENT_ID="+idp.ClientID(),
+			"PEERBUS_OIDC_ALLOWED_GROUPS=eng",
+			"PEERBUS_OIDC_KEY="+oidcKey(),
+		)
+		if secret := idp.ClientSecret(); secret != "" {
+			c.env = append(c.env, "PEERBUS_OIDC_CLIENT_SECRET="+secret)
+		}
+	}
+}
+
 // withEnv adds one environment variable to the broker.
 func withEnv(key, value string) brokerOption {
 	return func(c *brokerConfig) { c.env = append(c.env, key+"="+value) }
@@ -355,6 +382,11 @@ func withEnv(key, value string) brokerOption {
 // the broker as its public URL.
 func withOAuth() brokerOption {
 	return func(c *brokerConfig) { c.oauth = true }
+}
+
+// withAddr makes the broker listen on a loopback address the test picked.
+func withAddr(addr string) brokerOption {
+	return func(c *brokerConfig) { c.addr = addr }
 }
 
 // withDB makes the broker use an existing database path.
@@ -397,7 +429,10 @@ func startBroker(t testing.TB, opts ...brokerOption) *broker {
 	if cfg.db == "" {
 		cfg.db = filepath.Join(t.TempDir(), "peerbus.db")
 	}
-	addr := freeAddr(t)
+	addr := cfg.addr
+	if addr == "" {
+		addr = freeAddr(t)
+	}
 	if cfg.oauth {
 		cfg.env = append(cfg.env, "PEERBUS_PUBLIC_URL=http://"+addr)
 	}
@@ -588,6 +623,18 @@ func (u *user) loginGitHub(gh *githubfake.Server, ghLogin string) result {
 	p := start(u.t, "peerbus login ("+ghLogin+")", u.spec("login", "--url", u.b.url))
 	code := p.waitOutput(regexp.MustCompile(`enter the code (\S+)`), true)[1]
 	gh.Approve(code, ghLogin)
+	exit := p.wait(cmdTimeout)
+	return result{stdout: p.stdout.all.String(), stderr: p.stderr.String(), code: exit}
+}
+
+// loginOIDC runs the device flow of the broker against the fake issuer,
+// approving the code as the account sub, and returns the result of the login
+// command.
+func (u *user) loginOIDC(idp *oidcfake.Server, sub string) result {
+	u.t.Helper()
+	p := start(u.t, "peerbus login ("+sub+")", u.spec("login", "--url", u.b.url))
+	code := p.waitOutput(regexp.MustCompile(`enter the code (\S+)`), true)[1]
+	idp.ApproveDevice(code, sub)
 	exit := p.wait(cmdTimeout)
 	return result{stdout: p.stdout.all.String(), stderr: p.stderr.String(), code: exit}
 }
