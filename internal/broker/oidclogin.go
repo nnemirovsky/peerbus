@@ -536,7 +536,6 @@ func (a *api) addOIDCRoutes() {
 	a.routes[wire.PathOIDCLogin] = http.HandlerFunc(a.serveOIDCLogin)
 	a.routes[wire.PathOIDCCallback] = http.HandlerFunc(a.serveOIDCCallback)
 	if a.s.cfg.OAuthEnabled() {
-		a.routes[wire.PathOAuthAuthorizeOIDC] = http.HandlerFunc(a.serveAuthorizeOIDC)
 		a.routes[wire.PathOAuthAuthorizeOIDCGo] = http.HandlerFunc(a.serveAuthorizeOIDCGo)
 	}
 }

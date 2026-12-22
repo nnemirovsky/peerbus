@@ -39,8 +39,8 @@ the deployment (a TLS reverse proxy or a private network); see
 - Base path: `/v2`. Three groups of routes sit outside it and outside the rules
   below: `POST /mcp` (section 17); with OAuth on (`PEERBUS_PUBLIC_URL` set
   and the remote MCP on), the OAuth routes and the two `/.well-known/` metadata routes of section 18; and, on an `oidc` broker with its browser login on, the
-  pages `GET /oidc/login` and `GET /oidc/callback` and the two form routes
-  `/oauth/authorize/oidc` and `/oauth/authorize/oidc/go` of section 12. They
+  pages `GET /oidc/login` and `GET /oidc/callback` and the page
+  `/oauth/authorize/oidc/go` of section 12. They
   have their own methods, content types, limits and error shapes. The two
   operations `auth/browser/start` and `auth/browser/finish` are under `/v2` and
   follow its rules.
@@ -664,8 +664,7 @@ mount, section 18.2):
 On an `oidc` broker with the browser login on (`PEERBUS_PUBLIC_URL` set, section
 12) the broker also serves the pages `GET /oidc/login?b=<handle>` (a `302` to
 the issuer) and `GET /oidc/callback` (the result page or an error page), and,
-with OAuth on, `POST /oauth/authorize/oidc` and `GET /oauth/authorize/oidc/go`
-(section 18.2).
+with OAuth on, `GET /oauth/authorize/oidc/go` (section 18.2).
 
 ### GET /v2/info
 
@@ -1369,8 +1368,8 @@ Connect Core 1.0 and Discovery 1.0, RFC 6749, 7636, 8252, 8628 and 9207.
   `code_challenge_methods_supported` without `S256`. The operator registers
   `<PEERBUS_PUBLIC_URL>/oidc/callback` at the issuer. Two things start it:
   `auth/browser/start` (the CLI, through `GET /oidc/login?b=<handle>`) and the
-  authorize page of section 18 (an MCP host, through
-  `POST /oauth/authorize/oidc` and `GET /oauth/authorize/oidc/go?p=<id>`).
+  authorize page of section 18 (an MCP host, through its link
+  `GET /oauth/authorize/oidc/go?p=<id>`).
   Both end on `GET /oidc/callback`. The broker's request to the issuer
   carries `state` (`<id>.<secret>`), `nonce`, an S256 challenge of its own
   verifier, `scope` and the parameters of `PEERBUS_OIDC_AUTH_PARAMS`, and no
@@ -2108,8 +2107,7 @@ host root.
 | `/oauth/authorize` | GET | no | query | HTML, or `302` to a loopback client with an error |
 | `/oauth/authorize/github` | POST | cookie and CSRF field | form, 8 KiB | `303` to `/oauth/authorize/wait` |
 | `/oauth/authorize/token` | POST | cookie and CSRF field | form | `303` to `/oauth/authorize/wait` |
-| `/oauth/authorize/oidc`, only on an `oidc` broker with the browser login | POST | cookie and CSRF field | form | `303` to `/oauth/authorize/oidc/go?p=<id>` |
-| `/oauth/authorize/oidc/go`, the same | GET | cookie | query `p` | `302` to the issuer, with the upstream cookie of section 12 |
+| `/oauth/authorize/oidc/go`, only on an `oidc` broker with the browser login | GET | cookie (`Sec-Fetch-Site: cross-site` refused) | query `p` | `302` to the issuer, with the upstream cookie of section 12 |
 | `/oidc/callback`, the same | GET | the upstream cookie | the issuer's query | the continue page, or an error page |
 | `/oauth/authorize/cancel` | POST | cookie and CSRF field | form | `303` to `/oauth/authorize/return` |
 | `/oauth/authorize/wait` | GET | cookie | query `p` | HTML: choose, wait, done, denied, failed or used |
@@ -2341,7 +2339,7 @@ with `Sec-Fetch-Site: cross-site` is refused outright.
 | --- | --- | --- | --- |
 | `choose` | the authorization request | choose | `device`, `upstream`, `approved`, `cancelled`, `failed` (5 failed pastes) |
 | `device` | POST `/oauth/authorize/github` | wait: the user code, the verification link (it opens in a new tab, so the wait page keeps polling), a meta refresh at the device interval | `approved`, `denied`, `choose` with a notice, `cancelled` |
-| `upstream` | POST `/oauth/authorize/oidc` then GET `/oauth/authorize/oidc/go` | the browser is at the issuer. A wait page that finds the entry here shows the choose page with "the sign-in at <issuer host> did not finish: try again" | `approved`, `denied`, `choose` with a notice, `cancelled` |
+| `upstream` | GET `/oauth/authorize/oidc/go`, the link of the choose page | the browser is at the issuer. A wait page that finds the entry here shows the choose page with "the sign-in at <issuer host> did not finish: try again" | `approved`, `denied`, `choose` with a notice, `cancelled` |
 | `approved` | a completed sign-in: the code is stored | done | `used`, or gone at the code's expiry |
 | `used` | the token endpoint | "signed in, you can close this tab" | gone |
 | `denied` | the policy refused the account (GitHub or the issuer's), or the name is held by another account of the issuer | denied, with a return button | `cancelled` |
@@ -2353,12 +2351,13 @@ with `Sec-Fetch-Site: cross-site` is refused outright.
 resource, in one layout, under
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. The choose page of
-an `oidc` broker adds the origin of the issuer's authorization endpoint to
-`form-action`, because its sign-in form is answered by `303` to
-`/oauth/authorize/oidc/go` and then `302` to the issuer, and a browser that
-applies `form-action` to the redirects that follow a form submission (Chromium
-does) would otherwise block the last hop. Every value
+`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. The sign-in at
+the issuer of an `oidc` broker is a link of the choose page, not a form: a
+browser that applies `form-action` to the redirects that follow a form
+submission (Chromium does) would block the `302` to the issuer, and the issuer
+may redirect on to another host (a login host, a federated provider) before it
+answers with a page. A link is an ordinary navigation, so every page keeps
+`form-action 'self'`. Every value
 that came from a client goes through contextual HTML escaping. The client name
 is rendered inside `<bdi>`, followed by "(name chosen by the client, not
 verified)" for a registered client or "(metadata published at <host>)" for a
@@ -2400,10 +2399,9 @@ the pending entry), and otherwise only to `<P>/oauth/authorize/wait` and
 `<P>/oauth/authorize/return`. Before the user acts on a page it redirects
 automatically only to a loopback URI. An `https` URI is reached before a user
 action only by the user's click on the error page's link, which shows it. Every
-form POST answers a same-origin `303`. The `oidc` sign-in then goes through a
-GET page (`/oauth/authorize/oidc/go`) that answers `302` to the issuer, and
-the choose page's `form-action` names that origin (see the pages above). The
-browser reaches the client only from a GET page.
+form POST answers a same-origin `303`. The `oidc` sign-in is a link to a GET
+page (`/oauth/authorize/oidc/go`) that answers `302` to the issuer (see the
+pages above). The browser reaches the client only from a GET page.
 
 **The sign-in.** On a GitHub broker the wait page polls the device flow once per
 load, on a context that a closed tab does not cancel, never while another poll
@@ -2416,8 +2414,10 @@ is "this token does not work on this broker"). It is never echoed, logged or
 kept. A failure counts: 5 per pending authorization and 30 a minute for the
 broker.
 
-**The sign-in at the issuer.** `POST /oauth/authorize/oidc` (cookie and CSRF
-field) answers a `303` to `GET /oauth/authorize/oidc/go?p=<id>`, which makes
+**The sign-in at the issuer.** The link of the choose page,
+`GET /oauth/authorize/oidc/go?p=<id>` (the cookie of the entry, which is
+`SameSite=Strict` and so not sent from another site; a request with
+`Sec-Fetch-Site: cross-site` is refused as well), makes
 the sign-in at the issuer of section 12 (a second start replaces the first, so
 an older callback finds the entry moved on), moves the entry to `upstream` and
 answers `302` to the issuer. At `/oidc/callback` the broker checks the state

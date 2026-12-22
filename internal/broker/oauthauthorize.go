@@ -87,7 +87,7 @@ func (a *api) writePage(w http.ResponseWriter, status int, page oauth.Page, d oa
 		status, body = http.StatusInternalServerError, []byte("the page could not be rendered\n")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	} else {
-		oauth.SetPageHeadersFor(w.Header(), d.FormTarget)
+		oauth.SetPageHeaders(w.Header())
 	}
 	a.writeReply(w, status, body)
 }
@@ -121,7 +121,7 @@ func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
 	if _, ok := identity.CodeFlowOf(s.provider); ok {
-		d.OIDC, d.IssuerHost, d.FormTarget = true, s.oidc.host, s.oidc.authOrigin
+		d.OIDC, d.IssuerHost = true, s.oidc.host
 		d.Scopes, d.Recheck = s.oidcScopes(), s.oidcRecheckText()
 	}
 	return d
@@ -579,37 +579,25 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 	seeOther(w, wait)
 }
 
-// serveAuthorizeOIDC answers POST /oauth/authorize/oidc: the user chose the
-// sign-in at the issuer. Nothing starts here: the 303 goes to the page that
-// does, which is a GET that sets a cookie and redirects, so the form post
-// itself stays same-origin.
-func (a *api) serveAuthorizeOIDC(w http.ResponseWriter, r *http.Request) {
-	form, ok := a.formRequest(w, r)
-	if !ok {
-		return
-	}
-	p, ok := a.formEntry(w, r, form)
-	if !ok {
-		return
-	}
-	s := a.s
-	if _, ok := identity.CodeFlowOf(s.provider); !ok {
-		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
-		return
-	}
-	if !choosing(p.Status) {
-		seeOther(w, s.pagePath(wire.PathOAuthAuthorizeWait, p.ID))
-		return
-	}
-	seeOther(w, s.pagePath(wire.PathOAuthAuthorizeOIDCGo, p.ID))
-}
-
-// serveAuthorizeOIDCGo answers GET /oauth/authorize/oidc/go: it creates the
-// sign-in at the issuer for the entry, moves the entry to upstream bound to it
-// (a second start replaces the sign-in, so an older callback finds the entry
-// moved on) and sends the browser to the issuer.
+// serveAuthorizeOIDCGo answers GET /oauth/authorize/oidc/go, the link of the
+// choose page: it creates the sign-in at the issuer for the entry, moves the
+// entry to upstream bound to it (a second start replaces the sign-in, so an
+// older callback finds the entry moved on) and sends the browser to the
+// issuer.
+//
+// It is a link and not a form on purpose: a browser checks every redirect
+// that follows a form post against form-action, and the issuer may redirect
+// on to another host (a login host, a federated provider) before it answers
+// with a page. A link is an ordinary navigation, so the pages keep
+// form-action 'self'. The SameSite=Strict cookie of the entry is not sent on
+// a navigation from another site, and a request that says it comes from one
+// is refused as well.
 func (a *api) serveAuthorizeOIDCGo(w http.ResponseWriter, r *http.Request) {
 	if !a.allowOAuthMethod(w, r, http.MethodGet) {
+		return
+	}
+	if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		a.writeErrorPage(w, http.StatusForbidden, msgForeign)
 		return
 	}
 	p, ok := a.pageEntry(w, r)

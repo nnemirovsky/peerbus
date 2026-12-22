@@ -1311,18 +1311,23 @@ type issuerStep struct {
 	callback *url.URL
 }
 
-// beginIssuer presses the issuer form of the entry and follows the 303 and
-// the 302 to the issuer, which answers as the account sub (as armed, when sub
-// is empty).
+// goPath is the issuer link of the choose page of entry p.
+func goPath(p pendingAuth) string {
+	return wire.PathOAuthAuthorizeOIDCGo + "?p=" + url.QueryEscape(p.ID)
+}
+
+// goIssuer follows the issuer link of the choose page of entry p.
+func (tb *testBroker) goIssuer(t *testing.T, p pendingAuth) reply {
+	t.Helper()
+	r, _ := tb.roundTrip(t, http.MethodGet, goPath(p), nil, []*http.Cookie{p.cookie()}, "")
+	return r
+}
+
+// beginIssuer follows the issuer link of the entry and the 302 to the issuer,
+// which answers as the account sub (as armed, when sub is empty).
 func (tb *testBroker) beginIssuer(t *testing.T, p pendingAuth, sub string) issuerStep {
 	t.Helper()
-	form := tb.postForm(t, wire.PathOAuthAuthorizeOIDC, p, nil)
-	mustStatus(t, form, http.StatusSeeOther)
-	goPath := wire.PathOAuthAuthorizeOIDCGo + "?p=" + url.QueryEscape(p.ID)
-	if got := form.header.Get("Location"); got != goPath {
-		t.Fatalf("the form answered a 303 to %q, want %q", got, goPath)
-	}
-	redirect, cookies := tb.roundTrip(t, http.MethodGet, goPath, nil, []*http.Cookie{p.cookie()}, "")
+	redirect, cookies := tb.roundTrip(t, http.MethodGet, goPath(p), nil, []*http.Cookie{p.cookie()}, "")
 	mustStatus(t, redirect, http.StatusFound)
 	var step issuerStep
 	for _, c := range cookies {
@@ -1410,11 +1415,6 @@ func TestIssuerSignIn_ChoosePage(t *testing.T) {
 	p := tb.startAuth(t)
 	r := tb.waitPage(t, p)
 	text := wantPage(t, r, http.StatusOK)
-	// The sign-in form is answered by a redirect to the issuer, which a
-	// browser checks against form-action: the policy names the issuer's origin.
-	if csp, want := r.header.Get("Content-Security-Policy"), "form-action 'self' "+tb.idp.URL()+";"; !strings.Contains(csp, want) {
-		t.Errorf("Content-Security-Policy = %q, want it to hold %q", csp, want)
-	}
 	host := strings.TrimPrefix(tb.idp.URL(), "http://")
 	for _, want := range []string{
 		"Sign in at " + host, host + " will ask you to let this broker read your profile (openid ",
@@ -1424,8 +1424,12 @@ func TestIssuerSignIn_ChoosePage(t *testing.T) {
 			t.Errorf("choose page lacks %q:\n%s", want, text)
 		}
 	}
-	if !strings.Contains(string(r.body), `action="/oauth/authorize/oidc"`) || strings.Contains(text, "GitHub") {
-		t.Errorf("the forms of the choose page are wrong:\n%s", r.body)
+	// The sign-in at the issuer is a link, not a form: a browser checks the
+	// redirects of a form post against form-action 'self', and the issuer may
+	// redirect on to another host before it answers.
+	link := `<a class="button" href="` + html.EscapeString(goPath(p)) + `">`
+	if !strings.Contains(string(r.body), link) || strings.Contains(string(r.body), `action="/oauth/authorize/oidc`) || strings.Contains(text, "GitHub") {
+		t.Errorf("the choose page lacks the issuer link %s or has a wrong form:\n%s", link, r.body)
 	}
 
 	off := newTestBroker(t, withOIDC(engPolicy), withOAuth(""), withConfig(func(c *Config) { c.DisableOIDCRecheck = true }))
@@ -1446,9 +1450,7 @@ func TestIssuerSignIn_AbsentWithoutTheCodeFlow(t *testing.T) {
 			if strings.Contains(string(r.body), "/oauth/authorize/oidc") {
 				t.Errorf("the choose page offers the issuer sign-in:\n%s", r.body)
 			}
-			mustStatus(t, tb.postForm(t, wire.PathOAuthAuthorizeOIDC, p, nil), http.StatusNotFound)
-			g, _ := tb.roundTrip(t, http.MethodGet, wire.PathOAuthAuthorizeOIDCGo+"?p="+url.QueryEscape(p.ID), nil, []*http.Cookie{p.cookie()}, "")
-			mustStatus(t, g, http.StatusNotFound)
+			mustStatus(t, tb.goIssuer(t, p), http.StatusNotFound)
 			if got := tb.entry(t, p); got.Status != statusChoose {
 				t.Errorf("entry = %+v", got)
 			}
@@ -1666,12 +1668,21 @@ func TestIssuerSignIn_WaitPageOfAnEntryLeftAtTheIssuer(t *testing.T) {
 	if got := tb.entry(t, p); got.Status != statusUpstream {
 		t.Errorf("the page changed the entry: %+v", got)
 	}
-	// The sign-in still under way can end, and the form can be pressed again.
-	mustStatus(t, tb.postForm(t, wire.PathOAuthAuthorizeOIDC, p, nil), http.StatusSeeOther)
+	// The sign-in still under way can end, and the link can be followed again,
+	// which replaces it.
 	wantContinue(t, firstOf(tb.deliver(t, p, step)), p)
-	// An approved entry sends the form back to the wait page.
-	r := tb.postForm(t, wire.PathOAuthAuthorizeOIDC, p, nil)
-	mustSeeWait(t, r, p)
+	// An approved entry sends the link back to the wait page.
+	mustSeeWait(t, tb.goIssuer(t, p), p)
+}
+
+func TestIssuerSignIn_TheLinkAgainReplacesTheSignIn(t *testing.T) {
+	tb := issuerBroker(t)
+	p := tb.startAuth(t)
+	first := tb.beginIssuer(t, p, "sub-alice")
+	second := tb.beginIssuer(t, p, "sub-alice")
+	// The older sign-in comes back to an entry that moved on.
+	wantPage(t, firstOf(tb.deliver(t, p, first)), http.StatusBadRequest)
+	wantContinue(t, firstOf(tb.deliver(t, p, second)), p)
 }
 
 func TestIssuerSignIn_PasteWorksOnAnEntryLeftAtTheIssuer(t *testing.T) {
@@ -1691,29 +1702,28 @@ func TestIssuerSignIn_PasteWorksOnAnEntryLeftAtTheIssuer(t *testing.T) {
 	}
 }
 
-func TestIssuerSignIn_FormPostsAndPagesNeedTheBrowser(t *testing.T) {
+func TestIssuerSignIn_TheLinkNeedsTheBrowser(t *testing.T) {
 	tb := issuerBroker(t)
 	f := startAuth(t, tb, authRedirect)
 	second := startAuth(t, tb, "https://client.example/cb").p
 	secondCookie := &http.Cookie{Name: "peerbus_oauth_" + second.ID, Value: second.Binding}
 	tests := []struct {
 		name    string
+		id      string
 		cookies []*http.Cookie
-		body    string
-		extra   map[string]string
+		header  map[string]string
 		status  int
 	}{
-		{"no cookie", nil, f.form(f.p.ID, f.p.CSRF), nil, http.StatusForbidden},
-		{"another entry's cookie", []*http.Cookie{secondCookie}, f.form(f.p.ID, f.p.CSRF), nil, http.StatusForbidden},
-		{"no csrf field", f.cookies, url.Values{"p": {f.p.ID}}.Encode(), nil, http.StatusForbidden},
-		{"wrong csrf field", f.cookies, f.form(f.p.ID, second.CSRF), nil, http.StatusForbidden},
-		{"cross-site", f.cookies, f.form(f.p.ID, f.p.CSRF), map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
-		{"wrong content type", f.cookies, f.form(f.p.ID, f.p.CSRF), map[string]string{"Content-Type": "application/json"}, http.StatusBadRequest},
-		{"unknown entry", f.cookies, f.form("nope", f.p.CSRF), nil, http.StatusForbidden},
+		{"no cookie", f.p.ID, nil, nil, http.StatusForbidden},
+		{"another entry's cookie", f.p.ID, []*http.Cookie{secondCookie}, nil, http.StatusForbidden},
+		// The cookie is SameSite=Strict, so a browser does not send it from
+		// another site; a request that says it comes from one is refused too.
+		{"cross-site", f.p.ID, f.cookies, map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"unknown entry", "nope", f.cookies, nil, http.StatusForbidden},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			r := f.post(t, wire.PathOAuthAuthorizeOIDC, tc.cookies, tc.body, tc.extra)
+			r, _ := tb.roundTrip(t, http.MethodGet, wire.PathOAuthAuthorizeOIDCGo+"?p="+url.QueryEscape(tc.id), tc.header, tc.cookies, "")
 			wantPage(t, r, tc.status)
 			if r.header.Get("Location") != "" {
 				t.Errorf("redirected to %q", r.header.Get("Location"))
@@ -1723,28 +1733,23 @@ func TestIssuerSignIn_FormPostsAndPagesNeedTheBrowser(t *testing.T) {
 	if n := len(tb.svc.upstream.entries); n != 0 {
 		t.Errorf("%d sign-ins at the issuer were started by refused requests", n)
 	}
-	t.Run("the go page needs the cookie", func(t *testing.T) {
-		wantPage(t, f.get(t, wire.PathOAuthAuthorizeOIDCGo, nil), http.StatusForbidden)
-		wantPage(t, f.get(t, wire.PathOAuthAuthorizeOIDCGo, []*http.Cookie{secondCookie}), http.StatusForbidden)
-		if n := len(tb.svc.upstream.entries); n != 0 {
-			t.Errorf("%d sign-ins at the issuer were started without the cookie", n)
-		}
-	})
-	t.Run("methods", func(t *testing.T) {
-		r, _ := tb.roundTrip(t, http.MethodGet, wire.PathOAuthAuthorizeOIDC, nil, f.cookies, "")
-		if r.status != http.StatusMethodNotAllowed || r.header.Get("Allow") != "POST" {
-			t.Errorf("GET form: %d %q", r.status, r.header.Get("Allow"))
-		}
-		r, _ = tb.roundTrip(t, http.MethodPost, wire.PathOAuthAuthorizeOIDCGo, nil, f.cookies, "")
+	t.Run("methods and the form of old", func(t *testing.T) {
+		r, _ := tb.roundTrip(t, http.MethodPost, wire.PathOAuthAuthorizeOIDCGo, nil, f.cookies, "")
 		if r.status != http.StatusMethodNotAllowed || r.header.Get("Allow") != "GET" {
 			t.Errorf("POST go: %d %q", r.status, r.header.Get("Allow"))
 		}
+		mustStatus(t, f.post(t, "/oauth/authorize/oidc", f.cookies, f.form(f.p.ID, f.p.CSRF), nil), http.StatusNotFound)
+	})
+	t.Run("a same-origin navigation starts the sign-in", func(t *testing.T) {
+		r, _ := tb.roundTrip(t, http.MethodGet, goPath(f.p), map[string]string{"Sec-Fetch-Site": "same-origin"}, f.cookies, "")
+		mustStatus(t, r, http.StatusFound)
 	})
 	t.Run("a cancelled entry goes back to the wait page", func(t *testing.T) {
 		mustStatus(t, tb.postForm(t, "/oauth/authorize/cancel", f.p, nil), http.StatusSeeOther)
-		mustSeeWait(t, tb.postForm(t, wire.PathOAuthAuthorizeOIDC, f.p, nil), f.p)
-		g, _ := tb.roundTrip(t, http.MethodGet, wire.PathOAuthAuthorizeOIDCGo+"?p="+url.QueryEscape(f.p.ID), nil, f.cookies, "")
-		mustStatus(t, g, http.StatusSeeOther)
+		tb.svc.upstream.mu.Lock()
+		clear(tb.svc.upstream.entries)
+		tb.svc.upstream.mu.Unlock()
+		mustSeeWait(t, tb.goIssuer(t, f.p), f.p)
 		if n := len(tb.svc.upstream.entries); n != 0 {
 			t.Errorf("%d sign-ins at the issuer were started for a cancelled entry", n)
 		}

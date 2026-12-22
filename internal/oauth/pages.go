@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
-	"regexp"
-	"strings"
 )
 
 // Page names one of the pages the authorize flow shows.
@@ -94,12 +92,6 @@ type PageData struct {
 	IssuerHost string
 	Outcome    string
 
-	// FormTarget is the origin of the identity provider's authorization
-	// endpoint, for the page whose form starts the sign-in there. A browser
-	// that follows the redirects of a form post checks each one against
-	// form-action, so the policy of that page names the origin.
-	FormTarget string
-
 	// Title and Message are the text of the status and error pages. Link is
 	// the one link of an error page. ShowReturn adds the cancel button.
 	Title      string
@@ -157,24 +149,11 @@ func Render(page Page, d PageData) ([]byte, error) {
 // resource, forms only to the broker itself, no framing.
 const ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
-// formTargetPattern is the shape of an origin that may join form-action: a
-// scheme and a host with an optional port, nothing that could end a directive.
-var formTargetPattern = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^https?://\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$`)
-
 // SetPageHeaders sets the headers every page has.
-func SetPageHeaders(h http.Header) { SetPageHeadersFor(h, "") }
-
-// SetPageHeadersFor sets the headers of a page whose form may be answered by a
-// redirect to formTarget (an origin, see PageData.FormTarget). An empty or
-// malformed origin leaves the policy as it is for every other page.
-func SetPageHeadersFor(h http.Header, formTarget string) {
-	csp := ContentSecurityPolicy
-	if formTargetPattern.MatchString(formTarget) {
-		csp = strings.Replace(csp, "form-action 'self'", "form-action 'self' "+formTarget, 1)
-	}
+func SetPageHeaders(h http.Header) {
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", csp)
+	h.Set("Content-Security-Policy", ContentSecurityPolicy)
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")

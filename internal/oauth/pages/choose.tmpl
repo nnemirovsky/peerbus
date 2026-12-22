@@ -5,7 +5,7 @@
 {{template "notice" .}}
 {{if .GitHub}}<form method="post" action="{{.BasePath}}/oauth/authorize/github"><input type="hidden" name="p" value="{{.PendingID}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign in with GitHub</button></form>
 <p class="note">GitHub will ask you to let this broker read your public profile{{if .ReadOrg}} and your organization memberships (read:org){{end}}. The broker reads who you are and keeps no GitHub token.</p>
-{{end}}{{if .OIDC}}<form method="post" action="{{.BasePath}}/oauth/authorize/oidc"><input type="hidden" name="p" value="{{.PendingID}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Sign in at {{.IssuerHost}}</button></form>
+{{end}}{{if .OIDC}}<p><a class="button" href="{{.BasePath}}/oauth/authorize/oidc/go?p={{.PendingID}}">Sign in at {{.IssuerHost}}</a></p>
 <p class="note">{{.IssuerHost}} will ask you to let this broker read your profile ({{.Scopes}}). {{if .Recheck}}The broker keeps a refresh token to re-check your account every {{.Recheck}}.{{else}}The broker keeps no token.{{end}}</p>
 {{end}}<form method="post" action="{{.BasePath}}/oauth/authorize/token"><input type="hidden" name="p" value="{{.PendingID}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><label for="token">Use a peerbus token: the <code>token</code> field of <code>credentials.json</code> in your peerbus config directory, the value of <code>PEERBUS_TOKEN</code>, or a static token from the operator</label><input id="token" type="password" name="token" autocomplete="off" spellcheck="false"><button type="submit">Use this token</button></form>
 {{template "cancel" .}}

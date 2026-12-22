@@ -62,7 +62,6 @@ func newFakeAS(t *testing.T) *fakeAS {
 	mux.HandleFunc(wire.PathOAuthAuthorizeToken, f.pasteToken)
 	mux.HandleFunc(wire.PathOAuthAuthorizeGitHub, f.github)
 	mux.HandleFunc(wire.PathOAuthAuthorizeCancel, f.cancel)
-	mux.HandleFunc(wire.PathOAuthAuthorizeOIDC, f.oidc)
 	mux.HandleFunc(wire.PathOAuthAuthorizeOIDCGo, f.oidcGo)
 	mux.HandleFunc(wire.PathOIDCCallback, f.oidcCallback)
 	mux.HandleFunc(wire.PathOAuthAuthorizeWait, f.wait)
@@ -86,13 +85,6 @@ func (f *fakeAS) startIssuer(t *testing.T) {
 	}))
 	t.Cleanup(f.issuer2.Close)
 	f.withIssuer = true
-}
-
-func (f *fakeAS) oidc(w http.ResponseWriter, r *http.Request) {
-	if _, ok := f.checkForm(w, r); !ok {
-		return
-	}
-	http.Redirect(w, r, wire.PathOAuthAuthorizeOIDCGo+"?p=entry1", http.StatusSeeOther)
 }
 
 func (f *fakeAS) oidcGo(w http.ResponseWriter, r *http.Request) {
@@ -505,10 +497,32 @@ func TestAuthorizeIssuerFollowsTheIssuerAndTheContinuePage(t *testing.T) {
 	}
 }
 
-func TestAuthorizeIssuerNeedsTheIssuerForm(t *testing.T) {
+// TestWalkRefusesAFormPostThatLeavesTheOrigin pins the form-action check: a
+// browser blocks a form post whose redirects leave the origin of the pages,
+// while a link that does so is an ordinary navigation.
+func TestWalkRefusesAFormPostThatLeavesTheOrigin(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(other.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/authorize", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.Client())
+	base, _ := url.Parse(srv.URL)
+	page := &reply{URL: base, Status: http.StatusOK}
+	if _, err := c.submit(ctx(t), page, form{Action: "/form"}, nil, base); !errors.Is(err, ErrFormAction) {
+		t.Fatalf("form post: %v, want ErrFormAction", err)
+	}
+	r, err := c.loadPage(ctx(t), srv.URL+"/link", base)
+	if err != nil || r.Leave != other.URL+"/authorize" {
+		t.Fatalf("link: %+v, %v", r, err)
+	}
+}
+
+func TestAuthorizeIssuerNeedsTheIssuerLink(t *testing.T) {
 	f := newFakeAS(t)
 	c := newClient(t, f)
-	_, err := c.Authorize(ctx(t), Issuer(func() { t.Error("approved without an issuer form") }))
+	_, err := c.Authorize(ctx(t), Issuer(func() { t.Error("approved without an issuer link") }))
 	if err == nil || !strings.Contains(err.Error(), "no issuer sign-in") {
 		t.Fatalf("Authorize error = %v, want the page offers no issuer sign-in", err)
 	}

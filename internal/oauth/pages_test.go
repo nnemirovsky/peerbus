@@ -212,24 +212,6 @@ func TestSetPageHeaders(t *testing.T) {
 	}
 }
 
-func TestSetPageHeadersFor(t *testing.T) {
-	for target, want := range map[string]string{
-		"":                           ContentSecurityPolicy,
-		"https://idp.example":        "form-action 'self' https://idp.example;",
-		"http://127.0.0.1:47992":     "form-action 'self' http://127.0.0.1:47992;",
-		"https://idp.example; x":     ContentSecurityPolicy,
-		"https://idp.example/path":   ContentSecurityPolicy,
-		"javascript:alert(1)":        ContentSecurityPolicy,
-		"https://idp.example 'none'": ContentSecurityPolicy,
-	} {
-		h := http.Header{}
-		SetPageHeadersFor(h, target)
-		if got := h.Get("Content-Security-Policy"); !strings.Contains(got, want) {
-			t.Errorf("target %q: policy %q lacks %q", target, got, want)
-		}
-	}
-}
-
 func TestRender_LoginResult(t *testing.T) {
 	target := "http://127.0.0.1:51234/callback?code=pbbc_abc&state=s-1"
 	tests := []struct {
@@ -279,13 +261,19 @@ func TestRender_LoginResultEscapes(t *testing.T) {
 	}
 }
 
-func TestRender_ChooseIssuerForm(t *testing.T) {
+func TestRender_ChooseIssuerLink(t *testing.T) {
 	d := baseData()
 	d.OIDC, d.BasePath, d.IssuerHost, d.Scopes, d.Recheck = true, "/peerbus", "idp.example", "openid profile email", "1 hour"
+	d.PendingID = "a&b c"
 	body := renderOK(t, PageChoose, d)
 	text := textOf(body)
+	// A link, not a form: the redirects of a form post are checked against
+	// form-action 'self', and the issuer may redirect on to another host.
+	if strings.Contains(body, `action="/peerbus/oauth/authorize/oidc`) {
+		t.Errorf("the issuer sign-in is a form:\n%s", body)
+	}
 	for _, want := range []string{
-		`action="/peerbus/oauth/authorize/oidc"`, "Sign in at idp.example",
+		`<a class="button" href="/peerbus/oauth/authorize/oidc/go?p=a%26b%20c">Sign in at idp.example</a>`,
 		"idp.example will ask you to let this broker read your profile (openid profile email)",
 		"keeps a refresh token to re-check your account every 1 hour",
 	} {
