@@ -1,0 +1,11 @@
+{{define "title"}}{{if eq .Outcome "ok"}}Signed in{{else}}Sign-in problem{{end}}{{end}}
+{{define "head"}}<meta http-equiv="refresh" content="3;url={{.Target}}">{{end}}
+{{define "body"}}{{if eq .Outcome "ok"}}<h1>Signed in</h1>
+<p>Signed in at <strong>{{.IssuerHost}}</strong> as <strong>{{.Login}}</strong>. Returning to the terminal&hellip;</p>
+<p><a href="{{.Target}}">Continue</a></p>
+<p class="note">If this browser is not on the computer where you ran <code>peerbus login --browser</code>, copy this address and run <code>peerbus login --paste</code> on that computer (or open it there).</p>
+<input type="text" readonly value="{{.Target}}">
+{{else}}<h1>Sign-in problem</h1>
+<p>{{if eq .Outcome "denied"}}This account is not allowed on this broker.{{else if eq .Outcome "cancelled"}}The sign-in was cancelled.{{else}}The sign-in could not be completed: try again.{{end}}</p>
+<p><a href="{{.Target}}">Return to the terminal</a></p>
+{{end}}{{end}}

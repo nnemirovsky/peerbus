@@ -96,6 +96,14 @@ func newAPI(s *Service) *api {
 			func(ctx context.Context, _ Caller, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 				return s.DevicePoll(ctx, req)
 			}),
+		wire.PathBrowserStart: handle(a, false,
+			func(_ context.Context, _ Caller, req wire.BrowserStartRequest) (wire.BrowserStartReply, error) {
+				return s.BrowserStart(req)
+			}),
+		wire.PathBrowserFinish: handle(a, false,
+			func(_ context.Context, _ Caller, req wire.BrowserFinishRequest) (wire.DevicePollReply, error) {
+				return s.BrowserFinish(req)
+			}),
 		wire.PathWhoAmI: handle(a, true,
 			func(_ context.Context, caller Caller, _ wire.Empty) (wire.WhoAmIReply, error) {
 				return s.WhoAmI(caller)
@@ -128,6 +136,7 @@ func newAPI(s *Service) *api {
 		a.routes[wire.PathMCP] = http.HandlerFunc(a.serveMCP)
 		a.addOAuthRoutes()
 	}
+	a.addOIDCRoutes()
 	return a
 }
 

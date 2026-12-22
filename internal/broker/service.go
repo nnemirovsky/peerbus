@@ -70,6 +70,13 @@ type Service struct {
 	maxGrants int
 	// pending holds the authorizations that wait for a sign-in.
 	pending pendingMap
+	// browsers holds the browser logins of the CLI, and upstream the sign-ins
+	// at the issuer they and the facade's pages send the browser to.
+	browsers browserMap
+	upstream upstreamMap
+	// upstreamStarts limits the sign-ins at the issuer the broker starts,
+	// over all callers.
+	upstreamStarts *bucket
 	// maxClients is the cap of the clients registered by DCR.
 	maxClients int
 	// cimd is the client metadata document machinery of the OAuth facade.
@@ -280,6 +287,7 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		s.keys = r
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.upstreamStarts = newBucket(upstreamStartLimit, upstreamStartWindow, s.now())
 	s.registrations = newBucket(registerLimit, registerWindow, s.now())
 	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
 	s.pasteFailures = newBucket(pasteBrokerLimit, pasteBrokerWindow, s.now())

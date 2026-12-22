@@ -18,7 +18,8 @@ type membershipChecker interface {
 }
 
 // Sweep applies the retention rules once, with now as the current time. In
-// this order it deletes:
+// this order it drops the expired pending authorizations, browser logins and
+// sign-ins at the issuer, which live in memory, and deletes:
 //
 //   - the messages that are older than the retention;
 //   - the topics that have no message left, no subscriber and no post or
@@ -39,6 +40,8 @@ type membershipChecker interface {
 func (s *Service) Sweep(now time.Time) error {
 	var errs []error
 	s.pending.sweep(now)
+	s.browsers.sweep(now)
+	s.upstream.sweep(now)
 
 	messages, err := s.store.PruneMessages(now.Add(-s.cfg.Retention))
 	if err != nil {

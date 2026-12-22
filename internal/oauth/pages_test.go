@@ -211,3 +211,52 @@ func TestSetPageHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestRender_LoginResult(t *testing.T) {
+	target := "http://127.0.0.1:51234/callback?code=pbbc_abc&state=s-1"
+	tests := []struct {
+		outcome string
+		want    []string
+		absent  []string
+	}{
+		{OutcomeOK, []string{"Signed in at idp.example as alice", "peerbus login --paste", "peerbus login --browser"}, []string{"not allowed", "cancelled"}},
+		{OutcomeDenied, []string{"not allowed on this broker", "Return to the terminal"}, []string{"Signed in at", "--paste"}},
+		{OutcomeCancelled, []string{"The sign-in was cancelled", "Return to the terminal"}, []string{"Signed in at"}},
+		{OutcomeFailed, []string{"could not be completed", "Return to the terminal"}, []string{"Signed in at"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.outcome, func(t *testing.T) {
+			d := PageData{Outcome: tc.outcome, Login: "alice", IssuerHost: "idp.example", Target: target}
+			body := renderOK(t, PageLoginResult, d)
+			text := textOf(body)
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("text lacks %q:\n%s", w, text)
+				}
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(text, a) {
+					t.Errorf("text holds %q:\n%s", a, text)
+				}
+			}
+			// The page sends the browser to the target, and to nothing else.
+			if !strings.Contains(body, `content="3;url=`+html.EscapeString(target)+`"`) {
+				t.Errorf("no meta refresh to the target:\n%s", body)
+			}
+			if !strings.Contains(body, `href="`+html.EscapeString(target)+`"`) {
+				t.Errorf("no link to the target:\n%s", body)
+			}
+			if strings.Contains(body, "<form") {
+				t.Errorf("the page has a form")
+			}
+		})
+	}
+}
+
+func TestRender_LoginResultEscapes(t *testing.T) {
+	d := PageData{Outcome: OutcomeOK, Login: `<b>alice</b>`, IssuerHost: `idp.example"><script>`, Target: "http://127.0.0.1:1/cb?code=x"}
+	body := renderOK(t, PageLoginResult, d)
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<b>alice") {
+		t.Fatalf("raw markup in the page:\n%s", body)
+	}
+}

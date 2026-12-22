@@ -22,6 +22,17 @@ const (
 	PageDenied Page = "denied"
 	PageFailed Page = "failed"
 	PageUsed   Page = "used"
+	// PageLoginResult is the page that ends a browser login of the CLI: it
+	// sends the browser to the loopback address of the client.
+	PageLoginResult Page = "login_result"
+)
+
+// The outcomes of PageLoginResult.
+const (
+	OutcomeOK        = "ok"
+	OutcomeDenied    = "denied"
+	OutcomeCancelled = "cancelled"
+	OutcomeFailed    = "failed"
 )
 
 //go:embed pages/*.tmpl
@@ -65,6 +76,12 @@ type PageData struct {
 	Login  string
 	Target string
 
+	// IssuerHost is the host of the identity provider the user signed in at,
+	// and Outcome (one of the Outcome constants) what came of the sign-in, for
+	// PageLoginResult. Target is then the loopback address of the client.
+	IssuerHost string
+	Outcome    string
+
 	// Title and Message are the text of the status and error pages. Link is
 	// the one link of an error page. ShowReturn adds the cancel button.
 	Title      string
@@ -86,7 +103,7 @@ var statusText = map[Page]struct {
 
 var pageTemplates = func() map[Page]*template.Template {
 	templates := make(map[Page]*template.Template)
-	for _, p := range []Page{PageChoose, PageWait, PageDone, PageReturn, PageError, PageDenied, PageFailed, PageUsed} {
+	for _, p := range []Page{PageChoose, PageWait, PageDone, PageReturn, PageError, PageDenied, PageFailed, PageUsed, PageLoginResult} {
 		file := string(p)
 		if _, ok := statusText[p]; ok {
 			file = "status"

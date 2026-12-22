@@ -11,6 +11,8 @@ const (
 	PathInfo          = "/v2/info"
 	PathDeviceStart   = "/v2/auth/device/start"
 	PathDevicePoll    = "/v2/auth/device/poll"
+	PathBrowserStart  = "/v2/auth/browser/start"
+	PathBrowserFinish = "/v2/auth/browser/finish"
 	PathWhoAmI        = "/v2/auth/whoami"
 	PathLogout        = "/v2/auth/logout"
 	PathSessionEnsure = "/v2/session/ensure"
@@ -58,10 +60,14 @@ const (
 	PathOAuthRevoke          = "/oauth/revoke"
 )
 
-// PathOIDCCallback is the path of the callback of the browser login of an OIDC
-// broker, relative to its public URL. The operator registers
-// <public URL>/oidc/callback at the issuer. It sits outside the /v2 rules.
-const PathOIDCCallback = "/oidc/callback"
+// The paths of the browser login of an OIDC broker, relative to its public
+// URL. PathOIDCLogin sends the browser to the issuer, and PathOIDCCallback is
+// where the issuer sends it back: the operator registers
+// <public URL>/oidc/callback at the issuer. Both sit outside the /v2 rules.
+const (
+	PathOIDCLogin    = "/oidc/login"
+	PathOIDCCallback = "/oidc/callback"
+)
 
 // The HTTP names the remote MCP endpoint and the webhook deliveries share.
 // HeaderSession carries the session name of a remote MCP request and, on a
@@ -243,6 +249,33 @@ type DevicePollReply struct {
 	Token     string     `json:"token,omitempty"`
 	Login     string     `json:"login,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// BrowserStartRequest is the request of auth/browser/start. RedirectURI is
+// the loopback address the client listens on, State its own state and
+// CodeChallenge the S256 challenge of the verifier it keeps.
+type BrowserStartRequest struct {
+	RedirectURI         string `json:"redirect_uri"`
+	State               string `json:"state"`
+	CodeChallenge       string `json:"code_challenge"`
+	CodeChallengeMethod string `json:"code_challenge_method"`
+}
+
+// BrowserStartReply is the reply of auth/browser/start. The user opens URL in
+// a browser, and the client finishes the login (auth/browser/finish) with the
+// one-time code the loopback redirect brings, within ExpiresIn seconds.
+type BrowserStartReply struct {
+	Handle    string `json:"handle"`
+	URL       string `json:"url"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+// BrowserFinishRequest is the request of auth/browser/finish. The reply has
+// the shape of DevicePollReply.
+type BrowserFinishRequest struct {
+	Handle       string `json:"handle"`
+	Code         string `json:"code"`
+	CodeVerifier string `json:"code_verifier"`
 }
 
 // WhoAmIReply is the reply of auth/whoami.

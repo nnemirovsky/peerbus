@@ -220,8 +220,14 @@ func (c Config) ProviderWarnings() []string {
 type oidcState struct {
 	// key seals the refresh tokens. It is nil while the re-check is off.
 	key *seal.Key
-	// issuer is the issuer of the provider, "" for another provider.
+	// issuer is the issuer of the provider, "" for another provider, and host
+	// the host of its address, which the pages name.
 	issuer string
+	host   string
+	// issParam is set when the issuer says it sends the iss parameter with
+	// every authorization response (RFC 9207), so a callback without it is
+	// refused.
+	issParam bool
 }
 
 // protect returns the NameRule of the logins this broker admits: on an OIDC
@@ -247,6 +253,12 @@ func newOIDCState(cfg Config, provider identity.Provider) (oidcState, error) {
 	st.key = key
 	if p, ok := provider.(interface{ Issuer() string }); ok {
 		st.issuer = p.Issuer()
+		if u, err := url.Parse(st.issuer); err == nil {
+			st.host = u.Host
+		}
+	}
+	if p, ok := provider.(interface{ Discovery() *oidc.Discovery }); ok {
+		st.issParam = p.Discovery().IssParameter()
 	}
 	return st, nil
 }

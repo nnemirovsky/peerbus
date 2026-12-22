@@ -820,7 +820,12 @@ func (tb *testBroker) buildOIDC(t *testing.T, o *brokerOptions) identity.Provide
 	}
 	tb.oidcKey = o.config.OIDCKey
 	o.config.OIDCIssuer = tb.idp.URL()
+	authParams, err := o.config.OIDCAuthValues()
+	if err != nil {
+		t.Fatalf("OIDCAuthValues: %v", err)
+	}
 	cfg := identity.OIDCConfig{
+		AuthParams:   authParams,
 		Issuer:       tb.idp.URL(),
 		ClientID:     tb.idp.ClientID(),
 		ClientSecret: tb.idp.ClientSecret(),
