@@ -2241,8 +2241,9 @@ sent again. A request is
 refused when the grant is revoked or expired, when its resource is not the
 current `<P>/mcp`, when the identity row is not held by the grant's account
 under the broker's provider (`401`), when the pasted token it came from is gone
-(`401`), or when the policy denies the login (`403`). One check decides this
-(`grantUsable`) for `/mcp`, the re-check, a refresh and the owner of a webhook.
+(`401`), or when the policy denies the login (`403`). The same conditions
+decide this for `/mcp`, the re-check, a refresh (inside its transaction) and the
+owner of a webhook.
 
 **Webhooks.** A webhook set through a facade token is bound to its grant, not to
 the access token, which lives an hour. It keeps delivering across refreshes and

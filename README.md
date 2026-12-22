@@ -671,7 +671,10 @@ its own `/mcp` (section 18 of the wire protocol, and the
   5 s, no redirect, 30 a minute) and refused for a private or loopback address.
   `PEERBUS_OAUTH_CIMD=off` turns it off.
 - **No secret in a log, an audit row or an error.** No code, token, verifier,
-  `state` or string a client chose is logged or audited.
+  `state` or client name is logged or audited, and a redirect address is
+  logged by its scheme and host only. The client id is logged and audited (the
+  grant and revocation rows name it), and a client that uses a metadata
+  document chose that id: its URL, path included.
 - **A grant follows its login.** It ends with the client's revocation, the
   logout of the token it was pasted from (or that token's expiry or removal
   from the configuration), `peerbus token revoke`, the GitHub re-check and a

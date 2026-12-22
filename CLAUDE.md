@@ -99,8 +99,9 @@ before changing behaviour. Do not duplicate the protocol here.
   metadata, the challenge), `oauthclients.go` (registration, the CIMD fetch and
   its LRU), `oauthpending.go` (the pending authorizations), `oauthauthorize.go`
   (the authorize request, the pages' handlers, the sign-in), `oauthtoken.go`
-  (the token and revoke endpoints) and `oauthauth.go` (`grantUsable`,
-  `authenticateMCP`, `ownerOf`); its tables and calls are `internal/store/oauth.go`.
+  (the token and revoke endpoints) and `oauthauth.go` (`authenticateMCP`,
+  `authenticateFacade`, `recheckGrant`, `ownerOf`); `grantUsable` and
+  `checkAccount` are in `auth.go`; its tables and calls are `internal/store/oauth.go`.
   Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side
@@ -580,13 +581,18 @@ launcher does.
   `Service.holders` with the provider and subject checked in the transaction,
   and deleted on a hand-over. `RevokeTokensOf` and `RevokeTokensFor` revoke the
   grants and delete the unused codes with the tokens.
-- **`grantUsable` is the one check of a grant.** `/mcp` (`authenticateMCP`),
-  `recheck`, the refresh and the owner of a webhook (`oauth:<grant>` through
-  `ownerOf`) all call it: the facade is on, the grant active and unexpired, its
-  resource the current one, the identity row held by the grant's account under
-  the broker's provider, the pasted parent token alive, the policy admits the
-  login. A lasting refusal is `unauthorized` and a policy deny `forbidden`, as
-  for a login token, and neither revokes anything.
+- **`grantUsable` is the one check of a grant outside the token endpoint.**
+  `/mcp` (`authenticateMCP`), `recheck` and the owner of a webhook
+  (`oauth:<grant>` through `ownerOf`) all call it: the facade is on, the grant
+  active and unexpired, its resource the current one, the identity row held by
+  the grant's account under the broker's provider, the pasted parent token
+  alive, the policy admits the login. A lasting refusal is `unauthorized` and
+  a policy deny `forbidden`, as for a login token, and neither revokes
+  anything. A refresh checks the same conditions inside its transaction:
+  `store.Refresh` (the grant live, its resource, `accountHolds`) with
+  `checkAccount`, the part of `grantUsable` that needs the broker, as its
+  check, and the token endpoint exists only while the facade is on. A change
+  to one of them is a change to the other.
 - **A rotated refresh token presented again after the 30 second grace revokes
   its grant, and a reused code revokes only after its bindings and verifier
   passed.** A request that is not the client's own (another client id, a wrong
@@ -598,9 +604,11 @@ launcher does.
   cache.** The code and the grant carry the client id and name, and the check is
   equality with the request's `client_id`.
 - **No token, code, verifier, `state` or client-chosen string in a log, an audit
-  row or an error.** No code wraps or prints a `url.Parse` or `url.ParseQuery`
-  error of such a value, which quotes its input. Logs name the client id, the
-  login and the grant id, and a redirect URI by scheme and host only.
+  row or an error, the client id apart.** No code wraps or prints a `url.Parse`
+  or `url.ParseQuery` error of such a value, which quotes its input. Logs name
+  the client id, the login and the grant id, and a redirect URI by scheme and
+  host only. The client id is logged and audited although a metadata document
+  client chose it (its URL, path included): the README says so.
 - **The authorize page redirects only to a matched registered `redirect_uri`.**
   Before a user action it does so automatically only to a loopback one (an
   `https` one is an error page with a link), and every form POST answers a
