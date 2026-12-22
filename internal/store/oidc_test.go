@@ -164,7 +164,7 @@ func TestNameRule(t *testing.T) {
 		newcomer Identity
 		names    NameRule
 		held     bool
-		// keeps: the holder's tokens and refresh row survive the attempt.
+		// deletesRelease: the release left a row that the hand-over deletes.
 		deletesRelease bool
 	}{
 		{name: "another account of the issuer is refused", newcomer: other, names: oidcNames, held: true},
@@ -227,6 +227,9 @@ func TestNameRule(t *testing.T) {
 			}
 			holderTokens := countRows(t, s, "tokens")
 			holderRefresh := countRows(t, s, "oidc_refresh")
+			if n := countRows(t, s, "oidc_released"); (n == 1) != tc.deletesRelease {
+				t.Fatalf("%d release rows before the newcomer, want one only for a released name", n)
+			}
 
 			got, handover, err := oidcLogin(t, s, tc.newcomer, sealedAs("g2"), tc.names)
 			if tc.held {
