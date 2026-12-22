@@ -120,13 +120,13 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 		return Caller{}, fmt.Errorf("authenticate: %w", err)
 	}
 	if id.Provider != s.provider.Name() {
-		return Caller{}, wire.Unauthorized("the token was issued under another identity provider: log in again")
+		return Caller{}, foreignProvider("token", "log in again")
 	}
 	err = s.provider.Allowed(providerIdentity(id))
 	if errors.Is(err, identity.ErrForeign) {
 		// Another issuer of the same provider: nothing is revoked, and
 		// running the first issuer again makes the token work again.
-		return Caller{}, wire.Unauthorized("the token was issued under another identity provider: log in again")
+		return Caller{}, foreignProvider("token", "log in again")
 	}
 	if errors.Is(err, identity.ErrNotAllowed) {
 		return Caller{}, wire.Forbidden("this login is not allowed on this broker")
@@ -137,6 +137,14 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 	return Caller{Login: id.Login, TokenHash: hash}, nil
 }
 
+// foreignProvider is the "unauthorized" answer for a credential (a token or a
+// grant) that another identity provider, or another issuer of the same one,
+// issued: nothing is revoked, and the operator's old setting makes it work
+// again. again says what the holder does.
+func foreignProvider(credential, again string) error {
+	return wire.Unauthorized("the " + credential + " was issued under another identity provider: " + again)
+}
+
 // checkAccount is the part of grantUsable that needs the broker and not the
 // store: the identity row a grant or a code belongs to was admitted by the
 // provider this broker runs ("unauthorized" otherwise, as for a login token),
@@ -145,11 +153,11 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 // transaction.
 func (s *Service) checkAccount(id store.Identity) error {
 	if id.Provider != s.provider.Name() {
-		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
+		return foreignProvider("grant", "sign in again")
 	}
 	err := s.provider.Allowed(providerIdentity(id))
 	if errors.Is(err, identity.ErrForeign) {
-		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
+		return foreignProvider("grant", "sign in again")
 	}
 	if errors.Is(err, identity.ErrNotAllowed) {
 		return wire.Forbidden("this login is not allowed on this broker")

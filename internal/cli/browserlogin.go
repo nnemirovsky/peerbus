@@ -134,7 +134,7 @@ func (a *app) loginBrowser(ctx context.Context, c *client.Client, r Resolved, o 
 		return failWrap(errInterrupted, "the sign-in was stopped")
 	}
 	switch {
-	case res.errCode == "access_denied":
+	case res.errCode == oauth.CodeAccessDenied:
 		return failf("%s", msgBrowserDenied)
 	case res.errCode != "" || res.code == "":
 		return failf("%s", msgBrowserFailed)

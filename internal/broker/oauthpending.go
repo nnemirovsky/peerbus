@@ -335,10 +335,11 @@ func (m *pendingMap) markUsed(code string) bool {
 }
 
 // startPaste reserves the check of a pasted token for an entry in status
-// choose or upstream, while its refused pastes and the checks in flight are fewer than
-// pasteFailureLimit, so pastes sent at once cannot check more tokens than an
-// entry allows. It reports whether it reserved one. A reservation ends with
-// pasteFailed (the token was refused) or pasteDone (anything else).
+// choose or upstream, while its refused pastes and the checks in flight are
+// fewer than pasteFailureLimit, so pastes sent at once cannot check more
+// tokens than an entry allows. It reports whether it reserved one. A
+// reservation ends with pasteFailed (the token was refused) or pasteDone
+// (anything else).
 func (m *pendingMap) startPaste(id string, now time.Time) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
 		if !choosing(p.Status) || p.PasteFailures+p.PastesInFlight >= pasteFailureLimit {
@@ -358,9 +359,9 @@ func (m *pendingMap) pasteDone(id string, now time.Time) {
 }
 
 // pasteFailed ends a reservation of startPaste whose token was refused: it
-// counts the failure on an entry in status choose or upstream with notice, and moves the
-// entry to failed at pasteFailureLimit. It reports whether the entry could
-// take the failure.
+// counts the failure on an entry in status choose or upstream with notice,
+// and moves the entry to failed at pasteFailureLimit. It reports whether the
+// entry could take the failure.
 func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
 		p.PastesInFlight = max(p.PastesInFlight-1, 0)

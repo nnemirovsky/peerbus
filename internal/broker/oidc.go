@@ -160,11 +160,7 @@ func (c Config) ProviderWarnings() []string {
 	}
 	var warnings []string
 	if name != identity.ProviderOIDC {
-		var named []string
-		for _, v := range []struct {
-			env string
-			set bool
-		}{
+		return ignoredWarning(warnings, name, []setting{
 			{EnvOIDCClientID, c.OIDCClientID != ""},
 			{EnvOIDCClientSecret, c.OIDCClientSecret != ""},
 			{EnvOIDCScopes, len(c.OIDCScopes) > 0},
@@ -177,37 +173,16 @@ func (c Config) ProviderWarnings() []string {
 			{EnvOIDCAllowedDomains, len(c.OIDCAllowedDomains) > 0},
 			{EnvOIDCRequiredClaims, len(c.OIDCRequiredClaims) > 0},
 			{EnvOIDCKey, c.OIDCKey != ""},
-		} {
-			if v.set {
-				named = append(named, v.env)
-			}
-		}
-		if len(named) > 0 {
-			warnings = append(warnings, fmt.Sprintf("%s set but this broker runs the %s provider, which ignores them",
-				strings.Join(named, ", "), name))
-		}
-		return warnings
+		})
 	}
-	var named []string
-	for _, v := range []struct {
-		env string
-		set bool
-	}{
+	warnings = ignoredWarning(warnings, name, []setting{
 		{EnvGitHubAllowedOrgs, len(c.GitHubAllowedOrgs) > 0},
 		{EnvGitHubAllowedUsers, len(c.GitHubAllowedUsers) > 0},
 		{EnvGitHubDeniedUsers, len(c.GitHubDeniedUsers) > 0},
 		{EnvGitHubOrgToken, c.GitHubOrgToken != ""},
 		{EnvGitHubURL, c.GitHubURL != ""},
 		{EnvGitHubAPIURL, c.GitHubAPIURL != ""},
-	} {
-		if v.set {
-			named = append(named, v.env)
-		}
-	}
-	if len(named) > 0 {
-		warnings = append(warnings, fmt.Sprintf("%s set but this broker runs the oidc provider, which ignores them",
-			strings.Join(named, ", ")))
-	}
+	})
 	if !c.OIDCRecheckOn() {
 		warnings = append(warnings, "the oidc re-check is off: no refresh token is stored, so an account the issuer "+
 			"disables keeps its access until its tokens expire ("+EnvTokenTTL+")")
@@ -216,6 +191,29 @@ func (c Config) ProviderWarnings() []string {
 		}
 	}
 	return warnings
+}
+
+// setting is a variable and whether the configuration sets it.
+type setting struct {
+	env string
+	set bool
+}
+
+// ignoredWarning appends to warnings one line that names the variables of
+// settings that are set and that the provider name ignores. It appends
+// nothing when none is set.
+func ignoredWarning(warnings []string, provider string, settings []setting) []string {
+	var named []string
+	for _, v := range settings {
+		if v.set {
+			named = append(named, v.env)
+		}
+	}
+	if len(named) == 0 {
+		return warnings
+	}
+	return append(warnings, fmt.Sprintf("%s set but this broker runs the %s provider, which ignores them",
+		strings.Join(named, ", "), provider))
 }
 
 // oidcState is what a service keeps for an OIDC provider: the key that seals

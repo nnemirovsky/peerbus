@@ -155,9 +155,8 @@ type loopback struct{ redirectURI, state string }
 
 // approve moves a waiting entry to approved with the identity the issuer
 // admitted and the hash of its one-time code. The entry then lives
-// browserApprovedLife more. It
-// returns the loopback address of the client, and false when the entry is
-// gone or no longer waits.
+// browserApprovedLife more. It returns the loopback address of the client, and
+// false when the entry is gone or no longer waits.
 func (m *browserMap) approve(handle string, now time.Time, id identity.Identity, codeHash string) (loopback, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -427,16 +426,7 @@ func validBrowserState(s string) bool {
 	if len(s) < minBrowserState || len(s) > maxBrowserState {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case c == '-', c == '.', c == '_', c == '~':
-		default:
-			return false
-		}
-	}
-	return true
+	return oauth.Unreserved(s)
 }
 
 // codeFlow returns the authorization code flow of the provider, or the error
@@ -626,7 +616,7 @@ func (a *api) serveOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	s := a.s
 	q := r.URL.Query()
-	id, secret, ok := splitState(q.Get("state"))
+	id, secret, ok := splitState(q.Get(oauth.ParamState))
 	var cookie *http.Cookie
 	if ok {
 		var err error
@@ -662,19 +652,19 @@ func (s *Service) callbackOutcome(ctx context.Context, q url.Values, rec upstrea
 	if err != nil {
 		return oauth.OutcomeFailed, identity.Identity{}
 	}
-	if !s.issuerResponse(q["iss"]) {
+	if !s.issuerResponse(q[oauth.ParamIssuer]) {
 		s.log.Warn("oidc callback refused: the iss parameter is missing or is not the issuer's")
 		return oauth.OutcomeFailed, identity.Identity{}
 	}
-	if q.Has("error") {
-		code := oidc.SafeCode(q.Get("error"))
-		if code == "access_denied" {
+	if q.Has(oauth.ParamError) {
+		code := oidc.SafeCode(q.Get(oauth.ParamError))
+		if code == oauth.CodeAccessDenied {
 			return oauth.OutcomeCancelled, identity.Identity{}
 		}
 		s.log.Warn("oidc callback refused: the issuer answered with an error", "error", code)
 		return oauth.OutcomeFailed, identity.Identity{}
 	}
-	code := q.Get("code")
+	code := q.Get(oauth.ParamCode)
 	if code == "" || len(code) > maxCallbackCode {
 		s.log.Warn("oidc callback refused: no usable code")
 		return oauth.OutcomeFailed, identity.Identity{}
@@ -730,16 +720,16 @@ func (a *api) finishCLICallback(w http.ResponseWriter, handle, outcome string, u
 			return
 		}
 		if to, ok = s.browsers.approve(handle, now, user, identity.HashToken(code)); ok {
-			params = url.Values{"code": {code}, "state": {to.state}}
+			params = url.Values{oauth.ParamCode: {code}, oauth.ParamState: {to.state}}
 			s.log.Info("browser login approved at the issuer", "login", framing.Field(user.Login))
 		}
 	case oauth.OutcomeFailed:
 		if to, ok = s.browsers.fail(handle, now); ok {
-			params = url.Values{"error": {"temporarily_unavailable"}, "state": {to.state}}
+			params = url.Values{oauth.ParamError: {oauth.CodeTemporarilyUnavailable}, oauth.ParamState: {to.state}}
 		}
 	default:
 		if to, ok = s.browsers.deny(handle, now); ok {
-			params = url.Values{"error": {"access_denied"}, "state": {to.state}}
+			params = url.Values{oauth.ParamError: {oauth.CodeAccessDenied}, oauth.ParamState: {to.state}}
 		}
 	}
 	if !ok {
