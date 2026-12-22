@@ -880,6 +880,30 @@ func TestOIDCKeyRotation(t *testing.T) {
 	}
 }
 
+// TestOIDCKeyFetchOfAGoneCallerDoesNotCount: a refetch cut short because its
+// caller went away does not use up the once-a-minute refetch, so the next
+// login after a key rotation finds the new key at once.
+func TestOIDCKeyFetchOfAGoneCallerDoesNotCount(t *testing.T) {
+	ot := newOIDCTest(t, usersPolicy(), nil, nil)
+	ot.clock.Advance(time.Minute + time.Second)
+	ot.fake.RotateKeys(false)
+	raw, _ := rawTokens(t, ot, "sub-alice")["id_token"].(string)
+	if raw == "" {
+		t.Fatal("no ID token")
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ot.o.verifyIDToken(gone, raw, oidc.Expect{}); err == nil {
+		t.Fatal("verified on a cancelled context")
+	}
+	if _, err := ot.o.verifyIDToken(testContext(t), raw, oidc.Expect{}); err != nil {
+		t.Fatalf("the next caller inside the minute: %v", err)
+	}
+	if n := ot.fake.Requests(oidcfake.EndpointJWKS); n != 2 {
+		t.Fatalf("key fetches: %d, want the first one and the next caller's", n)
+	}
+}
+
 func TestOIDCKeyRotationConcurrentCallersFetchOnce(t *testing.T) {
 	ot := newOIDCTest(t, usersPolicy(), nil, nil)
 	ot.fake.RotateKeys(false)

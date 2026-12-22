@@ -730,9 +730,13 @@ func (o *OIDC) refreshKeysLocked(ctx context.Context) {
 }
 
 // fetchKeysLocked fetches and parses the key set. The attempt is noted
-// whether it works or not, so a failing issuer is asked once a minute.
+// whether it works or not, so a failing issuer is asked once a minute. A
+// fetch cut short because the caller went away is not the issuer's failure
+// and does not count: the next caller may fetch at once, or a login after a
+// key rotation would fail for a minute.
 func (o *OIDC) fetchKeysLocked(ctx context.Context) error {
 	now := o.now()
+	tried, lastTry := o.keys.tried, o.keys.lastTry
 	o.keys.tried, o.keys.lastTry = true, now
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.disco.JWKSURI, nil)
 	if err != nil {
@@ -741,6 +745,9 @@ func (o *OIDC) fetchKeysLocked(ctx context.Context) error {
 	req.Header.Set("Accept", "application/json")
 	status, header, body, err := o.do(req, oidc.MaxJWKSBytes)
 	if err != nil {
+		if ctx.Err() != nil {
+			o.keys.tried, o.keys.lastTry = tried, lastTry
+		}
 		return err
 	}
 	if status != http.StatusOK {
