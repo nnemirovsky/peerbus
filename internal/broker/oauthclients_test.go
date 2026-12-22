@@ -715,3 +715,26 @@ func TestCIMD_DefaultClientRefusesNonPublicAddresses(t *testing.T) {
 		t.Errorf("the document server was reached %d times", n)
 	}
 }
+
+// TestDocumentCache_KeepsNoPartOfTheRequest: the cache keys a document by
+// the client id of the authorization request, which is a substring of its
+// query, and keeps a copy of it.
+func TestDocumentCache_KeepsNoPartOfTheRequest(t *testing.T) {
+	raw := "client_id=https://client.example/meta.json&ignored=" + strings.Repeat("x", 1<<20)
+	id := raw[len("client_id="):strings.IndexByte(raw, '&')]
+	if !within(id, raw) {
+		t.Fatal("the id is not a substring of the query: the test proves nothing")
+	}
+	var c documentCache
+	c.put(id, oauth.ClientDocument{ClientID: "https://client.example/meta.json"}, pendingStart.Add(time.Hour))
+	if _, ok := c.get(id, pendingStart); !ok {
+		t.Fatal("the document is not cached")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, el := range c.entries {
+		if within(key, raw) || within(el.Value.(*cachedDocument).id, raw) {
+			t.Errorf("the cache keeps %q in the memory of the request", key)
+		}
+	}
+}

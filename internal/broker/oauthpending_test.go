@@ -2,10 +2,14 @@ package broker
 
 import (
 	"errors"
+	"net/url"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 var pendingStart = time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
@@ -17,6 +21,53 @@ func newPending(t *testing.T, m *pendingMap, now time.Time) pendingAuth {
 		t.Fatalf("create: %v", err)
 	}
 	return p
+}
+
+// within reports whether s lies in the memory of big.
+func within(s, big string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	start := uintptr(unsafe.Pointer(unsafe.StringData(big)))
+	at := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	return at >= start && at < start+uintptr(len(big))
+}
+
+// TestPending_KeepsNoPartOfTheRequest: the values of an authorization
+// request are substrings of its raw query, and an entry keeps copies of
+// them, so a large parameter the broker ignores is not kept alive with it.
+func TestPending_KeepsNoPartOfTheRequest(t *testing.T) {
+	raw := "client_id=pbcl_x&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&state=s1&code_challenge=" +
+		strings.Repeat("c", 43) + "&ignored=" + strings.Repeat("x", 1<<20)
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := pendingRequest{
+		ClientID: q.Get("client_id"), ClientName: q.Get("client_id"), DocumentHost: q.Get("client_id"),
+		RedirectURI: q.Get("client_id"), State: q.Get("state"), Challenge: q.Get("code_challenge"),
+		Resource: q.Get("state"), Scope: q.Get("state"),
+	}
+	if !within(req.State, raw) || !within(req.Challenge, raw) {
+		t.Fatal("the parsed values are not substrings of the query: the test proves nothing")
+	}
+	var m pendingMap
+	p, err := m.create(pendingStart, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	kept := m.entries[p.ID].pendingRequest
+	m.mu.Unlock()
+	if !reflect.DeepEqual(kept, req) {
+		t.Fatalf("kept %+v, want %+v", kept, req)
+	}
+	v := reflect.ValueOf(kept)
+	for i := range v.NumField() {
+		if s := v.Field(i).String(); within(s, raw) {
+			t.Errorf("%s is kept in the memory of the request", v.Type().Field(i).Name)
+		}
+	}
 }
 
 func TestPending_CreateAndLookup(t *testing.T) {

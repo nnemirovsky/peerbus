@@ -3,6 +3,7 @@ package broker
 import (
 	"crypto/subtle"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,6 +60,19 @@ type pendingRequest struct {
 	Challenge    string
 	Resource     string
 	Scope        string
+}
+
+// clone copies every string of r. The values of an authorization request
+// are cut from its raw query (url.ParseQuery returns substrings of it when
+// nothing needs unescaping), and an entry lives for minutes: without a copy a
+// short state would keep the whole query of the request in memory.
+func (r pendingRequest) clone() pendingRequest {
+	return pendingRequest{
+		ClientID: strings.Clone(r.ClientID), ClientName: strings.Clone(r.ClientName),
+		DocumentHost: strings.Clone(r.DocumentHost), RedirectURI: strings.Clone(r.RedirectURI),
+		State: strings.Clone(r.State), Challenge: strings.Clone(r.Challenge),
+		Resource: strings.Clone(r.Resource), Scope: strings.Clone(r.Scope),
+	}
 }
 
 // pendingAuth is one authorization on its way: the request, the secrets that
@@ -136,7 +150,7 @@ func (m *pendingMap) create(now time.Time, req pendingRequest) (pendingAuth, err
 		m.entries = make(map[string]*pendingAuth)
 	}
 	p := &pendingAuth{
-		ID: id, Binding: binding, CSRF: csrf, pendingRequest: req,
+		ID: id, Binding: binding, CSRF: csrf, pendingRequest: req.clone(),
 		Status: statusChoose, Created: now, Expires: now.Add(pendingLife),
 	}
 	m.entries[id] = p

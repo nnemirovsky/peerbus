@@ -124,8 +124,10 @@ func (c *documentCache) get(id string, now time.Time) (oauth.ClientDocument, boo
 }
 
 // put stores the document of id, fresh until fresh, and drops the least
-// recently used one past the cap.
+// recently used one past the cap. id is copied: it comes from the query of an
+// authorization request, and a substring of it would keep the whole query.
 func (c *documentCache) put(id string, doc oauth.ClientDocument, fresh time.Time) {
+	id = strings.Clone(id)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
