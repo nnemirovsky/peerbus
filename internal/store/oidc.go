@@ -84,6 +84,10 @@ type RefreshRow struct {
 	State string
 	// StateAt is when the row entered its state, zero in the normal state.
 	StateAt time.Time
+	// GroupsClaim is the name of the groups claim that an earlier re-check
+	// answer about this login carried, empty while none did. A new login
+	// starts empty.
+	GroupsClaim string
 }
 
 // RefreshUpdate is a change of a stored refresh token (RotateRefresh).
@@ -97,6 +101,9 @@ type RefreshUpdate struct {
 	Checked bool
 	// State is the state the row ends in.
 	State string
+	// GroupsClaim is the name of the groups claim the answer carried, empty
+	// to keep what is recorded.
+	GroupsClaim string
 }
 
 func checkSealed(r *SealedRefresh) error {
@@ -183,13 +190,13 @@ func releaseName(tx *sql.Tx, login string, now int64) (bool, error) {
 	return err == nil, err
 }
 
-const refreshColumns = `r.login, r.provider, r.subject, r.id, r.sealed, i.via, r.created, r.refreshed, r.state, r.state_at`
+const refreshColumns = `r.login, r.provider, r.subject, r.id, r.sealed, i.via, r.created, r.refreshed, r.state, r.state_at, COALESCE(g.claim, '')`
 
 func scanRefresh(row scanner) (RefreshRow, error) {
 	var r RefreshRow
 	var created, refreshed, stateAt int64
 	if err := row.Scan(&r.Login, &r.Provider, &r.Subject, &r.ID, &r.Sealed, &r.Via,
-		&created, &refreshed, &r.State, &stateAt); err != nil {
+		&created, &refreshed, &r.State, &stateAt, &r.GroupsClaim); err != nil {
 		return RefreshRow{}, err
 	}
 	r.Created = fromNanos(created)
@@ -208,6 +215,7 @@ func (s *Store) ListRefresh(provider string) ([]RefreshRow, error) {
 	out, err := queryAll(s.db, scanRefresh, `
 		SELECT `+refreshColumns+` FROM oidc_refresh r
 		JOIN identities i ON i.login = r.login AND i.provider = r.provider AND i.subject = r.subject
+		LEFT JOIN oidc_groups_seen g ON g.login = r.login
 		WHERE r.provider = ? ORDER BY r.login ASC`, provider)
 	if err != nil {
 		return nil, fmt.Errorf("list refresh: %w", err)
@@ -221,7 +229,8 @@ func (s *Store) ListRefresh(provider string) ([]RefreshRow, error) {
 // (ErrStale), or nothing changes. The new generation is written when
 // u.Next is set; the time of the last answer moves with it and with every
 // answer that ends the unanswered state; the state is u.State, and its time
-// is kept while the state stays the same; the identity's via and check time
+// is kept while the state stays the same; u.GroupsClaim is recorded when it is
+// set; the identity's via and check time
 // move only when u.Checked is set.
 func (s *Store) RotateRefresh(row RefreshRow, u RefreshUpdate, at time.Time) error {
 	if err := s.ready(); err != nil {
@@ -262,6 +271,13 @@ func (s *Store) RotateRefresh(row RefreshRow, u RefreshUpdate, at time.Time) err
 		}
 		if changed == 0 {
 			return ErrStale
+		}
+		if u.GroupsClaim != "" {
+			if _, err := tx.Exec(`
+				INSERT INTO oidc_groups_seen (login, claim) VALUES (?, ?)
+				ON CONFLICT(login) DO UPDATE SET claim = excluded.claim`, row.Login, u.GroupsClaim); err != nil {
+				return err
+			}
 		}
 		if !u.Checked {
 			return nil

@@ -183,11 +183,20 @@ only on a definitive answer:
 | another `sub`, or the login claim present with another login | revoked, `account_changed` (the name is released) |
 | a pinned claim present with another value, or the present claims admit through no allowed user, group or domain | revoked, `policy_denied` |
 | the same account and still admitted | confirmed: the `via` is updated and the rotated refresh token is stored |
-| a claim the decision needs is absent, an ID token that fails validation, a network error, `429`, `5xx`, `invalid_client` or any other answer | decides nothing: logged, nothing revoked |
+| no allowed group, user or domain admits, and the groups claim is absent although an earlier re-check of the same login carried it | revoked, `policy_denied`: the account is in no group any more |
+| any other claim the decision needs is absent, an ID token that fails validation, a network error, `429`, `5xx`, `invalid_client` or any other answer | decides nothing: logged, nothing revoked |
 
-An absent claim never revokes: an issuer may leave groups out of a refreshed
-ID token, and the group `via` is then checked on every request against your
-lists as before.
+An absent groups claim has two meanings. Some issuers leave groups out of every
+refreshed ID token, and some leave the claim out for a user who is in no group.
+The broker tells them apart by what the issuer did before: once a re-check of a
+login carried the claim, a later answer without it revokes. An answer proves
+nothing when the userinfo endpoint was needed and gave no usable answer, or
+when the issuer gives the claim as a reference (`_claim_names`). Until a re-check
+of a login carried the claim, its absence revokes nothing, and the group `via`
+is checked on every request against your lists as before. So a user who leaves
+the last group between the login and the first re-check keeps access at an
+issuer that omits the empty claim: disable the account there, or run
+`peerbus token revoke --login`. A new login starts over.
 
 The issuer's session and refresh-token limits must outlive the interval. An
 idle limit shorter than `PEERBUS_OIDC_RECHECK` makes the issuer answer

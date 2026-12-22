@@ -436,6 +436,66 @@ func TestRotateRefresh(t *testing.T) {
 	}
 }
 
+// TestGroupsClaimOfARefreshRow: the groups claim an answer carried stays with
+// the login through rotations and answers without it, and goes with the
+// refresh token at a new login, a hand-over and a revocation.
+func TestGroupsClaimOfARefreshRow(t *testing.T) {
+	setup := func(t *testing.T) (*Store, *fakeClock) {
+		s, clock := openClocked(t)
+		mustOIDCLogin(t, s, oidcAccount("alice", issuerA, "1"), "g1")
+		row := mustRefresh(t, s, "alice")
+		if row.GroupsClaim != "" {
+			t.Fatalf("a new login has the groups claim %q", row.GroupsClaim)
+		}
+		if err := s.RotateRefresh(row, RefreshUpdate{Next: sealedAs("g2"), GroupsClaim: "groups"}, clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return s, clock
+	}
+
+	s, clock := setup(t)
+	row := mustRefresh(t, s, "alice")
+	if row.ID != "g2" || row.GroupsClaim != "groups" {
+		t.Fatalf("row = %+v, want g2 with the claim", row)
+	}
+	if err := s.RotateRefresh(row, RefreshUpdate{Next: sealedAs("g3")}, clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if row := mustRefresh(t, s, "alice"); row.ID != "g3" || row.GroupsClaim != "groups" {
+		t.Fatalf("after an answer without the claim: %+v", row)
+	}
+	if err := s.RotateRefresh(row, RefreshUpdate{GroupsClaim: "other"}, clock.Now()); !errors.Is(err, ErrStale) {
+		t.Fatalf("a stale generation: %v", err)
+	}
+	if row := mustRefresh(t, s, "alice"); row.GroupsClaim != "groups" {
+		t.Fatalf("a stale answer changed the claim: %+v", row)
+	}
+
+	for name, end := range map[string]func(s *Store) error{
+		"a new login": func(s *Store) error {
+			mustOIDCLogin(t, s, oidcAccount("alice", issuerA, "1"), "g9")
+			return nil
+		},
+		"a revocation": func(s *Store) error {
+			_, err := s.RevokeTokensFor("alice")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := setup(t)
+			if err := end(s); err != nil {
+				t.Fatal(err)
+			}
+			if n := countRows(t, s, "oidc_groups_seen"); n != 0 {
+				t.Fatalf("%d rows are left", n)
+			}
+			if row, ok := refreshOf(t, s, "alice"); ok && row.GroupsClaim != "" {
+				t.Fatalf("row = %+v, want no claim", row)
+			}
+		})
+	}
+}
+
 func TestRevokeTokensOfGeneration(t *testing.T) {
 	f := newOAuthFixture(t)
 	alice := mustOIDCLogin(t, f.s, oidcAccount("alice", issuerA, "1"), "g1")

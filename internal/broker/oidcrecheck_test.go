@@ -536,6 +536,99 @@ func TestRecheck_Verdicts(t *testing.T) {
 	}
 }
 
+// noGroups are the claims of a user in no group at an issuer that leaves the
+// groups claim out then.
+func noGroups(login string) oidcfake.Claims {
+	c := userClaims(login, "eng")
+	delete(c, "groups")
+	return c
+}
+
+// TestRecheck_LeavingTheLastGroupRevokes: once a re-check answer about a login
+// carried the groups claim, an answer without it is an account in no group.
+func TestRecheck_LeavingTheLastGroupRevokes(t *testing.T) {
+	for name, fake := range map[string][]oidcfake.Option{
+		"claims in the ID token":     nil,
+		"no userinfo endpoint":       {oidcfake.WithoutUserinfo()},
+		"groups from userinfo":       {oidcfake.WithIDTokenClaims("preferred_username")},
+		"no ID token on a refresh":   {oidcfake.WithoutIDTokenOnRefresh()},
+		"rotation of refresh tokens": {oidcfake.WithRefreshRotation()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tb := recheckBroker(t, fake)
+			alice, bob := tb.oidcToken(t, "alice"), tb.oidcToken(t, "bob")
+			auditBefore := len(tb.auditEvents(t))
+			tb.clock.Advance(time.Minute)
+			tb.recheckRefresh(t)
+			tb.wantKept(t, "alice", alice)
+
+			tb.idp.SetClaims("sub-alice", noGroups("alice"))
+			tb.clock.Advance(time.Minute)
+			tb.recheckRefresh(t)
+			tb.wantRevoked(t, "alice", alice, "policy_denied", auditBefore)
+			tb.wantKept(t, "bob", bob)
+		})
+	}
+}
+
+// TestRecheck_AnAbsentGroupsClaimThatProvesNothing: an answer without the
+// groups claim revokes nothing when no re-check of this login ever carried
+// it, when the userinfo answer that may hold it was not read, and when the
+// issuer gives it as a reference.
+func TestRecheck_AnAbsentGroupsClaimThatProvesNothing(t *testing.T) {
+	twoRounds := func(t *testing.T, tb *testBroker, token string) {
+		t.Helper()
+		for range 2 {
+			tb.clock.Advance(time.Minute)
+			tb.recheckRefresh(t)
+			tb.wantKept(t, "alice", token)
+		}
+	}
+	reference := func() oidcfake.Claims {
+		c := noGroups("alice")
+		c["_claim_names"] = map[string]string{"groups": "src1"}
+		return c
+	}
+
+	t.Run("never sent on a refresh", func(t *testing.T) {
+		tb := recheckBroker(t, nil)
+		alice := tb.oidcToken(t, "alice")
+		tb.idp.SetClaims("sub-alice", noGroups("alice"))
+		twoRounds(t, tb, alice)
+	})
+	t.Run("a login again starts over", func(t *testing.T) {
+		tb := recheckBroker(t, nil)
+		tb.oidcToken(t, "alice")
+		tb.clock.Advance(time.Minute)
+		tb.recheckRefresh(t)
+		alice := tb.oidcToken(t, "alice")
+		tb.idp.SetClaims("sub-alice", noGroups("alice"))
+		twoRounds(t, tb, alice)
+	})
+	t.Run("a userinfo answer of another sub", func(t *testing.T) {
+		tb := recheckBroker(t, []oidcfake.Option{oidcfake.WithIDTokenClaims("preferred_username")})
+		alice := tb.oidcToken(t, "alice")
+		tb.clock.Advance(time.Minute)
+		tb.recheckRefresh(t)
+		tb.idp.SetUserinfoSub("sub-other")
+		twoRounds(t, tb, alice)
+	})
+	for name, fake := range map[string][]oidcfake.Option{
+		"a reference in the ID token": {oidcfake.WithoutUserinfo()},
+		"a reference in userinfo":     {oidcfake.WithIDTokenClaims("preferred_username")},
+		"a reference, no ID token":    {oidcfake.WithoutIDTokenOnRefresh()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tb := recheckBroker(t, fake)
+			alice := tb.oidcToken(t, "alice")
+			tb.clock.Advance(time.Minute)
+			tb.recheckRefresh(t)
+			tb.idp.SetClaims("sub-alice", reference())
+			twoRounds(t, tb, alice)
+		})
+	}
+}
+
 // TestRecheck_DisableEndsEveryWayIn: after the issuer refuses the token, the
 // next /v2 call, the open stream, /mcp and the webhook worker of the login
 // all stop.

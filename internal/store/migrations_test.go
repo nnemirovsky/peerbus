@@ -17,7 +17,7 @@ import (
 )
 
 // v2Tables is what a database at the current schema holds.
-var v2Tables = []string{"audit", "identities", "logs", "messages", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens", "oidc_refresh", "oidc_released", "placements", "replays", "retired_logs", "sessions", "subscriptions", "tokens", "webhooks"}
+var v2Tables = []string{"audit", "identities", "logs", "messages", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens", "oidc_groups_seen", "oidc_refresh", "oidc_released", "placements", "replays", "retired_logs", "sessions", "subscriptions", "tokens", "webhooks"}
 
 // v1Tables is what a v1 database holds.
 var v1Tables = []string{"audit", "messages", "peers", "sender_seq"}

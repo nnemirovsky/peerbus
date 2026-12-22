@@ -174,6 +174,17 @@ CREATE TABLE IF NOT EXISTS oidc_refresh (
     state_at  INTEGER NOT NULL DEFAULT 0
 );
 
+-- The groups claim a re-check answer about a stored refresh token carried.
+-- Since such an answer the issuer is known to send the claim of that name on a
+-- refresh of this login, so an answer without it means an account with no
+-- group. The row goes with the refresh token (ON DELETE CASCADE): a new login
+-- starts without it, or an issuer that stops sending the claim on a refresh
+-- would end every login again at each round.
+CREATE TABLE IF NOT EXISTS oidc_groups_seen (
+    login TEXT PRIMARY KEY REFERENCES oidc_refresh(login) ON DELETE CASCADE,
+    claim TEXT NOT NULL
+);
+
 -- A login name whose holder was released (the operator's token revoke, or a
 -- re-check that found the issuer gives the holder another name): the next
 -- login of another subject of the same issuer may take it over. Deleted when

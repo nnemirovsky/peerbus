@@ -332,6 +332,47 @@ func TestOIDCPolicy_Check(t *testing.T) {
 	})
 }
 
+// TestOIDCPolicy_RecheckGroupsClaim: the result says whether the groups claim
+// was there, and whether its absence alone keeps the policy from refusing.
+func TestOIDCPolicy_RecheckGroupsClaim(t *testing.T) {
+	groups := OIDCPolicy{AllowedGroups: []string{"eng"}, GroupsClaim: "roles"}
+	both := OIDCPolicy{AllowedUsers: []string{"alice"}, AllowedGroups: []string{"eng"}, AllowedDomains: []string{"example.org"}}
+	pinned := OIDCPolicy{AllowedGroups: []string{"eng"}, Required: map[string]string{"tid": "1"}}
+	domains := OIDCPolicy{AllowedDomains: []string{"example.org"}}
+	for _, tc := range []struct {
+		name        string
+		policy      OIDCPolicy
+		login       string
+		claims      map[string]any
+		want        RefreshVerdict
+		sent, lacks string
+	}{
+		{"held", groups, "carol", map[string]any{"roles": []string{"eng"}}, Confirmed, "roles", ""},
+		{"empty", groups, "carol", map[string]any{"roles": []string{}}, Revoke, "roles", ""},
+		{"absent", groups, "carol", map[string]any{"groups": []string{"eng"}}, Undecided, "", "roles"},
+		{"null", groups, "carol", map[string]any{"roles": nil}, Undecided, "", "roles"},
+		{"a reference", groups, "carol", map[string]any{"_claim_names": map[string]any{"roles": "s"}}, Undecided, "", ""},
+		{"a reference to another claim", groups, "carol", map[string]any{"_claim_names": map[string]any{"x": "s"}}, Undecided, "", "roles"},
+		{"references of no known shape", groups, "carol", map[string]any{"_claim_names": "roles"}, Undecided, "", ""},
+		{"an allowed user", both, "alice", map[string]any{"groups": []string{"eng"}}, Confirmed, "groups", ""},
+		{"absent, and the email too", both, "carol", map[string]any{}, Undecided, "", ""},
+		{
+			"absent, the email of another domain", both, "carol",
+			map[string]any{"email": "carol@example.net", "email_verified": true},
+			Undecided, "", "groups",
+		},
+		{"absent, and a pin too", pinned, "carol", map[string]any{}, Undecided, "", ""},
+		{"no groups allowed", domains, "carol", map[string]any{"groups": []string{"eng"}}, Undecided, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.policy.Recheck(Identity{Login: tc.login}, claimsOf(t, tc.claims))
+			if res.Verdict != tc.want || res.SentGroups != tc.sent || res.LacksGroups != tc.lacks {
+				t.Errorf("result %+v, want verdict %v, sent %q, lacks %q", res, tc.want, tc.sent, tc.lacks)
+			}
+		})
+	}
+}
+
 func TestOIDCPolicy_Recheck(t *testing.T) {
 	p := OIDCPolicy{
 		AllowedUsers:   []string{"alice"},

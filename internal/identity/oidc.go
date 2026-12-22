@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -648,7 +649,7 @@ func (o *OIDC) identify(ctx context.Context, answer *oidc.TokenAnswer, nonce str
 		o.log.Warn("oidc login failed", "err", err)
 		return Identity{}, err
 	}
-	claims, err = o.fill(ctx, claims, answer.AccessToken)
+	claims, _, err = o.fill(ctx, claims, answer.AccessToken)
 	if err != nil {
 		o.log.Warn("oidc login failed", "err", err)
 		return Identity{}, err
@@ -834,24 +835,26 @@ func (o *OIDC) userinfo(ctx context.Context, accessToken string) (claims oidc.Cl
 // when its sub is the token's (OpenID Connect Core section 5.3.2). An answer
 // that is no usable claim set is ignored and logged; a request that failed is
 // an error, because the claims that are missing may be the reason for a
-// refusal that would then be false.
-func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string) (oidc.Claims, error) {
+// refusal that would then be false. full is false when a userinfo answer was
+// asked for and ignored, or gives a claim as a reference only: a claim that is
+// still missing may then exist at the issuer.
+func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string) (filled oidc.Claims, full bool, err error) {
 	if !o.missing(claims) || o.disco.UserinfoEndpoint == "" {
-		return claims, nil
+		return claims, true, nil
 	}
 	info, ok, err := o.userinfo(ctx, accessToken)
 	if err != nil {
-		return claims, err
+		return claims, false, err
 	}
 	if !ok {
 		o.log.Warn("oidc: the userinfo answer is not usable and is ignored")
-		return claims, nil
+		return claims, false, nil
 	}
 	if info.Subject() != claims.Subject() {
 		o.log.Warn("oidc: the userinfo answer is of another subject and is ignored")
-		return claims, nil
+		return claims, false, nil
 	}
-	return claims.Fill(info, o.needed), nil
+	return claims.Fill(info, o.needed), !slices.ContainsFunc(o.needed, info.References), nil
 }
 
 // CheckRefresh refreshes at the issuer with the stored refresh token and
@@ -865,7 +868,8 @@ func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string)
 //     it was sent (a name that does not resolve, a refused connection) is
 //     Undecided without it;
 //   - any other refusal, a status that is no answer, an ID token that fails
-//     validation, a claim the decision needs that is absent: Undecided;
+//     validation, a claim the decision needs that is absent: Undecided
+//     (with LacksGroups when the groups claim is all that is missing);
 //   - a valid answer: the policy decides (OIDCPolicy.Recheck), another sub is
 //     Revoke, ReasonAccountChanged.
 //
@@ -923,11 +927,15 @@ func (o *OIDC) judgeRefresh(ctx context.Context, id Identity, answer *oidc.Token
 	if o.subjectOf(claims.Subject()) != id.Subject {
 		return RefreshResult{Verdict: Revoke, Reason: ReasonAccountChanged}
 	}
-	claims, err = o.fill(ctx, claims, answer.AccessToken)
+	claims, full, err := o.fill(ctx, claims, answer.AccessToken)
 	if err != nil {
 		return RefreshResult{Err: err}
 	}
-	return o.policy.Recheck(id, claims)
+	result := o.policy.Recheck(id, claims)
+	if !full {
+		result.LacksGroups = ""
+	}
+	return result
 }
 
 // judgeWithoutIDToken decides on a refresh answer that carries no ID token

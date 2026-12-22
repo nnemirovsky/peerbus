@@ -415,7 +415,7 @@ func TestDatabaseErrors(t *testing.T) {
 	for _, table := range []string{
 		"identities", "tokens", "sessions", "logs", "messages", "subscriptions", "audit", "replays", "retired_logs",
 		"webhooks", "placements", "oauth_clients", "oauth_codes", "oauth_grants", "oauth_tokens",
-		"oidc_refresh", "oidc_released",
+		"oidc_groups_seen", "oidc_refresh", "oidc_released",
 	} {
 		if _, err := s.db.Exec(`DROP TABLE ` + table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
