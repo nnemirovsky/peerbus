@@ -173,6 +173,7 @@ type Server struct {
 	slowDown   bool
 	outage     int
 	nextAnswer *answer
+	nextGrant  func(map[string]any)
 	nextToken  func(*Claims, *Header)
 	dropNext   bool
 	authorizeA string // the sub the next authorize step approves, when armed
@@ -510,6 +511,15 @@ func (s *Server) NextTokenAnswer(status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nextAnswer = &answer{status: status, body: body}
+}
+
+// NextGrant lets edit change the members of the next granted answer of the
+// token endpoint, and only that one, after the grant was carried out (a
+// rotated refresh token is then already the only good one).
+func (s *Server) NextGrant(edit func(members map[string]any)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextGrant = edit
 }
 
 // DropNextAnswer makes the token endpoint carry out the next refresh grant,
@@ -906,6 +916,10 @@ func (s *Server) grant(w http.ResponseWriter, u *user, scope, nonce string, refr
 	}
 	if refresh != "" {
 		out["refresh_token"] = refresh
+	}
+	if edit := s.nextGrant; edit != nil {
+		s.nextGrant = nil
+		edit(out)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

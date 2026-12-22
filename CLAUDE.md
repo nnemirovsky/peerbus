@@ -55,7 +55,8 @@ before changing behaviour. Do not duplicate the protocol here.
   `ParseJWKS` and `KeySet.Key` (the algorithms `RS256`, `ES256`, `EdDSA` only),
   `VerifyIDToken` (`Expect`, `Claims`: `String`, `Strings`, `Bool`),
   `ParseAuthParams`, `ParseScopes`, `Scopes`, `ConsentPrompt` and
-  `ParseTokenAnswer` (`TokenAnswer`, `TokenError`). No error of it quotes its
+  `ParseTokenAnswer` (`TokenAnswer`, `TokenError`) and `RotatedRefreshToken`
+  (the refresh token of a `200` that `ParseTokenAnswer` refuses). No error of it quotes its
   input, and `Claims` and `TokenAnswer` print as a fixed word in every
   formatting path.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags

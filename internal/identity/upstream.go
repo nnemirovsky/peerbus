@@ -113,8 +113,9 @@ type RefreshResult struct {
 	Reason string
 	// Via is the admission path of a Confirmed.
 	Via string
-	// Rotated is the refresh token of the answer, when it carried one, with
-	// any verdict: the old one may be dead at the issuer already.
+	// Rotated is the refresh token of a 200 answer, when it carried one, with
+	// any verdict and also when the answer is no usable grant: the old one
+	// may be dead at the issuer already.
 	Rotated *Upstream
 	// NoAnswer is set when the request was sent and no answer came (a network
 	// error or a timeout): the issuer may have rotated the token.

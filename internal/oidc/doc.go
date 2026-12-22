@@ -15,7 +15,7 @@
 //     Claims.
 //   - params.go: ParseAuthParams, ParseScopes, Scopes and ConsentPrompt.
 //   - token.go: ParseTokenAnswer (RFC 6749 sections 5.1 and 5.2, RFC 8628
-//     section 3.5).
+//     section 3.5) and RotatedRefreshToken.
 //
 // No function here quotes its input in an error: a value may hold a token, a
 // code, a nonce or a claim, and an error text is fixed. A token answer and a

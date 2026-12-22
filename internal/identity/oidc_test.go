@@ -1102,6 +1102,31 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 			t.Fatalf("result %+v", res)
 		}
 	})
+	// A 200 that ParseTokenAnswer refuses still hands over the rotated
+	// token: the issuer has spent the old one already.
+	for name, edit := range map[string]func(map[string]any){
+		"expires_in a string":    func(m map[string]any) { m["expires_in"] = "3599" },
+		"another token type":     func(m map[string]any) { m["token_type"] = "mac" },
+		"an ID token not a text": func(m map[string]any) { m["id_token"] = 5 },
+		"scope an array":         func(m map[string]any) { m["scope"] = []string{"openid"} },
+		"no access token":        func(m map[string]any) { delete(m, "access_token") },
+	} {
+		t.Run("an unusable grant still carries the rotated token: "+name, func(t *testing.T) {
+			ot, id := refreshFixture(t, usersPolicy(), oidcfake.WithRefreshRotation())
+			ot.fake.NextGrant(edit)
+			res := ot.check(t, id)
+			if res.Verdict != Undecided || res.NoAnswer || !errors.Is(res.Err, oidc.ErrTokenAnswer) ||
+				res.Rotated == nil || res.Rotated.RefreshToken == id.Upstream.RefreshToken {
+				t.Fatalf("result %+v", res)
+			}
+			if res := ot.o.CheckRefresh(testContext(t), id, res.Rotated.RefreshToken); res.Verdict != Confirmed {
+				t.Fatalf("the rotated token: %+v", res)
+			}
+			if res := ot.check(t, id); res.Verdict != Revoke || res.Reason != ReasonIssuerRefused {
+				t.Fatalf("the old token: %+v", res)
+			}
+		})
+	}
 	t.Run("a lost answer", func(t *testing.T) {
 		ot, id := refreshFixture(t, usersPolicy(), oidcfake.WithRefreshRotation())
 		ot.fake.DropNextAnswer()

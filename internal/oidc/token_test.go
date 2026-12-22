@@ -112,3 +112,38 @@ func TestSafeCode(t *testing.T) {
 		}
 	}
 }
+
+func TestRotatedRefreshToken(t *testing.T) {
+	big := `{"refresh_token":"rt","x":"` + strings.Repeat("a", MaxTokenAnswerBytes) + `"}`
+	for name, tt := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"a grant":                     {200, `{"access_token":"at","token_type":"Bearer","refresh_token":"rt"}`, "rt"},
+		"expires_in a string":         {200, `{"access_token":"at","token_type":"Bearer","expires_in":"3599","refresh_token":"rt"}`, "rt"},
+		"another token type":          {200, `{"access_token":"at","token_type":"mac","refresh_token":"rt"}`, "rt"},
+		"id token a number":           {200, `{"access_token":"at","token_type":"Bearer","id_token":5,"refresh_token":"rt"}`, "rt"},
+		"scope an array":              {200, `{"access_token":"at","token_type":"Bearer","scope":["openid"],"refresh_token":"rt"}`, "rt"},
+		"no access token":             {200, `{"token_type":"Bearer","refresh_token":"rt"}`, "rt"},
+		"no refresh token":            {200, `{"access_token":"at","token_type":"Bearer"}`, ""},
+		"a null refresh token":        {200, `{"refresh_token":null}`, ""},
+		"a refresh token number":      {200, `{"refresh_token":5}`, ""},
+		"a refresh token over 8 KiB":  {200, `{"refresh_token":"` + strings.Repeat("a", MaxRefreshTokenBytes+1) + `"}`, ""},
+		"a repeated refresh token":    {200, `{"refresh_token":"a","refresh_token":"b"}`, ""},
+		"not JSON":                    {200, `<html>`, ""},
+		"an answer over 64 KiB":       {200, big, ""},
+		"a refusal":                   {400, `{"error":"invalid_grant","refresh_token":"rt"}`, ""},
+		"another success status":      {201, `{"refresh_token":"rt"}`, ""},
+		"a refresh token of 8 KiB":    {200, `{"refresh_token":"` + strings.Repeat("a", MaxRefreshTokenBytes) + `"}`, strings.Repeat("a", MaxRefreshTokenBytes)},
+		"a 200 with an error member":  {200, `{"error":"server_error","refresh_token":"rt"}`, "rt"},
+		"an answer that is an array":  {200, `["rt"]`, ""},
+		"a refresh token object":      {200, `{"refresh_token":{"v":"rt"}}`, ""},
+		"an empty refresh token":      {200, `{"refresh_token":""}`, ""},
+		"invalid UTF-8 in the answer": {200, "{\"refresh_token\":\"rt\",\"x\":\"\xff\"}", ""},
+	} {
+		if got := RotatedRefreshToken(tt.status, []byte(tt.body)); got != tt.want {
+			t.Errorf("%s: got %q, want %q", name, got, tt.want)
+		}
+	}
+}
