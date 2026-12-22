@@ -114,7 +114,14 @@ func TestHTTPServer(t *testing.T) {
 		t.Errorf("WriteTimeout = %s, ReadTimeout = %s, want none: a stream is one endless reply",
 			srv.WriteTimeout, srv.ReadTimeout)
 	}
-	if got := srv.BaseContext(nil); got != base {
+	got := srv.BaseContext(nil)
+	if b, _ := got.Value(serverBaseKey{}).(context.Context); b != base {
+		t.Error("the requests do not carry the base context for detach")
+	}
+	cancel()
+	select {
+	case <-got.Done():
+	default:
 		t.Error("the requests do not run under the base context")
 	}
 	if srv.Handler == nil || srv.ErrorLog == nil {
