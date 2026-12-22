@@ -42,24 +42,39 @@ type Resolver interface {
 // proxy, never follows a redirect and checks the address it connects to, so a
 // DNS change after the webhook was set is caught on every POST.
 type Client struct {
-	policy *Policy
-	http   *http.Client
+	policy  *Policy
+	http    *http.Client
+	timeout time.Duration
 }
 
-// NewClient returns a Client for policy. A nil resolver means net.DefaultResolver.
+// NewClient returns a Client for policy whose requests take at most
+// PostTimeout. A nil resolver means net.DefaultResolver.
 func NewClient(policy *Policy, resolver Resolver) *Client {
+	return NewClientTimeout(policy, resolver, PostTimeout)
+}
+
+// NewClientTimeout returns a Client for policy whose requests take at most
+// timeout, dial to last byte. The transport goes on with a connection it
+// started after the request that wanted it ended, so each step of a
+// connection is bounded by timeout on its own as well: the dial (the name
+// lookup included), the TLS handshake and the wait for the response headers.
+// A destination that accepts the connection and never answers leaves nothing
+// behind past that. A nil resolver means net.DefaultResolver.
+func NewClientTimeout(policy *Policy, resolver Resolver, timeout time.Duration) *Client {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	c := &Client{policy: policy}
+	c := &Client{policy: policy, timeout: timeout}
 	tr := &http.Transport{
-		Proxy:             nil,
-		DialContext:       c.dialContext(resolver),
-		DisableKeepAlives: true,
+		Proxy:                 nil,
+		DialContext:           c.dialContext(resolver),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
 	}
 	c.http = &http.Client{
 		Transport: tr,
-		Timeout:   PostTimeout,
+		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -132,6 +147,8 @@ func (c *Client) Get(ctx context.Context, rawURL string, maxBytes int) (*Respons
 
 func (c *Client) dialContext(resolver Resolver) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, c.timeout)
+		defer cancel()
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, ErrDestinationNotAllowed

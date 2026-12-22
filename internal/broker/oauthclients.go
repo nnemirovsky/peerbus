@@ -83,11 +83,11 @@ type cimdClients struct {
 // init finishes a cimdClients once the options have run: the default fetcher
 // dials public addresses only.
 func (c *cimdClients) init(now time.Time, resolver webhook.Resolver) {
-	if c.fetcher == nil {
-		c.fetcher = webhook.NewClient(webhook.PublicOnly(), resolver)
-	}
 	if c.timeout <= 0 {
 		c.timeout = cimdFetchTimeout
+	}
+	if c.fetcher == nil {
+		c.fetcher = webhook.NewClientTimeout(webhook.PublicOnly(), resolver, c.timeout)
 	}
 	c.fetches = newBucket(cimdFetchLimit, cimdFetchWindow, now)
 }

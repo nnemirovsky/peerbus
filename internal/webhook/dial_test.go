@@ -400,3 +400,48 @@ func TestGetInvalidURL(t *testing.T) {
 		t.Error("Get of an ftp URL succeeded")
 	}
 }
+
+// TestSilentTLSServerLeavesNothingBehind: a destination that accepts the
+// connection and never answers the TLS handshake costs the request its
+// timeout, and the connection the transport goes on with after the request
+// ended is closed within the timeout of the handshake too, not left open.
+func TestSilentTLSServerLeavesNothingBehind(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	closed := make(chan struct{}, 1)
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(io.Discard, conn) // returns when the client closes
+		closed <- struct{}{}
+	}()
+	c := NewClientTimeout(mustPolicy(t, "127.0.0.0/8"), &fakeResolver{}, 200*time.Millisecond)
+	if _, err := c.Get(ctx5(t), "https://"+l.Addr().String()+"/doc", 1024); err == nil {
+		t.Fatal("Get of a silent TLS server succeeded")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection to the silent server is still open")
+	}
+}
+
+func TestClientTimeoutBoundsEachStep(t *testing.T) {
+	c := NewClientTimeout(mustPolicy(t, "127.0.0.0/8"), &fakeResolver{}, 3*time.Second)
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport %T", c.http.Transport)
+	}
+	if c.http.Timeout != 3*time.Second || tr.TLSHandshakeTimeout != 3*time.Second || tr.ResponseHeaderTimeout != 3*time.Second {
+		t.Errorf("timeouts: request %v, handshake %v, headers %v", c.http.Timeout, tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout)
+	}
+	if d := NewClient(mustPolicy(t, "127.0.0.0/8"), nil); d.timeout != PostTimeout {
+		t.Errorf("NewClient timeout = %v, want %v", d.timeout, PostTimeout)
+	}
+}
