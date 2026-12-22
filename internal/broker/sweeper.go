@@ -181,7 +181,8 @@ func (s *Service) recheckMembership(ctx context.Context) (supported bool, err er
 
 // RunBackground does the periodic work of a broker until ctx is done: a
 // retention sweep once per sweep interval and, with a provider that can ask
-// again, a membership re-check once per re-check interval. It also runs the
+// again, a membership re-check once per re-check interval (GitHub) or an OIDC
+// re-check once per OIDC interval (RecheckRefresh). It also runs the
 // webhook workers of the sessions that have an active webhook (see
 // deliverer.go): they start with it and are cancelled and waited for, at most
 // for the time of a POST plus a second, when ctx is done. It blocks, so a
@@ -202,10 +203,20 @@ func (s *Service) RunBackground(ctx context.Context) {
 		defer ticker.Stop()
 		recheck = ticker.C
 	}
+	var oidcRecheck <-chan time.Time
+	if _, ok := s.provider.(identity.RefreshChecker); ok && s.cfg.OIDCRecheckOn() {
+		ticker := time.NewTicker(s.cfg.OIDCRecheck)
+		defer ticker.Stop()
+		oidcRecheck = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-oidcRecheck:
+			if err := s.RecheckRefresh(ctx); err != nil && ctx.Err() == nil {
+				s.log.Error("oidc re-check failed", "err", err)
+			}
 		case <-sweep.C:
 			if err := s.Sweep(s.now()); err != nil {
 				s.log.Error("retention sweep failed", "err", err)

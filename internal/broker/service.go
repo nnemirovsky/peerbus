@@ -102,6 +102,10 @@ type Service struct {
 	// oidc is the state of an OIDC provider: the key that seals the stored
 	// refresh tokens and the issuer. It is zero for any other provider.
 	oidc oidcState
+	// stallLimit is how long the re-check leaves a login whose refresh answer
+	// was lost stalled before it revokes the login (recheck_stalled). Tests
+	// shorten it.
+	stallLimit time.Duration
 }
 
 // Option configures a Service at NewService.
@@ -269,6 +273,8 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
 		deliver:  defaultDeliverTiming(),
+
+		stallLimit: StallLimit,
 
 		maxClients: maxDCRClients,
 		maxGrants:  maxGrantsPerLogin,

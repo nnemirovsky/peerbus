@@ -601,3 +601,22 @@ func TestWithOAuth(t *testing.T) {
 		t.Errorf("a broker without WithOAuth answered %s: %s", wire.PathPRM, body)
 	}
 }
+
+// TestOIDCRecheck: the issuer refusing the refresh token of a login ends its
+// access when the re-check runs.
+func TestOIDCRecheck(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}))
+	alice, bob := b.Token("alice"), b.Token("bob")
+	b.OIDC().Disable("sub-alice")
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := b.Service().RecheckRefresh(ctx); err != nil {
+		t.Fatalf("RecheckRefresh: %v", err)
+	}
+	if status, body := post(t, b, wire.PathWhoAmI, alice, wire.Empty{}); status != http.StatusUnauthorized {
+		t.Errorf("whoami of alice after the issuer refused her token = %d %s, want 401", status, body)
+	}
+	if status, body := post(t, b, wire.PathWhoAmI, bob, wire.Empty{}); status != http.StatusOK {
+		t.Errorf("whoami of bob = %d %s, want 200", status, body)
+	}
+}

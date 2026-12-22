@@ -514,3 +514,59 @@ func TestTokenRevoke_OIDC(t *testing.T) {
 		t.Errorf("stdout = %q, a GitHub login released a name", out)
 	}
 }
+
+// TestTokenList_OIDCRefresh: the list of an OIDC login shows its stored
+// refresh token (never the token), its last use, and a stalled re-check with
+// the time the login has to log in again before its tokens end.
+func TestTokenList_OIDCRefresh(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "peerbus.db")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	st, err := store.Open(db, store.WithClock(func() time.Time { return now }))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	alice := store.Identity{Login: "alice", Provider: store.ProviderOIDC, Subject: "https://idp.example#1", Via: "user"}
+	sealed := &store.SealedRefresh{ID: "g1", Sealed: []byte("sealed-value-that-must-not-print")}
+	if _, _, _, err := st.Login(alice, store.Token{Hash: issuedHash("oidc"), Label: "login"}, sealed, store.NameRule{}); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	_, out, errb := run("token", "list", "--login", "alice", "--db", db)
+	if errb != "" || !strings.Contains(out, "oidc refresh token stored 2026-12-22T10:00:00Z, last refreshed never") {
+		t.Fatalf("list = %q (stderr %q), want the refresh line", out, errb)
+	}
+	if strings.Contains(out, "stalled") || strings.Contains(out, "sealed-value") {
+		t.Errorf("list = %q, want no stall line and no token", out)
+	}
+
+	// A re-check that stalled after a lost answer.
+	later := now.Add(time.Hour)
+	st, err = store.Open(db, store.WithClock(func() time.Time { return later }))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	rows, err := st.ListRefresh(store.ProviderOIDC)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListRefresh = %+v, %v", rows, err)
+	}
+	if err := st.RotateRefresh(rows[0], store.RefreshUpdate{State: store.RefreshStalled}, later); err != nil {
+		t.Fatalf("RotateRefresh: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_, out, _ = run("token", "list", "--login", "alice", "--db", db)
+	want := "re-check stalled after a lost answer since 2026-12-22T11:00:00Z: log in again before 2026-12-23T11:00:00Z"
+	if !strings.Contains(out, want) {
+		t.Errorf("list = %q, want %q", out, want)
+	}
+
+	// A GitHub login has no such line.
+	gh, _, _, _ := tokenDB(t)
+	if _, out, _ := run("token", "list", "--login", "alice", "--db", gh); strings.Contains(out, "refresh") {
+		t.Errorf("list = %q, a GitHub login shows a refresh token", out)
+	}
+}

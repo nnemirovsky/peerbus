@@ -58,6 +58,19 @@ const (
 	// reasonLeftOrg: the membership re-check found that the login is in no
 	// allowed org any longer.
 	reasonLeftOrg = store.RevokedLeftOrg
+	// reasonIssuerRefused: the OIDC re-check found that the issuer refuses
+	// the login's refresh token.
+	reasonIssuerRefused = store.RevokedIssuerRefused
+	// reasonAccountChanged: the issuer names the account differently now
+	// (another subject answers for the refresh token, or the account has
+	// another login).
+	reasonAccountChanged = store.RevokedAccountChanged
+	// reasonPolicyDenied: a claim of the account fails the OIDC policy or a
+	// pin.
+	reasonPolicyDenied = store.RevokedPolicyDenied
+	// reasonRecheckStalled: the OIDC re-check of the login stood stalled for
+	// the stall limit.
+	reasonRecheckStalled = store.RevokedRecheckStalled
 )
 
 // auditable is one audit event: a struct that holds the fields of the event

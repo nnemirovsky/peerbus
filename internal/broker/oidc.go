@@ -1,10 +1,14 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/framing"
 	"github.com/nnemirovsky/peerbus/internal/identity"
@@ -353,4 +357,239 @@ func (s *Service) logNameHeld(login, holderSubject, newcomerSubject string) {
 // shortHash returns the first eight hex digits of the hash of a subject.
 func shortHash(subject string) string {
 	return identity.HashToken(subject)[:8]
+}
+
+// StallLimit is how long a login whose refresh answer was lost stays stalled
+// (not asked again) before its tokens and grants end (recheck_stalled).
+const StallLimit = 24 * time.Hour
+
+// stalledLogin is a login whose re-check stands stalled, and when its access
+// ends if it does not log in again.
+type stalledLogin struct {
+	login string
+	since time.Time
+	ends  time.Time
+}
+
+// recheckRound collects what one round of RecheckRefresh found out that needs
+// a warning, so each kind of trouble is one log line however many logins it
+// concerns.
+type recheckRound struct {
+	unopenable int
+	undecided  map[string]int
+	stalled    []stalledLogin
+}
+
+// undecide counts a login whose answer decided nothing, under the kind of the
+// answer.
+func (r *recheckRound) undecide(kind string) {
+	if r.undecided == nil {
+		r.undecided = make(map[string]int)
+	}
+	r.undecided[kind]++
+}
+
+// warn writes the round's warnings: one line per kind of undecided answer,
+// one for the rows the key does not open and one per stalled login. The
+// kinds are fixed texts (a status and a known error code at most), never a
+// reply of the issuer.
+func (r *recheckRound) warn(log *slog.Logger, host string) {
+	kinds := make([]string, 0, len(r.undecided))
+	for kind := range r.undecided {
+		kinds = append(kinds, kind)
+	}
+	slices.Sort(kinds)
+	for _, kind := range kinds {
+		log.Warn("oidc re-check: an answer decided nothing, the logins it concerns keep their access",
+			"issuer", host, "reason", kind, "logins", r.undecided[kind])
+	}
+	if r.unopenable > 0 {
+		log.Warn("oidc re-check: stored refresh tokens do not open with the key and are skipped: "+
+			"those logins are not re-checked until they log in again", "issuer", host, "logins", r.unopenable)
+	}
+	for _, st := range r.stalled {
+		log.Warn("oidc re-check: the refresh answer of a login was lost and the issuer is not asked again: "+
+			"its tokens and grants end then unless it logs in again",
+			"issuer", host, "login", st.login, "since", st.since.UTC().Format(time.RFC3339),
+			"ends", st.ends.UTC().Format(time.RFC3339))
+	}
+}
+
+// RecheckRefresh asks the issuer, with the refresh token each OIDC login
+// stored, whether the account still holds, and revokes the ones it does not.
+// It does nothing for another provider or with the re-check off.
+//
+// Each stored row of the current issuer is asked about in turn, with no hold
+// and no lock of the broker held while the issuer is called. A verdict is
+// applied to the account (provider and subject) and the refresh generation it
+// was decided about: a login or a hand-over in between makes it stale, and a
+// stale verdict changes nothing.
+//
+//   - Confirmed: the identity's via and check time move, and a rotated
+//     refresh token is stored under a new generation.
+//   - Revoke: the login's tokens, grants and stored token end for the reason
+//     (token_revoke, and oauth_revoke when grants ended). Only a verdict
+//     account_changed releases the login name. An invalid_grant is not a
+//     revocation when the request before it got no answer: the issuer may
+//     have rotated the token without us hearing, so the row is stalled, not
+//     asked again, and revoked as recheck_stalled once it has been stalled
+//     for the stall limit.
+//   - Undecided: nothing is revoked and a warning says so once per round and
+//     kind. The rotated token of any 200 answer is stored all the same, with
+//     the stored via and check time, because the issuer spent the old one. A
+//     request that got no answer marks the row unanswered.
+//
+// The error joins the failures of the store.
+func (s *Service) RecheckRefresh(ctx context.Context) error {
+	checker, ok := s.provider.(identity.RefreshChecker)
+	if !ok || !s.cfg.OIDCRecheckOn() {
+		return nil
+	}
+	rows, err := s.store.ListRefresh(s.provider.Name())
+	if err != nil {
+		return fmt.Errorf("oidc re-check: %w", err)
+	}
+	var round recheckRound
+	var errs []error
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if err := s.recheckRow(ctx, checker, row, &round); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	round.warn(s.log, s.oidc.host)
+	return errors.Join(errs...)
+}
+
+// recheckRow re-checks one stored refresh token.
+func (s *Service) recheckRow(ctx context.Context, checker identity.RefreshChecker, row store.RefreshRow, round *recheckRound) error {
+	if s.oidc.issuer != "" && !strings.HasPrefix(row.Subject, s.oidc.issuer+"#") {
+		// An account of another issuer is refused on every use, and its token
+		// must not go to this one.
+		return nil
+	}
+	id := identity.Identity{Login: row.Login, Provider: row.Provider, Subject: row.Subject, Via: row.Via}
+	if row.State == store.RefreshStalled {
+		if s.now().Sub(row.StateAt) >= s.stallLimit {
+			return s.revokeRechecked(id, row, reasonRecheckStalled)
+		}
+		round.stalled = append(round.stalled, stalledLogin{login: row.Login, since: row.StateAt, ends: row.StateAt.Add(s.stallLimit)})
+		return nil
+	}
+	token, err := s.openRefresh(row)
+	if err != nil {
+		round.unopenable++
+		return nil
+	}
+	return s.applyRecheck(id, row, checker.CheckRefresh(ctx, id, token), round)
+}
+
+// applyRecheck applies the verdict about row to the store.
+func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, result identity.RefreshResult, round *recheckRound) error {
+	switch result.Verdict {
+	case identity.Confirmed:
+		return s.storeRotation(id, row, result.Rotated,
+			store.RefreshUpdate{Via: result.Via, Checked: true, State: store.RefreshNormal})
+	case identity.Revoke:
+		if result.Reason == identity.ReasonIssuerRefused && row.State == store.RefreshUnanswered {
+			// The request before this one got no answer, so the token may
+			// have been rotated and lost: this is no proof that the account
+			// is gone.
+			if err := s.storeRotation(id, row, nil, store.RefreshUpdate{State: store.RefreshStalled}); err != nil {
+				return err
+			}
+			now := s.now()
+			round.stalled = append(round.stalled, stalledLogin{login: row.Login, since: now, ends: now.Add(s.stallLimit)})
+			return nil
+		}
+		reason, ok := revokeReason(result.Reason)
+		if !ok {
+			round.undecide("a verdict with no known reason")
+			return nil
+		}
+		return s.revokeRechecked(id, row, reason)
+	}
+	var err error
+	switch {
+	case result.Rotated != nil:
+		err = s.storeRotation(id, row, result.Rotated, store.RefreshUpdate{State: store.RefreshNormal})
+	case result.NoAnswer:
+		err = s.storeRotation(id, row, nil, store.RefreshUpdate{State: store.RefreshUnanswered})
+	}
+	round.undecide(undecidedKind(result))
+	return err
+}
+
+// revokeReason maps the reason of a Revoke verdict to the store's word.
+func revokeReason(reason string) (string, bool) {
+	switch reason {
+	case identity.ReasonIssuerRefused:
+		return reasonIssuerRefused, true
+	case identity.ReasonAccountChanged:
+		return reasonAccountChanged, true
+	case identity.ReasonPolicyDenied:
+		return reasonPolicyDenied, true
+	}
+	return "", false
+}
+
+// undecidedKind names why an answer decided nothing. It is the provider's own
+// fixed text (a status and a known error code at most), never a reply.
+func undecidedKind(result identity.RefreshResult) string {
+	switch {
+	case result.NoAnswer:
+		return "the request got no answer"
+	case result.Err != nil:
+		return framing.Field(result.Err.Error())
+	}
+	return "no decision"
+}
+
+// storeRotation writes what a re-check found out about row. A rotated token
+// is sealed under a new generation first. A row that moved on meanwhile (a
+// login, a hand-over) is not an error. A write that fails after the issuer
+// rotated the token leaves the old generation stored, which the issuer
+// refuses at the next round: the login is then revoked (it fails closed) and
+// logs in again. The log line says so.
+func (s *Service) storeRotation(id identity.Identity, row store.RefreshRow, rotated *identity.Upstream, u store.RefreshUpdate) error {
+	if rotated != nil {
+		next, err := s.sealRefresh(identity.Identity{Provider: id.Provider, Subject: id.Subject, Upstream: rotated})
+		if err != nil {
+			s.log.Error("oidc re-check: the rotated refresh token was not sealed, so the stored one is stale: "+
+				"the next round revokes the login if the issuer rotates tokens", "login", row.Login)
+		} else {
+			u.Next = next
+		}
+	}
+	err := s.store.RotateRefresh(row, u, s.now())
+	if err == nil || errors.Is(err, store.ErrStale) || errors.Is(err, store.ErrUnknownIdentity) {
+		return nil
+	}
+	s.log.Error("oidc re-check: the answer was not stored, so a rotated refresh token is lost: "+
+		"the next round revokes the login if the issuer rotates tokens", "login", row.Login, "err", err)
+	return fmt.Errorf("oidc re-check: %w", err)
+}
+
+// revokeRechecked revokes the login of row for reason, if it still is the
+// account and the generation the re-check decided about, and records it in
+// the audit log.
+func (s *Service) revokeRechecked(id identity.Identity, row store.RefreshRow, reason string) error {
+	result, err := s.store.RevokeTokensOf(storeIdentity(id), reason, row.ID)
+	if errors.Is(err, store.ErrUnknownIdentity) || errors.Is(err, store.ErrStale) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("oidc re-check: %w", err)
+	}
+	s.auditEvent(tokenRevokeEvent{Login: id.Login, Reason: reason})
+	s.log.Info("tokens revoked", "login", id.Login, "reason", reason, "tokens", result.Tokens,
+		"issuer", s.oidc.host, "name_released", result.Released)
+	if result.Grants > 0 {
+		s.auditEvent(oauthRevokeEvent{Login: id.Login, Reason: reason, Grants: result.Grants})
+		s.log.Info("oauth grants revoked", "login", id.Login, "reason", reason, "grants", result.Grants)
+	}
+	return nil
 }
