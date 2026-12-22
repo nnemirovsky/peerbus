@@ -115,7 +115,10 @@ the lowercased domain of the `email` claim (a subdomain does not match).
 `groups`) is an array of strings, or one string. Make the issuer put it into
 the ID token. When the ID token lacks a claim the decision needs, and the
 issuer has a `userinfo_endpoint`, the broker asks it with the access token of
-the same answer and takes only the claims the ID token lacks. Distributed
+the same answer and takes only the claims the ID token lacks. `email` and
+`email_verified` are never mixed: they come from the userinfo answer together
+when the ID token has neither, and `email_verified` alone only when the answer
+names the same address as the ID token. Distributed
 claims (`_claim_names`, `_claim_sources`, which an issuer uses when a user has
 very many groups) are not followed: such a claim counts as absent.
 

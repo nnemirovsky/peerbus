@@ -268,17 +268,30 @@ func (c Claims) Has(name string) bool {
 	return there && !isNull(raw)
 }
 
+// The address claims, which are one statement of the issuer: whether an
+// address was verified is said of that address alone.
+const (
+	claimEmail         = "email"
+	claimEmailVerified = "email_verified"
+)
+
 // Fill returns a copy of c in which every claim of names that c lacks is
 // taken from other (a userinfo answer). No other claim of other is taken, and
-// a claim c has is never replaced. The caller has checked that both sets are
-// of the same subject.
+// a claim c has is never replaced. email and email_verified are never mixed
+// from the two sets: they come from other together when c has neither, and
+// email_verified alone only when other names the same address as c. The
+// caller has checked that both sets are of the same subject.
 func (c Claims) Fill(other Claims, names []string) Claims {
 	out := make(object, len(c.obj))
 	for k, v := range c.obj {
 		out[k] = v
 	}
+	email := c.emailFrom(other)
 	for _, name := range names {
 		if c.Has(name) {
+			continue
+		}
+		if (name == claimEmail || name == claimEmailVerified) && !email {
 			continue
 		}
 		if raw, there := other.obj[name]; there && !isNull(raw) {
@@ -286,4 +299,19 @@ func (c Claims) Fill(other Claims, names []string) Claims {
 		}
 	}
 	return Claims{obj: out}
+}
+
+// emailFrom reports whether the address claims c lacks may be taken from
+// other: c has neither of them, or c has the address and other names the same
+// one.
+func (c Claims) emailFrom(other Claims) bool {
+	switch {
+	case !c.Has(claimEmail) && !c.Has(claimEmailVerified):
+		return true
+	case c.Has(claimEmail) && !c.Has(claimEmailVerified):
+		mine, _, ok := c.String(claimEmail)
+		theirs, _, theirsOK := other.String(claimEmail)
+		return ok && theirsOK && mine == theirs
+	}
+	return false
 }

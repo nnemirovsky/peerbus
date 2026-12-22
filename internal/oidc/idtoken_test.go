@@ -395,13 +395,54 @@ func TestClaimsHasAndFill(t *testing.T) {
 	if groups, present, ok := filled.Strings("groups"); !present || !ok || len(groups) != 1 || groups[0] != "eng" {
 		t.Fatalf("Fill did not take groups: %v %v %v", groups, present, ok)
 	}
-	if v, present, ok := filled.Bool("email_verified"); !present || !ok || !v {
-		t.Fatalf("Fill did not take email_verified")
+	// The answer names another address: whether it is verified says nothing
+	// of the token's address.
+	if filled.Has("email_verified") {
+		t.Fatalf("Fill took email_verified of another address")
 	}
 	if filled.Has("name") || filled.Has("absent") {
 		t.Fatal("Fill took a claim that was not asked for")
 	}
 	if idc.Has("email_verified") {
 		t.Fatal("Fill changed its receiver")
+	}
+}
+
+// TestClaimsFillTakesTheAddressClaimsTogether: email and email_verified are
+// never mixed from the token and the userinfo answer.
+func TestClaimsFillTakesTheAddressClaimsTogether(t *testing.T) {
+	names := []string{"email", "email_verified"}
+	tests := []struct {
+		name, token, info      string
+		wantEmail              string
+		wantVerified, verified bool
+	}{
+		{"neither in the token", `{"sub":"s"}`, `{"sub":"s","email":"b@example.org","email_verified":true}`, "b@example.org", true, true},
+		{"the same address", `{"sub":"s","email":"a@example.org"}`, `{"sub":"s","email":"a@example.org","email_verified":true}`, "a@example.org", true, true},
+		{"the same address, other case", `{"sub":"s","email":"a@example.org"}`, `{"sub":"s","email":"A@example.org","email_verified":true}`, "a@example.org", false, false},
+		{"another address", `{"sub":"s","email":"a@example.org"}`, `{"sub":"s","email":"b@example.org","email_verified":true}`, "a@example.org", false, false},
+		{"no address in the answer", `{"sub":"s","email":"a@example.org"}`, `{"sub":"s","email_verified":true}`, "a@example.org", false, false},
+		{"only the flag in the token", `{"sub":"s","email_verified":false}`, `{"sub":"s","email":"b@example.org","email_verified":true}`, "", true, false},
+		{"both in the token", `{"sub":"s","email":"a@example.org","email_verified":false}`, `{"sub":"s","email":"a@example.org","email_verified":true}`, "a@example.org", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token, err := ParseClaims([]byte(tt.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := ParseClaims([]byte(tt.info))
+			if err != nil {
+				t.Fatal(err)
+			}
+			filled := token.Fill(info, names)
+			if email, _, _ := filled.String("email"); email != tt.wantEmail {
+				t.Errorf("email = %q, want %q", email, tt.wantEmail)
+			}
+			v, present, _ := filled.Bool("email_verified")
+			if present != tt.wantVerified || v != tt.verified {
+				t.Errorf("email_verified = %v (present %v), want %v (present %v)", v, present, tt.verified, tt.wantVerified)
+			}
+		})
 	}
 }

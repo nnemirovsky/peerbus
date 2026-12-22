@@ -146,7 +146,7 @@ Fixed constants (in `internal/identity` and `internal/broker`, overridable only 
 
 `Claims` keeps the raw claim set and offers `String(name) (value, present, ok)` (a string claim; present but not a string is not ok), `Strings(name)` (an array of strings or one string), `Bool(name)` (JSON `true`/`false` only; the string `"true"` is not a boolean). Distributed and aggregated claims (`_claim_names`, `_claim_sources`) are not followed: a claim that is only there counts as absent.
 
-**Userinfo fill.** When the ID token lacks a claim the decision needs (the login claim, the groups claim, `email` or `email_verified` for a domain, a pinned claim) and the document has `userinfo_endpoint`, the provider GETs it with the access token of the same token answer (`Accept: application/json`; a JWT answer is treated as no answer). Its `sub` must equal the ID token's (otherwise the userinfo answer is ignored and logged). Only claims the ID token lacks are taken from it. The access token is dropped after that call.
+**Userinfo fill.** When the ID token lacks a claim the decision needs (the login claim, the groups claim, `email` or `email_verified` for a domain, a pinned claim) and the document has `userinfo_endpoint`, the provider GETs it with the access token of the same token answer (`Accept: application/json`; a JWT answer is treated as no answer). Its `sub` must equal the ID token's (otherwise the userinfo answer is ignored and logged). Only claims the ID token lacks are taken from it, and `email` and `email_verified` never one from each: both from the answer when the ID token has neither, `email_verified` alone only when the answer names the same address (review fix). The access token is dropped after that call.
 
 ### Claims and the policy
 

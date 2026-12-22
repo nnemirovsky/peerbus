@@ -1362,7 +1362,9 @@ Connect Core 1.0 and Discovery 1.0, RFC 6749, 7636, 8252, 8628 and 9207.
   `device_authorization_endpoint`, with the broker's own `interval` and
   `slow_down` handling, as for GitHub. A granted `auth/device/poll` validates
   the ID token the issuer returned, reads the claims it lacks from the
-  `userinfo_endpoint`, and applies the policy.
+  `userinfo_endpoint` (`email` and `email_verified` together when the ID token
+  has neither, `email_verified` alone only for the same address), and applies
+  the policy.
 - **The code flow with PKCE (the browser login).** On when
   `PEERBUS_PUBLIC_URL` is set and the issuer does not list
   `code_challenge_methods_supported` without `S256`. The operator registers
