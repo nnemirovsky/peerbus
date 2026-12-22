@@ -312,9 +312,10 @@ func (s *Service) openRefresh(row store.RefreshRow) (string, error) {
 // UnopenableRefresh counts the stored refresh tokens of the current issuer
 // that the broker's key does not open (a key that was rotated or replaced):
 // those logins are not re-checked until they log in again. The broker logs it
-// at start.
+// at start. With the re-check off the broker has no key and opens nothing, so
+// there is nothing to count.
 func (s *Service) UnopenableRefresh() (int, error) {
-	if s.provider.Name() != identity.ProviderOIDC {
+	if s.provider.Name() != identity.ProviderOIDC || !s.cfg.OIDCRecheckOn() {
 		return 0, nil
 	}
 	rows, err := s.store.ListRefresh(identity.ProviderOIDC)

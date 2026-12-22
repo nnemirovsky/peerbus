@@ -390,6 +390,14 @@ func TestOIDC_UnopenableRefreshIsCounted(t *testing.T) {
 	if n, err := back.svc.UnopenableRefresh(); err != nil || n != 0 {
 		t.Errorf("UnopenableRefresh with the key = %d, %v, want 0", n, err)
 	}
+	// With the re-check off the broker has no key: the rows are not a key
+	// problem, and the start warning would be false.
+	off := newTestBroker(t, rebuiltFrom(back), withOIDC(engPolicy), withConfig(func(c *Config) {
+		c.DisableOIDCRecheck, c.TokenTTL = true, time.Hour
+	}))
+	if n, err := off.svc.UnopenableRefresh(); err != nil || n != 0 {
+		t.Errorf("UnopenableRefresh with the re-check off = %d, %v, want 0", n, err)
+	}
 }
 
 func TestOIDC_LoginRefusals(t *testing.T) {
