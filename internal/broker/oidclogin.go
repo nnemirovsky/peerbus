@@ -21,11 +21,10 @@ import (
 const (
 	// browserPendingLife is how long a browser login waits for the user to
 	// sign in at the issuer, browserApprovedLife how long an approved one waits
-	// for the client to finish it, and browserMaxLife the longest an entry
-	// lives from its start.
+	// for the client to finish it: an entry lives at most their sum from its
+	// start, because only a waiting entry is approved.
 	browserPendingLife  = 10 * time.Minute
 	browserApprovedLife = 5 * time.Minute
-	browserMaxLife      = 15 * time.Minute
 	// maxBrowserLogins and maxUpstreams cap the two maps.
 	maxBrowserLogins = 1000
 	maxUpstreams     = 1000
@@ -99,7 +98,6 @@ type browserLogin struct {
 	Status      browserStatus
 	Identity    identity.Identity
 	CodeHash    string
-	Created     time.Time
 	Expires     time.Time
 }
 
@@ -129,7 +127,7 @@ func (m *browserMap) create(now time.Time, req wire.BrowserStartRequest) (string
 	}
 	m.entries[handle] = &browserLogin{
 		Handle: handle, RedirectURI: strings.Clone(req.RedirectURI), State: strings.Clone(req.State),
-		Challenge: strings.Clone(req.CodeChallenge), Created: now, Expires: now.Add(browserPendingLife),
+		Challenge: strings.Clone(req.CodeChallenge), Expires: now.Add(browserPendingLife),
 	}
 	return handle, nil
 }
@@ -157,7 +155,7 @@ type loopback struct{ redirectURI, state string }
 
 // approve moves a waiting entry to approved with the identity the issuer
 // admitted and the hash of its one-time code. The entry then lives
-// browserApprovedLife more, never past browserMaxLife from its start. It
+// browserApprovedLife more. It
 // returns the loopback address of the client, and false when the entry is
 // gone or no longer waits.
 func (m *browserMap) approve(handle string, now time.Time, id identity.Identity, codeHash string) (loopback, bool) {
@@ -169,9 +167,6 @@ func (m *browserMap) approve(handle string, now time.Time, id identity.Identity,
 	}
 	p.Status, p.Identity, p.CodeHash = browserApproved, id, codeHash
 	p.Expires = now.Add(browserApprovedLife)
-	if latest := p.Created.Add(browserMaxLife); p.Expires.After(latest) {
-		p.Expires = latest
-	}
 	return loopback{p.RedirectURI, p.State}, true
 }
 
