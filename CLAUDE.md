@@ -48,6 +48,16 @@ before changing behaviour. Do not duplicate the protocol here.
   (`ValidCIMDClientID`, `ParseClientDocument`, `CacheLifetime`), and the page templates
   (`pages/*.tmpl`, `html/template`, embedded). No error of it
   quotes its input: a value may hold a code, a token or a verifier.
+- `internal/oidc` — the pure protocol pieces of the OpenID Connect provider (no
+  I/O, no state, one dependency: `github.com/go-jose/go-jose/v4`): `ValidIssuer`,
+  `DiscoveryURL` and `ValidEndpoint`, `ParseDiscovery` (`Discovery`:
+  `DeviceFlow`, `CodeFlowS256`, `IssParameter`, `OfflineAccess`, `AuthMethod`),
+  `ParseJWKS` and `KeySet.Key` (the algorithms `RS256`, `ES256`, `EdDSA` only),
+  `VerifyIDToken` (`Expect`, `Claims`: `String`, `Strings`, `Bool`),
+  `ParseAuthParams`, `ParseScopes`, `Scopes`, `ConsentPrompt` and
+  `ParseTokenAnswer` (`TokenAnswer`, `TokenError`). No error of it quotes its
+  input, and `Claims` and `TokenAnswer` print as a fixed word in every
+  formatting path.
 - `internal/version` — the build version (`Version`, stamped with `-ldflags
   -X` by goreleaser and by the `VERSION` build argument of the Dockerfile;
   `Dev`, the version of an unstamped build) and the launch variables the CLI
@@ -182,7 +192,7 @@ before changing behaviour. Do not duplicate the protocol here.
   branches on.
 - `e2e` — real-binary end-to-end suite behind the `e2e` build tag.
 
-Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `sshsig`, `keys`, `wire` ←
+Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `oauth`, go-jose ← `oidc`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
 `mcp`, `framing`, `trust`, `webhook`, `oauth`, `version` ← `broker`; `framing`, `wire`,
