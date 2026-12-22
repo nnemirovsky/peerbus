@@ -260,3 +260,30 @@ func (c Claims) Strings(name string) (values []string, present, ok bool) {
 // Bool reads a claim that is the JSON true or false: the string "true" is not
 // a boolean.
 func (c Claims) Bool(name string) (value, present, ok bool) { return c.obj.boolean(name) }
+
+// Has reports whether the claim set holds a claim of that name that is not
+// null.
+func (c Claims) Has(name string) bool {
+	raw, there := c.obj[name]
+	return there && !isNull(raw)
+}
+
+// Fill returns a copy of c in which every claim of names that c lacks is
+// taken from other (a userinfo answer). No other claim of other is taken, and
+// a claim c has is never replaced. The caller has checked that both sets are
+// of the same subject.
+func (c Claims) Fill(other Claims, names []string) Claims {
+	out := make(object, len(c.obj))
+	for k, v := range c.obj {
+		out[k] = v
+	}
+	for _, name := range names {
+		if c.Has(name) {
+			continue
+		}
+		if raw, there := other.obj[name]; there && !isNull(raw) {
+			out[name] = raw
+		}
+	}
+	return Claims{obj: out}
+}

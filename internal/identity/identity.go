@@ -5,7 +5,11 @@
 // the logins of a fixed login:token list. The GitHub provider (github.go)
 // signs users in through GitHub's OAuth device flow; a provider that does so
 // also implements DeviceFlow. Policy (policy.go) is the allow and deny rule
-// such a provider applies at login and on every request.
+// such a provider applies at login and on every request. The OIDC provider
+// (oidc.go) signs users in at any OpenID Connect issuer, through the device
+// flow or the authorization code flow (CodeFlow), admits them by claims
+// (OIDCPolicy) and re-checks their accounts with the refresh token it keeps
+// (RefreshChecker).
 //
 // The package holds no storage: the broker keeps identities and token hashes
 // in its store and asks the provider whether an identity is still welcome.
@@ -24,6 +28,9 @@ import (
 // the store records on the identity rows it creates from the static-token
 // configuration.
 const ProviderStatic = "static"
+
+// ProviderOIDC is the name of the OpenID Connect provider.
+const ProviderOIDC = "oidc"
 
 // The values of Identity.Via: how a login was admitted. A login admitted
 // through an org carries ViaOrg(org).

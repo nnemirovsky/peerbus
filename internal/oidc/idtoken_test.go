@@ -375,3 +375,33 @@ func TestClaimsAndAnswersPrintNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestClaimsHasAndFill(t *testing.T) {
+	idc, err := ParseClaims([]byte(`{"sub":"s","email":"a@example.org","groups":null}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := ParseClaims([]byte(`{"sub":"s","email":"b@example.org","groups":["eng"],"name":"Alice","email_verified":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !idc.Has("email") || idc.Has("groups") || idc.Has("missing") {
+		t.Fatalf("Has: email=%v groups(null)=%v missing=%v", idc.Has("email"), idc.Has("groups"), idc.Has("missing"))
+	}
+	filled := idc.Fill(info, []string{"email", "groups", "email_verified", "absent"})
+	if email, _, _ := filled.String("email"); email != "a@example.org" {
+		t.Fatalf("Fill replaced a claim the token has: %q", email)
+	}
+	if groups, present, ok := filled.Strings("groups"); !present || !ok || len(groups) != 1 || groups[0] != "eng" {
+		t.Fatalf("Fill did not take groups: %v %v %v", groups, present, ok)
+	}
+	if v, present, ok := filled.Bool("email_verified"); !present || !ok || !v {
+		t.Fatalf("Fill did not take email_verified")
+	}
+	if filled.Has("name") || filled.Has("absent") {
+		t.Fatal("Fill took a claim that was not asked for")
+	}
+	if idc.Has("email_verified") {
+		t.Fatal("Fill changed its receiver")
+	}
+}
