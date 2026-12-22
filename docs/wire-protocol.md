@@ -1430,8 +1430,9 @@ Connect Core 1.0 and Discovery 1.0, RFC 6749, 7636, 8252, 8628 and 9207.
   `5xx`, `invalid_client` and every other answer decide nothing: the broker
   logs and revokes nothing. Each verdict applies only to the account (provider
   and subject) and the refresh generation it was taken about, so a login in
-  between is never hit by an older verdict. A refresh request that got no
-  answer marks the login: an `invalid_grant` after that (the lost answer may
+  between is never hit by an older verdict. A refresh request that was sent in
+  full and got no answer marks the login (one that failed before it was sent,
+  a name that does not resolve or a refused connection, does not): an `invalid_grant` after that (the lost answer may
   have rotated the token) stalls it instead of revoking, the issuer is not asked
   again, and 24 hours later its tokens and grants end with `recheck_stalled`
   (the name is not released) unless it logged in again.

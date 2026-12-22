@@ -1305,8 +1305,41 @@ func TestOIDCContextIsHonoured(t *testing.T) {
 	if _, err := ot.o.Start(ctx); err == nil {
 		t.Fatal("Start on a cancelled context")
 	}
+	// Nothing was sent, so the issuer cannot have rotated anything.
 	var te *transportError
-	if res := ot.o.CheckRefresh(ctx, Identity{Provider: ProviderOIDC, Subject: ot.fake.URL() + "#x"}, "t"); !res.NoAnswer || !errors.As(res.Err, &te) {
+	if res := ot.o.CheckRefresh(ctx, Identity{Provider: ProviderOIDC, Subject: ot.fake.URL() + "#x"}, "t"); res.NoAnswer || !errors.As(res.Err, &te) || te.sent {
 		t.Fatalf("a cancelled refresh: %+v", res)
+	}
+}
+
+// TestCheckRefreshUnsentIsNoLostAnswer: a refresh that failed before the
+// request was written (a refused connection, a name that does not resolve)
+// decides nothing and is no lost answer, so it does not turn the next
+// invalid_grant into a stall; one written in full whose answer was lost is.
+func TestCheckRefreshUnsentIsNoLostAnswer(t *testing.T) {
+	var refuse atomic.Bool
+	ot := newOIDCTest(t, usersPolicy(), []oidcfake.Option{oidcfake.WithRefreshRotation()}, func(c *OIDCConfig) {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DisableKeepAlives = true
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if refuse.Load() {
+				return nil, errors.New("connection refused")
+			}
+			return dial(ctx, network, addr)
+		}
+		c.HTTPClient = &http.Client{Transport: tr}
+	})
+	id := ot.mustLogin(t, "sub-alice")
+	refuse.Store(true)
+	res := ot.check(t, id)
+	var te *transportError
+	if res.Verdict != Undecided || res.NoAnswer || res.Answered || !errors.As(res.Err, &te) || te.sent {
+		t.Fatalf("a refused connection: %+v", res)
+	}
+	refuse.Store(false)
+	ot.fake.DropNextAnswer()
+	if res := ot.check(t, id); res.Verdict != Undecided || !res.NoAnswer || !errors.As(res.Err, &te) || !te.sent {
+		t.Fatalf("a lost answer: %+v", res)
 	}
 }

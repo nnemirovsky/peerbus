@@ -8,10 +8,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/oidc"
@@ -67,8 +69,13 @@ func configErr(format string, args ...any) error {
 var errTooLarge = errors.New("identity: oidc: the reply is too large")
 
 // transportError is a request that got no usable answer: a network error, a
-// timeout or a reply that broke off. The issuer may have acted on it.
-type transportError struct{ err error }
+// timeout or a reply that broke off. sent is set when the request was written
+// in full before that: only then may the issuer have acted on it. A failure
+// before (a name that does not resolve, a refused connection) is not.
+type transportError struct {
+	err  error
+	sent bool
+}
 
 func (e *transportError) Error() string { return e.err.Error() }
 func (e *transportError) Unwrap() error { return e.err }
@@ -338,14 +345,28 @@ func (o *OIDC) subjectOf(sub string) string { return o.issuer + "#" + sub }
 // request: a reply can hold a token.
 func (o *OIDC) do(req *http.Request, limit int64) (int, http.Header, []byte, error) {
 	req.Header.Set("User-Agent", "peerbus")
+	var wrote atomic.Bool
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	}))
 	resp, err := o.client.Do(req)
 	if err != nil {
-		return 0, nil, nil, &transportError{fmt.Errorf("identity: oidc: %s %s: %w", req.Method, req.URL.Path, err)}
+		return 0, nil, nil, &transportError{
+			err:  fmt.Errorf("identity: oidc: %s %s: %w", req.Method, req.URL.Path, err),
+			sent: wrote.Load(),
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return 0, nil, nil, &transportError{fmt.Errorf("identity: oidc: %s %s: reading the reply: %w", req.Method, req.URL.Path, err)}
+		return 0, nil, nil, &transportError{
+			err:  fmt.Errorf("identity: oidc: %s %s: reading the reply: %w", req.Method, req.URL.Path, err),
+			sent: true,
+		}
 	}
 	if int64(len(body)) > limit {
 		return resp.StatusCode, resp.Header, nil, errTooLarge
@@ -826,8 +847,10 @@ func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string)
 //
 //   - invalid_grant: Revoke, ReasonIssuerRefused (the caller turns it into a
 //     stall when its previous request got no answer);
-//   - a request that got no answer: Undecided with NoAnswer, because the
-//     issuer may have rotated the token;
+//   - a request that was sent and got no answer: Undecided with NoAnswer,
+//     because the issuer may have rotated the token; one that failed before
+//     it was sent (a name that does not resolve, a refused connection) is
+//     Undecided without it;
 //   - any other refusal, a status that is no answer, an ID token that fails
 //     validation, a claim the decision needs that is absent: Undecided;
 //   - a valid answer: the policy decides (OIDCPolicy.Recheck), another sub is
@@ -851,7 +874,7 @@ func (o *OIDC) CheckRefresh(ctx context.Context, id Identity, refreshToken strin
 	if err != nil {
 		var te *transportError
 		if errors.As(err, &te) {
-			return RefreshResult{NoAnswer: true, Err: err}
+			return RefreshResult{NoAnswer: te.sent, Err: err}
 		}
 		var refusal *oidc.TokenError
 		if errors.As(err, &refusal) && refusal.Code == oidc.CodeInvalidGrant &&
