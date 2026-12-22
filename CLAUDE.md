@@ -113,6 +113,13 @@ before changing behaviour. Do not duplicate the protocol here.
   (the token and revoke endpoints) and `oauthauth.go` (`authenticateMCP`,
   `authenticateFacade`, `recheckGrant`, `ownerOf`); `grantUsable` and
   `checkAccount` are in `auth.go`; its tables and calls are `internal/store/oauth.go`.
+  The OIDC provider: `oidc.go` (its config, the pins and the sealing of the
+  stored refresh tokens) and `oidclogin.go` (the browser login: `auth/browser/start`
+  and `finish`, the maps of pending browser logins and of sign-ins at the issuer,
+  `/oidc/login` and `/oidc/callback` with its two targets, the CLI's result page and
+  the facade's continue page); the facade's issuer sign-in is `serveAuthorizeOIDC`
+  and `serveAuthorizeOIDCGo` in `oauthauthorize.go`, and `completeSignIn` there
+  records a sign-in for both the device poll and the callback.
   Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side

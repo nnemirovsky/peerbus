@@ -30,6 +30,7 @@ type pendingStatus string
 const (
 	statusChoose    pendingStatus = "choose"
 	statusDevice    pendingStatus = "device"
+	statusUpstream  pendingStatus = "upstream"
 	statusApproved  pendingStatus = "approved"
 	statusUsed      pendingStatus = "used"
 	statusDenied    pendingStatus = "denied"
@@ -90,6 +91,9 @@ type pendingAuth struct {
 	// Notice is the line the next page shows.
 	Notice string
 	Device pendingDevice
+	// Upstream is the id of the sign-in at the issuer an entry in status
+	// upstream waits for: a callback is applied only while it is the entry's.
+	Upstream string
 	// Polling is set while a poll of the device flow is in flight.
 	Polling bool
 	// PasteFailures counts the refused token pastes, PastesInFlight the
@@ -199,12 +203,12 @@ func (m *pendingMap) update(id string, now time.Time, fn func(p *pendingAuth) bo
 }
 
 // cancel moves an entry that is still waiting on the user (choose, device,
-// denied or failed) to cancelled, and reports whether it did.
+// upstream, denied or failed) to cancelled, and reports whether it did.
 func (m *pendingMap) cancel(id string, now time.Time) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
 		switch p.Status {
-		case statusChoose, statusDevice, statusDenied, statusFailed:
-			p.Status = statusCancelled
+		case statusChoose, statusDevice, statusUpstream, statusDenied, statusFailed:
+			p.Status, p.Upstream = statusCancelled, ""
 			return true
 		}
 		return false
@@ -283,10 +287,10 @@ func (m *pendingMap) startDevice(id string, now time.Time, dev pendingDevice) bo
 	})
 }
 
-// setNotice sets the notice of an entry in status choose or device.
+// setNotice sets the notice of an entry in status choose, device or upstream.
 func (m *pendingMap) setNotice(id string, now time.Time, notice string) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
-		if p.Status != statusChoose && p.Status != statusDevice {
+		if p.Status != statusChoose && p.Status != statusDevice && p.Status != statusUpstream {
 			return false
 		}
 		p.Notice = notice
@@ -294,12 +298,12 @@ func (m *pendingMap) setNotice(id string, now time.Time, notice string) bool {
 	})
 }
 
-// approve moves an entry in status choose or device to approved with the
-// plain code, which is good until expires, and reports whether it did. Of two
-// tabs completing at once only one wins.
+// approve moves an entry in status choose, device or upstream to approved
+// with the plain code, which is good until expires, and reports whether it
+// did. Of two tabs completing at once only one wins.
 func (m *pendingMap) approve(id string, now time.Time, login, code string, expires time.Time) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
-		if p.Status != statusChoose && p.Status != statusDevice {
+		if p.Status != statusChoose && p.Status != statusDevice && p.Status != statusUpstream {
 			return false
 		}
 		markApproved(p, login, code, expires)
@@ -312,7 +316,7 @@ func (m *pendingMap) approve(id string, now time.Time, login, code string, expir
 // binds it. The caller holds the mutex.
 func markApproved(p *pendingAuth, login, code string, expires time.Time) {
 	p.Status, p.Code, p.Login, p.Expires = statusApproved, code, login, capped(p.Created, expires)
-	p.Notice, p.Device = "", pendingDevice{}
+	p.Notice, p.Device, p.Upstream = "", pendingDevice{}, ""
 }
 
 // markUsed moves the approved entry whose code is code to used and drops the
@@ -331,13 +335,13 @@ func (m *pendingMap) markUsed(code string) bool {
 }
 
 // startPaste reserves the check of a pasted token for an entry in status
-// choose, while its refused pastes and the checks in flight are fewer than
+// choose or upstream, while its refused pastes and the checks in flight are fewer than
 // pasteFailureLimit, so pastes sent at once cannot check more tokens than an
 // entry allows. It reports whether it reserved one. A reservation ends with
 // pasteFailed (the token was refused) or pasteDone (anything else).
 func (m *pendingMap) startPaste(id string, now time.Time) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
-		if p.Status != statusChoose || p.PasteFailures+p.PastesInFlight >= pasteFailureLimit {
+		if !choosing(p.Status) || p.PasteFailures+p.PastesInFlight >= pasteFailureLimit {
 			return false
 		}
 		p.PastesInFlight++
@@ -354,20 +358,69 @@ func (m *pendingMap) pasteDone(id string, now time.Time) {
 }
 
 // pasteFailed ends a reservation of startPaste whose token was refused: it
-// counts the failure on an entry in status choose with notice, and moves the
+// counts the failure on an entry in status choose or upstream with notice, and moves the
 // entry to failed at pasteFailureLimit. It reports whether the entry could
 // take the failure.
 func (m *pendingMap) pasteFailed(id string, now time.Time, notice string) bool {
 	return m.update(id, now, func(p *pendingAuth) bool {
 		p.PastesInFlight = max(p.PastesInFlight-1, 0)
-		if p.Status != statusChoose {
+		if !choosing(p.Status) {
 			return false
 		}
 		p.PasteFailures++
 		p.Notice = notice
 		if p.PasteFailures >= pasteFailureLimit {
-			p.Status, p.Notice = statusFailed, ""
+			p.Status, p.Notice, p.Upstream = statusFailed, "", ""
 		}
+		return true
+	})
+}
+
+// choosing reports whether an entry in status st waits for the user to pick a
+// way to sign in: on the choose page, or gone to the issuer and not back.
+func choosing(st pendingStatus) bool { return st == statusChoose || st == statusUpstream }
+
+// startUpstream moves an entry in status choose or upstream to upstream, bound
+// to the sign-in at the issuer recID: a second start replaces the id, so a
+// callback of the first finds the entry moved on. The entry lives for the
+// sign-in's life at least, never past the longest life of an entry. It
+// reports whether the entry was still waiting.
+func (m *pendingMap) startUpstream(id, recID string, now time.Time) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if !choosing(p.Status) {
+			return false
+		}
+		p.Status, p.Upstream, p.Notice = statusUpstream, recID, ""
+		if until := now.Add(upstreamLife); until.After(p.Expires) {
+			p.Expires = capped(p.Created, until)
+		}
+		return true
+	})
+}
+
+// upstreamEntry returns a snapshot of the entry id while it is still in status
+// upstream, waiting for the sign-in recID.
+func (m *pendingMap) upstreamEntry(id, recID string, now time.Time) (pendingAuth, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.entries[id]
+	if !ok || !now.Before(p.Expires) || p.Status != statusUpstream || p.Upstream != recID {
+		return pendingAuth{}, false
+	}
+	return *p, true
+}
+
+// endUpstream runs apply on the entry id only while it is still in status
+// upstream, waiting for the sign-in recID, and reports whether it ran. An entry
+// that was cancelled, replaced by a second start or has expired is the user's
+// no more: the result of the sign-in is dropped.
+func (m *pendingMap) endUpstream(id, recID string, now time.Time, apply func(p *pendingAuth)) bool {
+	return m.update(id, now, func(p *pendingAuth) bool {
+		if p.Status != statusUpstream || p.Upstream != recID {
+			return false
+		}
+		p.Upstream = ""
+		apply(p)
 		return true
 	})
 }

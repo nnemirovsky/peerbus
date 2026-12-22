@@ -260,3 +260,40 @@ func TestRender_LoginResultEscapes(t *testing.T) {
 		t.Fatalf("raw markup in the page:\n%s", body)
 	}
 }
+
+func TestRender_ChooseIssuerForm(t *testing.T) {
+	d := baseData()
+	d.OIDC, d.BasePath, d.IssuerHost, d.Scopes, d.Recheck = true, "/peerbus", "idp.example", "openid profile email", "1 hour"
+	body := renderOK(t, PageChoose, d)
+	text := textOf(body)
+	for _, want := range []string{
+		`action="/peerbus/oauth/authorize/oidc"`, "Sign in at idp.example",
+		"idp.example will ask you to let this broker read your profile (openid profile email)",
+		"keeps a refresh token to re-check your account every 1 hour",
+	} {
+		if !strings.Contains(body, want) && !strings.Contains(text, want) {
+			t.Errorf("page lacks %q:\n%s", want, text)
+		}
+	}
+	d.Recheck = ""
+	text = textOf(renderOK(t, PageChoose, d))
+	if !strings.Contains(text, "keeps no token") || strings.Contains(text, "refresh token") {
+		t.Errorf("the re-check off is not told:\n%s", text)
+	}
+	d.OIDC = false
+	if body = renderOK(t, PageChoose, d); strings.Contains(body, "/oauth/authorize/oidc") {
+		t.Errorf("the issuer form is shown without OIDC:\n%s", body)
+	}
+}
+
+func TestRender_Continue(t *testing.T) {
+	d := PageData{IssuerHost: `idp.example"><script>`, Target: "/peerbus/oauth/authorize/wait?p=a&b=c"}
+	body := renderOK(t, PageContinue, d)
+	if !strings.Contains(body, `content="0;url=/peerbus/oauth/authorize/wait?p=a&amp;b=c"`) ||
+		!strings.Contains(body, `href="/peerbus/oauth/authorize/wait?p=a&amp;b=c"`) {
+		t.Errorf("the page does not go to the wait page:\n%s", body)
+	}
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<form") {
+		t.Errorf("raw markup or a form in the page:\n%s", body)
+	}
+}

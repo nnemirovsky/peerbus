@@ -25,6 +25,10 @@ const (
 	// PageLoginResult is the page that ends a browser login of the CLI: it
 	// sends the browser to the loopback address of the client.
 	PageLoginResult Page = "login_result"
+	// PageContinue is the page a sign-in at the issuer of the authorize flow
+	// ends in: it sends the browser on to the wait page from the broker's own
+	// origin.
+	PageContinue Page = "continue"
 )
 
 // The outcomes of PageLoginResult.
@@ -65,6 +69,12 @@ type PageData struct {
 	// GitHub offers the GitHub sign-in, ReadOrg adds the read:org line.
 	GitHub  bool
 	ReadOrg bool
+	// OIDC offers the sign-in at the issuer named by IssuerHost, Scopes are
+	// the scopes the broker asks for (separated by spaces) and Recheck how
+	// often it re-checks the account, empty when it keeps no token.
+	OIDC    bool
+	Scopes  string
+	Recheck string
 
 	// UserCode, VerificationURI and Interval (seconds) are the device flow.
 	UserCode        string
@@ -76,7 +86,7 @@ type PageData struct {
 	Login  string
 	Target string
 
-	// IssuerHost is the host of the identity provider the user signed in at,
+	// IssuerHost is the host of the identity provider the user signs in at,
 	// and Outcome (one of the Outcome constants) what came of the sign-in, for
 	// PageLoginResult. Target is then the loopback address of the client.
 	IssuerHost string
@@ -103,7 +113,7 @@ var statusText = map[Page]struct {
 
 var pageTemplates = func() map[Page]*template.Template {
 	templates := make(map[Page]*template.Template)
-	for _, p := range []Page{PageChoose, PageWait, PageDone, PageReturn, PageError, PageDenied, PageFailed, PageUsed, PageLoginResult} {
+	for _, p := range []Page{PageChoose, PageWait, PageDone, PageReturn, PageError, PageDenied, PageFailed, PageUsed, PageLoginResult, PageContinue} {
 		file := string(p)
 		if _, ok := statusText[p]; ok {
 			file = "status"

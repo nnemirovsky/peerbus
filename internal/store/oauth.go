@@ -111,7 +111,7 @@ type Code struct {
 	// Parent is the hash of the login token the code was pasted from, empty
 	// for a GitHub sign-in.
 	Parent string
-	// Method is "github" or "token".
+	// Method is "github", "oidc" or "token".
 	Method  string
 	Created time.Time
 	Expires time.Time

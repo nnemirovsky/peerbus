@@ -202,7 +202,7 @@ type webhookDisableEvent struct {
 func (webhookDisableEvent) kind() string { return auditWebhookDisable }
 
 // oauthGrantEvent records that an authorization code was exchanged for a new
-// grant of the MCP facade. Method is how the sign-in was proved ("github" or
+// grant of the MCP facade. Method is how the sign-in was proved ("github", "oidc" or
 // "token"). It holds no token and no code.
 type oauthGrantEvent struct {
 	Login    string `json:"login"`

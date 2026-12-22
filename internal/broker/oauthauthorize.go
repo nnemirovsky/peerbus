@@ -1,10 +1,12 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +49,7 @@ const (
 // The methods a code records: how its sign-in was proved.
 const (
 	methodGitHub = "github"
+	methodOIDC   = "oidc"
 	methodToken  = "token"
 )
 
@@ -117,7 +120,48 @@ func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	_, device := identity.DeviceFlowOf(s.provider)
 	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
+	if _, ok := identity.CodeFlowOf(s.provider); ok {
+		d.OIDC, d.IssuerHost = true, s.oidc.host
+		d.Scopes, d.Recheck = s.oidcScopes(), s.oidcRecheckText()
+	}
 	return d
+}
+
+// oidcScopes returns the scopes the broker asks the issuer for, which the
+// choose page names, separated by spaces.
+func (s *Service) oidcScopes() string {
+	if sp, ok := s.provider.(interface{ Scopes() []string }); ok {
+		return strings.Join(sp.Scopes(), " ")
+	}
+	return strings.Join(append([]string{"openid"}, s.cfg.OIDCScopeList()...), " ")
+}
+
+// oidcRecheckText returns how often the broker re-checks an account of the
+// issuer, for the choose page, and "" when it keeps no token to do so.
+func (s *Service) oidcRecheckText() string {
+	if !s.cfg.OIDCRecheckOn() {
+		return ""
+	}
+	return durationText(cmp.Or(s.cfg.OIDCRecheck, DefaultOIDCRecheck))
+}
+
+// durationText writes d the way a person says it: "1 hour", "30 minutes".
+func durationText(d time.Duration) string {
+	unit := func(n int64, name string) string {
+		if n == 1 {
+			return "1 " + name
+		}
+		return strconv.FormatInt(n, 10) + " " + name + "s"
+	}
+	switch {
+	case d >= time.Hour && d%time.Hour == 0:
+		return unit(int64(d/time.Hour), "hour")
+	case d >= time.Minute && d%time.Minute == 0:
+		return unit(int64(d/time.Minute), "minute")
+	case d >= time.Second:
+		return unit(int64(d.Round(time.Second)/time.Second), "second")
+	}
+	return d.String()
 }
 
 // redirectHost returns the host of a redirect URI, for the pages, and whether
@@ -396,6 +440,13 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 	switch p.Status {
 	case statusChoose:
 		a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
+	case statusUpstream:
+		// The user came back without finishing at the issuer. The entry stays
+		// as it is, so a sign-in still under way can end.
+		if p.Notice == "" {
+			p.Notice = "The sign-in at " + s.oidc.host + " did not finish: try again."
+		}
+		a.writePage(w, http.StatusOK, oauth.PageChoose, s.choosePageData(p))
 	case statusDevice:
 		d.UserCode, d.VerificationURI = p.Device.UserCode, p.Device.VerificationURI
 		d.Interval = max(int(p.Device.Interval/time.Second), 1)
@@ -413,6 +464,9 @@ func (a *api) serveAuthorizeWait(w http.ResponseWriter, r *http.Request) {
 	case statusUsed:
 		a.writePage(w, http.StatusOK, oauth.PageUsed, d)
 	case statusDenied:
+		if !s.isGitHub() {
+			d.Message = "This account is not allowed on this broker."
+		}
 		a.writePage(w, http.StatusOK, oauth.PageDenied, d)
 	case statusFailed:
 		a.writePage(w, http.StatusOK, oauth.PageFailed, d)
@@ -525,6 +579,57 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 	seeOther(w, wait)
 }
 
+// serveAuthorizeOIDC answers POST /oauth/authorize/oidc: the user chose the
+// sign-in at the issuer. Nothing starts here: the 303 goes to the page that
+// does, which is a GET that sets a cookie and redirects, so the form post
+// itself stays same-origin.
+func (a *api) serveAuthorizeOIDC(w http.ResponseWriter, r *http.Request) {
+	form, ok := a.formRequest(w, r)
+	if !ok {
+		return
+	}
+	p, ok := a.formEntry(w, r, form)
+	if !ok {
+		return
+	}
+	s := a.s
+	if _, ok := identity.CodeFlowOf(s.provider); !ok {
+		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
+		return
+	}
+	if !choosing(p.Status) {
+		seeOther(w, s.pagePath(wire.PathOAuthAuthorizeWait, p.ID))
+		return
+	}
+	seeOther(w, s.pagePath(wire.PathOAuthAuthorizeOIDCGo, p.ID))
+}
+
+// serveAuthorizeOIDCGo answers GET /oauth/authorize/oidc/go: it creates the
+// sign-in at the issuer for the entry, moves the entry to upstream bound to it
+// (a second start replaces the sign-in, so an older callback finds the entry
+// moved on) and sends the browser to the issuer.
+func (a *api) serveAuthorizeOIDCGo(w http.ResponseWriter, r *http.Request) {
+	if !a.allowOAuthMethod(w, r, http.MethodGet) {
+		return
+	}
+	p, ok := a.pageEntry(w, r)
+	if !ok {
+		return
+	}
+	s := a.s
+	if _, ok := identity.CodeFlowOf(s.provider); !ok {
+		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
+		return
+	}
+	if !choosing(p.Status) {
+		seeOther(w, s.pagePath(wire.PathOAuthAuthorizeWait, p.ID))
+		return
+	}
+	a.beginUpstream(w, upstreamFacade, p.ID, func(rec upstreamRecord) bool {
+		return s.pending.startUpstream(p.ID, rec.ID, s.now())
+	})
+}
+
 // pollDevice polls the device flow of p once, unless a poll of it is in
 // flight, and applies what it found to the entry: approved (the login is
 // recorded with the code of the sign-in), denied, back to choose when GitHub
@@ -561,39 +666,42 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 	case pending:
 		finish(func(e *pendingAuth) { e.Notice = "" })
 	default:
-		s.completeDevice(p, id, finish)
+		s.completeSignIn(p, id, methodGitHub, finish)
 	}
 }
 
-// completeDevice records the login the provider admitted together with the
-// code of the sign-in, and moves the entry to approved. The login was
-// approved even if the entry is gone by now: it is recorded, and the code is
-// deleted again.
-func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish func(func(*pendingAuth)) bool) {
-	failed := func(err error) {
+// completeSignIn records the login the provider admitted together with the
+// code of the sign-in (made with method), and moves the entry to approved.
+// finish applies a transition to the entry while it is still the one the
+// sign-in began on. The login was approved even if the entry is gone by now:
+// it is recorded, and the code is deleted again. admit takes the write side of
+// the hand-over lock and waits for every hold, so no map mutex is held across
+// it: the entry is changed only afterwards, under its own mutex. It reports
+// whether the entry took the outcome.
+func (s *Service) completeSignIn(p pendingAuth, id identity.Identity, method string, finish func(func(*pendingAuth)) bool) bool {
+	failed := func(err error) bool {
 		s.log.Error("oauth sign-in could not be recorded", "err", err)
-		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
+		return finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCouldNotSign })
 	}
-	plain, row, err := s.newCode(p, methodGitHub, "")
+	plain, row, err := s.newCode(p, method, "")
 	if err != nil {
-		failed(err)
-		return
+		return failed(err)
 	}
 	adm, err := s.admit(id, &row)
 	if errors.Is(err, store.ErrNameHeld) {
 		// Another account of the issuer holds the name: the same refusal as a
 		// policy deny. The code was never recorded.
-		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
-		return
+		return finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
 	}
 	if err != nil {
-		failed(err)
-		return
+		return failed(err)
 	}
 	s.recordLogin(adm.Identity)
 	if !finish(func(e *pendingAuth) { markApproved(e, adm.Identity.Login, plain, adm.Code.Expires) }) {
 		s.dropCode(row.Hash)
+		return false
 	}
+	return true
 }
 
 // serveAuthorizeToken answers POST /oauth/authorize/token: the user pastes a
@@ -612,7 +720,7 @@ func (a *api) serveAuthorizeToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s := a.s
 	wait := s.pagePath(wire.PathOAuthAuthorizeWait, p.ID)
-	if p.Status != statusChoose {
+	if !choosing(p.Status) {
 		seeOther(w, wait)
 		return
 	}

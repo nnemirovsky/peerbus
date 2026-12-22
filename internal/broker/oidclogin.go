@@ -270,6 +270,9 @@ type upstreamKind int
 const (
 	// upstreamCLI: a browser login of the CLI, whose Target is its handle.
 	upstreamCLI upstreamKind = iota
+	// upstreamFacade: the sign-in of a pending authorization of the OAuth
+	// facade, whose Target is its id.
+	upstreamFacade
 )
 
 // upstreamRecord is one sign-in at the issuer: the secrets of its
@@ -327,6 +330,13 @@ func (m *upstreamMap) create(now time.Time, kind upstreamKind, target string) (u
 	}
 	m.entries[rec.ID] = rec
 	return *rec, nil
+}
+
+// remove drops the record id, if there is one.
+func (m *upstreamMap) remove(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, id)
 }
 
 // take removes and returns the record id when it exists, has not expired and
@@ -525,6 +535,10 @@ func (a *api) addOIDCRoutes() {
 	}
 	a.routes[wire.PathOIDCLogin] = http.HandlerFunc(a.serveOIDCLogin)
 	a.routes[wire.PathOIDCCallback] = http.HandlerFunc(a.serveOIDCCallback)
+	if a.s.cfg.OAuthEnabled() {
+		a.routes[wire.PathOAuthAuthorizeOIDC] = http.HandlerFunc(a.serveAuthorizeOIDC)
+		a.routes[wire.PathOAuthAuthorizeOIDCGo] = http.HandlerFunc(a.serveAuthorizeOIDCGo)
+	}
 }
 
 // upstreamCookie returns the cookie that binds a sign-in at the issuer to the
@@ -549,8 +563,11 @@ func writeRedirect(w http.ResponseWriter, location string) {
 
 // beginUpstream creates a sign-in at the issuer for a target and answers the
 // browser: the cookie that binds it and the redirect to the issuer. It writes
-// the error page itself when it cannot.
-func (a *api) beginUpstream(w http.ResponseWriter, kind upstreamKind, target string) {
+// the error page itself when it cannot. When bind is set it runs once the
+// record exists, before anything is sent, and says whether the target still
+// takes the sign-in: if not, the record is dropped and the page says the
+// sign-in has expired.
+func (a *api) beginUpstream(w http.ResponseWriter, kind upstreamKind, target string, bind func(upstreamRecord) bool) {
 	s := a.s
 	flow, err := s.codeFlow()
 	if err != nil {
@@ -569,6 +586,11 @@ func (a *api) beginUpstream(w http.ResponseWriter, kind upstreamKind, target str
 	case err != nil:
 		s.log.Error("oidc sign-in could not be started", "err", err)
 		a.writeErrorPage(w, http.StatusInternalServerError, msgInternal)
+		return
+	}
+	if bind != nil && !bind(rec) {
+		s.upstream.remove(rec.ID)
+		a.writeErrorPage(w, http.StatusBadRequest, msgExpired)
 		return
 	}
 	location := flow.AuthURL(identity.CodeRequest{
@@ -597,7 +619,7 @@ func (a *api) serveOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		a.writeErrorPage(w, http.StatusBadRequest, msgBrowserGone)
 		return
 	}
-	a.beginUpstream(w, upstreamCLI, handle)
+	a.beginUpstream(w, upstreamCLI, handle, nil)
 }
 
 // serveOIDCCallback answers GET /oidc/callback, where the issuer sends the
@@ -631,6 +653,8 @@ func (a *api) serveOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	switch rec.Kind {
 	case upstreamCLI:
 		a.finishCLICallback(w, rec.Target, outcome, user)
+	case upstreamFacade:
+		a.finishFacadeCallback(w, rec, outcome, user)
 	default:
 		a.writeErrorPage(w, http.StatusBadRequest, msgBrowserNotUsed)
 	}
@@ -737,4 +761,51 @@ func (a *api) finishCLICallback(w http.ResponseWriter, handle, outcome string, u
 	a.writePage(w, http.StatusOK, oauth.PageLoginResult, oauth.PageData{
 		Outcome: outcome, Login: user.Login, IssuerHost: s.oidc.host, Target: target,
 	})
+}
+
+// finishFacadeCallback applies the outcome of a callback to the pending
+// authorization of the facade the sign-in was started for, and answers the
+// continue page, which sends the browser on to the wait page from the broker's
+// own origin: a redirect would be one chain that began at the issuer, which the
+// Strict cookie of the pending authorization does not follow. Only an entry
+// still waiting for this very sign-in takes the outcome: one that was
+// cancelled, replaced by a second start or has expired gets nothing, and a code
+// made for it is deleted again.
+func (a *api) finishFacadeCallback(w http.ResponseWriter, rec upstreamRecord, outcome string, user identity.Identity) {
+	s := a.s
+	id := rec.Target
+	end := func(apply func(e *pendingAuth)) bool { return s.pending.endUpstream(id, rec.ID, s.now(), apply) }
+	var ok bool
+	switch outcome {
+	case oauth.OutcomeOK:
+		ok = s.completeUpstream(id, rec.ID, user, end)
+	case oauth.OutcomeFailed:
+		notice := "The sign-in at " + s.oidc.host + " could not be completed: try again."
+		ok = end(func(e *pendingAuth) { e.Status, e.Notice = statusChoose, notice })
+	case oauth.OutcomeCancelled:
+		notice := "The sign-in at " + s.oidc.host + " was cancelled."
+		ok = end(func(e *pendingAuth) { e.Status, e.Notice = statusChoose, notice })
+	default:
+		ok = end(func(e *pendingAuth) { e.Status, e.Notice = statusDenied, "" })
+	}
+	if !ok {
+		a.writeErrorPage(w, http.StatusBadRequest, msgExpired)
+		return
+	}
+	a.writePage(w, http.StatusOK, oauth.PageContinue, oauth.PageData{
+		IssuerHost: s.oidc.host, Target: s.pagePath(wire.PathOAuthAuthorizeWait, id),
+	})
+}
+
+// completeUpstream records the login the issuer admitted together with the
+// code of the sign-in and moves the entry to approved, with no lock held while
+// the store is written (see completeSignIn). It reports whether the entry took
+// the outcome: one that moved on before the sign-in returned, or while it was
+// recorded, gets nothing.
+func (s *Service) completeUpstream(id, recID string, user identity.Identity, end func(func(*pendingAuth)) bool) bool {
+	p, ok := s.pending.upstreamEntry(id, recID, s.now())
+	if !ok {
+		return false
+	}
+	return s.completeSignIn(p, user, methodOIDC, end)
 }

@@ -458,12 +458,23 @@ type How struct {
 	kind    string
 	approve func(userCode string)
 	token   string
+	// atIssuer is the Issuer approval, called before the browser goes to the
+	// issuer.
+	atIssuer func()
 }
 
 // GitHub signs in with GitHub: when the wait page shows the user code, the
 // harness calls approve with it (the test approves it at its fake GitHub),
 // and loads the page until the sign-in is done.
 func GitHub(approve func(userCode string)) How { return How{kind: "github", approve: approve} }
+
+// Issuer signs in at the identity provider of the broker: the harness posts
+// the issuer form of the choose page, follows the 303 to the page that sends
+// the browser away, calls approve (the test arms its fake issuer to approve as
+// the user) and then goes to the issuer as a browser does. It follows the
+// issuer's redirect back to the broker and the meta refresh of the continue
+// page, and loads the wait page until the sign-in is done.
+func Issuer(approve func()) How { return How{kind: "issuer", atIssuer: approve} }
 
 // Paste signs in with a pasted peerbus token.
 func Paste(token string) How { return How{kind: "paste", token: token} }
@@ -662,11 +673,35 @@ func (c *Client) drive(ctx context.Context, page *reply, how How, base *url.URL)
 	acted, approved := false, false
 	for {
 		if page.Leave != "" {
-			return page.Leave, nil
+			if how.kind != "issuer" || approved {
+				return page.Leave, nil
+			}
+			// The browser leaves for the issuer, which answers with a redirect
+			// back to the broker.
+			approved = true
+			how.atIssuer()
+			req, err := http.NewRequest(http.MethodGet, page.Leave, nil)
+			if err != nil {
+				return "", errors.New("oauthtest: bad issuer address")
+			}
+			if page, err = c.walk(ctx, req, base); err != nil {
+				return "", err
+			}
+			continue
 		}
 		if page.Status == http.StatusOK {
 			if _, target, ok := metaRefresh(page.Body); ok && target != "" {
-				return target, nil
+				// A refresh to the broker's own origin is a page of the flow (the
+				// continue page of an issuer sign-in); any other is the browser
+				// leaving for the client.
+				next, err := page.URL.Parse(target)
+				if err != nil || origin(next) != origin(base) {
+					return target, nil
+				}
+				if page, err = c.loadPage(ctx, next.String(), base); err != nil {
+					return "", err
+				}
+				continue
 			}
 		}
 		forms := parseForms(page.Body)
@@ -726,6 +761,12 @@ func (c *Client) act(ctx context.Context, page *reply, forms []form, how How, ba
 		f, ok := findForm(forms, wire.PathOAuthAuthorizeGitHub)
 		if !ok {
 			return nil, errors.New("oauthtest: the page offers no GitHub sign-in")
+		}
+		return c.submit(ctx, page, f, nil, base)
+	case "issuer":
+		f, ok := findForm(forms, wire.PathOAuthAuthorizeOIDC)
+		if !ok {
+			return nil, errors.New("oauthtest: the page offers no issuer sign-in")
 		}
 		return c.submit(ctx, page, f, nil, base)
 	case "paste":

@@ -53,6 +53,11 @@ const (
 	PathOAuthAuthorize       = "/oauth/authorize"
 	PathOAuthAuthorizeGitHub = "/oauth/authorize/github"
 	PathOAuthAuthorizeToken  = "/oauth/authorize/token"
+	// PathOAuthAuthorizeOIDC is the form that starts the sign-in at the
+	// issuer of an OIDC broker, and PathOAuthAuthorizeOIDCGo the page it
+	// answers with, which sends the browser to the issuer.
+	PathOAuthAuthorizeOIDC   = "/oauth/authorize/oidc"
+	PathOAuthAuthorizeOIDCGo = "/oauth/authorize/oidc/go"
 	PathOAuthAuthorizeCancel = "/oauth/authorize/cancel"
 	PathOAuthAuthorizeWait   = "/oauth/authorize/wait"
 	PathOAuthAuthorizeReturn = "/oauth/authorize/return"
