@@ -331,13 +331,17 @@ func AuditMigration(appender *audit.Appender, res store.MigrationResult) error {
 	return nil
 }
 
-// AuditHandovers records the hand-overs that happened before this service
-// was built: the ones store.SyncStaticTokens reports when a login of the
-// static configuration was held under another provider. Each is recorded as
-// a hand-over at a login is: one token_revoke and one session_delete per
-// deleted session.
-func (s *Service) AuditHandovers(handovers []store.Handover) {
-	for _, h := range handovers {
+// AuditStaticSync records what store.SyncStaticTokens changed before this
+// service was built. A hand-over (a login of the static configuration was
+// held under another provider) is recorded as a hand-over at a login is: one
+// token_revoke and one session_delete per deleted session. A grant revoked
+// because its static token left the configuration or moved to another login
+// is an oauth_revoke with the reason parent_gone, as the sweep records one.
+func (s *Service) AuditStaticSync(sync store.StaticSync) {
+	for _, h := range sync.Handovers {
 		s.recordHandover(h, s.provider.Name())
+	}
+	for _, g := range sync.Orphaned {
+		s.auditGrantRevoked(g, store.RevokedParentGone)
 	}
 }

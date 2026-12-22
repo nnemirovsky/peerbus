@@ -1160,8 +1160,8 @@ const (
 // PruneOAuth removes what the OAuth tables no longer need, in one
 // transaction:
 //
-//   - grants whose parent token row is gone or revoked are revoked
-//     (parent_gone);
+//   - grants whose parent token row is gone, revoked or another login's are
+//     revoked (parent_gone);
 //   - codes an hour after their expiry;
 //   - grants revoked or expired more than 24 hours ago, with their tokens;
 //   - access tokens that expired, refresh tokens that expired more than 24
@@ -1179,7 +1179,7 @@ func (s *Store) PruneOAuth(now time.Time) (Pruned, error) {
 		orphans, err := queryAll(tx, scanGrant, `
 			SELECT `+grantColumns+` FROM oauth_grants g
 			WHERE g.revoked = 0 AND g.parent <> '' AND NOT EXISTS (
-				SELECT 1 FROM tokens t WHERE t.hash = g.parent AND t.revoked = 0)
+				SELECT 1 FROM tokens t WHERE t.hash = g.parent AND t.login = g.login AND t.revoked = 0)
 			ORDER BY g.created ASC, g.rowid ASC`)
 		if err != nil {
 			return err

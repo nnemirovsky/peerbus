@@ -1262,24 +1262,27 @@ func TestPruneOAuthRotatedRefreshTokens(t *testing.T) {
 func TestPruneOAuthRevokesGrantsOfAGoneParent(t *testing.T) {
 	f := newOAuthFixture(t)
 	f.account("alice")
-	f.exec(`INSERT INTO tokens (hash, login, label, created, expires, revoked) VALUES ('gone', 'alice', 'static', 1, 0, 0), ('revoked', 'alice', 'user', 1, 0, 0), ('alive', 'alice', 'user', 1, 0, 0)`)
+	f.exec(`INSERT INTO tokens (hash, login, label, created, expires, revoked) VALUES ('gone', 'alice', 'static', 1, 0, 0), ('revoked', 'alice', 'user', 1, 0, 0), ('alive', 'alice', 'user', 1, 0, 0), ('moved', 'alice', 'user', 1, 0, 0)`)
 	f.grant("alice", "g-gone", "gone")
 	f.grant("alice", "g-revoked", "revoked")
 	f.grant("alice", "g-alive", "alive")
 	f.grant("alice", "g-none", "")
+	f.grant("alice", "g-moved", "moved")
 	f.exec(`DELETE FROM tokens WHERE hash = 'gone'`)
 	f.exec(`UPDATE tokens SET revoked = 5 WHERE hash = 'revoked'`)
+	// The token row is alive but is bob's now: alice's grant lost its parent.
+	f.exec(`UPDATE tokens SET login = 'bob' WHERE hash = 'moved'`)
 
 	f.clock.Advance(time.Minute)
 	p, err := f.s.PruneOAuth(f.clock.Now())
-	if err != nil || len(p.Orphaned) != 2 {
-		t.Fatalf("PruneOAuth = %+v, %v, want two orphaned grants", p, err)
+	if err != nil || len(p.Orphaned) != 3 {
+		t.Fatalf("PruneOAuth = %+v, %v, want three orphaned grants", p, err)
 	}
-	if p.Orphaned[0].ID != "g-gone" || p.Orphaned[1].ID != "g-revoked" ||
+	if p.Orphaned[0].ID != "g-gone" || p.Orphaned[1].ID != "g-revoked" || p.Orphaned[2].ID != "g-moved" ||
 		p.Orphaned[0].RevokedReason != RevokedParentGone || p.Orphaned[0].Login != "alice" {
 		t.Fatalf("orphaned = %+v", p.Orphaned)
 	}
-	for _, id := range []string{"g-gone", "g-revoked"} {
+	for _, id := range []string{"g-gone", "g-revoked", "g-moved"} {
 		if got := f.getGrant(id); got.RevokedReason != RevokedParentGone || !got.Revoked.Equal(f.clock.Now()) {
 			t.Fatalf("%s = %+v", id, got)
 		}

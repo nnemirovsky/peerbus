@@ -43,11 +43,17 @@ func mustLookup(t *testing.T, s *Store, hash string) Token {
 // mustSync syncs the static configuration and returns the hand-overs.
 func mustSync(t *testing.T, s *Store, tokens map[string]string) []Handover {
 	t.Helper()
-	handovers, err := s.SyncStaticTokens(tokens)
+	return mustSyncAll(t, s, tokens).Handovers
+}
+
+// mustSyncAll syncs the static configuration and returns what it changed.
+func mustSyncAll(t *testing.T, s *Store, tokens map[string]string) StaticSync {
+	t.Helper()
+	sync, err := s.SyncStaticTokens(tokens)
 	if err != nil {
 		t.Fatalf("SyncStaticTokens(%v): %v", tokens, err)
 	}
-	return handovers
+	return sync
 }
 
 // mustNoToken fails the test unless no token row has the hash.
@@ -963,6 +969,58 @@ func TestSyncStaticTokens(t *testing.T) {
 	}
 	if id, err := s.GetIdentity("dave"); err != nil || id.Provider != "github" {
 		t.Fatalf("dave = (%+v, %v), want the github identity untouched", id, err)
+	}
+}
+
+// TestSyncStaticTokensOrphansPastedGrants: a grant pasted from a static
+// token is revoked (parent_gone), and the unused codes pasted from it are
+// deleted, by the sync that removes the token or moves it to another login,
+// so a configuration restored before any sweep does not bring them back. A
+// grant of the login that keeps the token is left alone.
+func TestSyncStaticTokensOrphansPastedGrants(t *testing.T) {
+	f := newOAuthFixture(t)
+	mustSync(t, f.s, map[string]string{"alice": "hash-a", "bob": "hash-b"})
+	f.grant("alice", "g-alice", "hash-a")
+	f.issue("alice", "code-alice", "hash-a")
+	f.grant("bob", "g-bob", "hash-b")
+	f.issue("bob", "code-bob", "hash-b")
+	f.grant("bob", "g-github", "")
+
+	// alice's token leaves the configuration, bob's moves to carol.
+	sync := mustSyncAll(t, f.s, map[string]string{"alice": "hash-a2", "carol": "hash-b"})
+	var orphaned []string
+	for _, g := range sync.Orphaned {
+		if g.RevokedReason != RevokedParentGone || g.Revoked.IsZero() {
+			t.Errorf("orphaned grant %s = %+v, want it revoked for parent_gone", g.ID, g)
+		}
+		orphaned = append(orphaned, g.ID)
+	}
+	if want := []string{"g-bob", "g-alice"}; !slices.Equal(orphaned, want) {
+		t.Fatalf("orphaned = %v, want %v", orphaned, want)
+	}
+	for _, code := range []string{"code-alice", "code-bob"} {
+		if _, err := f.s.GetCode(code); !errors.Is(err, ErrGrantInvalid) {
+			t.Errorf("the unused code %s pasted from a token that went: %v", code, err)
+		}
+	}
+	if g := f.getGrant("g-github"); !g.Revoked.IsZero() {
+		t.Errorf("a grant that was not pasted was revoked: %+v", g)
+	}
+
+	// The configuration comes back before any sweep: nothing comes back with
+	// it, and a sync that changes nothing orphans nothing.
+	mustSync(t, f.s, map[string]string{"alice": "hash-a", "bob": "hash-b"})
+	for _, id := range []string{"g-alice", "g-bob"} {
+		if g := f.getGrant(id); g.Revoked.IsZero() {
+			t.Errorf("grant %s works again with its token: %+v", id, g)
+		}
+	}
+	f.grant("bob", "g-bob2", "hash-b")
+	if again := mustSyncAll(t, f.s, map[string]string{"alice": "hash-a", "bob": "hash-b"}); len(again.Orphaned) != 0 {
+		t.Fatalf("a sync that changed nothing orphaned %+v", again.Orphaned)
+	}
+	if g := f.getGrant("g-bob2"); !g.Revoked.IsZero() {
+		t.Errorf("the grant of the login that keeps its token was revoked: %+v", g)
 	}
 }
 

@@ -2260,7 +2260,8 @@ public URL again brings it back at the next start.
 | `peerbus token revoke --login L` | the login's tokens as today, all its grants and its unused codes. It writes no audit row (section 12) | permanent |
 | the GitHub re-check | the grants and unused codes of the account it judged, in the same transaction as the login tokens, so a code approved just before the re-check cannot be exchanged after it (reason `left_org`) | permanent |
 | a hand-over | the login's codes, grants and tokens are deleted with its login tokens | permanent |
-| a static token taken out of `PEERBUS_STATIC_TOKENS`, or a pasted token that expired and was pruned | the grants pasted from it fail the parent check on their next use, and the sweeper revokes them (reason `parent_gone`) | permanent |
+| a static token taken out of `PEERBUS_STATIC_TOKENS`, or moved to another login | the start that reads the configuration revokes the grants pasted from it (reason `parent_gone`) and deletes the unused codes pasted from it, in the transaction that changes the token: putting the token back brings nothing back | permanent |
+| a pasted token that expired and was pruned | the grants pasted from it fail the parent check on their next use, and the sweeper revokes them (reason `parent_gone`) | permanent |
 | the policy denies the login | every use is refused (`403` at `/mcp`, `invalid_grant` at a refresh, an owned webhook disabled), nothing is revoked or audited, and the grant works again once the deny is lifted | temporary |
 | a provider switch | every use is refused (`401` at `/mcp`, `invalid_grant` at a refresh), nothing is revoked, and switching back restores it unless a login of the new provider took the name meanwhile (a hand-over) | temporary |
 | a changed `PEERBUS_PUBLIC_URL` | the grants of the old resource are refused and expire with their refresh tokens | lasting |
@@ -2273,8 +2274,8 @@ The sweeper deletes codes an hour after their expiry, grants revoked or expired
 more than 24 hours ago with their tokens, expired access tokens and refresh
 tokens expired more than 24 hours ago, and registered clients that never
 exchanged a code 24 hours after registration or have had no live code or grant
-and no use for 365 days. A grant whose pasted token row is gone or revoked is
-revoked (reason `parent_gone`).
+and no use for 365 days. A grant whose pasted token row is gone, revoked or
+another login's is revoked (reason `parent_gone`).
 
 The audit chain gets these events, none of which holds a token, code, verifier,
 `state`, redirect URI or client name:
@@ -2287,10 +2288,11 @@ The audit chain gets these events, none of which holds a token, code, verifier,
 
 Revocation reasons, on the grant row and in the `oauth_revoke` row: `client`,
 `logout`, `refresh_reuse`, `code_reuse`, `left_org`, `superseded` (a login has
-at most 50 live grants and the 51st revokes the oldest) and `parent_gone` (the
-sweeper found the login token a pasted grant came from gone or revoked without
-a logout: it expired and was pruned, or a static token left the
-configuration). A hand-over writes `oauth_revoke` with `subject_changed` or
+at most 50 live grants and the 51st revokes the oldest) and `parent_gone` (a
+static token a grant was pasted from left the configuration or moved to another
+login, recorded at the start that read the configuration; or the sweeper found
+the login token a pasted grant came from gone or revoked without a logout: it
+expired and was pruned). A hand-over writes `oauth_revoke` with `subject_changed` or
 `provider_changed` and a count, and deletes the grants with the former holder.
 `operator` (`peerbus token revoke`) is on the grant row only: that command
 writes no audit row.

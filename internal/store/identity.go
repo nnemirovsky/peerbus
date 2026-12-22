@@ -520,21 +520,25 @@ func (s *Store) PruneTokens(now time.Time) (int, error) {
 //   - a configured hash that is missing is inserted with the label Static,
 //     and one that is present becomes a live static token of its configured
 //     login again (revoked is cleared);
-//   - a token labelled Static whose hash is not configured is deleted.
+//   - a token labelled Static whose hash is not configured is deleted;
+//   - the OAuth grants pasted from a token that is deleted, or that moves to
+//     another login, are revoked (RevokedParentGone) and the unused codes
+//     pasted from it are deleted, in the same transaction: a grant never
+//     outlives its token, even when the token comes back later.
 //
 // A configured login whose identity row came from another provider changes
 // hands here: the tokens and the sessions of its former holder are deleted
 // before the static row is written. The hand-overs are returned ordered by
 // login.
-func (s *Store) SyncStaticTokens(tokens map[string]string) ([]Handover, error) {
+func (s *Store) SyncStaticTokens(tokens map[string]string) (StaticSync, error) {
 	if err := s.ready(); err != nil {
-		return nil, err
+		return StaticSync{}, err
 	}
 	logins := make([]string, 0, len(tokens))
 	owner := make(map[string]string, len(tokens))
 	for login, hash := range tokens {
 		if login == "" || hash == "" {
-			return nil, fmt.Errorf("sync static tokens: empty login or token hash")
+			return StaticSync{}, fmt.Errorf("sync static tokens: empty login or token hash")
 		}
 		logins = append(logins, login)
 	}
@@ -542,36 +546,75 @@ func (s *Store) SyncStaticTokens(tokens map[string]string) ([]Handover, error) {
 	for _, login := range logins {
 		hash := tokens[login]
 		if other, dup := owner[hash]; dup {
-			return nil, fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
+			return StaticSync{}, fmt.Errorf("sync static tokens: logins %q and %q share one token", other, login)
 		}
 		owner[hash] = login
 	}
 
 	now := toNanos(s.now())
-	var handovers []Handover
+	var out StaticSync
 	err := withTx(s.db, func(tx *sql.Tx) error {
 		for _, login := range logins {
-			handover, err := syncStaticLogin(tx, login, tokens[login], now)
+			handover, err := syncStaticLogin(tx, login, tokens[login], now, &out.Orphaned)
 			if err != nil {
 				return err
 			}
 			if handover != nil {
-				handovers = append(handovers, *handover)
+				out.Handovers = append(out.Handovers, *handover)
 			}
 		}
-		return deleteUnconfiguredStatic(tx, owner)
+		return deleteUnconfiguredStatic(tx, owner, now, &out.Orphaned)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("sync static tokens: %w", err)
+		return StaticSync{}, fmt.Errorf("sync static tokens: %w", err)
 	}
-	return handovers, nil
+	return out, nil
+}
+
+// StaticSync is what SyncStaticTokens changed besides the configured rows.
+type StaticSync struct {
+	// Handovers are the hand-overs, ordered by login.
+	Handovers []Handover
+	// Orphaned are the grants revoked because the static token they were
+	// pasted from was deleted or moved to another login (reason
+	// RevokedParentGone), as stored.
+	Orphaned []Grant
+}
+
+// orphanPasted revokes the active grants pasted from the login token hash
+// whose login is not keep (all of them for an empty keep) with the reason
+// RevokedParentGone, appends them to orphaned, and deletes the unused codes
+// pasted from it that are not keep's.
+func orphanPasted(tx *sql.Tx, hash, keep string, now int64, orphaned *[]Grant) error {
+	ids, err := queryStrings(tx, `
+		SELECT id FROM oauth_grants WHERE revoked = 0 AND parent = ? AND login <> ?
+		ORDER BY created ASC, rowid ASC`, hash, keep)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := revokeGrant(tx, id, RevokedParentGone, now); err != nil {
+			return err
+		}
+		g, err := getGrant(tx, id)
+		if err != nil {
+			return err
+		}
+		*orphaned = append(*orphaned, g)
+	}
+	_, err = tx.Exec(`DELETE FROM oauth_codes WHERE parent = ? AND login <> ? AND used = 0`, hash, keep)
+	return err
 }
 
 // syncStaticLogin writes the identity row and the token row of one configured
 // login, after taking the login over from a holder another provider admitted.
-func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, error) {
+// A hash that belonged to another login orphans what was pasted from it.
+func syncStaticLogin(tx *sql.Tx, login, hash string, now int64, orphaned *[]Grant) (*Handover, error) {
 	handover, err := handOver(tx, login, Static, login)
 	if err != nil {
+		return nil, err
+	}
+	if err := orphanPasted(tx, hash, login, now, orphaned); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`
@@ -594,8 +637,8 @@ func syncStaticLogin(tx *sql.Tx, login, hash string, now int64) (*Handover, erro
 }
 
 // deleteUnconfiguredStatic deletes the static tokens whose hash is not a key
-// of configured.
-func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
+// of configured, and orphans what was pasted from them.
+func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string, now int64, orphaned *[]Grant) error {
 	hashes, err := queryStrings(tx, `SELECT hash FROM tokens WHERE label = ?`, Static)
 	if err != nil {
 		return err
@@ -605,6 +648,9 @@ func deleteUnconfiguredStatic(tx *sql.Tx, configured map[string]string) error {
 			continue
 		}
 		if _, err := tx.Exec(`DELETE FROM tokens WHERE hash = ?`, hash); err != nil {
+			return err
+		}
+		if err := orphanPasted(tx, hash, "", now, orphaned); err != nil {
 			return err
 		}
 	}

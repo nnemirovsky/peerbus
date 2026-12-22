@@ -111,8 +111,8 @@ type testBroker struct {
 	gh *githubfake.Server
 	// tokens holds the token of every static login.
 	tokens map[string]string
-	// handovers is what SyncStaticTokens reported when the broker was built.
-	handovers []store.Handover
+	// staticSync is what SyncStaticTokens reported when the broker was built.
+	staticSync store.StaticSync
 
 	dbPath    string
 	closeOnce sync.Once
@@ -254,7 +254,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 			tb.tokens[login] = staticToken(login)
 		}
 		static := identity.NewStatic(tb.tokens)
-		tb.handovers, err = st.SyncStaticTokens(static.Hashes())
+		tb.staticSync, err = st.SyncStaticTokens(static.Hashes())
 		if err != nil {
 			t.Fatalf("SyncStaticTokens: %v", err)
 		}
@@ -288,6 +288,7 @@ func newTestBroker(t *testing.T, opts ...brokerOption) *testBroker {
 		}
 		t.Fatalf("NewService: %v", err)
 	}
+	tb.svc.AuditStaticSync(tb.staticSync)
 	if srv == nil {
 		srv = httptest.NewUnstartedServer(nil)
 	}

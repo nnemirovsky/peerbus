@@ -238,7 +238,7 @@ func (b *Broker) start() {
 	logger := slog.New(slog.NewTextHandler(b.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	var provider identity.Provider
-	var handovers []store.Handover
+	var staticSync store.StaticSync
 	if b.opts.policy != nil {
 		gh, err := identity.NewGitHub(identity.GitHubConfig{
 			ClientID: githubfake.ClientID,
@@ -256,7 +256,7 @@ func (b *Broker) start() {
 	} else {
 		static := identity.NewStatic(b.tokens)
 		var err error
-		if handovers, err = b.store.SyncStaticTokens(static.Hashes()); err != nil {
+		if staticSync, err = b.store.SyncStaticTokens(static.Hashes()); err != nil {
 			b.t.Fatalf("brokertest: sync the static tokens: %v", err)
 		}
 		provider = static
@@ -301,7 +301,7 @@ func (b *Broker) start() {
 		_ = ln.Close()
 		b.t.Fatalf("brokertest: the service: %v", err)
 	}
-	svc.AuditHandovers(handovers)
+	svc.AuditStaticSync(staticSync)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup

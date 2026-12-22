@@ -138,7 +138,7 @@ func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, erro
 		_ = st.Close()
 		return nil, err
 	}
-	provider, handovers, err := buildProvider(cfg, st, log)
+	provider, sync, err := buildProvider(cfg, st, log)
 	if err != nil {
 		_ = st.Close()
 		return nil, err
@@ -148,7 +148,7 @@ func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, erro
 		_ = st.Close()
 		return nil, err
 	}
-	svc.AuditHandovers(handovers)
+	svc.AuditStaticSync(sync)
 	log.Info("broker ready", "database", cfg.DBPath, "provider", provider.Name())
 	if cfg.OAuthEnabled() {
 		log.Info("oauth on", "issuer", cfg.PublicURL)
@@ -160,11 +160,11 @@ func assembleBroker(cfg broker.Config, log *slog.Logger) (*assembledBroker, erro
 
 // buildProvider returns the identity provider the configuration selects. For
 // the static provider it also syncs the token rows of the store with the
-// configuration and returns the hand-overs that caused.
-func buildProvider(cfg broker.Config, st *store.Store, log *slog.Logger) (identity.Provider, []store.Handover, error) {
+// configuration and returns what that changed (hand-overs, orphaned grants).
+func buildProvider(cfg broker.Config, st *store.Store, log *slog.Logger) (identity.Provider, store.StaticSync, error) {
 	name, err := cfg.Provider()
 	if err != nil {
-		return nil, nil, err
+		return nil, store.StaticSync{}, err
 	}
 	if name != identity.ProviderStatic {
 		github, err := identity.NewGitHub(identity.GitHubConfig{
@@ -176,21 +176,21 @@ func buildProvider(cfg broker.Config, st *store.Store, log *slog.Logger) (identi
 			Logger:   log,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("the github provider: %w", err)
+			return nil, store.StaticSync{}, fmt.Errorf("the github provider: %w", err)
 		}
-		return github, nil, nil
+		return github, store.StaticSync{}, nil
 	}
 	// No error of ParseStaticTokens repeats a part of the configuration.
 	tokens, err := identity.ParseStaticTokens(cfg.StaticTokens)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", broker.EnvStaticTokens, err)
+		return nil, store.StaticSync{}, fmt.Errorf("%s: %w", broker.EnvStaticTokens, err)
 	}
 	static := identity.NewStatic(tokens)
-	handovers, err := st.SyncStaticTokens(static.Hashes())
+	sync, err := st.SyncStaticTokens(static.Hashes())
 	if err != nil {
-		return nil, nil, fmt.Errorf("sync the static tokens: %w", err)
+		return nil, store.StaticSync{}, fmt.Errorf("sync the static tokens: %w", err)
 	}
-	return static, handovers, nil
+	return static, sync, nil
 }
 
 // brokerAuditVerify implements the `audit verify` subcommand. The first

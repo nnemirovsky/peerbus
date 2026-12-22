@@ -267,8 +267,8 @@ func TestBearer_Refused(t *testing.T) {
 
 func TestStaticToken_FreshDatabase(t *testing.T) {
 	tb := newTestBroker(t)
-	if len(tb.handovers) != 0 {
-		t.Fatalf("SyncStaticTokens on a fresh database reported hand-overs: %+v", tb.handovers)
+	if len(tb.staticSync.Handovers) != 0 || len(tb.staticSync.Orphaned) != 0 {
+		t.Fatalf("SyncStaticTokens on a fresh database reported changes: %+v", tb.staticSync)
 	}
 	for _, login := range []string{"alice", "bob"} {
 		r := tb.whoami(t, tb.token(t, login))

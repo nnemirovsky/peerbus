@@ -296,27 +296,31 @@ func TestRevocation_StaticTokenRemoved(t *testing.T) {
 	tb := newTestBroker(t, withOAuth(""))
 	in := tb.facadeSignIn(t)
 	grant := tb.grantOf(t, in.tokens.AccessToken)
+	before := len(tb.auditEvents(t))
 	again := newTestBroker(t, rebuiltFrom(tb), withStatic("bob"), withOAuth(tb.publicURL()))
-	before := len(again.auditEvents(t))
 
+	// The start that took the token out of the configuration revoked the
+	// grant, with no sweep.
 	wantError(t, again.mcpAs(t, in.tokens.AccessToken), wire.CodeUnauthorized)
-	if row, err := again.store.GetGrant(grant.ID); err != nil || !row.Revoked.IsZero() {
-		t.Fatalf("the grant before the sweep: %+v, %v", row, err)
-	}
-	again.sweep(t)
 	row, err := again.store.GetGrant(grant.ID)
 	if err != nil || row.RevokedReason != store.RevokedParentGone {
-		t.Fatalf("the grant after the sweep: %+v, %v", row, err)
+		t.Fatalf("the grant after the start: %+v, %v", row, err)
 	}
 	want := `{"event":"oauth_revoke","login":"alice","reason":"parent_gone","grant":"` + grant.ID +
 		`","client_id":"` + grant.ClientID + `"}`
 	if got := again.oauthRevokesAfter(t, before); !slices.Equal(got, []string{want}) {
 		t.Errorf("audit = %v, want %v", got, want)
 	}
-	// Nothing more to revoke the next time.
+	// Nothing more to revoke at a sweep.
 	again.sweep(t)
 	if got := again.oauthRevokesAfter(t, before); len(got) != 1 {
-		t.Errorf("audit after a second sweep = %v", got)
+		t.Errorf("audit after a sweep = %v", got)
+	}
+	// The token back in the configuration brings nothing back.
+	restored := newTestBroker(t, rebuiltFrom(again), withStatic("alice", "bob"), withOAuth(tb.publicURL()))
+	wantError(t, restored.mcpAs(t, in.tokens.AccessToken), wire.CodeUnauthorized)
+	if row, err := restored.store.GetGrant(grant.ID); err != nil || row.RevokedReason != store.RevokedParentGone {
+		t.Fatalf("the grant with its token back: %+v, %v", row, err)
 	}
 }
 
