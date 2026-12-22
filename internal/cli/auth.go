@@ -50,6 +50,7 @@ type loginOptions struct {
 	url        string
 	tokenStdin bool
 	paste      bool
+	browser    bool
 	start      bool
 	finish     bool
 	asJSON     bool
@@ -68,6 +69,8 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	fs.BoolVar(&o.tokenStdin, "token-stdin", false, "read a login token from stdin instead of using the device flow")
 	fs.BoolVar(&o.paste, "paste", false,
 		"read one line: a login token, or the address a browser on another machine ended on, which is handed to the client on this machine")
+	fs.BoolVar(&o.browser, "browser", false,
+		"sign in through the browser: the client listens on a loopback address and the broker's issuer sends the browser back to it")
 	fs.BoolVar(&o.start, "start", false, "begin a device-flow login and exit without waiting")
 	fs.BoolVar(&o.finish, "finish", false, "complete a login that --start began")
 	fs.BoolVar(&o.asJSON, "json", false, "with --start: print one JSON object")
@@ -92,6 +95,8 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	switch {
 	case o.paste && (o.tokenStdin || o.start || o.finish || o.asJSON || given["wait"]):
 		return o, usagef("--paste cannot be combined with --token-stdin, --start, --finish, --json or --wait")
+	case o.browser && (o.tokenStdin || o.paste || o.start || o.finish || o.asJSON || given["wait"]):
+		return o, usagef("--browser cannot be combined with --token-stdin, --paste, --start, --finish, --json or --wait")
 	case o.start && o.finish:
 		return o, usagef("--start and --finish cannot be combined")
 	case (o.start || o.finish) && o.tokenStdin:
@@ -106,9 +111,12 @@ func (a *app) loginFlags(args []string) (loginOptions, error) {
 	return o, nil
 }
 
-// login implements `peerbus login`. It has three ways: a token from stdin,
-// a device-flow login it waits for, and a device-flow login in two steps
-// (--start, then --finish) for a caller that cannot wait.
+// login implements `peerbus login`. It has four ways: a token from stdin,
+// a device-flow login it waits for, a device-flow login in two steps
+// (--start, then --finish) for a caller that cannot wait, and the browser
+// login of an OIDC broker. Without a flag that names one, the broker's info
+// decides: the device flow when it has one, else the browser login, else the
+// token from stdin.
 func (a *app) login(ctx context.Context, args []string) error {
 	o, err := a.loginFlags(args)
 	if err != nil {
@@ -133,12 +141,24 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return failWrap(err, "cannot reach the broker at %s", r.URL)
 	}
 
-	if o.tokenStdin || !info.Auth.DeviceFlow {
+	if o.browser {
+		if !info.Auth.BrowserLogin {
+			return failf("this broker has no browser login")
+		}
+		return a.loginBrowser(ctx, c, r, o, info)
+	}
+	if o.tokenStdin || (!info.Auth.DeviceFlow && !info.Auth.BrowserLogin) {
 		if o.start {
 			return failf("this broker uses the %s provider, which has no device-flow login: "+
 				"use `peerbus login --token-stdin`", info.Auth.Provider)
 		}
 		return a.loginWithToken(ctx, r, info.Auth.Provider, o.githubAPIURL)
+	}
+	if !info.Auth.DeviceFlow {
+		if o.start {
+			return failf("this broker has no device-flow login: run `peerbus login --browser` in a terminal")
+		}
+		return a.loginBrowser(ctx, c, r, o, info)
 	}
 	return a.loginDevice(ctx, c, r, o, info)
 }

@@ -555,7 +555,13 @@ func TestOpenCallsCarryNoToken(t *testing.T) {
 	if _, err := c.DevicePoll(ctx, wire.DevicePollRequest{Handle: "h"}); err != nil {
 		t.Fatalf("DevicePoll: %v", err)
 	}
-	for _, path := range []string{wire.PathInfo, wire.PathDeviceStart, wire.PathDevicePoll} {
+	if _, err := c.BrowserStart(ctx, wire.BrowserStartRequest{}); err != nil {
+		t.Fatalf("BrowserStart: %v", err)
+	}
+	if _, err := c.BrowserFinish(ctx, wire.BrowserFinishRequest{}); err != nil {
+		t.Fatalf("BrowserFinish: %v", err)
+	}
+	for _, path := range []string{wire.PathInfo, wire.PathDeviceStart, wire.PathDevicePoll, wire.PathBrowserStart, wire.PathBrowserFinish} {
 		if got, ok := sent(path); !ok || got != "" {
 			t.Errorf("%s was sent with Authorization %q (reached: %v), want none", path, got, ok)
 		}
