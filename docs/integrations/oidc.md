@@ -29,7 +29,7 @@ Create one client (an application) for the broker and note its client id.
 | redirect URI | `https://broker.example/oidc/callback`. It is `<PEERBUS_PUBLIC_URL>/oidc/callback`, so the broker needs `PEERBUS_PUBLIC_URL` for the browser login and the facade sign-in. A path in the public URL is part of it |
 | device grant | on when the issuer offers it (`urn:ietf:params:oauth:grant-type:device_code`): then `peerbus login` needs no browser on the machine that runs it |
 | refresh tokens | on: the re-check needs them (see "Scopes and refresh tokens") |
-| client type | confidential or public. A secret goes into `PEERBUS_OIDC_CLIENT_SECRET` and is sent with `client_secret_basic` (or `client_secret_post` when the issuer lists only that). Without it the client is public and sends only its id. PKCE `S256` is used for every code exchange either way |
+| client type | confidential or public. A secret goes into `PEERBUS_OIDC_CLIENT_SECRET` and is sent with `client_secret_basic` (or `client_secret_post` when the issuer lists only that). Without it the client is public and sends only its id. PKCE `S256` is used for every code exchange either way. The device flow has no PKCE: an issuer set to require it for this client may refuse device logins (`invalid_request` in the broker log) |
 
 The broker reads `https://idp.example/.well-known/openid-configuration` at
 start. The `issuer` member must equal `PEERBUS_OIDC_ISSUER` byte for byte (a
@@ -139,10 +139,13 @@ temporary refusal that lifts with the list, not a revocation.
 ## 5. The login name
 
 The login is a claim of the ID token: `PEERBUS_OIDC_LOGIN_CLAIM`, default
-`preferred_username`. It is lowercased and must pass the login rule (1 to 39
-letters, digits and hyphens). It is validated and never rewritten: a user
-whose claim holds `alice.smith` or an address is refused, and the broker log
-names the claim and (shown safely) its value, so you can choose another claim.
+`preferred_username`. It is lowercased and must pass the login rule: 1 to
+39 letters, digits, hyphens, dots and underscores, the first no dot or
+underscore. It is validated and never rewritten: a user whose claim holds an
+address or a `+` is refused, and the broker log names the claim and (shown
+safely) its value, so you can choose another claim. Clients up to version 0.4.0
+drop messages from a login with a dot or an underscore, so upgrade every client
+before such a user logs in.
 
 For an issuer that names users only by address, `PEERBUS_OIDC_LOGIN_CLAIM=email-local`
 takes the part of a verified `email` before the `@`, only for the one domain

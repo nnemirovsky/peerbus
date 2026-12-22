@@ -593,7 +593,7 @@ func TestOIDCLoginRefusals(t *testing.T) {
 
 	for name, value := range map[string]any{
 		"an email":  "alice@example.org",
-		"a dot":     "alice.smith",
+		"a plus":    "alice+smith",
 		"too long":  strings.Repeat("a", 40),
 		"a number":  42,
 		"an object": map[string]any{"a": 1},
@@ -669,13 +669,17 @@ func TestOIDCEmailLocal(t *testing.T) {
 	ot.fake.AddUser("sub-dave", oidcfake.Claims{"email": "dave@example.org", "email_verified": true})
 	ot.fake.AddUser("sub-unverified", oidcfake.Claims{"email": "eve@example.org", "email_verified": false})
 	ot.fake.AddUser("sub-other", oidcfake.Claims{"email": "frank@other.example", "email_verified": true})
-	ot.fake.AddUser("sub-dot", oidcfake.Claims{"email": "gina.smith@example.org", "email_verified": true})
+	ot.fake.AddUser("sub-dot", oidcfake.Claims{"email": "Gina.Smith@example.org", "email_verified": true})
+	ot.fake.AddUser("sub-plus", oidcfake.Claims{"email": "gina+bus@example.org", "email_verified": true})
 
 	id, err := ot.deviceLogin(t, "sub-dave")
 	if err != nil || id.Login != "dave" || id.Via != ViaDomain("example.org") {
 		t.Fatalf("a verified address in the allowed domain: %+v %v", id, err)
 	}
-	for _, sub := range []string{"sub-unverified", "sub-other", "sub-dot"} {
+	if id, err := ot.deviceLogin(t, "sub-dot"); err != nil || id.Login != "gina.smith" {
+		t.Fatalf("a local part with a dot: %+v %v", id, err)
+	}
+	for _, sub := range []string{"sub-unverified", "sub-other", "sub-plus"} {
 		if _, err := ot.deviceLogin(t, sub); !errors.Is(err, ErrNotAllowed) {
 			t.Fatalf("%s: %v", sub, err)
 		}

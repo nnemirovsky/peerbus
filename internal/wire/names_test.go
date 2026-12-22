@@ -29,12 +29,12 @@ func checkValidator(t *testing.T, validate func(string) error, accept, reject []
 
 func TestValidateLogin(t *testing.T) {
 	checkValidator(t, ValidateLogin,
-		[]string{"a", "alice", "Alice-B", "a-1", "0", "-", strings.Repeat("a", 39)},
+		[]string{"a", "alice", "Alice-B", "a-1", "0", "-", "al.ice", "al_ice", "a.", "a..b", "a_", strings.Repeat("a", 39), "a" + strings.Repeat(".", 38)},
 		[]string{
-			"", strings.Repeat("a", 40),
+			"", strings.Repeat("a", 40), ".", "..", "_", ".alice", "_alice",
 			"al ice", " alice", "alice ", "alice\n", "al\tice",
 			`al"ice`, "al'ice", "al<ice", "al>ice",
-			"al_ice", "al.ice", "al/ice", "al+ice", "alicé", "*",
+			"al/ice", "al+ice", "alicé", "*",
 		},
 	)
 }
@@ -54,14 +54,14 @@ func TestValidateSessionName(t *testing.T) {
 
 func TestValidatePeer(t *testing.T) {
 	checkValidator(t, ValidatePeer,
-		[]string{"alice/laptop", "a-b/x.y_z", "0/0", strings.Repeat("a", 39) + "/" + strings.Repeat("b", 63)},
+		[]string{"alice/laptop", "a-b/x.y_z", "a.b_c/x", "0/0", strings.Repeat("a", 39) + "/" + strings.Repeat("b", 63)},
 		[]string{
 			"", "alice", "/", "/laptop", "alice/", "alice/lap/top", "alice//laptop",
 			"Alice/laptop", "aLice/laptop", "ALICE/laptop", // uppercase login part
 			"alice/Laptop",
 			"alice /laptop", "alice/ laptop", "alice/lap top", " alice/laptop", "alice/laptop\n",
 			`ali"ce/laptop`, `alice/lap"top`, "ali<ce/laptop", "alice/lap>top",
-			"al_ice/laptop", "alice/.laptop", "*",
+			"../laptop", ".alice/laptop", "_alice/laptop", "alice/.laptop", "*",
 			strings.Repeat("a", 40) + "/laptop", "alice/" + strings.Repeat("b", 64),
 		},
 	)

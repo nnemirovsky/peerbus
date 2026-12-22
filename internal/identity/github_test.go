@@ -853,9 +853,13 @@ func TestGitHubPollOddReplies(t *testing.T) {
 		{name: "user without a login", policy: alice, token: granted, user: `{"id":1001}`, wantErr: "no usable login and id"},
 		{
 			name: "a login that is not a valid peerbus login", policy: alice, token: granted,
-			user: `{"login":"alice_example","id":1001}`, wantErr: "no usable login and id",
+			user: `{"login":"alice+example","id":1001}`, wantErr: "no usable login and id",
 		},
 		{name: "user reply that is not json", policy: alice, token: granted, user: `<html>`, wantErr: "not the expected JSON"},
+		{
+			name: "a login with an underscore", policy: Policy{AllowedUsers: []string{"alice_example"}}, token: granted,
+			user: `{"login":"Alice_example","id":1001}`, wantLogin: "alice_example",
+		},
 		{
 			name: "active membership", policy: org, token: granted, user: `{"login":"bob","id":1002}`,
 			membership: `{"state":"active"}`, wantLogin: "bob",
