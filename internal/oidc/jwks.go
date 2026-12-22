@@ -12,7 +12,8 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 )
 
-// The bounds of a key set (the plan's reply sizes).
+// The bounds of a key set: at most 256 KiB of reply and 100 keys, and RSA keys
+// of at least MinRSABits.
 const (
 	MaxJWKSBytes = 256 << 10
 	MaxJWKSKeys  = 100
@@ -28,6 +29,8 @@ var (
 	ErrKeyAmbiguous = errors.New("oidc: more than one key of the issuer matches the token")
 	ErrKeyAlg       = errors.New("oidc: the key does not belong to the algorithm of the token")
 )
+
+var errNoKeys = errors.New("oidc: the key set holds no usable key")
 
 // Key is a usable public signing key of an issuer.
 type Key struct {

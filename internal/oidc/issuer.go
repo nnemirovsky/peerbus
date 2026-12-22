@@ -87,12 +87,15 @@ func ValidEndpoint(endpoint, issuer string) error {
 	return nil
 }
 
-// hasSpaceOrControl reports whether s holds a space, a C0 control or DEL.
-func hasSpaceOrControl(s string) bool {
+// hasControl reports whether s holds a C0 control or DEL.
+func hasControl(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if c := s[i]; c <= 0x20 || c == 0x7f {
+		if c := s[i]; c < 0x20 || c == 0x7f {
 			return true
 		}
 	}
 	return false
 }
+
+// hasSpaceOrControl reports whether s holds a space, a C0 control or DEL.
+func hasSpaceOrControl(s string) bool { return strings.IndexByte(s, ' ') >= 0 || hasControl(s) }

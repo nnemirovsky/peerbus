@@ -3,11 +3,9 @@ package oidc
 import (
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"time"
 
@@ -193,31 +191,6 @@ func (c Claims) checkAudience(clientID string) error {
 		}
 	}
 	return nil
-}
-
-func hasControl(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
-// number reads a NumericDate member (a JSON number of seconds, fractions
-// allowed).
-func (o object) number(name string) (t time.Time, present, ok bool) {
-	raw, there := o[name]
-	if !there || isNull(raw) {
-		return time.Time{}, false, true
-	}
-	var f float64
-	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) ||
-		f < 0 || f > 1e12 {
-		return time.Time{}, true, false
-	}
-	sec, frac := math.Modf(f)
-	return time.Unix(int64(sec), int64(frac*1e9)), true, true
 }
 
 // Claims is the claim set of a validated ID token, or of a userinfo answer. It

@@ -1,7 +1,6 @@
 package oidc
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 )
@@ -204,5 +203,3 @@ func (d *Discovery) AuthMethod(confidential bool) ClientAuth {
 	}
 	return AuthBasic
 }
-
-var errNoKeys = errors.New("oidc: the key set holds no usable key")

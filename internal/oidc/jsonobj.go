@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
+	"time"
 	"unicode/utf8"
 )
 
@@ -106,4 +108,20 @@ func (o object) boolean(name string) (value, present, ok bool) {
 		return false, true, true
 	}
 	return false, true, false
+}
+
+// number reads a NumericDate member (a JSON number of seconds, fractions
+// allowed).
+func (o object) number(name string) (t time.Time, present, ok bool) {
+	raw, there := o[name]
+	if !there || isNull(raw) {
+		return time.Time{}, false, true
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) ||
+		f < 0 || f > 1e12 {
+		return time.Time{}, true, false
+	}
+	sec, frac := math.Modf(f)
+	return time.Unix(int64(sec), int64(frac*1e9)), true, true
 }

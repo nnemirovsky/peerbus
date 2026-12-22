@@ -92,9 +92,10 @@ func SafeCode(s string) string {
 // JSON object with a non-empty access_token and a token_type of Bearer (any
 // case); id_token and refresh_token (at most 8 KiB) are read when present, and
 // no other member (expires_in and scope are of no use to the broker, and an
-// issuer that sends expires_in as a string loses nothing). A 400 or 401 (any 4xx) with a JSON object body is a
-// *TokenError carrying the code of its error member. Anything else is
-// ErrTokenAnswer. Nothing of the body is repeated in an error.
+// issuer that sends expires_in as a string loses nothing). Any 4xx with a JSON
+// object body is a *TokenError carrying the code of its error member.
+// Anything else is ErrTokenAnswer. Nothing of the body is repeated in an
+// error.
 func ParseTokenAnswer(status int, body []byte) (*TokenAnswer, error) {
 	if len(body) > MaxTokenAnswerBytes {
 		return nil, ErrTokenAnswer
