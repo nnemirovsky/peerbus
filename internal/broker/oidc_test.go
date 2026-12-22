@@ -548,6 +548,29 @@ func TestOIDC_AnotherIssuerIsRefusedAndNothingIsRevoked(t *testing.T) {
 	}
 }
 
+// TestOIDC_AnotherProvidersWebhookIsNotOfAnotherIssuer: a webhook whose owner
+// is an identity of another provider (left from before the switch to OIDC) is
+// not "other_issuer": it stays active, and the deliverer disables it on the
+// refused token as on any other provider switch.
+func TestOIDC_AnotherProvidersWebhookIsNotOfAnotherIssuer(t *testing.T) {
+	rcv := newReceiver(t)
+	first := newTestBroker(t, withLoopbackWebhooks())
+	first.ensureSession(t, "alice", "laptop")
+	first.mustSetHook(t, "alice", "laptop", rcv.hookURL())
+	key := store.SessionKey{Login: "alice", Name: "laptop"}
+	second := newTestBroker(t, rebuiltFrom(first), withOIDC(engPolicy), withLoopbackWebhooks())
+	stored, err := second.store.GetWebhook(key)
+	if err != nil {
+		t.Fatalf("GetWebhook: %v", err)
+	}
+	if second.svc.ownerOfOtherIssuer(stored) {
+		t.Error("a static identity's webhook is taken for one of another issuer")
+	}
+	if _, reason := second.svc.inspectWebhook(stored); reason == wire.InactiveOtherIssuer {
+		t.Errorf("inactive reason = %q", reason)
+	}
+}
+
 func TestOIDC_StaticKeysAreTheSourceOfSigChecks(t *testing.T) {
 	alice := newSSHSigner(t)
 	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(alice.PublicKey())))

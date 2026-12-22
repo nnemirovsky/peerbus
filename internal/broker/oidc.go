@@ -234,6 +234,11 @@ type oidcState struct {
 	issParam bool
 }
 
+// owns reports whether subject is of an account of the issuer the broker runs.
+func (o oidcState) owns(subject string) bool {
+	return o.issuer != "" && strings.HasPrefix(subject, o.issuer+"#")
+}
+
 // protect returns the NameRule of the logins this broker admits: on an OIDC
 // broker the accounts of its issuer keep their names (see store.NameRule).
 func (o oidcState) protect() store.NameRule {

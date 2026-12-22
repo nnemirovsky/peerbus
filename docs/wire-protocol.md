@@ -1743,7 +1743,7 @@ that runs no webhooks too. `WebhookInfo`:
 | `url` | the URL with its query replaced by `?…` and its path cut after the first two segments, followed by `/…` (receivers often keep a token in the path) |
 | `format`, `header`, `prefix`, `encoding` | as set; the last three only for `github` |
 | `state` | `active`, `failing` (recent deliveries failed, still retried), `disabled` (the broker stopped), or `inactive` |
-| `inactive_reason` | for `inactive`: `webhooks_off` (the broker runs no webhooks now), `key` (its key cannot open the webhook), `destination` (its allowlist now refuses the URL) or `oauth_off` (the webhook was set through an OAuth facade token and OAuth is off now, section 18.7) |
+| `inactive_reason` | for `inactive`: `webhooks_off` (the broker runs no webhooks now), `key` (its key cannot open the webhook), `destination` (its allowlist now refuses the URL), `other_issuer` (the webhook's owner is an identity of an OIDC issuer other than the one the broker runs now, section 12; an identity of another provider is not one) or `oauth_off` (the webhook was set through an OAuth facade token and OAuth is off now, section 18.7) |
 | `failures`, `last_ok_at`, `last_error` | consecutive failures, the last success, the classified last error |
 | `disabled_at`, `disabled_reason` | when and why it was disabled |
 

@@ -113,7 +113,9 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 // account of another OIDC issuer than the one this broker runs now (the
 // operator changed PEERBUS_OIDC_ISSUER). Its webhook is inactive meanwhile:
 // no worker runs it and nothing is disabled, so running the first issuer
-// again brings it back.
+// again brings it back. An identity of another provider is not one: its
+// webhook is handled as on any other provider switch (the deliverer disables
+// it on the refused token).
 func (s *Service) ownerOfOtherIssuer(row store.Webhook) bool {
 	if s.provider.Name() != identity.ProviderOIDC {
 		return false
@@ -122,7 +124,7 @@ func (s *Service) ownerOfOtherIssuer(row store.Webhook) bool {
 	if err != nil {
 		return false
 	}
-	return errors.Is(s.provider.Allowed(providerIdentity(id)), identity.ErrForeign)
+	return id.Provider == identity.ProviderOIDC && !s.oidc.owns(id.Subject)
 }
 
 // loadWebhooks turns the active webhooks of the store into sinks of the hub,
