@@ -240,6 +240,19 @@ func newFlow(poll func(context.Context, string) (identity.Identity, bool, error)
 	}
 }
 
+// released waits until release is closed. A fake that blocks on it gives up
+// after signinTimeout with an error of its own, so a test that fails before
+// it closes release does not leave a handler blocked and the package hanging
+// in the server's cleanup.
+func released(release <-chan struct{}) error {
+	select {
+	case <-release:
+		return nil
+	case <-time.After(signinTimeout):
+		return errors.New("fake flow: never released")
+	}
+}
+
 var carol = identity.Identity{Login: "carol", Provider: identity.ProviderGitHub, Subject: "77", Via: "user"}
 
 func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
@@ -248,7 +261,9 @@ func TestSignIn_SecondLoadWhilePollIsInFlight(t *testing.T) {
 	flow := newFlow(func(context.Context, string) (identity.Identity, bool, error) {
 		polls.Add(1)
 		close(entered)
-		<-release
+		if err := released(release); err != nil {
+			return identity.Identity{}, false, err
+		}
 		return carol, false, nil
 	})
 	tb := newTestBroker(t, withOAuth(""), withProvider(flow))
@@ -304,7 +319,9 @@ func TestSignIn_CancelledRequestDoesNotLoseTheApproval(t *testing.T) {
 	var ctxEnded atomic.Bool
 	flow := newFlow(func(ctx context.Context, _ string) (identity.Identity, bool, error) {
 		close(entered)
-		<-release
+		if err := released(release); err != nil {
+			return identity.Identity{}, false, err
+		}
 		ctxEnded.Store(ctx.Err() != nil)
 		return carol, false, nil
 	})
@@ -464,7 +481,9 @@ func TestSignIn_ApprovalAfterTheEntryEndedStoresNoCode(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
 			flow := newFlow(func(context.Context, string) (identity.Identity, bool, error) {
 				close(entered)
-				<-release
+				if err := released(release); err != nil {
+					return identity.Identity{}, false, err
+				}
 				return carol, false, nil
 			})
 			tb := newTestBroker(t, withOAuth(""), withProvider(flow))

@@ -1228,7 +1228,12 @@ func pausedBacklog() (opt brokerOption, paused <-chan struct{}, release func()) 
 		backlogRead: func(store.SessionKey) {
 			if once.CompareAndSwap(false, true) {
 				close(stopped)
-				<-gate
+				// A test that fails before it releases the gate must not
+				// leave the stream blocked for good.
+				select {
+				case <-gate:
+				case <-time.After(streamTimeout):
+				}
 			}
 		},
 	})
