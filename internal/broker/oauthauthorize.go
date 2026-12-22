@@ -114,7 +114,7 @@ func (s *Service) isGitHub() bool { return s.provider.Name() == identity.Provide
 // on a GitHub broker, and the read:org line only with an allowed org.
 func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d := s.pageData(p)
-	_, device := s.provider.(identity.DeviceFlow)
+	_, device := identity.DeviceFlowOf(s.provider)
 	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
 	return d
@@ -495,7 +495,7 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 	s := a.s
 	// A device flow of another provider is no GitHub sign-in: a hand-made
 	// POST must not start it under GitHub's wording.
-	if _, device := s.provider.(identity.DeviceFlow); device && !s.isGitHub() {
+	if _, device := identity.DeviceFlowOf(s.provider); device && !s.isGitHub() {
 		a.writeErrorPage(w, http.StatusBadRequest, noticeNoGitHub)
 		return
 	}
@@ -534,7 +534,7 @@ func (a *api) serveAuthorizeGitHub(w http.ResponseWriter, r *http.Request) {
 // and the provider throttles it, so reloads of the page cannot make the
 // broker ask GitHub more often than GitHub's interval.
 func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
-	flow, ok := s.provider.(identity.DeviceFlow)
+	flow, ok := identity.DeviceFlowOf(s.provider)
 	if !ok {
 		return
 	}
@@ -553,6 +553,7 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 			e.Status, e.Device, e.Notice = statusChoose, pendingDevice{}, noticeCodeGone
 		})
 	case errors.Is(err, identity.ErrNotAllowed):
+		s.logNotAllowed(err)
 		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
 	case err != nil:
 		s.log.Warn("oauth device poll failed", "err", err)
@@ -579,6 +580,12 @@ func (s *Service) completeDevice(p pendingAuth, id identity.Identity, finish fun
 		return
 	}
 	adm, err := s.admit(id, &row)
+	if errors.Is(err, store.ErrNameHeld) {
+		// Another account of the issuer holds the name: the same refusal as a
+		// policy deny. The code was never recorded.
+		finish(func(e *pendingAuth) { e.Status, e.Device, e.Notice = statusDenied, pendingDevice{}, "" })
+		return
+	}
 	if err != nil {
 		failed(err)
 		return

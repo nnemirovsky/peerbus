@@ -58,6 +58,11 @@ const (
 	PathOAuthRevoke          = "/oauth/revoke"
 )
 
+// PathOIDCCallback is the path of the callback of the browser login of an OIDC
+// broker, relative to its public URL. The operator registers
+// <public URL>/oidc/callback at the issuer. It sits outside the /v2 rules.
+const PathOIDCCallback = "/oidc/callback"
+
 // The HTTP names the remote MCP endpoint and the webhook deliveries share.
 // HeaderSession carries the session name of a remote MCP request and, on a
 // webhook delivery, the peer name of the session it is for. HeaderDelivery
@@ -191,6 +196,10 @@ type InfoReply struct {
 type InfoAuth struct {
 	Provider   string `json:"provider"`
 	DeviceFlow bool   `json:"device_flow"`
+	// BrowserLogin says the broker offers the browser login (the
+	// authorization code flow of an OIDC provider). It is false for every
+	// other provider.
+	BrowserLogin bool `json:"browser_login"`
 }
 
 // InfoLimits are the broker's limits on a send. RateLimit is the number of
@@ -505,6 +514,10 @@ const (
 	// InactiveOAuthOff: the webhook was set through a token of the OAuth
 	// facade, which is off on this broker now.
 	InactiveOAuthOff = "oauth_off"
+	// InactiveOtherIssuer: the webhook's owner was admitted by another OIDC
+	// issuer than the one this broker runs now. Nothing is disabled: running
+	// the first issuer again brings the webhook back.
+	InactiveOtherIssuer = "other_issuer"
 )
 
 // WebhookInfo describes the webhook of a session. URL is shortened: its query

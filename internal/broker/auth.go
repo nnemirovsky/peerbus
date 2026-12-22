@@ -123,6 +123,11 @@ func (s *Service) authenticate(hash string) (Caller, error) {
 		return Caller{}, wire.Unauthorized("the token was issued under another identity provider: log in again")
 	}
 	err = s.provider.Allowed(providerIdentity(id))
+	if errors.Is(err, identity.ErrForeign) {
+		// Another issuer of the same provider: nothing is revoked, and
+		// running the first issuer again makes the token work again.
+		return Caller{}, wire.Unauthorized("the token was issued under another identity provider: log in again")
+	}
 	if errors.Is(err, identity.ErrNotAllowed) {
 		return Caller{}, wire.Forbidden("this login is not allowed on this broker")
 	}
@@ -143,6 +148,9 @@ func (s *Service) checkAccount(id store.Identity) error {
 		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
 	}
 	err := s.provider.Allowed(providerIdentity(id))
+	if errors.Is(err, identity.ErrForeign) {
+		return wire.Unauthorized("the grant was issued under another identity provider: sign in again")
+	}
 	if errors.Is(err, identity.ErrNotAllowed) {
 		return wire.Forbidden("this login is not allowed on this broker")
 	}
@@ -275,17 +283,26 @@ func (s *Service) admit(id identity.Identity, code *store.Code) (admission, erro
 			return admission{}, err
 		}
 	}
+	// Sealed before the callers are shut out, like the token: nothing that can
+	// wait runs under the lock.
+	refresh, err := s.sealRefresh(id)
+	if err != nil {
+		return admission{}, err
+	}
 	s.holders.Lock()
 	defer s.holders.Unlock()
 	in := store.Identity{Login: id.Login, Provider: id.Provider, Subject: id.Subject, Via: id.Via}
-	var (
-		handover *store.Handover
-		err      error
-	)
+	var handover *store.Handover
 	if code != nil {
-		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code, nil, store.NameRule{})
+		out.Identity, out.Code, handover, err = s.store.LoginWithCode(in, *code, refresh, s.oidc.protect())
 	} else {
-		out.Identity, out.Row, handover, err = s.store.Login(in, row, nil, store.NameRule{})
+		out.Identity, out.Row, handover, err = s.store.Login(in, row, refresh, s.oidc.protect())
+	}
+	if errors.Is(err, store.ErrNameHeld) {
+		if holder, gerr := s.store.GetIdentity(id.Login); gerr == nil {
+			s.logNameHeld(id.Login, holder.Subject, id.Subject)
+		}
+		return admission{}, store.ErrNameHeld
 	}
 	if err != nil {
 		return admission{}, err
@@ -305,7 +322,7 @@ func (s *Service) admit(id identity.Identity, code *store.Code) (admission, erro
 // deviceFlow returns the device flow of the provider, or the error
 // "unsupported" for a provider that has none.
 func (s *Service) deviceFlow() (identity.DeviceFlow, error) {
-	flow, ok := s.provider.(identity.DeviceFlow)
+	flow, ok := identity.DeviceFlowOf(s.provider)
 	if !ok {
 		return nil, wire.Unsupported(fmt.Sprintf(
 			"this broker uses the %s provider, which has no device-flow login", s.provider.Name()))
@@ -354,6 +371,7 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 		return wire.DevicePollReply{}, wire.UnknownHandle(
 			"unknown handle: it was never issued, has expired, was refused or was used already")
 	case errors.Is(err, identity.ErrNotAllowed):
+		s.logNotAllowed(err)
 		return wire.DevicePollReply{}, wire.NotAllowed("this login is not allowed on this broker")
 	case err != nil:
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
@@ -362,6 +380,9 @@ func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (w
 	}
 
 	adm, err := s.admit(id, nil)
+	if errors.Is(err, store.ErrNameHeld) {
+		return wire.DevicePollReply{}, wire.NotAllowed("this login is not allowed on this broker")
+	}
 	if err != nil {
 		return wire.DevicePollReply{}, fmt.Errorf("device poll: %w", err)
 	}

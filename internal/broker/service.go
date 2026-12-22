@@ -92,6 +92,9 @@ type Service struct {
 	holders sync.RWMutex
 	// hooks lets a test of this package watch an event stream from inside.
 	hooks streamHooks
+	// oidc is the state of an OIDC provider: the key that seals the stored
+	// refresh tokens and the issuer. It is zero for any other provider.
+	oidc oidcState
 }
 
 // Option configures a Service at NewService.
@@ -202,7 +205,9 @@ const brokerKeyTTL = 10 * time.Minute
 // with another name has no key source, and the resolver is then nil.
 func (s *Service) defaultKeyResolver() (keys.Prober, error) {
 	switch s.provider.Name() {
-	case identity.ProviderStatic:
+	case identity.ProviderStatic, identity.ProviderOIDC:
+		// An OIDC broker has no login list to compare the keys with; they are
+		// the broker's own source of sig_check, and no client takes them.
 		static, err := keys.ParseStatic(s.cfg.StaticKeys)
 		if err != nil {
 			return nil, fmt.Errorf("broker: %s: %w", EnvStaticKeys, err)
@@ -264,6 +269,9 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.oidc, err = newOIDCState(cfg, provider); err != nil {
+		return nil, err
+	}
 	if s.keys == nil {
 		r, err := s.defaultKeyResolver()
 		if err != nil {
@@ -312,13 +320,15 @@ type Caller struct {
 
 // Info describes the broker to a client that has no token yet.
 func (s *Service) Info() wire.InfoReply {
-	_, deviceFlow := s.provider.(identity.DeviceFlow)
+	_, deviceFlow := identity.DeviceFlowOf(s.provider)
+	_, browserLogin := identity.CodeFlowOf(s.provider)
 	return wire.InfoReply{
 		ProtocolVersion: wire.ProtocolVersion,
 		BrokerVersion:   version.Version,
 		Auth: wire.InfoAuth{
-			Provider:   s.provider.Name(),
-			DeviceFlow: deviceFlow,
+			Provider:     s.provider.Name(),
+			DeviceFlow:   deviceFlow,
+			BrowserLogin: browserLogin,
 		},
 		Signing: wire.InfoSigning{
 			Algorithms:    []string{wire.AlgHMAC, wire.AlgSSHSig},

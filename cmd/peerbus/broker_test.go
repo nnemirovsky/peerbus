@@ -115,7 +115,7 @@ func assemble(t *testing.T, db string, env map[string]string) (*assembledBroker,
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	log := &syncBuffer{}
-	b, err := assembleBroker(cfg, slog.New(slog.NewTextHandler(log, nil)))
+	b, err := assembleBroker(context.Background(), cfg, slog.New(slog.NewTextHandler(log, nil)))
 	if err != nil {
 		t.Fatalf("assembleBroker: %v", err)
 	}
@@ -545,7 +545,7 @@ func TestAssembledBroker_GitHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if _, err := assembleBroker(cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
+	if _, err := assembleBroker(context.Background(), cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
 		t.Errorf("assembleBroker with a bad GitHub URL = %v, want an error of the provider", err)
 	}
 }
@@ -568,7 +568,7 @@ func TestAssembledBroker_MigrationIsAuditedThoughTheStartFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if _, err := assembleBroker(cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
+	if _, err := assembleBroker(context.Background(), cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "the github provider") {
 		t.Fatalf("assembleBroker = %v, want it to fail at the provider", err)
 	}
 	st, err := store.OpenAudit(db)

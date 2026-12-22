@@ -19,6 +19,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 	"golang.org/x/crypto/ssh"
@@ -210,6 +211,54 @@ func TestGitHub(t *testing.T) {
 	status, body := post(t, b, wire.PathDevicePoll, "", wire.DevicePollRequest{Handle: start.Handle})
 	if status != http.StatusForbidden || errorCode(t, body) != wire.CodeNotAllowed {
 		t.Errorf("login of a user outside the org = %d %s, want not_allowed", status, body)
+	}
+}
+
+// TestOIDC: with WithOIDC the broker signs the accounts of the fake issuer in,
+// Token does that for the test, the issuer and the stored tokens survive a
+// restart, and the policy is in force.
+func TestOIDC(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}))
+	if b.OIDC() == nil || b.GitHub() != nil {
+		t.Fatalf("OIDC() = %v, GitHub() = %v", b.OIDC(), b.GitHub())
+	}
+	b.OIDC().AddUser("sub-carol", oidcfake.Claims{"preferred_username": "carol", "groups": []string{"sales"}})
+
+	token := b.Token("alice")
+	who := call[wire.WhoAmIReply](t, b, wire.PathWhoAmI, token, wire.Empty{})
+	if who.Login != "alice" || who.Provider != identity.ProviderOIDC || who.Via != "group:eng" {
+		t.Errorf("whoami = %+v", who)
+	}
+	if again := b.Token("alice"); again != token {
+		t.Error("a second Token call signed the login in again")
+	}
+	resp, err := http.Get(b.URL() + wire.PathInfo)
+	if err != nil {
+		t.Fatalf("GET info: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var info wire.InfoReply
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode info: %v", err)
+	}
+	if info.Auth.Provider != identity.ProviderOIDC || !info.Auth.DeviceFlow || info.Auth.BrowserLogin {
+		t.Errorf("info auth = %+v", info.Auth)
+	}
+
+	start := call[wire.DeviceStartReply](t, b, wire.PathDeviceStart, "", wire.Empty{})
+	b.OIDC().ApproveDevice(start.UserCode, "sub-carol")
+	status, body := post(t, b, wire.PathDevicePoll, "", wire.DevicePollRequest{Handle: start.Handle})
+	if status != http.StatusForbidden || errorCode(t, body) != wire.CodeNotAllowed {
+		t.Errorf("login of an account outside the groups = %d %s, want not_allowed", status, body)
+	}
+
+	issuer := b.OIDC().URL()
+	b.Restart()
+	if b.OIDC().URL() != issuer {
+		t.Error("the issuer changed with the restart")
+	}
+	if who := call[wire.WhoAmIReply](t, b, wire.PathWhoAmI, token, wire.Empty{}); who.Login != "alice" {
+		t.Errorf("whoami after the restart = %+v", who)
 	}
 }
 

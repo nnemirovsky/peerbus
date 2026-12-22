@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/store"
 	"github.com/nnemirovsky/peerbus/internal/version"
@@ -99,10 +100,29 @@ func (s *Service) inspectWebhook(row store.Webhook) (rawURL, inactive string) {
 	if err != nil || w.policy.AllowURL(u) != nil {
 		return rawURL, wire.InactiveDestination
 	}
+	if s.ownerOfOtherIssuer(row) {
+		return rawURL, wire.InactiveOtherIssuer
+	}
 	if ownerOf(row).Grant != "" && !s.cfg.OAuthEnabled() {
 		return rawURL, wire.InactiveOAuthOff
 	}
 	return rawURL, ""
+}
+
+// ownerOfOtherIssuer reports whether the session's login is held by an
+// account of another OIDC issuer than the one this broker runs now (the
+// operator changed PEERBUS_OIDC_ISSUER). Its webhook is inactive meanwhile:
+// no worker runs it and nothing is disabled, so running the first issuer
+// again brings it back.
+func (s *Service) ownerOfOtherIssuer(row store.Webhook) bool {
+	if s.provider.Name() != identity.ProviderOIDC {
+		return false
+	}
+	id, err := s.store.GetIdentity(row.Login)
+	if err != nil {
+		return false
+	}
+	return errors.Is(s.provider.Allowed(providerIdentity(id)), identity.ErrForeign)
 }
 
 // loadWebhooks turns the active webhooks of the store into sinks of the hub,
