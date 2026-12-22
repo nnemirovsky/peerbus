@@ -617,7 +617,7 @@ func TestUserinfo(t *testing.T) {
 
 func TestClockOption(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	s := oidcfake.New(t, oidcfake.WithClock(func() time.Time { return now }), oidcfake.WithTokenLifetime(10*time.Minute))
+	s := oidcfake.New(t, oidcfake.WithClock(func() time.Time { return now }))
 	s.AddUser("sub-1", oidcfake.Claims{})
 	d := endpoints(t, s)
 	tok := deviceLogin(t, s, d, "sub-1").str("id_token")
@@ -625,7 +625,7 @@ func TestClockOption(t *testing.T) {
 	if err != nil || c.Subject() != "sub-1" {
 		t.Fatalf("verify at the fake's time: %v", err)
 	}
-	if _, err := oidc.VerifyIDToken(tok, keySet(t, d), oidc.Expect{Issuer: s.URL(), ClientID: oidcfake.ClientID, Now: now.Add(time.Hour)}); !errors.Is(err, oidc.ErrTokenExpired) {
-		t.Fatalf("verify an hour later: %v", err)
+	if _, err := oidc.VerifyIDToken(tok, keySet(t, d), oidc.Expect{Issuer: s.URL(), ClientID: oidcfake.ClientID, Now: now.Add(2 * time.Hour)}); !errors.Is(err, oidc.ErrTokenExpired) {
+		t.Fatalf("verify two hours later: %v", err)
 	}
 }

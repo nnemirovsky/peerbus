@@ -330,7 +330,7 @@ func (o *OIDC) CodeEnabled() bool { return o.redirectURL != "" && o.disco.CodeFl
 // (nothing is revoked: switching back makes it work again); any other
 // refusal wraps ErrNotAllowed. It asks nobody.
 func (o *OIDC) Allowed(id Identity) error {
-	if id.Provider != ProviderOIDC || !strings.HasPrefix(id.Subject, o.issuer+"#") {
+	if id.Provider != ProviderOIDC || !o.owns(id.Subject) {
 		return ErrForeign
 	}
 	return o.policy.Check(id)
@@ -338,6 +338,9 @@ func (o *OIDC) Allowed(id Identity) error {
 
 // subjectOf returns the Subject of an identity of this issuer.
 func (o *OIDC) subjectOf(sub string) string { return o.issuer + "#" + sub }
+
+// owns reports whether subject is the Subject of an identity of this issuer.
+func (o *OIDC) owns(subject string) bool { return strings.HasPrefix(subject, o.issuer+"#") }
 
 // do sends req and returns the status, the headers and the body, read up to
 // limit bytes (a longer reply is errTooLarge). A request that got no usable
@@ -631,10 +634,7 @@ func (o *OIDC) identify(ctx context.Context, answer *oidc.TokenAnswer, nonce str
 	}
 	login, err := o.policy.Login(claims)
 	if err != nil {
-		var lce *LoginClaimError
-		if errors.As(err, &lce) {
-			o.log.Info("oidc login refused", "claim", lce.Claim)
-		}
+		// A *LoginClaimError: the broker logs it, with the claim and its value.
 		return Identity{}, err
 	}
 	via, err := o.policy.Admit(login, claims)
@@ -852,7 +852,7 @@ func (o *OIDC) fill(ctx context.Context, claims oidc.Claims, accessToken string)
 // also when the answer is no usable grant (oidc.RotatedRefreshToken), and
 // Answered is set for any 200 that is a JSON object.
 func (o *OIDC) CheckRefresh(ctx context.Context, id Identity, refreshToken string) RefreshResult {
-	if id.Provider != ProviderOIDC || !strings.HasPrefix(id.Subject, o.issuer+"#") {
+	if id.Provider != ProviderOIDC || !o.owns(id.Subject) {
 		return RefreshResult{Err: ErrForeign}
 	}
 	status, body, err := o.tokenPost(ctx, url.Values{

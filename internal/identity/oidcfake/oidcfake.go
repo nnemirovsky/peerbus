@@ -159,7 +159,6 @@ type Server struct {
 	scopesSupported []string
 	authMethods     []string
 	idTokenClaims   []string // nil: every claim of the user
-	lifetime        time.Duration
 	jwksCache       string
 
 	mu         sync.Mutex
@@ -200,7 +199,6 @@ func New(t testing.TB, opts ...Option) *Server {
 		t:        t,
 		alg:      ES256,
 		clock:    time.Now,
-		lifetime: defaultLifetime,
 		users:    make(map[string]*user),
 		devices:  make(map[string]*device),
 		codes:    make(map[string]*authCode),
@@ -313,9 +311,6 @@ func WithAuthMethods(methods ...string) Option { return func(s *Server) { s.auth
 func WithIDTokenClaims(names ...string) Option {
 	return func(s *Server) { s.idTokenClaims = append([]string{}, names...) }
 }
-
-// WithTokenLifetime sets the life of an ID token (one hour by default).
-func WithTokenLifetime(d time.Duration) Option { return func(s *Server) { s.lifetime = d } }
 
 // WithJWKSCacheControl sets the Cache-Control header of the key set answer.
 func WithJWKSCacheControl(value string) Option { return func(s *Server) { s.jwksCache = value } }
@@ -656,7 +651,7 @@ func (s *Server) idToken(u *user, nonce string) string {
 	claims["sub"] = u.sub
 	claims["aud"] = ClientID
 	claims["iat"] = now.Unix()
-	claims["exp"] = now.Add(s.lifetime).Unix()
+	claims["exp"] = now.Add(defaultLifetime).Unix()
 	if nonce != "" {
 		claims["nonce"] = nonce
 	}

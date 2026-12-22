@@ -30,7 +30,7 @@ func TestUpstream_NeverPrintsTheToken(t *testing.T) {
 		"%s": fmt.Sprintf("%s", id.Upstream), "%d": fmt.Sprintf("%d", id.Upstream),
 		"%q": fmt.Sprintf("%q", *id.Upstream), "%x": fmt.Sprintf("%x", id.Upstream),
 		"%v upstream": fmt.Sprintf("%v", id.Upstream), "%+v upstream": fmt.Sprintf("%+v", *id.Upstream),
-		"%#v upstream": fmt.Sprintf("%#v", id.Upstream), "String": id.Upstream.String(),
+		"%#v upstream": fmt.Sprintf("%#v", id.Upstream), "%s upstream": fmt.Sprintf("%s", *id.Upstream),
 		"Sprint": fmt.Sprint(id, id.Upstream), "slog text": text.String(), "slog json": jsonOut.String(),
 		"%v slice": fmt.Sprintf("%v", []Identity{id}), "%+v map": fmt.Sprintf("%+v", map[string]Identity{"a": id}),
 	}
@@ -39,7 +39,7 @@ func TestUpstream_NeverPrintsTheToken(t *testing.T) {
 			t.Errorf("%s shows the token: %s", name, out)
 		}
 	}
-	for _, name := range []string{"%v upstream", "%#v upstream", "String", "slog text"} {
+	for _, name := range []string{"%v upstream", "%#v upstream", "%s upstream", "slog text"} {
 		if !strings.Contains(outputs[name], "[redacted]") {
 			t.Errorf("%s = %q, want [redacted]", name, outputs[name])
 		}

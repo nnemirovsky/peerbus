@@ -714,11 +714,25 @@ func TestRecheck_AHandOverMeanwhileIsNotHitByTheOlderVerdict(t *testing.T) {
 	}
 }
 
+// TestRecheck_VerdictReasonsAreTheStoreWords: the broker passes the reason of
+// a Revoke verdict to the store as it is.
+func TestRecheck_VerdictReasonsAreTheStoreWords(t *testing.T) {
+	for verdict, stored := range map[string]string{
+		identity.ReasonIssuerRefused:  store.RevokedIssuerRefused,
+		identity.ReasonAccountChanged: store.RevokedAccountChanged,
+		identity.ReasonPolicyDenied:   store.RevokedPolicyDenied,
+	} {
+		if verdict != stored {
+			t.Errorf("verdict reason %q, store word %q", verdict, stored)
+		}
+	}
+}
+
 // TestRecheck_StaleVerdictsChangeNothing: a verdict that names a generation
 // the row no longer has revokes nothing, whatever its reason, and a stall of
 // an older generation does not end a newer login.
 func TestRecheck_StaleVerdictsChangeNothing(t *testing.T) {
-	for _, reason := range []string{reasonIssuerRefused, reasonAccountChanged, reasonPolicyDenied, reasonRecheckStalled} {
+	for _, reason := range []string{identity.ReasonIssuerRefused, identity.ReasonAccountChanged, identity.ReasonPolicyDenied, reasonRecheckStalled} {
 		t.Run(reason, func(t *testing.T) {
 			tb := recheckBroker(t, nil)
 			tb.oidcToken(t, "alice")

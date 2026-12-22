@@ -232,6 +232,9 @@ type oidcState struct {
 	// every authorization response (RFC 9207), so a callback without it is
 	// refused.
 	issParam bool
+	// scopes are the scopes the broker asks the issuer for, separated by
+	// spaces, which the choose page names.
+	scopes string
 }
 
 // owns reports whether subject is of an account of the issuer the broker runs.
@@ -251,23 +254,20 @@ func (o oidcState) protect() store.NameRule {
 // newOIDCState builds the OIDC state of a service from its provider and
 // configuration. It is the zero state for any other provider.
 func newOIDCState(cfg Config, provider identity.Provider) (oidcState, error) {
-	if provider.Name() != identity.ProviderOIDC {
+	p, ok := provider.(*identity.OIDC)
+	if !ok {
 		return oidcState{}, nil
 	}
 	key, err := cfg.OIDCSealKey()
 	if err != nil {
 		return oidcState{}, err
 	}
-	var st oidcState
-	st.key = key
-	if p, ok := provider.(interface{ Issuer() string }); ok {
-		st.issuer = p.Issuer()
-		if u, err := url.Parse(st.issuer); err == nil {
-			st.host = u.Host
-		}
+	st := oidcState{
+		key: key, issuer: p.Issuer(), issParam: p.Discovery().IssParameter(),
+		scopes: strings.Join(p.Scopes(), " "),
 	}
-	if p, ok := provider.(interface{ Discovery() *oidc.Discovery }); ok {
-		st.issParam = p.Discovery().IssParameter()
+	if u, err := url.Parse(st.issuer); err == nil {
+		st.host = u.Host
 	}
 	return st, nil
 }
@@ -329,7 +329,7 @@ func (s *Service) UnopenableRefresh() (int, error) {
 	}
 	n := 0
 	for _, row := range rows {
-		if s.oidc.issuer != "" && !strings.HasPrefix(row.Subject, s.oidc.issuer+"#") {
+		if !s.oidc.owns(row.Subject) {
 			continue
 		}
 		if _, err := s.openRefresh(row); err != nil {
@@ -473,7 +473,7 @@ func (s *Service) RecheckRefresh(ctx context.Context) error {
 
 // recheckRow re-checks one stored refresh token.
 func (s *Service) recheckRow(ctx context.Context, checker identity.RefreshChecker, row store.RefreshRow, round *recheckRound) error {
-	if s.oidc.issuer != "" && !strings.HasPrefix(row.Subject, s.oidc.issuer+"#") {
+	if !s.oidc.owns(row.Subject) {
 		// An account of another issuer is refused on every use, and its token
 		// must not go to this one.
 		return nil
@@ -512,12 +512,8 @@ func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, resul
 			round.stalled = append(round.stalled, stalledLogin{login: row.Login, since: now, ends: now.Add(s.stallLimit)})
 			return nil
 		}
-		reason, ok := revokeReason(result.Reason)
-		if !ok {
-			round.undecide("a verdict with no known reason")
-			return nil
-		}
-		return s.revokeRechecked(id, row, reason)
+		// The provider's reasons are the store's words (pinned by a test).
+		return s.revokeRechecked(id, row, result.Reason)
 	}
 	var err error
 	switch {
@@ -532,19 +528,6 @@ func (s *Service) applyRecheck(id identity.Identity, row store.RefreshRow, resul
 	}
 	round.undecide(undecidedKind(result))
 	return err
-}
-
-// revokeReason maps the reason of a Revoke verdict to the store's word.
-func revokeReason(reason string) (string, bool) {
-	switch reason {
-	case identity.ReasonIssuerRefused:
-		return reasonIssuerRefused, true
-	case identity.ReasonAccountChanged:
-		return reasonAccountChanged, true
-	case identity.ReasonPolicyDenied:
-		return reasonPolicyDenied, true
-	}
-	return "", false
 }
 
 // undecidedKind names why an answer decided nothing. It is the provider's own

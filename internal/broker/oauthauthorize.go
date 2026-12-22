@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"cmp"
 	"errors"
 	"net/http"
 	"net/url"
@@ -121,18 +120,9 @@ func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
 	if _, ok := identity.CodeFlowOf(s.provider); ok {
 		d.OIDC, d.IssuerHost = true, s.oidc.host
-		d.Scopes, d.Recheck = s.oidcScopes(), s.oidcRecheckText()
+		d.Scopes, d.Recheck = s.oidc.scopes, s.oidcRecheckText()
 	}
 	return d
-}
-
-// oidcScopes returns the scopes the broker asks the issuer for, which the
-// choose page names, separated by spaces.
-func (s *Service) oidcScopes() string {
-	if sp, ok := s.provider.(interface{ Scopes() []string }); ok {
-		return strings.Join(sp.Scopes(), " ")
-	}
-	return strings.Join(append([]string{"openid"}, s.cfg.OIDCScopeList()...), " ")
 }
 
 // oidcRecheckText returns how often the broker re-checks an account of the
@@ -141,7 +131,7 @@ func (s *Service) oidcRecheckText() string {
 	if !s.cfg.OIDCRecheckOn() {
 		return ""
 	}
-	return durationText(cmp.Or(s.cfg.OIDCRecheck, DefaultOIDCRecheck))
+	return durationText(s.cfg.OIDCRecheck)
 }
 
 // durationText writes d the way a person says it: "1 hour", "30 minutes".
@@ -603,11 +593,9 @@ func (a *api) serveAuthorizeOIDCGo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The route exists only while the provider has the code flow
+	// (addOIDCRoutes), and beginUpstream takes the flow from it.
 	s := a.s
-	if _, ok := identity.CodeFlowOf(s.provider); !ok {
-		a.writeErrorPage(w, http.StatusBadRequest, msgRequest)
-		return
-	}
 	if !choosing(p.Status) {
 		seeOther(w, s.pagePath(wire.PathOAuthAuthorizeWait, p.ID))
 		return

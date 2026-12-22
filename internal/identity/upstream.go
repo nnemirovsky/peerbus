@@ -21,13 +21,8 @@ type Upstream struct {
 	RefreshToken string
 }
 
-// String returns [redacted].
-func (Upstream) String() string { return redacted }
-
-// GoString returns [redacted], for %#v.
-func (Upstream) GoString() string { return redacted }
-
-// Format implements fmt.Formatter: every verb prints [redacted].
+// Format implements fmt.Formatter: every verb prints [redacted], %#v and %s
+// included (fmt asks a Formatter before String or GoString).
 func (Upstream) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, redacted) }
 
 // LogValue implements slog.LogValuer.

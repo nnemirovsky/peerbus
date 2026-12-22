@@ -3,6 +3,7 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -372,23 +373,13 @@ func (p OIDCPolicy) Check(id Identity) error {
 	if contains(p.AllowedUsers, id.Login) {
 		return nil
 	}
-	if g, ok := GroupOf(id.Via); ok && containsExact(p.AllowedGroups, g) {
+	if g, ok := GroupOf(id.Via); ok && slices.Contains(p.AllowedGroups, g) {
 		return nil
 	}
-	if d, ok := DomainOf(id.Via); ok && containsExact(p.AllowedDomains, d) {
+	if d, ok := DomainOf(id.Via); ok && slices.Contains(p.AllowedDomains, d) {
 		return nil
 	}
 	return refused("%q is not an allowed user and was not admitted through an allowed group or domain", id.Login)
-}
-
-// containsExact reports whether names holds name, with case mattering.
-func containsExact(names []string, name string) bool {
-	for _, n := range names {
-		if n == name {
-			return true
-		}
-	}
-	return false
 }
 
 // Recheck decides what fresh claims of the account behind id (the same
