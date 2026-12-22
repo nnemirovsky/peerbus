@@ -271,8 +271,10 @@ func (c Claims) Has(name string) bool {
 // The address claims, which are one statement of the issuer: whether an
 // address was verified is said of that address alone.
 const (
-	claimEmail         = "email"
-	claimEmailVerified = "email_verified"
+	// ClaimEmail is the email address claim.
+	ClaimEmail = "email"
+	// ClaimEmailVerified says whether the issuer verified the email address.
+	ClaimEmailVerified = "email_verified"
 )
 
 // Fill returns a copy of c in which every claim of names that c lacks is
@@ -291,7 +293,7 @@ func (c Claims) Fill(other Claims, names []string) Claims {
 		if c.Has(name) {
 			continue
 		}
-		if (name == claimEmail || name == claimEmailVerified) && !email {
+		if (name == ClaimEmail || name == ClaimEmailVerified) && !email {
 			continue
 		}
 		if raw, there := other.obj[name]; there && !isNull(raw) {
@@ -306,11 +308,11 @@ func (c Claims) Fill(other Claims, names []string) Claims {
 // one.
 func (c Claims) emailFrom(other Claims) bool {
 	switch {
-	case !c.Has(claimEmail) && !c.Has(claimEmailVerified):
+	case !c.Has(ClaimEmail) && !c.Has(ClaimEmailVerified):
 		return true
-	case c.Has(claimEmail) && !c.Has(claimEmailVerified):
-		mine, _, ok := c.String(claimEmail)
-		theirs, _, theirsOK := other.String(claimEmail)
+	case c.Has(ClaimEmail) && !c.Has(ClaimEmailVerified):
+		mine, _, ok := c.String(ClaimEmail)
+		theirs, _, theirsOK := other.String(ClaimEmail)
 		return ok && theirsOK && mine == theirs
 	}
 	return false

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nnemirovsky/peerbus/internal/oidc"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
@@ -189,7 +190,7 @@ func (g *GitHub) Start(ctx context.Context) (DeviceStart, error) {
 		return DeviceStart{}, err
 	}
 	if reply.Error != "" {
-		return DeviceStart{}, fmt.Errorf("github: device code refused: %s", oauthCode(reply.Error))
+		return DeviceStart{}, fmt.Errorf("github: device code refused: %s", githubCode(reply.Error))
 	}
 	if reply.DeviceCode == "" || reply.UserCode == "" || reply.VerificationURI == "" || reply.ExpiresIn <= 0 {
 		return DeviceStart{}, errors.New("github: device code: incomplete reply")
@@ -248,16 +249,16 @@ func (g *GitHub) exchange(ctx context.Context, deviceCode string) (outcome pollO
 	switch {
 	case reply.AccessToken != "":
 		return pollGranted, reply.AccessToken, 0, nil
-	case reply.Error == oauthAuthorizationPending:
+	case reply.Error == oidc.CodeAuthorizationPending:
 		return pollPending, "", 0, nil
-	case reply.Error == oauthSlowDown:
+	case reply.Error == oidc.CodeSlowDown:
 		return pollSlowDown, "", time.Duration(reply.Interval) * time.Second, nil
-	case reply.Error == oauthExpiredToken:
+	case reply.Error == oidc.CodeExpiredToken:
 		return pollGone, "", 0, fmt.Errorf("%w: the device code expired", ErrUnknownHandle)
-	case reply.Error == oauthAccessDenied:
+	case reply.Error == oidc.CodeAccessDenied:
 		return pollGone, "", 0, fmt.Errorf("%w: the user refused the login", ErrUnknownHandle)
 	case reply.Error != "":
-		return pollFailed, "", 0, fmt.Errorf("github: token request refused: %s", oauthCode(reply.Error))
+		return pollFailed, "", 0, fmt.Errorf("github: token request refused: %s", githubCode(reply.Error))
 	default:
 		return pollFailed, "", 0, errors.New("github: token request: incomplete reply")
 	}
@@ -576,4 +577,14 @@ func (g *GitHub) do(req *http.Request, out any) (int, error) {
 		}
 	}
 	return resp.StatusCode, nil
+}
+
+// githubCode returns an OAuth error code of a GitHub reply for an error
+// message. A value that does not look like a code is not repeated: it comes
+// from a reply that can hold anything.
+func githubCode(code string) string {
+	if c := oidc.SafeCode(code); c != "" {
+		return c
+	}
+	return "an unrecognised error"
 }

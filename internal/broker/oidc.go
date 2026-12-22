@@ -239,7 +239,7 @@ type oidcState struct {
 
 // owns reports whether subject is of an account of the issuer the broker runs.
 func (o oidcState) owns(subject string) bool {
-	return o.issuer != "" && strings.HasPrefix(subject, o.issuer+"#")
+	return o.issuer != "" && identity.OwnsOIDCSubject(o.issuer, subject)
 }
 
 // protect returns the NameRule of the logins this broker admits: on an OIDC
@@ -248,7 +248,7 @@ func (o oidcState) protect() store.NameRule {
 	if o.issuer == "" {
 		return store.NameRule{}
 	}
-	return store.NameRule{Protect: o.issuer + "#"}
+	return store.NameRule{Protect: identity.OIDCSubjectPrefix(o.issuer)}
 }
 
 // newOIDCState builds the OIDC state of a service from its provider and
@@ -345,9 +345,13 @@ func (s *Service) UnopenableRefresh() (int, error) {
 // refusal is logged by the provider with its login.
 func (s *Service) logNotAllowed(err error) {
 	var lce *identity.LoginClaimError
-	if errors.As(err, &lce) {
-		s.log.Warn("login refused: the login claim is no peer login",
+	switch {
+	case errors.As(err, &lce):
+		s.log.Warn("login refused: the login claim is no peer login: set PEERBUS_OIDC_LOGIN_CLAIM to a claim that is",
 			"claim", framing.Field(lce.Claim), "value", framing.Field(lce.Value))
+	case errors.Is(err, identity.ErrNoRefreshToken):
+		s.log.Warn("login refused: the issuer sent no refresh token: set PEERBUS_OIDC_AUTH_PARAMS to the issuer's own" +
+			" parameter for offline access, or turn the re-check off")
 	}
 }
 

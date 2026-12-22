@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -62,6 +63,11 @@ var ErrNotAllowed = errors.New("identity: login not allowed")
 // refuse the login.
 var ErrForeign = errors.New("identity: issued under another identity provider")
 
+// ErrNoRefreshToken is returned at an OIDC login for an issuer that sent no
+// refresh token while the re-check is on: the account could not be checked
+// again. It wraps ErrNotAllowed, and the user is told no more than that.
+var ErrNoRefreshToken = fmt.Errorf("%w: the login cannot be re-checked", ErrNotAllowed)
+
 // ErrUnknownHandle is returned by DeviceFlow.Poll for a handle that was
 // never issued, has expired, was denied by the user, or was already used.
 var ErrUnknownHandle = errors.New("identity: unknown device-flow handle")
@@ -78,8 +84,8 @@ type Identity struct {
 	// Subject is the login's stable id at the provider. A login that comes
 	// back with another subject belongs to someone else.
 	Subject string
-	// Via records how the login was admitted: ViaStatic, ViaUser or
-	// ViaOrg(org).
+	// Via records how the login was admitted: ViaStatic, ViaUser,
+	// ViaOrg(org), ViaGroup(group) or ViaDomain(domain).
 	Via string
 	// Upstream holds what the provider keeps of the login's session at the
 	// identity provider (the refresh token of an OIDC login). It is nil for

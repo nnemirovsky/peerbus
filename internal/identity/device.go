@@ -19,15 +19,6 @@ const (
 	deviceGrantType = "urn:ietf:params:oauth:grant-type:device_code"
 )
 
-// The error codes of a device-flow token poll that are not a failure of the
-// request (RFC 8628, section 3.5).
-const (
-	oauthAuthorizationPending = "authorization_pending"
-	oauthSlowDown             = "slow_down"
-	oauthExpiredToken         = "expired_token"
-	oauthAccessDenied         = "access_denied"
-)
-
 // pollOutcome is what one token poll found out.
 type pollOutcome int
 
@@ -158,19 +149,4 @@ func (d *deviceLogins[T]) poll(
 	default:
 		return zero, false, err
 	}
-}
-
-// oauthCode returns an OAuth error code for an error message. A value that
-// does not look like a code is not repeated: it comes from a reply that can
-// hold anything.
-func oauthCode(code string) string {
-	if len(code) > 64 {
-		return "an unrecognised error"
-	}
-	for i := 0; i < len(code); i++ {
-		if c := code[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
-			return "an unrecognised error"
-		}
-	}
-	return code
 }

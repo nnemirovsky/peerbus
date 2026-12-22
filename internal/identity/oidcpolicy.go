@@ -24,17 +24,17 @@ const (
 	LoginClaimEmailLocal = "email-local"
 )
 
-// The claims the email rules read.
-const (
-	claimEmail         = "email"
-	claimEmailVerified = "email_verified"
-)
-
 // The longest group name, in bytes, and the longest domain, per RFC 1035.
 const (
 	maxGroupLen  = 256
 	maxDomainLen = 253
 	maxLabelLen  = 63
+)
+
+// The longest claim name and the longest pin value, in bytes.
+const (
+	maxClaimNameLen = 256
+	maxPinValueLen  = 512
 )
 
 // LoginClaimError is the refusal of a login whose claim is absent or is no
@@ -50,7 +50,7 @@ type LoginClaimError struct {
 
 // Error implements error.
 func (e *LoginClaimError) Error() string {
-	return fmt.Sprintf("%v: the issuer's %s claim is no peer login: set PEERBUS_OIDC_LOGIN_CLAIM to a claim that is",
+	return fmt.Sprintf("%v: the issuer's %s claim is no peer login: configure a login claim that is",
 		ErrNotAllowed, e.Claim)
 }
 
@@ -178,9 +178,9 @@ func validDomain(d string) bool {
 }
 
 // validClaimName reports whether name can be a claim name: non-empty, at most
-// 256 bytes of valid UTF-8 with no control character and no space.
+// maxClaimNameLen bytes of valid UTF-8 with no control character and no space.
 func validClaimName(name string) bool {
-	if len(name) < 1 || len(name) > 256 || !utf8.ValidString(name) {
+	if len(name) < 1 || len(name) > maxClaimNameLen || !utf8.ValidString(name) {
 		return false
 	}
 	for _, r := range name {
@@ -191,10 +191,10 @@ func validClaimName(name string) bool {
 	return true
 }
 
-// validPinValue reports whether v can be the value of a pin: at most 512
-// bytes of valid UTF-8 with no control character.
+// validPinValue reports whether v can be the value of a pin: at most
+// maxPinValueLen bytes of valid UTF-8 with no control character.
 func validPinValue(v string) bool {
-	if len(v) > 512 || !utf8.ValidString(v) {
+	if len(v) > maxPinValueLen || !utf8.ValidString(v) {
 		return false
 	}
 	for _, r := range v {
@@ -216,10 +216,10 @@ func (p OIDCPolicy) Login(claims oidc.Claims) (string, error) {
 	if p.LoginClaim == LoginClaimEmailLocal {
 		local, ok := p.emailLocal(claims)
 		if !ok {
-			return "", &LoginClaimError{Claim: claimEmail}
+			return "", &LoginClaimError{Claim: oidc.ClaimEmail}
 		}
 		if wire.ValidateLogin(local) != nil {
-			return "", &LoginClaimError{Claim: claimEmail, Value: local}
+			return "", &LoginClaimError{Claim: oidc.ClaimEmail, Value: local}
 		}
 		return wire.NormalizeLogin(local), nil
 	}
@@ -248,11 +248,11 @@ func (p OIDCPolicy) emailLocal(claims oidc.Claims) (local string, ok bool) {
 // The address must have exactly one @ with something on both sides, and the
 // domain is lowercased.
 func verifiedEmail(claims oidc.Claims) (local, domain string, ok bool) {
-	email, present, isString := claims.String(claimEmail)
+	email, present, isString := claims.String(oidc.ClaimEmail)
 	if !present || !isString {
 		return "", "", false
 	}
-	if verified, present, isBool := claims.Bool(claimEmailVerified); !present || !isBool || !verified {
+	if verified, present, isBool := claims.Bool(oidc.ClaimEmailVerified); !present || !isBool || !verified {
 		return "", "", false
 	}
 	if strings.Count(email, "@") != 1 {
@@ -316,8 +316,8 @@ func (p OIDCPolicy) groupVia(claims oidc.Claims) (via string, present bool) {
 // a verified email. decided is false when the claims that rule needs are not
 // all there (no email, or no email_verified).
 func (p OIDCPolicy) domainVia(claims oidc.Claims) (via string, decided bool) {
-	_, present, _ := claims.String(claimEmail)
-	_, verifiedPresent, _ := claims.Bool(claimEmailVerified)
+	_, present, _ := claims.String(oidc.ClaimEmail)
+	_, verifiedPresent, _ := claims.Bool(oidc.ClaimEmailVerified)
 	if !present || !verifiedPresent {
 		return "", false
 	}
@@ -333,7 +333,9 @@ func (p OIDCPolicy) domainVia(claims oidc.Claims) (via string, decided bool) {
 	return "", true
 }
 
-func refused(format string, args ...any) error {
+// notAllowedf returns an error that wraps ErrNotAllowed with a formatted
+// reason.
+func notAllowedf(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrNotAllowed}, args...)...)
 }
 
@@ -343,10 +345,10 @@ func refused(format string, args ...any) error {
 // the allowed domains in the policy's order. A refusal wraps ErrNotAllowed.
 func (p OIDCPolicy) Admit(login string, claims oidc.Claims) (via string, err error) {
 	if p.pins(claims) != pinHolds {
-		return "", refused("a pinned claim does not hold for %q", login)
+		return "", notAllowedf("a pinned claim does not hold for %q", login)
 	}
 	if contains(p.DeniedUsers, login) {
-		return "", refused("%q is a denied user", login)
+		return "", notAllowedf("%q is a denied user", login)
 	}
 	if contains(p.AllowedUsers, login) {
 		return ViaUser, nil
@@ -357,7 +359,7 @@ func (p OIDCPolicy) Admit(login string, claims oidc.Claims) (via string, err err
 	if via, _ := p.domainVia(claims); via != "" {
 		return via, nil
 	}
-	return "", refused("%q is not an allowed user and holds no allowed group or domain", login)
+	return "", notAllowedf("%q is not an allowed user and holds no allowed group or domain", login)
 }
 
 // Check decides whether an identity admitted earlier is still served. It asks
@@ -368,7 +370,7 @@ func (p OIDCPolicy) Admit(login string, claims oidc.Claims) (via string, err err
 // by the provider, which knows the issuer.
 func (p OIDCPolicy) Check(id Identity) error {
 	if contains(p.DeniedUsers, id.Login) {
-		return refused("%q is a denied user", id.Login)
+		return notAllowedf("%q is a denied user", id.Login)
 	}
 	if contains(p.AllowedUsers, id.Login) {
 		return nil
@@ -379,7 +381,7 @@ func (p OIDCPolicy) Check(id Identity) error {
 	if d, ok := DomainOf(id.Via); ok && slices.Contains(p.AllowedDomains, d) {
 		return nil
 	}
-	return refused("%q is not an allowed user and was not admitted through an allowed group or domain", id.Login)
+	return notAllowedf("%q is not an allowed user and was not admitted through an allowed group or domain", id.Login)
 }
 
 // Recheck decides what fresh claims of the account behind id (the same

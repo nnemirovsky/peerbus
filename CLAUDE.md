@@ -105,8 +105,10 @@ before changing behaviour. Do not duplicate the protocol here.
   `static` provider, the `github` provider and `githubfake` (a fake GitHub for
   tests). The OIDC provider: `oidc.go` (`OIDC`, `NewOIDC`: discovery, the key
   cache, the device flow, `AuthURL` and `Exchange`, `CheckRefresh`, `Allowed`),
-  `oidcpolicy.go` (`OIDCPolicy`: `Login`, `Admit`, `Check`, `Recheck`, `ViaGroup`
-  and `ViaDomain`, `LoginClaimError`), `upstream.go` (`Upstream`, the refresh
+  `oidcpolicy.go` (`OIDCPolicy`: `Login`, `Admit`, `Check`, `Recheck`,
+  `LoginClaimError`; `ViaGroup` and `ViaDomain` are in `identity.go` with
+  `ViaOrg`, and `OIDCSubject` and `OwnsOIDCSubject` build and read the
+  `<issuer>#<sub>` Subject), `upstream.go` (`Upstream`, the refresh
   token that prints as `[redacted]` in every formatting path, and the optional
   interfaces `CodeFlow` and `RefreshChecker`, with `DeviceFlowOf` and
   `CodeFlowOf`), `device.go` (the RFC 8628 state machine that `github.go` and

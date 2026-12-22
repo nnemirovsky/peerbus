@@ -250,7 +250,7 @@ func NewOIDC(ctx context.Context, cfg OIDCConfig) (*OIDC, error) {
 func policyClaims(p OIDCPolicy) []string {
 	var names []string
 	if p.LoginClaim == LoginClaimEmailLocal {
-		names = append(names, claimEmail, claimEmailVerified)
+		names = append(names, oidc.ClaimEmail, oidc.ClaimEmailVerified)
 	} else {
 		names = append(names, p.loginClaim())
 	}
@@ -258,7 +258,7 @@ func policyClaims(p OIDCPolicy) []string {
 		names = append(names, p.groupsClaim())
 	}
 	if len(p.AllowedDomains) > 0 {
-		names = append(names, claimEmail, claimEmailVerified)
+		names = append(names, oidc.ClaimEmail, oidc.ClaimEmailVerified)
 	}
 	for claim := range p.Required {
 		names = append(names, claim)
@@ -336,11 +336,25 @@ func (o *OIDC) Allowed(id Identity) error {
 	return o.policy.Check(id)
 }
 
+// OIDCSubject returns the Subject of the identity of the account sub of
+// issuer: the pair, so no two issuers share an account.
+func OIDCSubject(issuer, sub string) string { return OIDCSubjectPrefix(issuer) + sub }
+
+// OIDCSubjectPrefix returns the start of every Subject of an account of
+// issuer.
+func OIDCSubjectPrefix(issuer string) string { return issuer + "#" }
+
+// OwnsOIDCSubject reports whether subject is the Subject of an account of
+// issuer.
+func OwnsOIDCSubject(issuer, subject string) bool {
+	return strings.HasPrefix(subject, OIDCSubjectPrefix(issuer))
+}
+
 // subjectOf returns the Subject of an identity of this issuer.
-func (o *OIDC) subjectOf(sub string) string { return o.issuer + "#" + sub }
+func (o *OIDC) subjectOf(sub string) string { return OIDCSubject(o.issuer, sub) }
 
 // owns reports whether subject is the Subject of an identity of this issuer.
-func (o *OIDC) owns(subject string) bool { return strings.HasPrefix(subject, o.issuer+"#") }
+func (o *OIDC) owns(subject string) bool { return OwnsOIDCSubject(o.issuer, subject) }
 
 // do sends req and returns the status, the headers and the body, read up to
 // limit bytes (a longer reply is errTooLarge). A request that got no usable
@@ -452,8 +466,8 @@ func (o *OIDC) Start(ctx context.Context) (DeviceStart, error) {
 	if status != http.StatusOK {
 		if _, err := oidc.ParseTokenAnswer(status, body); err != nil {
 			var refusal *oidc.TokenError
-			if errors.As(err, &refusal) {
-				return DeviceStart{}, fmt.Errorf("identity: oidc: device authorization refused: %s", oauthCode(refusal.Code))
+			if errors.As(err, &refusal) && refusal.Code != "" {
+				return DeviceStart{}, fmt.Errorf("identity: oidc: device authorization refused: %s", refusal.Code)
 			}
 		}
 		return DeviceStart{}, fmt.Errorf("identity: oidc: device authorization: status %d", status)
@@ -586,15 +600,15 @@ func (o *OIDC) Exchange(ctx context.Context, x CodeExchange) (Identity, error) {
 		"code_verifier": {x.Verifier},
 	})
 	if err != nil {
-		return Identity{}, o.refused("code exchange", err)
+		return Identity{}, o.tokenRefusal("code exchange", err)
 	}
 	return o.identify(ctx, answer, x.Nonce, true)
 }
 
-// refused turns the failure of a token request into an error that never
+// tokenRefusal turns the failure of a token request into an error that never
 // repeats a reply: a refusal names its recognised code, anything else a fixed
 // text. A *transportError is returned as it is.
-func (o *OIDC) refused(what string, err error) error {
+func (o *OIDC) tokenRefusal(what string, err error) error {
 	var te *transportError
 	if errors.As(err, &te) {
 		return err
@@ -651,10 +665,10 @@ func (o *OIDC) identify(ctx context.Context, answer *oidc.TokenAnswer, nonce str
 	if o.recheck {
 		if answer.RefreshToken == "" {
 			o.log.Warn("oidc login refused: the issuer sent no refresh token, so the account could not be re-checked:"+
-				" request the offline_access scope or the issuer's own parameter for offline access (PEERBUS_OIDC_AUTH_PARAMS),"+
+				" request the offline_access scope or the issuer's own authorization parameter for offline access,"+
 				" or turn the re-check off",
 				"login", login)
-			return Identity{}, fmt.Errorf("%w: the login cannot be re-checked", ErrNotAllowed)
+			return Identity{}, ErrNoRefreshToken
 		}
 		id.Upstream = &Upstream{RefreshToken: answer.RefreshToken}
 	}
@@ -881,7 +895,7 @@ func (o *OIDC) CheckRefresh(ctx context.Context, id Identity, refreshToken strin
 			return RefreshResult{Verdict: Revoke, Reason: ReasonIssuerRefused}
 		}
 		// A 200 that is no usable grant still carries the rotated token.
-		return RefreshResult{Err: o.refused("refresh", err), Rotated: rotated, Answered: answered}
+		return RefreshResult{Err: o.tokenRefusal("refresh", err), Rotated: rotated, Answered: answered}
 	}
 	result := o.judgeRefresh(ctx, id, answer)
 	result.Rotated = rotated

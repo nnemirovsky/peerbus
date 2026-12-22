@@ -601,7 +601,7 @@ func TestOIDCRefreshTokenRequired(t *testing.T) {
 	if strings.Contains(err.Error(), "offline_access") || strings.Contains(err.Error(), "PEERBUS_OIDC") {
 		t.Fatalf("the error names the cause: %v", err)
 	}
-	if !strings.Contains(ot.log.String(), "offline_access") || !strings.Contains(ot.log.String(), "PEERBUS_OIDC_AUTH_PARAMS") {
+	if !strings.Contains(ot.log.String(), "offline_access") || !strings.Contains(ot.log.String(), "authorization parameter") {
 		t.Fatalf("the log does not name the cause: %s", ot.log)
 	}
 

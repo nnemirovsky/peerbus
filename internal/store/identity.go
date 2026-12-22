@@ -34,8 +34,8 @@ type Identity struct {
 	// Subject is the login's stable id at the provider. A login that comes
 	// back with another subject belongs to someone else.
 	Subject string
-	// Via records how the login was admitted: "static", "user" or
-	// "org:<name>".
+	// Via records how the login was admitted: "static", "user",
+	// "org:<name>", "group:<name>" or "domain:<name>".
 	Via string
 	// FirstSeen is when the row was created. It never changes while the login
 	// stays with its holder.
