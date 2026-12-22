@@ -381,6 +381,33 @@ func TestNewOIDCUnreachable(t *testing.T) {
 	}
 }
 
+func TestNewOIDCPassingStatusIsNotConfig(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusRequestTimeout, http.StatusBadGateway} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				http.Error(w, "later", status)
+			}))
+			t.Cleanup(srv.Close)
+			_, err := NewOIDC(testContext(t), OIDCConfig{
+				Issuer:         srv.URL,
+				ClientID:       "c",
+				Policy:         usersPolicy(),
+				discoveryBound: 150 * time.Millisecond,
+				discoveryPause: 5 * time.Millisecond,
+			})
+			var ce *ConfigError
+			if err == nil || errors.As(err, &ce) {
+				t.Fatalf("want a plain error, got %v", err)
+			}
+			if hits.Load() < 2 {
+				t.Fatalf("tried %d times, want a retry", hits.Load())
+			}
+		})
+	}
+}
+
 func TestNewOIDCRetriesA5xx(t *testing.T) {
 	fake := oidcfake.New(t)
 	var hits atomic.Int32

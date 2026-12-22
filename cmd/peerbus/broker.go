@@ -173,8 +173,9 @@ func assembleBroker(ctx context.Context, cfg broker.Config, log *slog.Logger) (*
 // isConfigFailure reports whether err is a start-up failure that is the
 // operator's configuration and not a fault of the moment (an
 // *identity.ConfigError: an OIDC setting, a discovery document or an issuer
-// that leaves no way to sign in): `serve` exits with the usage code, and the
-// supervisor does not restart a broker that would only fail again.
+// that leaves no way to sign in): `serve` exits with the usage code, which
+// marks the failure as configuration. An issuer that cannot be reached is a
+// plain error and exits 1.
 func isConfigFailure(err error) bool {
 	var oc *identity.ConfigError
 	return errors.As(err, &oc)

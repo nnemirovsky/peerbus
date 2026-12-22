@@ -266,8 +266,9 @@ func policyClaims(p OIDCPolicy) []string {
 	return names
 }
 
-// discover reads the discovery document, retrying a transport error and a 5xx
-// with a doubling pause until bound has passed.
+// discover reads the discovery document, retrying a transport error, a 5xx, a
+// 408 and a 429 (an issuer that is busy or limiting, not misconfigured) with a
+// doubling pause until bound has passed.
 func (o *OIDC) discover(ctx context.Context, bound, pause time.Duration) (*oidc.Discovery, error) {
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -285,7 +286,7 @@ func (o *OIDC) discover(ctx context.Context, bound, pause time.Duration) (*oidc.
 			return nil, &ConfigError{Err: &oidc.DiscoveryError{Reason: "too large"}}
 		case err != nil:
 			last = err
-		case status >= 500:
+		case status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests:
 			last = fmt.Errorf("identity: oidc: discovery: status %d", status)
 		case status != http.StatusOK:
 			return nil, configErr("the discovery document is not served (status %d)", status)

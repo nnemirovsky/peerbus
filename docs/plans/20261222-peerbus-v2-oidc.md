@@ -110,13 +110,13 @@ This is plan 6 of 6. It branches from `main` (branch `peerbus-v2-oidc`). The `/v
 
 - At least one allowed user, group or domain is required (as for GitHub). The three providers are selected by `PEERBUS_STATIC_TOKENS`, `PEERBUS_GITHUB_CLIENT_ID` and `PEERBUS_OIDC_ISSUER`; more than one, or none, is fatal and the message names all three. A `PEERBUS_OIDC_*` variable on a broker of another provider, or a `PEERBUS_GITHUB_*` broker variable on an OIDC broker, is named in a start warning (not fatal: a static broker ignores the GitHub variables today, and a shared environment file must keep working).
 - `Config` gains `OIDCIssuer`, `OIDCClientID`, `OIDCClientSecret`, `OIDCScopes`, `OIDCAuthParams`, `OIDCLoginClaim`, `OIDCGroupsClaim`, `OIDCAllowedUsers`, `OIDCDeniedUsers`, `OIDCAllowedGroups`, `OIDCAllowedDomains`, `OIDCRequiredClaims`, `OIDCRecheck` (a duration), `DisableOIDCRecheck` (the zero value re-checks) and `OIDCKey`; `OIDCPolicy()` returns the policy, `Provider()` the name. No error repeats a secret, a key or a list entry that may hold one.
-- Start log: `broker ready ... provider=oidc`, then `oidc issuer=<issuer> device_flow=<bool> browser_login=<bool> callback=<P>/oidc/callback` (callback only when on) and `oidc re-check every <d>` or `oidc re-check off`; warnings: re-check off; `PEERBUS_OIDC_KEY` set but unused; stored refresh tokens that do not open with the key (a count); the code flow off because the issuer lists `code_challenge_methods_supported` without `S256`; the re-check on while `scopes_supported` lacks `offline_access` and `PEERBUS_OIDC_AUTH_PARAMS` is unset (logins will likely be refused for a missing refresh token).
+- Start log: `broker ready ... provider=oidc`, then `oidc issuer=<issuer> device_flow=<bool> browser_login=<bool> callback=<P>/oidc/callback` (callback only when on) and `oidc re-check on every=<d>` or `oidc re-check off`; warnings: re-check off; `PEERBUS_OIDC_KEY` set but unused; stored refresh tokens that do not open with the key (a count); the code flow off because the issuer lists `code_challenge_methods_supported` without `S256`; the re-check on while `scopes_supported` lacks `offline_access` and `PEERBUS_OIDC_AUTH_PARAMS` is unset (logins will likely be refused for a missing refresh token).
 
 Fixed constants (in `internal/identity` and `internal/broker`, overridable only by unexported test options):
 
 | Constant | Value |
 | --- | --- |
-| discovery at start | 30 s in all, retried with a doubling pause from 1 s on a transport error or a `5xx` |
+| discovery at start | 30 s in all, retried with a doubling pause from 1 s on a transport error, a `5xx`, a `408` or a `429` |
 | one request to the issuer | 15 s; a device poll and a code exchange on a context that a closed tab does not cancel, bounded to 30 s with the userinfo call |
 | JWKS freshness | `Cache-Control: max-age` clamped to 5 minutes to 24 hours, 1 hour without one; a token whose `kid` is unknown refetches at most once a minute |
 | reply sizes | discovery 64 KiB, JWKS 256 KiB and 100 keys, token and userinfo answers 64 KiB, an ID token 16 KiB, a refresh token 8 KiB (a longer one refuses the login) |
