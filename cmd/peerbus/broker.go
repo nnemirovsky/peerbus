@@ -296,9 +296,12 @@ func logOIDC(log *slog.Logger, cfg broker.Config, oidc *identity.OIDC, svc *brok
 	if cfg.PublicURL != "" && !disco.CodeFlowS256() {
 		log.Warn("oidc browser login is off: the issuer lists code_challenge_methods_supported without S256")
 	}
-	if cfg.OIDCRecheckOn() && disco.ScopesListed() && !disco.OfflineAccess() && cfg.OIDCAuthParams == "" {
+	// The parameters reach the browser login alone. Whether a device login gets
+	// a refresh token without offline_access is the issuer's own rule, so there
+	// is nothing to say about it before the first login.
+	if browser && cfg.OIDCRecheckOn() && disco.ScopesListed() && !disco.OfflineAccess() && cfg.OIDCAuthParams == "" {
 		log.Warn("oidc: the issuer's scopes_supported lacks offline_access and " + broker.EnvOIDCAuthParams +
-			" is unset: logins will probably be refused for want of a refresh token")
+			" is unset: browser logins will probably be refused for want of a refresh token")
 	}
 	n, err := svc.UnopenableRefresh()
 	switch {

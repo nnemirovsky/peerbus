@@ -92,8 +92,8 @@ While the re-check is on, a login whose token answer has no refresh token is
 refused, because its access could never be re-checked. The user sees the usual
 "not allowed" answer. The broker log names the cause: the `offline_access`
 scope, or the issuer's own parameter in `PEERBUS_OIDC_AUTH_PARAMS`. `serve`
-warns at start when the issuer's `scopes_supported` lacks `offline_access`
-and `PEERBUS_OIDC_AUTH_PARAMS` is unset. Fix the client or the parameters at
+warns at start when the browser login is on, the issuer's `scopes_supported`
+lacks `offline_access` and `PEERBUS_OIDC_AUTH_PARAMS` is unset. Fix the client or the parameters at
 the issuer, and have the user log in again.
 
 ## 4. Who is admitted
@@ -250,9 +250,9 @@ oidc re-check on every=1h0m0s
 register at the issuer. Warnings name settings, never values: the re-check
 off, `PEERBUS_OIDC_KEY` set while it is off, stored tokens that do not open
 with the key (a count), the browser login off because the issuer lists
-`code_challenge_methods_supported` without `S256`, and the re-check on while
-the issuer's `scopes_supported` lacks `offline_access` and
-`PEERBUS_OIDC_AUTH_PARAMS` is unset.
+`code_challenge_methods_supported` without `S256`, and the browser login and
+the re-check both on while the issuer's `scopes_supported` lacks
+`offline_access` and `PEERBUS_OIDC_AUTH_PARAMS` is unset.
 
 ## 9. Changing the issuer
 
