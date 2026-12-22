@@ -87,7 +87,7 @@ func (a *api) writePage(w http.ResponseWriter, status int, page oauth.Page, d oa
 		status, body = http.StatusInternalServerError, []byte("the page could not be rendered\n")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	} else {
-		oauth.SetPageHeaders(w.Header())
+		oauth.SetPageHeadersFor(w.Header(), d.FormTarget)
 	}
 	a.writeReply(w, status, body)
 }
@@ -121,7 +121,7 @@ func (s *Service) choosePageData(p pendingAuth) oauth.PageData {
 	d.GitHub = device && s.isGitHub()
 	d.ReadOrg = d.GitHub && len(s.cfg.GitHubAllowedOrgs) > 0
 	if _, ok := identity.CodeFlowOf(s.provider); ok {
-		d.OIDC, d.IssuerHost = true, s.oidc.host
+		d.OIDC, d.IssuerHost, d.FormTarget = true, s.oidc.host, s.oidc.authOrigin
 		d.Scopes, d.Recheck = s.oidcScopes(), s.oidcRecheckText()
 	}
 	return d

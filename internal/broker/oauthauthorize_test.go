@@ -138,6 +138,10 @@ func (tb *testBroker) onlyPending(t *testing.T) pendingAuth {
 
 func (tb *testBroker) pendingCount() int { return tb.svc.pending.count() }
 
+// formTargetInCSP matches the origin the choose page of an OIDC broker adds to
+// form-action.
+var formTargetInCSP = regexp.MustCompile(`form-action 'self' [^;]+;`)
+
 // wantPage checks the status and the headers every page has.
 func wantPage(t *testing.T, r reply, status int) string {
 	t.Helper()
@@ -153,7 +157,12 @@ func wantPage(t *testing.T, r reply, status int) string {
 		"X-Content-Type-Options":  "nosniff",
 	}
 	for k, v := range want {
-		if got := r.header.Get(k); got != v {
+		got := r.header.Get(k)
+		if k == "Content-Security-Policy" {
+			// The choose page of an OIDC broker also names the issuer's origin.
+			got = formTargetInCSP.ReplaceAllString(got, "form-action 'self';")
+		}
+		if got != v {
 			t.Errorf("%s = %q, want %q", k, got, v)
 		}
 	}

@@ -212,6 +212,24 @@ func TestSetPageHeaders(t *testing.T) {
 	}
 }
 
+func TestSetPageHeadersFor(t *testing.T) {
+	for target, want := range map[string]string{
+		"":                           ContentSecurityPolicy,
+		"https://idp.example":        "form-action 'self' https://idp.example;",
+		"http://127.0.0.1:47992":     "form-action 'self' http://127.0.0.1:47992;",
+		"https://idp.example; x":     ContentSecurityPolicy,
+		"https://idp.example/path":   ContentSecurityPolicy,
+		"javascript:alert(1)":        ContentSecurityPolicy,
+		"https://idp.example 'none'": ContentSecurityPolicy,
+	} {
+		h := http.Header{}
+		SetPageHeadersFor(h, target)
+		if got := h.Get("Content-Security-Policy"); !strings.Contains(got, want) {
+			t.Errorf("target %q: policy %q lacks %q", target, got, want)
+		}
+	}
+}
+
 func TestRender_LoginResult(t *testing.T) {
 	target := "http://127.0.0.1:51234/callback?code=pbbc_abc&state=s-1"
 	tests := []struct {

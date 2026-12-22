@@ -841,7 +841,10 @@ launcher does.
   or only spaces; a body that is not valid UTF-8 is refused before it is
   decoded, because `encoding/json` would rewrite it). Pages are kept fresh by `<meta http-equiv="refresh">`, bound to the
   browser by a cookie and protected by a CSRF field, under a strict
-  `Content-Security-Policy`.
+  `Content-Security-Policy`. Only the choose page of an OIDC broker adds the
+  origin of the issuer's authorization endpoint to `form-action`
+  (`oauth.SetPageHeadersFor`): Chromium checks the redirects that follow a form
+  post against it, and the sign-in form ends in a redirect to the issuer.
 - **A webhook set through a facade token is owned by the grant**
   (`token_hash` holds `oauth:<grant id>`, read through `ownerOf` by `WebhookSet`
   and `loadWebhooks`), so it outlives the hour of an access token. A broker

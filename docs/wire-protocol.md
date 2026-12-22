@@ -690,6 +690,35 @@ $ curl -s http://broker.example:47821/v2/info
 | `session_ttl_seconds` | session inactivity limit |
 | `keepalive_seconds` | the stream ping interval |
 
+On an `oidc` broker with a device endpoint and `PEERBUS_PUBLIC_URL` set (recorded
+from a run against a local open-source issuer in a container, the broker on
+`127.0.0.1`), the `auth` member is
+
+```
+{"provider":"oidc","device_flow":true,"browser_login":true}
+```
+
+and the other operations of that run answer:
+
+```
+$ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:47991/v2/auth/whoami
+{"login":"alice","provider":"oidc","via":"group:eng","token":{"created_at":"2026-12-22T09:15:00.000000000Z","expires_at":null}}
+$ curl -s -X POST -H 'Content-Type: application/json' -d '{"redirect_uri":"http://127.0.0.1:51234/callback","state":"<state>","code_challenge":"<challenge>","code_challenge_method":"S256"}' http://127.0.0.1:47991/v2/auth/browser/start
+{"handle":"<opaque>","url":"http://127.0.0.1:47991/oidc/login?b=<handle>","expires_in":600}
+$ curl -s -X POST -H 'Content-Type: application/json' -d '{"handle":"<handle>","code":"pbbc_<code>","code_verifier":"<verifier>"}' http://127.0.0.1:47991/v2/auth/browser/finish
+{"error":{"code":"unknown_handle","message":"unknown handle or code: it was never issued, has expired, was refused or was used already"}}
+```
+
+(the last with a handle that was never issued: HTTP 404). In the same run the
+browser followed `GET /oidc/login?b=<handle>` (`302`, with the cookie
+`peerbus_oidc_<id>` set for `Path=/oidc/`, `Max-Age=600`, `HttpOnly`,
+`SameSite=Lax`) to the issuer's authorization endpoint with
+`response_type=code`, `client_id`, `redirect_uri=<public URL>/oidc/callback`,
+`scope=openid profile email offline_access`, `state`, `nonce`,
+`code_challenge`, `code_challenge_method=S256` and `prompt=consent`, and came
+back to `GET /oidc/callback?state=<state>&session_state=<issuer's>&iss=<issuer>&code=<code>`.
+The result page then sent it to `http://127.0.0.1:<port>/callback?code=pbbc_<code>&state=<the client's state>`.
+
 `info` names no key server, no key and no issuer. A client takes `require_signed` from
 `signing` and nothing else, and only to tell its user. In particular the
 client's choice to look up GitHub keys never comes from `info` after login
@@ -2324,7 +2353,12 @@ with `Sec-Fetch-Site: cross-site` is refused outright.
 resource, in one layout, under
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. Every value
+`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. The choose page of
+an `oidc` broker adds the origin of the issuer's authorization endpoint to
+`form-action`, because its sign-in form is answered by `303` to
+`/oauth/authorize/oidc/go` and then `302` to the issuer, and a browser that
+applies `form-action` to the redirects that follow a form submission (Chromium
+does) would otherwise block the last hop. Every value
 that came from a client goes through contextual HTML escaping. The client name
 is rendered inside `<bdi>`, followed by "(name chosen by the client, not
 verified)" for a registered client or "(metadata published at <host>)" for a
@@ -2366,8 +2400,9 @@ the pending entry), and otherwise only to `<P>/oauth/authorize/wait` and
 `<P>/oauth/authorize/return`. Before the user acts on a page it redirects
 automatically only to a loopback URI. An `https` URI is reached before a user
 action only by the user's click on the error page's link, which shows it. Every
-form POST answers a same-origin `303`, so it does not matter whether a browser
-applies `form-action` to the redirects that follow a form submission. The
+form POST answers a same-origin `303`. The `oidc` sign-in then goes through a
+GET page (`/oauth/authorize/oidc/go`) that answers `302` to the issuer, and
+the choose page's `form-action` names that origin (see the pages above). The
 browser reaches the client only from a GET page.
 
 **The sign-in.** On a GitHub broker the wait page polls the device flow once per

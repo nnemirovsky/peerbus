@@ -232,6 +232,11 @@ type oidcState struct {
 	// every authorization response (RFC 9207), so a callback without it is
 	// refused.
 	issParam bool
+	// authOrigin is the origin of the issuer's authorization endpoint, which
+	// the choose page names in form-action: the browser follows the redirect
+	// of the sign-in form to it, and a browser that checks redirects against
+	// form-action would block it otherwise. "" when the code flow is off.
+	authOrigin string
 }
 
 // protect returns the NameRule of the logins this broker admits: on an OIDC
@@ -264,7 +269,21 @@ func newOIDCState(cfg Config, provider identity.Provider) (oidcState, error) {
 	if p, ok := provider.(interface{ Discovery() *oidc.Discovery }); ok {
 		st.issParam = p.Discovery().IssParameter()
 	}
+	if cf, ok := identity.CodeFlowOf(provider); ok {
+		st.authOrigin = originOf(cf.AuthURL(identity.CodeRequest{
+			RedirectURI: "http://127.0.0.1/", State: "s", Nonce: "n", CodeChallenge: "c",
+		}))
+	}
 	return st, nil
+}
+
+// originOf returns the scheme and host of a URL, "" for one that does not parse.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // refreshAAD is the additional data a refresh token is sealed under: its

@@ -1410,6 +1410,11 @@ func TestIssuerSignIn_ChoosePage(t *testing.T) {
 	p := tb.startAuth(t)
 	r := tb.waitPage(t, p)
 	text := wantPage(t, r, http.StatusOK)
+	// The sign-in form is answered by a redirect to the issuer, which a
+	// browser checks against form-action: the policy names the issuer's origin.
+	if csp, want := r.header.Get("Content-Security-Policy"), "form-action 'self' "+tb.idp.URL()+";"; !strings.Contains(csp, want) {
+		t.Errorf("Content-Security-Policy = %q, want it to hold %q", csp, want)
+	}
 	host := strings.TrimPrefix(tb.idp.URL(), "http://")
 	for _, want := range []string{
 		"Sign in at " + host, host + " will ask you to let this broker read your profile (openid ",
