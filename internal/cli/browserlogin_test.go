@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -297,17 +298,48 @@ func TestLoginBrowserStrayRequestsAreRefused(t *testing.T) {
 	run.cmd.wait(t).wantCode(t, 0)
 }
 
-// TestLoginBrowserReceivesTheCallbackOnce: a second request with the right
-// state is refused, and the first decides.
-func TestLoginBrowserReceivesTheCallbackOnce(t *testing.T) {
-	b := oidcBroker(t, false, true)
-	b.OIDC().AuthorizeAs("sub-alice")
-	run := startBrowserLogin(t, b)
-	target, _ := browse(t, run.signIn)
-	if status, _ := reach(t, target.String()); status != http.StatusOK {
-		t.Fatalf("first callback answered %d", status)
+// TestCallbackHandlerTakesOneCallback: the loopback takes one GET of the
+// callback path with the login's state; a second one with the right state, the
+// right state with another method or on another path, and a wrong or missing
+// state get a 400 and hand nothing to the wait.
+func TestCallbackHandlerTakesOneCallback(t *testing.T) {
+	state := strings.Repeat("s", 43)
+	got := make(chan callbackResult, 2)
+	h := callbackHandler(state, got)
+	serve := func(method, target string) (int, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+		return rec.Code, rec.Body.String()
 	}
-	run.cmd.wait(t).wantCode(t, 0)
+	right := callbackPath + "?code=c1&state=" + state
+	for _, stray := range []struct{ method, target string }{
+		{http.MethodPost, right},
+		{http.MethodHead, right},
+		{http.MethodGet, "/elsewhere?code=c1&state=" + state},
+		{http.MethodGet, callbackPath + "/?code=c1&state=" + state},
+		{http.MethodGet, callbackPath + "?code=c1&state=" + strings.Repeat("a", 43)},
+		{http.MethodGet, callbackPath + "?code=c1"},
+		{http.MethodGet, callbackPath + "?state=" + state},
+	} {
+		if status, body := serve(stray.method, stray.target); status != http.StatusBadRequest || !strings.Contains(body, "not the sign-in") {
+			t.Errorf("%s %s answered %d %q", stray.method, stray.target, status, body)
+		}
+	}
+	if status, body := serve(http.MethodGet, right); status != http.StatusOK || body != msgCallbackDone {
+		t.Fatalf("the callback answered %d %q", status, body)
+	}
+	if status, body := serve(http.MethodGet, callbackPath+"?code=c2&state="+state); status != http.StatusBadRequest || !strings.Contains(body, "received already") {
+		t.Errorf("the second callback answered %d %q", status, body)
+	}
+	if res := <-got; res.code != "c1" || res.errCode != "" {
+		t.Errorf("the wait got %+v, want the first callback", res)
+	}
+	select {
+	case res := <-got:
+		t.Errorf("the wait got a second result %+v", res)
+	default:
+	}
 }
 
 // TestLoginBrowserDenied: error=access_denied ends the login with its message.
