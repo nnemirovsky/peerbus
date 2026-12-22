@@ -113,8 +113,9 @@ before changing behaviour. Do not duplicate the protocol here.
   `oidc.go` share, over outcomes: each provider brings its own request and
   decoder) and `oidcfake` (a fake issuer for tests: discovery, JWKS, device,
   authorize, token with PKCE and rotation, userinfo, and a knob for each
-  misbehaviour; it imports `wire` and no other package of this module, so
-  tests of `identity` can import it).
+  misbehaviour, and `Issued`, every token it handed out, for the secret
+  scans; it imports no package of this module, so tests of `identity` can
+  import it).
 - `internal/audit` — append-only blake3 hash-chain
   (`hash = blake3(prev_hash || canonical_event)`).
 - `internal/broker` — `Service` (one method per operation, transport
@@ -131,12 +132,18 @@ before changing behaviour. Do not duplicate the protocol here.
   `authenticateFacade`, `recheckGrant`, `ownerOf`); `grantUsable` and
   `checkAccount` are in `auth.go`; its tables and calls are `internal/store/oauth.go`.
   The OIDC provider: `oidc.go` (its config, the pins and the sealing of the
-  stored refresh tokens) and `oidclogin.go` (the browser login: `auth/browser/start`
+  stored refresh tokens, and the re-check: `RecheckRefresh`, one round over
+  the stored refresh tokens, its warnings in `recheckRound`, `applyRecheck`
+  and `revokeRechecked`, and `StallLimit`, which `token list` shows too;
+  `RunBackground` in `sweeper.go` ticks it every `OIDCRecheck`,
+  `ticksOIDCRecheck`) and `oidclogin.go` (the browser login: `auth/browser/start`
   and `finish`, the maps of pending browser logins and of sign-ins at the issuer,
   `/oidc/login` and `/oidc/callback` with its two targets, the CLI's result page and
-  the facade's continue page); the facade's issuer sign-in is `serveAuthorizeOIDC`
-  and `serveAuthorizeOIDCGo` in `oauthauthorize.go`, and `completeSignIn` there
-  records a sign-in for both the device poll and the callback.
+  the facade's continue page); the facade's issuer sign-in is
+  `serveAuthorizeOIDCGo` in `oauthauthorize.go`, and `completeSignIn` there
+  records a sign-in for both the device poll and the callback. `detach` in
+  `server.go` gives a device poll or a code exchange a context its caller
+  cannot cancel and the server's shutdown still ends.
   Remote MCP: `mcp.go` (the HTTP
   handler at `/mcp`) and `mcpbus.go` (the per-request `mcpBus` over `Service`,
   the ack token of the stateless drain); `surface.go` holds the broker-side
@@ -194,8 +201,10 @@ before changing behaviour. Do not duplicate the protocol here.
 - `internal/mcptest` — the one MCP host for tests (adapter, integration, e2e).
 - `internal/oauthtest` — the one OAuth client for tests of the MCP facade:
   `Client` (`Discover` from a 401, `Register` or `UseCIMD`, `Authorize` with a
-  `How` of `GitHub`, `Paste` or `Cancel`, `Exchange`, `Refresh`, `Revoke`,
-  `CallMCP`), the options that make a request wrong in one way, and
+  `How` of `GitHub`, `Paste`, `Issuer` or `Cancel`, `Exchange`, `Refresh`,
+  `Revoke`, `CallMCP`; a form post redirected to another origin is
+  `ErrFormAction`, as form-action 'self' blocks it), the options that make a
+  request wrong in one way, and
   `DocumentServer` for CIMD. It imports `oauth` and `wire` and no broker
   package; tests only.
 - `internal/channel` — the `claude/channel` capability for the cc adapter and
@@ -875,7 +884,9 @@ launcher does.
   `cli.Env.Sleep`, `cli.Env.Executable` and `cli.Env.LookPath` (the
   binary path `mcp-config` prints), and `cli.Env.LookupIP` and the unexported
   `cli.Env.pasteTimeout` (the resolver and the bound of a `login --paste`
-  delivery). A test never waits on real
+  delivery), the unexported `cli.Env.listen` and `cli.Env.after` (the
+  loopback listener and the expiry of a `login --browser`) and
+  `Service.stallLimit` (set through `withOption`). A test never waits on real
   time to get a deterministic result.
 - **Test secrets are built, not written.** The secret scanner blocks a literal
   32-character secret in a test; build it with `strings.Repeat`.
@@ -927,8 +938,9 @@ launcher does.
 - Table-driven tests; every package has tests; all must pass including
   `go test -race ./...` before a change lands.
 - Broker-facing tests use `internal/brokertest` (a real broker, a SQLite file
-  in a temp dir, a clock the test moves) and `githubfake` for the GitHub
-  provider. Its probes read the state of a session the way the API reports it
+  in a temp dir, a clock the test moves), `githubfake` for the GitHub
+  provider and `identity/oidcfake` (a fake issuer on a clock of its own,
+  `WithClock`) for the OIDC provider. Its probes read the state of a session the way the API reports it
   (`Cursor`, `Unread`, `Attached`, and `WaitCursor`, `WaitDrained`,
   `WaitAttached`), and `brokertest.Clock` is the hand-moved clock for anything
   else. The tests of `internal/broker` and `internal/store` keep helpers of
