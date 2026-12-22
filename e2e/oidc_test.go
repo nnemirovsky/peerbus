@@ -74,6 +74,13 @@ func noSecrets(t testing.TB, what, text string, secrets ...string) {
 	}
 }
 
+// issuerSecrets returns what the issuer handed out that no output may hold:
+// every access, ID and refresh token (an ID token starts with "eyJ", as
+// every JWT does) and the client secret.
+func issuerSecrets(idp *oidcfake.Server) []string {
+	return append(idp.Issued(), "eyJ", idp.ClientSecret())
+}
+
 var (
 	signInAddress = regexp.MustCompile(`to sign in: (\S+)`)
 	pageAddress   = regexp.MustCompile(`<a href="(http[^"]*)">`)
@@ -172,7 +179,7 @@ func TestOIDCDeviceLogin(t *testing.T) {
 	}
 
 	log := b.p.stderr.String()
-	noSecrets(t, "the broker log", log, alice.token(), bob.token())
+	noSecrets(t, "the broker log", log, append(issuerSecrets(idp), alice.token(), bob.token())...)
 }
 
 // TestOIDCBrowserLogin: an issuer without a device endpoint. The plain `login`
@@ -211,8 +218,8 @@ func TestOIDCBrowserLogin(t *testing.T) {
 	}
 
 	// the one-time code and the state stay in the page and the loopback request
-	noSecrets(t, "the output of login", p.stdout.all.String()+p.stderr.String(), code, state, token, idp.ClientSecret())
-	noSecrets(t, "the broker log", b.p.stderr.String(), code, state, token, idp.ClientSecret(), address)
+	noSecrets(t, "the output of login", p.stdout.all.String()+p.stderr.String(), append(issuerSecrets(idp), code, state, token)...)
+	noSecrets(t, "the broker log", b.p.stderr.String(), append(issuerSecrets(idp), code, state, token, address)...)
 }
 
 // TestOIDCBrowserLoginPaste: the browser is on another computer, so the
@@ -305,6 +312,8 @@ func TestOIDCRecheckRevokes(t *testing.T) {
 	if !found {
 		t.Fatal("the audit log holds no token_revoke with the reason issuer_refused")
 	}
+	noSecrets(t, "the broker log", b.p.stderr.String(), append(issuerSecrets(idp), aliceToken)...)
+	noSecrets(t, "the audit log", strings.Join(auditEvents(t, b.db), "\n"), append(issuerSecrets(idp), aliceToken)...)
 }
 
 // TestOIDCPolicyDeny: an account outside the allowed groups is refused on the
@@ -357,7 +366,7 @@ func TestOIDCFacadeSignIn(t *testing.T) {
 	if got := peersStatus(t, c); got != http.StatusOK {
 		t.Fatalf("/mcp after the issuer sign-in answered %d", got)
 	}
-	noSecrets(t, "the broker log", b.p.stderr.String(), tokens.AccessToken, tokens.RefreshToken)
+	noSecrets(t, "the broker log", b.p.stderr.String(), append(issuerSecrets(idp), tokens.AccessToken, tokens.RefreshToken)...)
 
 	denied := oauthHost(t, b)
 	a, err := denied.Authorize(t.Context(), oauthtest.Issuer(func() { idp.AuthorizeAs("sub-carol") }))

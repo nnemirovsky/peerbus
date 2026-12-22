@@ -671,6 +671,8 @@ func TestOIDC_NothingSecretReachesALogOrAnAuditRow(t *testing.T) {
 		t.Errorf("the login event has no via: %v", events)
 	}
 	for what, text := range map[string]string{"log": tb.log.String(), "audit": strings.Join(events, "\n")} {
-		assertNoSecret(t, what, text, token, string(refresh), "client-secret-value", testOIDCKey(), string(rows[0].Sealed))
+		assertNoSecret(t, what, text, append([]string{
+			token, string(refresh), "client-secret-value", testOIDCKey(), string(rows[0].Sealed), "eyJ",
+		}, tb.idp.Issued()...)...)
 	}
 }

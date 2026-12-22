@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -976,7 +977,8 @@ func TestBrowserLogin_PagesHaveTheHeaders(t *testing.T) {
 }
 
 func TestBrowserLogin_NothingSecretIsLoggedOrShown(t *testing.T) {
-	tb := browserBroker(t)
+	clientSecret := strings.Repeat("s", 40)
+	tb := browserBroker(t, oidcfake.WithClientSecret(clientSecret))
 	l := tb.startBrowserLogin(t)
 	c := newHopBrowser(t)
 
@@ -1016,8 +1018,18 @@ func TestBrowserLogin_NothingSecretIsLoggedOrShown(t *testing.T) {
 
 	everywhere := []string{
 		rec.Secret, rec.Binding, rec.Nonce, rec.Verifier, rec.ID + "." + rec.Secret,
-		issuerCode, refresh, l.verifier, tb.oidcKey,
+		issuerCode, refresh, l.verifier, tb.oidcKey, clientSecret,
+		// "eyJ" starts every JWT: no ID token, whole or in part.
+		"eyJ",
 	}
+	issued := tb.idp.Issued()
+	if len(issued) < 3 {
+		t.Fatalf("the issuer handed out %d tokens, want an access, an ID and a refresh token", len(issued))
+	}
+	if !slices.Contains(issued, refresh) {
+		t.Fatal("the issuer's record misses the refresh token the broker keeps")
+	}
+	everywhere = append(everywhere, issued...)
 	assertNoSecret(t, "log", tb.log.String(), append(everywhere, code, reply.Token)...)
 	assertNoSecret(t, "audit", audit.String(), append(everywhere, code, reply.Token)...)
 	// The result page holds the one-time code and the client's state, and no

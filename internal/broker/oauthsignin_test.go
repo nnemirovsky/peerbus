@@ -1757,7 +1757,8 @@ func TestIssuerSignIn_TheLinkNeedsTheBrowser(t *testing.T) {
 }
 
 func TestIssuerSignIn_NothingSecretIsLoggedOrShown(t *testing.T) {
-	tb := issuerBroker(t)
+	clientSecret := strings.Repeat("s", 40)
+	tb := issuerBroker(t, oidcfake.WithClientSecret(clientSecret))
 	p := tb.startAuth(t)
 	step := tb.beginIssuer(t, p, "sub-alice")
 	rec := tb.onlyUpstream(t)
@@ -1785,7 +1786,11 @@ func TestIssuerSignIn_NothingSecretIsLoggedOrShown(t *testing.T) {
 	for _, e := range events {
 		audit.Write(e.Event)
 	}
-	secrets := []string{rec.Secret, rec.Binding, rec.Nonce, rec.Verifier, rec.ID + "." + rec.Secret, issuerCode, refresh, tb.oidcKey, p.Binding, p.CSRF}
+	secrets := []string{rec.Secret, rec.Binding, rec.Nonce, rec.Verifier, rec.ID + "." + rec.Secret, issuerCode, refresh, tb.oidcKey, p.Binding, p.CSRF, clientSecret, "eyJ"}
+	if len(tb.idp.Issued()) < 3 {
+		t.Fatal("the issuer handed out no access, ID and refresh token")
+	}
+	secrets = append(secrets, tb.idp.Issued()...)
 	assertNoSecret(t, "log", tb.log.String(), append(secrets, got.Code)...)
 	assertNoSecret(t, "audit", audit.String(), append(secrets, got.Code)...)
 	assertNoSecret(t, "continue page", string(page.body)+headerText(page.header), append(secrets, got.Code)...)

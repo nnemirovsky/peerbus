@@ -1028,6 +1028,9 @@ func TestRecheck_NothingSecretReachesALogOrAnAuditRow(t *testing.T) {
 	if !strings.Contains(text, "recheck_stalled") {
 		t.Fatalf("the walk did not reach the stall revocation:\n%s", text)
 	}
+	// Every token the issuer handed out (the ID tokens start with "eyJ").
+	secrets = append(secrets, "eyJ")
+	secrets = append(secrets, tb.idp.Issued()...)
 	assertNoSecret(t, "the log", tb.log.String(), secrets...)
 	assertNoSecret(t, "the audit log", text, secrets...)
 }

@@ -167,6 +167,7 @@ type Server struct {
 	codes      map[string]*authCode
 	refresh    map[string]*refreshRecord
 	access     map[string]string // access token → sub
+	issued     []string          // every token a granted answer carried
 	keys       []signingKey      // the published keys, newest first
 	spare      map[string]signingKey
 	interval   int
@@ -330,6 +331,14 @@ func (s *Server) Requests(endpoint string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[endpoint]
+}
+
+// Issued returns every access, ID and refresh token a granted answer of the
+// fake carried, in order: a test scans its output for them.
+func (s *Server) Issued() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.issued)
 }
 
 // LastAuthorize returns the query of the last authorize request.
@@ -925,6 +934,11 @@ func (s *Server) grant(w http.ResponseWriter, u *user, scope, nonce string, refr
 	if edit := s.nextGrant; edit != nil {
 		s.nextGrant = nil
 		edit(out)
+	}
+	for _, name := range []string{"access_token", "id_token", "refresh_token"} {
+		if v, ok := out[name].(string); ok && v != "" {
+			s.issued = append(s.issued, v)
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
