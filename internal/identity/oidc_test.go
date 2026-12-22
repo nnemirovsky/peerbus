@@ -1365,3 +1365,381 @@ func TestCheckRefreshUnsentIsNoLostAnswer(t *testing.T) {
 		t.Fatalf("a lost answer: %+v", res)
 	}
 }
+
+// The modes of userinfoStub.
+const (
+	uiPass int32 = iota
+	uiUsable
+	uiTransport
+	ui429
+	ui503
+	ui4xx
+	uiJWT
+	uiOversized
+	uiNotJSON
+)
+
+// usableUserinfo is a claim set of alice that admits her through the group
+// eng: an answer the provider must ignore carries it, so using it shows.
+const usableUserinfo = `{"sub":"sub-alice","preferred_username":"alice","groups":["eng"]}`
+
+// userinfoStub answers the userinfo requests by its mode and passes every
+// other request, and the userinfo requests of uiPass, to the network.
+type userinfoStub struct {
+	mode atomic.Int32
+	hits atomic.Int32
+}
+
+func (s *userinfoStub) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/userinfo") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	s.hits.Add(1)
+	status, ctype, body := http.StatusOK, "application/json; charset=utf-8", usableUserinfo
+	switch s.mode.Load() {
+	case uiPass:
+		return http.DefaultTransport.RoundTrip(r)
+	case uiTransport:
+		return nil, errors.New("simulated userinfo outage")
+	case ui429:
+		status = http.StatusTooManyRequests
+	case ui503:
+		status = http.StatusServiceUnavailable
+	case ui4xx:
+		status = http.StatusForbidden
+	case uiJWT:
+		ctype = "application/jwt"
+	case uiOversized:
+		body = strings.TrimSuffix(usableUserinfo, "}") + `,"pad":"` + strings.Repeat("x", oidc.MaxTokenAnswerBytes) + `"}`
+	case uiNotJSON:
+		body = strings.TrimSuffix(usableUserinfo, "}")
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": {ctype}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    r,
+	}, nil
+}
+
+// How a userinfo answer counts.
+const (
+	uiAdmits  = "admits"  // the answer is used
+	uiIgnored = "ignored" // the answer is no claim set: ignored and logged
+	uiFails   = "fails"   // the request failed: an error that decides nothing
+)
+
+var userinfoCases = []struct {
+	name   string
+	mode   int32
+	want   string
+	errHas string // a part of the error of a failed request
+}{
+	{"a usable answer", uiUsable, uiAdmits, ""},
+	{"a transport error", uiTransport, uiFails, "simulated userinfo outage"},
+	{"429", ui429, uiFails, "userinfo: status 429"},
+	{"503", ui503, uiFails, "userinfo: status 503"},
+	{"another 4xx", ui4xx, uiIgnored, ""},
+	{"a JWT", uiJWT, uiIgnored, ""},
+	{"an oversized answer", uiOversized, uiIgnored, ""},
+	{"an answer that is no JSON", uiNotJSON, uiIgnored, ""},
+}
+
+// newUserinfoTest is a provider for the group eng whose ID tokens hold only
+// the login, so the group is asked of userinfo, through stub.
+func newUserinfoTest(t *testing.T, stub *userinfoStub) oidcTest {
+	t.Helper()
+	return newOIDCTest(t, OIDCPolicy{AllowedGroups: []string{"eng"}},
+		[]oidcfake.Option{oidcfake.WithIDTokenClaims("preferred_username")},
+		func(c *OIDCConfig) { c.HTTPClient = &http.Client{Transport: stub} })
+}
+
+func TestOIDCUserinfoAnswersAtLogin(t *testing.T) {
+	for _, tc := range userinfoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &userinfoStub{}
+			stub.mode.Store(tc.mode)
+			ot := newUserinfoTest(t, stub)
+			id, err := ot.deviceLogin(t, "sub-alice")
+			if n := stub.hits.Load(); n != 1 {
+				t.Fatalf("userinfo requests: %d", n)
+			}
+			logs := ot.log.String()
+			switch tc.want {
+			case uiAdmits:
+				if err != nil || id.Via != ViaGroup("eng") {
+					t.Fatalf("login: %+v %v", id, err)
+				}
+			case uiIgnored:
+				if !errors.Is(err, ErrNotAllowed) || id.Login != "" {
+					t.Fatalf("login: %+v %v, want a refusal for the missing group", id, err)
+				}
+				if !strings.Contains(logs, "the userinfo answer is not usable and is ignored") {
+					t.Fatalf("log: %s", logs)
+				}
+			case uiFails:
+				if err == nil || errors.Is(err, ErrNotAllowed) || !strings.Contains(err.Error(), tc.errHas) || id.Login != "" {
+					t.Fatalf("login: %+v %v, want an error that decides nothing", id, err)
+				}
+				if !strings.Contains(logs, "oidc login failed") || strings.Contains(logs, "not usable") {
+					t.Fatalf("log: %s", logs)
+				}
+			}
+			if tc.want != uiAdmits && strings.Contains(logs, "oidc login admitted") {
+				t.Fatalf("admitted: %s", logs)
+			}
+		})
+	}
+}
+
+func TestCheckRefreshUserinfoAnswers(t *testing.T) {
+	for _, withIDToken := range []bool{true, false} {
+		for _, tc := range userinfoCases {
+			name := tc.name + ", with an ID token"
+			if !withIDToken {
+				name = tc.name + ", without an ID token"
+			}
+			t.Run(name, func(t *testing.T) {
+				stub := &userinfoStub{}
+				ot := newUserinfoTest(t, stub)
+				id := ot.mustLogin(t, "sub-alice")
+				stub.mode.Store(tc.mode)
+				before := stub.hits.Load()
+				if !withIDToken {
+					ot.fake.NextGrant(func(m map[string]any) { delete(m, "id_token") })
+				}
+				res := ot.check(t, id)
+				if n := stub.hits.Load() - before; n != 1 {
+					t.Fatalf("userinfo requests of the re-check: %d", n)
+				}
+				if !res.Answered || res.NoAnswer {
+					t.Fatalf("result %+v: the token endpoint answered", res)
+				}
+				switch tc.want {
+				case uiAdmits:
+					if res.Verdict != Confirmed || res.Via != ViaGroup("eng") {
+						t.Fatalf("result %+v", res)
+					}
+					return
+				case uiIgnored:
+					want := "a claim the policy needs is absent"
+					if !withIDToken {
+						want = "the userinfo answer is not usable"
+					}
+					if res.Err == nil || !strings.Contains(res.Err.Error(), want) {
+						t.Fatalf("result %+v, want an error with %q", res, want)
+					}
+					if withIDToken && !strings.Contains(ot.log.String(), "the userinfo answer is not usable and is ignored") {
+						t.Fatalf("log: %s", ot.log)
+					}
+				case uiFails:
+					if res.Err == nil || !strings.Contains(res.Err.Error(), tc.errHas) {
+						t.Fatalf("result %+v, want an error with %q", res, tc.errHas)
+					}
+				}
+				if res.Verdict != Undecided || res.Reason != "" {
+					t.Fatalf("result %+v, want Undecided", res)
+				}
+			})
+		}
+	}
+}
+
+func TestOIDCLoginWithoutIDToken(t *testing.T) {
+	noIDToken := func(m map[string]any) { delete(m, "id_token") }
+	check := func(t *testing.T, ot oidcTest, id Identity, err error) {
+		t.Helper()
+		if err == nil || errors.Is(err, ErrNotAllowed) || !strings.Contains(err.Error(), "holds no ID token") {
+			t.Fatalf("login: %v, want the missing ID token", err)
+		}
+		if id.Login != "" || id.Subject != "" || id.Upstream != nil {
+			t.Fatalf("identity %+v", id)
+		}
+		if logs := ot.log.String(); strings.Contains(logs, "oidc login admitted") || !strings.Contains(logs, "oidc login failed") {
+			t.Fatalf("log: %s", logs)
+		}
+	}
+	t.Run("device", func(t *testing.T) {
+		ot := newOIDCTest(t, usersPolicy(), nil, nil)
+		ot.fake.NextGrant(noIDToken)
+		id, err := ot.deviceLogin(t, "sub-alice")
+		check(t, ot, id, err)
+	})
+	t.Run("code", func(t *testing.T) {
+		ot := newOIDCTest(t, usersPolicy(), nil, nil)
+		ot.fake.NextGrant(noIDToken)
+		id, err := ot.exchange(t, "sub-alice", newCodeFlow("1"))
+		check(t, ot, id, err)
+	})
+}
+
+// The modes of jwksStub.
+const (
+	jwksPass int32 = iota
+	jwks404
+	jwksGarbage
+	jwksNoUsableKey
+	jwksExtraKeys
+)
+
+// jwksStub answers the requests for the key set by its mode and passes every
+// other request to the network.
+type jwksStub struct {
+	mode atomic.Int32
+	hits atomic.Int32
+}
+
+// unusableKeys are two keys ParseJWKS skips: an RSA key for encryption and a
+// symmetric key.
+var unusableKeys = []any{
+	map[string]any{"kty": "RSA", "use": "enc", "n": "AQAB", "e": "AQAB"},
+	map[string]any{"kty": "oct", "k": "c2VjcmV0"},
+}
+
+func (s *jwksStub) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/jwks") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	s.hits.Add(1)
+	answer := func(status int, header http.Header, body []byte) *http.Response {
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(string(body))), Request: r}
+	}
+	jsonHeader := http.Header{"Content-Type": {"application/json"}}
+	switch s.mode.Load() {
+	case jwks404:
+		// The issuer's own set under a 404: only the status refuses it.
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusNotFound, resp.Header.Clone(), body), nil
+	case jwksGarbage:
+		return answer(http.StatusOK, jsonHeader, []byte("<html>maintenance</html>")), nil
+	case jwksNoUsableKey:
+		body, err := json.Marshal(map[string]any{"keys": unusableKeys})
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusOK, jsonHeader, body), nil
+	case jwksExtraKeys:
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var set map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&set); err != nil {
+			return nil, err
+		}
+		keys, _ := set["keys"].([]any)
+		set["keys"] = append(keys, unusableKeys...)
+		body, err := json.Marshal(set)
+		if err != nil {
+			return nil, err
+		}
+		return answer(resp.StatusCode, resp.Header.Clone(), body), nil
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestNewOIDCKeySetUnusableAtStart(t *testing.T) {
+	for name, mode := range map[string]int32{
+		"404":              jwks404,
+		"no JSON":          jwksGarbage,
+		"no usable key":    jwksNoUsableKey,
+		"a usable set too": jwksPass,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := oidcfake.New(t)
+			stub := &jwksStub{}
+			stub.mode.Store(mode)
+			_, err := NewOIDC(testContext(t), OIDCConfig{
+				Issuer:     fake.URL(),
+				ClientID:   fake.ClientID(),
+				Policy:     usersPolicy(),
+				HTTPClient: &http.Client{Transport: stub},
+			})
+			if stub.hits.Load() != 1 {
+				t.Fatalf("key set requests: %d", stub.hits.Load())
+			}
+			if mode == jwksPass {
+				if err != nil {
+					t.Fatalf("NewOIDC: %v", err)
+				}
+				return
+			}
+			var ce *ConfigError
+			if err == nil || errors.As(err, &ce) {
+				t.Fatalf("NewOIDC: %v, want a plain error", err)
+			}
+			if strings.Contains(err.Error(), "maintenance") {
+				t.Fatalf("the error repeats the reply: %v", err)
+			}
+		})
+	}
+}
+
+func TestOIDCKeySetRefetchFailureKeepsTheOldSet(t *testing.T) {
+	for name, mode := range map[string]int32{"404": jwks404, "no JSON": jwksGarbage, "no usable key": jwksNoUsableKey} {
+		t.Run(name, func(t *testing.T) {
+			stub := &jwksStub{}
+			ot := newOIDCTest(t, usersPolicy(), []oidcfake.Option{oidcfake.WithJWKSCacheControl("max-age=300")},
+				func(c *OIDCConfig) { c.HTTPClient = &http.Client{Transport: stub} })
+			// Inside the five minutes of max-age the set is fresh.
+			ot.clock.Advance(4 * time.Minute)
+			ot.mustLogin(t, "sub-alice")
+			if n := stub.hits.Load(); n != 1 {
+				t.Fatalf("key set requests inside the freshness: %d", n)
+			}
+			// Past them the set is fetched again; the failure keeps the old set.
+			stub.mode.Store(mode)
+			ot.clock.Advance(time.Minute + time.Second)
+			if id := ot.mustLogin(t, "sub-bob"); id.Login != "bob" {
+				t.Fatalf("identity %+v", id)
+			}
+			if n := stub.hits.Load(); n != 2 {
+				t.Fatalf("key set requests after the freshness: %d", n)
+			}
+			const warning = "the key set could not be fetched, the old one stays in use"
+			if strings.Count(ot.log.String(), warning) != 1 {
+				t.Fatalf("log: %s", ot.log)
+			}
+			// The failed attempt counts: nothing is asked inside the minute.
+			ot.mustLogin(t, "sub-alice")
+			if n := stub.hits.Load(); n != 2 {
+				t.Fatalf("key set requests inside the minute: %d", n)
+			}
+			// A minute on, the issuer is asked again and its set is taken.
+			stub.mode.Store(jwksPass)
+			ot.clock.Advance(time.Minute + time.Second)
+			ot.mustLogin(t, "sub-alice")
+			if n := stub.hits.Load(); n != 3 || strings.Count(ot.log.String(), warning) != 1 {
+				t.Fatalf("key set requests %d, log: %s", n, ot.log)
+			}
+		})
+	}
+}
+
+func TestOIDCKeySetSkippedKeysAreLogged(t *testing.T) {
+	const warning = "keys of the issuer's key set were not usable and are skipped"
+	stub := &jwksStub{}
+	stub.mode.Store(jwksExtraKeys)
+	ot := newOIDCTest(t, usersPolicy(), nil, func(c *OIDCConfig) { c.HTTPClient = &http.Client{Transport: stub} })
+	if logs := ot.log.String(); !strings.Contains(logs, warning) || !strings.Contains(logs, "skipped=2") {
+		t.Fatalf("log: %s", logs)
+	}
+	// The usable key of the set still verifies.
+	if id := ot.mustLogin(t, "sub-alice"); id.Login != "alice" {
+		t.Fatalf("identity %+v", id)
+	}
+
+	clean := newOIDCTest(t, usersPolicy(), nil, nil)
+	if strings.Contains(clean.log.String(), warning) {
+		t.Fatalf("a set with no unusable key: %s", clean.log)
+	}
+}

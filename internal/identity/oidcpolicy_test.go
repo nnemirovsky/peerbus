@@ -340,6 +340,17 @@ func TestOIDCPolicy_Recheck(t *testing.T) {
 	}
 	// groupsOnly allows no domain, so absent email claims matter nothing.
 	groupsOnly := OIDCPolicy{AllowedGroups: []string{"ops", "eng"}, Required: map[string]string{"tid": "tenant-1"}}
+	// emailLocal takes the login from the verified email; carol was admitted
+	// by her domain, and alice is also an allowed user.
+	emailLocal := OIDCPolicy{AllowedUsers: []string{"alice"}, AllowedDomains: []string{"example.org"}, LoginClaim: LoginClaimEmailLocal}
+	byDomain := Identity{Login: "carol", Via: "domain:example.org"}
+	email := func(address string, verified any) map[string]any {
+		m := map[string]any{"email": address}
+		if verified != nil {
+			m["email_verified"] = verified
+		}
+		return m
+	}
 	group := func(g ...string) map[string]any {
 		if g == nil {
 			g = []string{}
@@ -461,6 +472,67 @@ func TestOIDCPolicy_Recheck(t *testing.T) {
 			Identity{Login: "carol", Via: ViaUser},
 			map[string]any{},
 			Revoke, ReasonPolicyDenied, "",
+		},
+		{
+			"email-local: the same local part", emailLocal, byDomain,
+			email("carol@example.org", true), Confirmed, "", "domain:example.org",
+		},
+		{
+			"email-local: the case of the local part is no change", emailLocal, byDomain,
+			email("Carol@EXAMPLE.org", true), Confirmed, "", "domain:example.org",
+		},
+		{
+			"email-local: another local part", emailLocal, byDomain,
+			email("erin@example.org", true), Revoke, ReasonAccountChanged, "",
+		},
+		{
+			"email-local: another local part of an allowed user", emailLocal,
+			Identity{Login: "alice", Via: ViaUser},
+			email("erin@example.org", true), Revoke, ReasonAccountChanged, "",
+		},
+		// An unverified address names no login, so it is no rename; the
+		// domain rule then decides on its own.
+		{
+			"email-local: not verified", emailLocal, byDomain,
+			email("carol@example.org", false), Revoke, ReasonPolicyDenied, "",
+		},
+		{
+			"email-local: another local part, not verified", emailLocal, byDomain,
+			email("erin@example.org", false), Revoke, ReasonPolicyDenied, "",
+		},
+		{
+			"email-local: verified as a string", emailLocal, byDomain,
+			email("carol@example.org", "true"), Revoke, ReasonPolicyDenied, "",
+		},
+		{
+			"email-local: verification absent decides nothing", emailLocal, byDomain,
+			email("carol@example.org", nil), Undecided, "", "",
+		},
+		{
+			"email-local: email absent decides nothing", emailLocal, byDomain,
+			map[string]any{"email_verified": true},
+			Undecided, "", "",
+		},
+		{
+			"email-local: no email claim at all decides nothing", emailLocal, byDomain,
+			map[string]any{},
+			Undecided, "", "",
+		},
+		{
+			"email-local: moved to another domain", emailLocal, byDomain,
+			email("carol@example.net", true), Revoke, ReasonPolicyDenied, "",
+		},
+		// An allowed user needs no domain: an address that names no login
+		// leaves the account confirmed.
+		{
+			"email-local: an allowed user whose address is not verified", emailLocal,
+			Identity{Login: "alice", Via: ViaUser},
+			email("alice@example.org", false), Confirmed, "", ViaUser,
+		},
+		{
+			"email-local: an allowed user moved to another domain", emailLocal,
+			Identity{Login: "alice", Via: ViaUser},
+			email("alice@example.net", true), Confirmed, "", ViaUser,
 		},
 	}
 	for _, tc := range tests {
