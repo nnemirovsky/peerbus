@@ -11,8 +11,8 @@ holds durable logs (topics, session inboxes, a broadcast log) in SQLite and
 serves one HTTP/JSON API plus an SSE event stream. Thin clients sit on that
 API: the `peerbus` CLI and two stdio MCP adapters (`--adapter=cc`, the Claude
 Code `claude/channel` server with push; `--adapter=generic`, no push, the host
-calls `bus_drain`). Identity is GitHub (device flow) or a static
-`login:token` list. Every delivered message has a trust tier computed by the
+calls `bus_drain`). Identity is GitHub (device flow), any OpenID Connect
+issuer (`oidc`) or a static `login:token` list. Every delivered message has a trust tier computed by the
 receiver: `signed`, `attested` or `invalid`.
 
 The broker is **managed and long-lived** (compose/s6), never spawned per
@@ -94,10 +94,27 @@ before changing behaviour. Do not duplicate the protocol here.
   `oauth_tokens`, in `schema_added.sql`) and their calls: registration and
   eviction, `IssueCode` and `LoginWithCode`, `ExchangeCode` and `Refresh` (the
   account checked in the transaction), the revocations with their reasons, and
-  `PruneOAuth`.
+  `PruneOAuth`. `oidc.go` holds the `oidc_refresh` table (the sealed refresh
+  token of an OIDC login, one row, its generation `id`, a `state` for the
+  re-check) and `oidc_released` (a released login name), and their calls:
+  `SealedRefresh`, `NameRule` and `ErrNameHeld` (passed to `Login` and
+  `LoginWithCode`), `ListRefresh`, `RotateRefresh`, `PruneRefresh`, and the
+  revocation reasons of the OIDC re-check. It imports no `identity` and never
+  sees a plain token.
 - `internal/identity` — the `Provider` interface, the allow/deny policy, the
   `static` provider, the `github` provider and `githubfake` (a fake GitHub for
-  tests).
+  tests). The OIDC provider: `oidc.go` (`OIDC`, `NewOIDC`: discovery, the key
+  cache, the device flow, `AuthURL` and `Exchange`, `CheckRefresh`, `Allowed`),
+  `oidcpolicy.go` (`OIDCPolicy`: `Login`, `Admit`, `Check`, `Recheck`, `ViaGroup`
+  and `ViaDomain`, `LoginClaimError`), `upstream.go` (`Upstream`, the refresh
+  token that prints as `[redacted]` in every formatting path, and the optional
+  interfaces `CodeFlow` and `RefreshChecker`, with `DeviceFlowOf` and
+  `CodeFlowOf`), `device.go` (the RFC 8628 state machine that `github.go` and
+  `oidc.go` share, over outcomes: each provider brings its own request and
+  decoder) and `oidcfake` (a fake issuer for tests: discovery, JWKS, device,
+  authorize, token with PKCE and rotation, userinfo, and a knob for each
+  misbehaviour; it imports `wire` and no other package of this module, so
+  tests of `identity` can import it).
 - `internal/audit` — append-only blake3 hash-chain
   (`hash = blake3(prev_hash || canonical_event)`).
 - `internal/broker` — `Service` (one method per operation, transport
@@ -131,7 +148,9 @@ before changing behaviour. Do not duplicate the protocol here.
   `SetWebhook`, `ClearWebhook` and `WithDeliveryBackoff` for webhook tests;
   `WithOAuth` (the facade on, with the broker's own address as the public
   URL) and `WithServiceOptions` (a `broker.Option` passed through, such as
-  `broker.WithCIMDClient`).
+  `broker.WithCIMDClient`); `WithOIDC(policy, opts...)` (an OIDC broker on a
+  fake issuer, `OIDC()` the fake, and `Token(login)` logs in through the device
+  flow as it does for GitHub).
 - `internal/client` — typed API client, SSE reader, `Sender`, `Follower`
   (which treats `webhook_active` as final, like a refused token),
   `Receiver` (classify, drop invalid, dedupe), `Backoff` (the jittered pause
@@ -139,7 +158,8 @@ before changing behaviour. Do not duplicate the protocol here.
   `Endpoint` (the URL of an API path under a broker address, which
   `mcp-config remote` uses too).
 - `internal/cli` — the client commands, config files and the config lock;
-  `cli.Dial`, the start-up every client process shares.
+  `cli.Dial`, the start-up every client process shares; `browserlogin.go` is
+  `login --browser` (the loopback listener, the state and verifier, the finish).
 - `internal/mcp` — the `bus_*` tools (one table, `tools`, holds the listing and
   the handler of each) and two users of it: `mcp.Core`, the JSON-RPC
   dispatch that holds no connection (`Handle`; `HandleHTTP`, which also
@@ -208,11 +228,14 @@ before changing behaviour. Do not duplicate the protocol here.
 Import graph (no cycles): `wire` ← `keys`; `wire` ← `oauth`; `oauth`, go-jose ← `oidc`; `sshsig`, `keys`, `wire` ←
 `trust` ← `framing`; `sshsig`, `keys`, `wire`, `trust` ← `client`; `framing`,
 `trust` ← `webhook`; `store`, `identity`, `audit`, `wire`, `sshsig`, `keys`,
-`mcp`, `framing`, `trust`, `webhook`, `seal`, `oauth`, `version` ← `broker`; `framing`, `wire`,
+`mcp`, `framing`, `trust`, `webhook`, `seal`, `oauth`, `oidc`, `version` ← `broker`; `framing`, `wire`,
 `version` ← `mcp`; `version` ← `adapter`; `framing` ← `claudeplugin` ←
 `claudeplugin/gen`;
 `oauth`, `wire` ← `oauthtest`; `mcp`, `framing`, `trust`, `wire` ← `channel`; `client`, `channel`, `mcp`, `framing` ←
-`adapter`; `client`, `framing`, `keys`, `sshsig`, `oauth` ← `cli`; `cli`,
+`adapter`; `client`, `framing`, `keys`, `sshsig`, `oauth` ← `cli`; `oidc`,
+`wire` ← `identity` (`store` imports no `identity`, and `identity` no `store`);
+go-jose ← `oidcfake` (it imports no package of this module, so the tests of
+`identity`, which are `package identity`, can import it); `cli`,
 `adapter`, `broker`, `framing` ← `cmd/peerbus` (`framing` for the grant list
 of `token list`); the tests of `cmd/peerbus` (the skills drift test)
 also import `cli`, `mcp`, `adapter`, `claudeplugin`, `version`, `webhook` and
@@ -270,7 +293,9 @@ Broker env (`internal/broker/config.go`): `PEERBUS_LISTEN` (default
 `PEERBUS_RETENTION` (720h), `PEERBUS_SESSION_TTL` (720h), `PEERBUS_RATE_LIMIT`
 (30; 0 off), `PEERBUS_RATE_WINDOW` (10m), `PEERBUS_MAX_MESSAGE_BYTES`
 (262144), `PEERBUS_STATIC_KEYS` (`login=<type> <base64> [comment];...`,
-static provider only, every login must be in `PEERBUS_STATIC_TOKENS`) and
+static provider, where every login must be in `PEERBUS_STATIC_TOKENS`, or an
+OIDC broker, where only its syntax is checked and it is the broker's own
+`sig_check` source; a GitHub broker refuses it) and
 `PEERBUS_REQUIRE_SIGNED` (`1`/`true`/`on` or `0`/`false`/`off`; anything else
 is fatal), `PEERBUS_WEBHOOK_ALLOW` (webhook destinations: exact names,
 `*.domain` patterns, CIDRs; empty = webhooks off), `PEERBUS_WEBHOOK_KEY` (32
@@ -286,8 +311,25 @@ broker learns its URL from it only) and `PEERBUS_OAUTH_CIMD` (on by default,
 the same switch syntax as `PEERBUS_MCP`; off refuses URL client ids). On a GitHub broker the key lookups use `PEERBUS_GITHUB_API_URL` and
 `PEERBUS_GITHUB_ORG_TOKEN` (`serve` warns when it is unset; a 401, or a 403
 that is no rate limit, of a lookup with the token is a refused token, not
-final, logged at Warn like a final lookup failure). Both providers or neither,
-and `PEERBUS_TOKENS` (v1), are fatal config errors. The broker never reads
+final, logged at Warn like a final lookup failure). The OIDC provider is
+selected by `PEERBUS_OIDC_ISSUER` (an `https` URL, or `http` on a loopback host;
+byte for byte the `issuer` of its discovery document) and takes
+`PEERBUS_OIDC_CLIENT_ID` (required), `PEERBUS_OIDC_CLIENT_SECRET` (unset: a
+public client), `PEERBUS_OIDC_SCOPES` (`profile,email`; `offline_access` is
+added while the re-check is on and the issuer lists it),
+`PEERBUS_OIDC_AUTH_PARAMS` (a query string; a name the broker sets is fatal),
+`PEERBUS_OIDC_LOGIN_CLAIM` (`preferred_username`, or `email-local` with exactly
+one allowed domain), `PEERBUS_OIDC_GROUPS_CLAIM` (`groups`),
+`PEERBUS_OIDC_ALLOWED_USERS`, `_DENIED_USERS`, `_ALLOWED_GROUPS`,
+`_ALLOWED_DOMAINS` (at least one of users, groups and domains),
+`PEERBUS_OIDC_REQUIRED_CLAIMS` (`claim=value` pins), `PEERBUS_OIDC_RECHECK`
+(`1h`, or `off` in any case: no refresh tokens, and `PEERBUS_TOKEN_TTL` is
+required) and `PEERBUS_OIDC_KEY` (32 bytes, base64; seals the stored refresh
+tokens, required while the re-check is on, ignored with a warning when it is
+off). `PEERBUS_PUBLIC_URL` also turns on its browser login, with the callback
+`<it>/oidc/callback`. A variable of another provider is named in a start warning
+and ignored. Two providers or none, and `PEERBUS_TOKENS` (v1), are fatal config
+errors. The broker never reads
 `PEERBUS_HMAC_SECRET`; `serve` warns when it is set. `token` and `audit
 verify` read `--db`, not `PEERBUS_DB`.
 
@@ -695,6 +737,53 @@ launcher does.
   (`webhook.ErrorClass`). The
   destination check runs on the address being dialed, with no proxy and no
   redirect.
+- **An ID token is accepted only with `RS256`, `ES256` or `EdDSA`**, and only after
+  the `iss`, `aud` (the client id and no other member), `azp`, time (60 s skew)
+  and, in the code flow, nonce checks (`oidc.VerifyIDToken`). `none`, every
+  `HS*` and every other algorithm are refused in the header, in a JWK and in the
+  discovery document. The JWKS is refetched for an unknown `kid` at most once a
+  minute. Every endpoint comes from the discovery document, whose `issuer` equals
+  the configured one byte for byte; no request follows a redirect and every
+  reply is size-bounded.
+- **The issuer's refresh token is sealed and bound to the account.**
+  `PEERBUS_OIDC_KEY` seals it (AAD: generation, provider, subject). It is written
+  only by `admit`, in the transaction that records its login, and deleted on a
+  hand-over, on a revocation and when the login has nothing live
+  (`PruneRefresh`). The store never sees the plain token: the broker picks the
+  generation and seals (`sealRefresh`). With the re-check on, a login without a
+  refresh token is refused.
+- **The OIDC re-check revokes only on a definitive answer.** `invalid_grant`,
+  another `sub` or login, or a present claim that fails the policy or a pin
+  revoke. An absent claim, an invalid token and every other answer decide
+  nothing. Each verdict applies only to the account (provider and subject) and
+  the refresh generation it was taken about (`store.ErrStale` means the login
+  moved on and is no error).
+- **The rotated refresh token of every `200` is stored unless the verdict
+  revokes.** The old one may be dead at the issuer already. An `invalid_grant`
+  after an unanswered refresh stalls the row and revokes nothing at once; a row
+  stalled for 24 hours revokes as `recheck_stalled` and releases no name.
+- **The browser login sends the browser automatically only to the CLI's checked
+  loopback address and the broker's own pages.** The login is recorded only at
+  `auth/browser/finish`, with the CLI's verifier and the one-time code. The
+  upstream cookie is `SameSite=Lax` (the callback is a cross-site navigation),
+  while the facade's cookie stays `Strict`, so the facade's continue step is a
+  page with a meta refresh, never a redirect.
+- **No token, code, `state`, `nonce`, verifier or client secret of the issuer in
+  a log, an audit row, a page or an error**, and the issuer's `error_description`
+  is never shown. No code wraps a `url.Parse` or `url.ParseQuery` error of the
+  callback or of `PEERBUS_OIDC_AUTH_PARAMS`.
+- **A login name from a claim is validated, never rewritten, and a name held by
+  another account of the same issuer is not handed over at login**
+  (`store.NameRule`, `ErrNameHeld`, `not_allowed`). It is released only by
+  `token revoke --login` or an `account_changed` verdict. A holder of another
+  provider or issuer is handed over as before.
+- **No `admit` under a pending map's mutex.** A map marks an entry taken,
+  releases its mutex, calls the issuer or `admit`, and applies the result under
+  the mutex only while the entry is still what it was. The issuer is never
+  called under a hold either.
+- **An identity of another issuer is `unauthorized`** (`identity.ErrForeign`):
+  nothing is revoked, and its webhooks are inactive (`other_issuer`), never
+  disabled, so running the first issuer again brings everything back.
 
 ## Patterns and pitfalls
 
@@ -764,6 +853,13 @@ launcher does.
   The secret scans split every captured output into the places a secret is meant
   to be (the code in the done page and the client's redirect, tokens in a
   successful token answer) and the rest, and allow the intended occurrences only.
+- **A provider's flows are found with `identity.DeviceFlowOf` and
+  `identity.CodeFlowOf`**, never with a type assertion: they also ask the optional
+  `DeviceEnabled` and `CodeEnabled` methods, so an OIDC provider with no device endpoint is no
+  `DeviceFlow`. Broker tests of the OIDC provider use `newTestBroker` with
+  `withOIDC` (and `withOAuth` for the public URL), never `brokertest`;
+  `brokertest.WithOIDC` is for `internal/integration` and other packages, and
+  `oauthtest.Issuer` is the facade's issuer sign-in.
 - **Test knobs are unexported or injected, never environment variables.**
   `broker.Config` timing fields, `Service.deliver` (`deliverTiming`: the POST
   timeout, the wait and the jitter of a webhook worker), the stream hooks

@@ -44,11 +44,17 @@ itself and opens the broker's own sign-in page in a browser. The page shows
 which client asks (for a client that registered itself the name is its own
 claim and labelled as not verified, for one that publishes a metadata document
 the host that publishes it), the full address the sign-in returns to, and what
-GitHub will be asked for. **It asks every time, for every client**, because
-the broker signs everyone in through one GitHub OAuth app: the page is the
+GitHub (or the issuer) will be asked for. **It asks every time, for every client**, because
+the broker signs everyone in through one GitHub OAuth app (or one client at the
+issuer): the page is the
 consent for that client. Sign in with GitHub (the page shows a code and a link
-to github.com, and checks again by itself) or, on a static broker or with a
-token at hand, use a peerbus token. The browser then goes back to the client
+to github.com, and checks again by itself) or, on an OIDC broker, choose "Sign
+in at <issuer host>" (the browser goes to the issuer, and the page says which
+scopes it will ask for and that the broker keeps a refresh token to re-check the
+account, or no token when the re-check is off), or, on a static broker or with
+a token at hand, use a peerbus token. The sign-in at the issuer ends on a page
+that sends the browser on to the broker's wait page by itself, then back to the
+client. An OIDC broker offers no device flow on this page. The browser then goes back to the client
 with a code that the client exchanges for an access token (1 hour) and a
 refresh token (30 days, replaced on every refresh). The host does the refresh
 by itself.
@@ -108,7 +114,7 @@ refuses it on `/v2`, so it grants no streams, no signed sends and no logout of
 anybody's login token. A login token still works at `/mcp`. A grant ends when
 the client revokes it (`/oauth/revoke`), when the login token it was pasted
 from is logged out, when the operator runs `peerbus token revoke --login`, when
-the GitHub re-check removes the account and when the login changes hands. While
+the GitHub or the OIDC re-check removes the account and when the login changes hands. While
 the access policy denies the login, or the broker runs another provider, the
 grant is refused and works again when that is lifted. A user cannot list or
 revoke their own grants: `peerbus token list --login` shows them to the
