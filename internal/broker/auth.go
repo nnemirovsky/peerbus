@@ -361,16 +361,16 @@ func (s *Service) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error
 // Once the provider admits the login, the reply carries a fresh login token:
 // see admit, which also deals with a login that changed hands.
 //
-// The poll runs on a context the caller's going away does not cancel, bounded
-// to devicePollTimeout: once the provider granted the login the handle is
-// spent, so a poll cut short between the grant and the identification would
-// lose a login the user approved.
+// The poll runs on a context the caller's going away does not cancel (detach),
+// bounded to devicePollTimeout: once the provider granted the login the handle
+// is spent, so a poll cut short between the grant and the identification would
+// lose a login the user approved. The shutdown of the server still ends it.
 func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	flow, err := s.deviceFlow()
 	if err != nil {
 		return wire.DevicePollReply{}, err
 	}
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), devicePollTimeout)
+	pctx, cancel := detach(ctx, devicePollTimeout)
 	defer cancel()
 	id, pending, err := flow.Poll(pctx, req.Handle)
 	switch {

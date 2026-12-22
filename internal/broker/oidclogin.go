@@ -684,7 +684,7 @@ func (s *Service) callbackOutcome(ctx context.Context, q url.Values, rec upstrea
 		s.log.Warn("oidc callback refused: no usable code")
 		return oauth.OutcomeFailed, identity.Identity{}
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), exchangeBound)
+	ctx, cancel := detach(ctx, exchangeBound)
 	defer cancel()
 	user, err := flow.Exchange(ctx, identity.CodeExchange{
 		Code: code, RedirectURI: s.cfg.OIDCRedirectURL(), Verifier: rec.Verifier, Nonce: rec.Nonce,

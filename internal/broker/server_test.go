@@ -319,3 +319,32 @@ func TestListenAndServe_BadAddress(t *testing.T) {
 		t.Fatalf("ListenAndServe = %v, want a listen error", err)
 	}
 }
+
+// TestDetach: a detached context outlives the caller's context, ends with the
+// base context of the server and at its bound.
+func TestDetach(t *testing.T) {
+	base, stopServer := context.WithCancel(context.Background())
+	defer stopServer()
+	caller, callerGone := context.WithCancel(context.WithValue(base, serverBaseKey{}, base))
+	d, cancel := detach(caller, time.Hour)
+	defer cancel()
+	callerGone()
+	select {
+	case <-d.Done():
+		t.Fatal("the detached context ended with its caller")
+	default:
+	}
+	stopServer()
+	select {
+	case <-d.Done():
+	case <-time.After(streamTimeout):
+		t.Fatal("the detached context outlived the shutdown")
+	}
+	bounded, cancel2 := detach(context.Background(), time.Nanosecond)
+	defer cancel2()
+	select {
+	case <-bounded.Done():
+	case <-time.After(streamTimeout):
+		t.Fatal("the detached context outlived its bound")
+	}
+}

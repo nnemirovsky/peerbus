@@ -2,7 +2,6 @@ package broker
 
 import (
 	"cmp"
-	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -635,7 +634,7 @@ func (s *Service) pollDevice(r *http.Request, p pendingAuth) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), devicePollTimeout)
+	ctx, cancel := detach(r.Context(), devicePollTimeout)
 	defer cancel()
 	id, pending, err := flow.Poll(ctx, handle)
 
