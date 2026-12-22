@@ -20,7 +20,7 @@
 # CGO_ENABLED=0 and the final image is distroless/static (no libc, no shell).
 # One static binary, nothing else.
 
-FROM golang:1.26 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
