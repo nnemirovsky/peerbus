@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -494,6 +495,52 @@ func TestBrowserLogin_CallbackNeedsTheBrowserThatStarted(t *testing.T) {
 	if replay.status != http.StatusForbidden {
 		t.Fatalf("a replayed callback got %d", replay.status)
 	}
+}
+
+func TestBrowserLogin_CallbackWithoutAUsableCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"neither a code nor an error", ""},
+		{"a code over the bound", strings.Repeat("c", maxCallbackCode+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tb := browserBroker(t)
+			l := tb.startBrowserLogin(t)
+			c := newHopBrowser(t)
+			h := tb.signInUntilCallback(t, c, l, "sub-alice")
+			q := url.Values{"state": {h.callback.Query().Get("state")}}
+			if tc.code != "" {
+				q.Set("code", tc.code)
+			}
+			page := get(t, c, tb.srv.URL+wire.PathOIDCCallback+"?"+q.Encode())
+			wantLoopbackError(t, page, l, "temporarily_unavailable")
+			if !strings.Contains(tb.log.String(), "no usable code") {
+				t.Errorf("the log does not say why")
+			}
+			tb.noIdentity(t, "alice")
+			wantError(t, tb.finishBrowserLogin(t, l.handle, "", ""), wire.CodeUnknownHandle)
+		})
+	}
+}
+
+func TestBrowserLogin_CallbackAfterTheLoginExpired(t *testing.T) {
+	tb := browserBroker(t)
+	l := tb.startBrowserLogin(t)
+	// The sign-in at the issuer starts late, so it outlives the login.
+	tb.clock.Advance(browserPendingLife - time.Minute)
+	c := newHopBrowser(t)
+	h := tb.signInUntilCallback(t, c, l, "sub-alice")
+	tb.clock.Advance(2 * time.Minute)
+	page := tb.callback(t, c, h.callback)
+	if page.status != http.StatusBadRequest || !strings.Contains(string(page.body), "expired or was used already") {
+		t.Fatalf("callback = %d:\n%s", page.status, page.body)
+	}
+	if refreshMetaRe.Match(page.body) {
+		t.Errorf("the page sends the browser on:\n%s", page.body)
+	}
+	tb.noIdentity(t, "alice")
 }
 
 // flipLast returns a character that differs from the last one of s.
@@ -1085,5 +1132,32 @@ func TestBrowserMap_FinishOutcomes(t *testing.T) {
 	}
 	if out, _ := m.finish(req, now); out != finishUnknown {
 		t.Fatalf("second finish = %v", out)
+	}
+}
+
+// A sign-in whose target moved on between the page and its bind is dropped
+// again: no record is left behind and no cookie is set.
+func TestBeginUpstream_ARefusedBindLeavesNothing(t *testing.T) {
+	tb := browserBroker(t)
+	w := httptest.NewRecorder()
+	var bound string
+	newAPI(tb.svc).beginUpstream(w, upstreamFacade, "target", func(rec upstreamRecord) bool {
+		bound = rec.ID
+		return false
+	})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "expired") {
+		t.Fatalf("answer = %d:\n%s", w.Code, w.Body)
+	}
+	if bound == "" {
+		t.Fatal("the bind was not asked")
+	}
+	tb.svc.upstream.mu.Lock()
+	n := len(tb.svc.upstream.entries)
+	tb.svc.upstream.mu.Unlock()
+	if n != 0 {
+		t.Errorf("the broker holds %d sign-ins, want none", n)
+	}
+	if c := w.Result().Cookies(); len(c) != 0 {
+		t.Errorf("cookies set: %v", c)
 	}
 }
