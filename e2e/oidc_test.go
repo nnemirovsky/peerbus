@@ -525,7 +525,7 @@ func TestOIDCStartRefusals(t *testing.T) {
 		log := b.p.stderr.String()
 		for _, want := range []string{
 			"provider=oidc", "device_flow=true", "browser_login=true", "login_claim=preferred_username",
-			"callback=" + b.url + wire.PathOIDCCallback, "oidc re-check every 1h0m0s",
+			"callback=" + b.url + wire.PathOIDCCallback, "oidc re-check on", "every=1h0m0s",
 		} {
 			if !strings.Contains(log, want) {
 				t.Errorf("the start log lacks %q:\n%s", want, log)

@@ -59,7 +59,7 @@ func TestAssembledBroker_OIDCStartLog(t *testing.T) {
 	}{
 		{
 			name:  "device flow only",
-			want:  []string{"provider=oidc", "device_flow=true", "browser_login=false", "login_claim=preferred_username", `"oidc re-check every 1h0m0s"`},
+			want:  []string{"provider=oidc", "device_flow=true", "browser_login=false", "login_claim=preferred_username", `"oidc re-check on"`, "every=1h0m0s"},
 			not:   []string{"callback="},
 			extra: nil,
 		},
@@ -83,7 +83,7 @@ func TestAssembledBroker_OIDCStartLog(t *testing.T) {
 		{
 			name:  "re-check every 15 minutes",
 			extra: map[string]string{broker.EnvOIDCRecheck: "15m"},
-			want:  []string{`"oidc re-check every 15m0s"`},
+			want:  []string{`"oidc re-check on"`, "every=15m0s"},
 		},
 	}
 	for _, tc := range tests {

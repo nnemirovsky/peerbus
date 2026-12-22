@@ -286,7 +286,7 @@ func logOIDC(log *slog.Logger, cfg broker.Config, oidc *identity.OIDC, svc *brok
 	}
 	log.Info("oidc", attrs...)
 	if cfg.OIDCRecheckOn() {
-		log.Info(fmt.Sprintf("oidc re-check every %s", cfg.OIDCRecheck))
+		log.Info("oidc re-check on", "every", cfg.OIDCRecheck)
 	} else {
 		log.Info("oidc re-check off")
 	}
