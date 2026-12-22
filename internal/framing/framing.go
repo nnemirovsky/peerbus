@@ -390,7 +390,9 @@ func EscapeControls(raw []byte) []byte {
 	if bytes.IndexByte(raw, 0x7f) < 0 && bytes.IndexByte(raw, 0xc2) < 0 {
 		return raw
 	}
-	out := make([]byte, 0, len(raw)+16)
+	// append grows the buffer: the escapes make the text at most a few bytes
+	// longer, and no size arithmetic on len(raw) is needed for that.
+	out := make([]byte, 0, len(raw))
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		switch {
