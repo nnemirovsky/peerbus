@@ -40,8 +40,7 @@ func ParseStaticTokens(s string) (map[string]string, error) {
 			return nil, fmt.Errorf("static tokens: entry %d: want login:token", n)
 		}
 		if wire.ValidateLogin(login) != nil {
-			return nil, fmt.Errorf("static tokens: entry %d: the login must match [A-Za-z0-9-]{1,%d}",
-				n, wire.MaxLoginLen)
+			return nil, fmt.Errorf("static tokens: entry %d: the login must match %s", n, wire.LoginRule)
 		}
 		login = wire.NormalizeLogin(login)
 		if len(token) < MinStaticTokenLen {

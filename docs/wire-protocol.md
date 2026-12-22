@@ -76,7 +76,7 @@ the deployment (a TLS reverse proxy or a private network); see
 
 | Thing | Rule |
 | --- | --- |
-| login | `[A-Za-z0-9-]{1,39}`, compared and stored lowercase |
+| login | `[A-Za-z0-9-][A-Za-z0-9._-]{0,38}`, compared and stored lowercase |
 | session name | `[a-z0-9][a-z0-9._-]{0,62}` |
 | peer name | `<login>/<session>` |
 | topic | `[A-Za-z0-9][A-Za-z0-9._+/-]{0,199}`, case-sensitive |
@@ -88,6 +88,11 @@ and deny lists) is lowercased once. A peer name on the wire is canonical: a
 peer name whose login part has an uppercase letter is rejected with
 `invalid_name` wherever it appears, in the payload `from` and `to` and in
 request fields. The broker never rewrites a name inside a payload.
+
+Up to version 0.4.0 a login held no `.` and no `_`. A client or a broker of
+that age takes a peer name with one for invalid: it refuses to send to it, and
+it drops a message from it as `invalid`. Upgrade the broker and every client
+before the first such login joins.
 
 The broadcast address is the string `*`. It is not a topic name.
 

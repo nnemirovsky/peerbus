@@ -40,7 +40,7 @@ func ParseStatic(spec string) (*Static, error) {
 		}
 		login = wire.NormalizeLogin(strings.TrimSpace(login))
 		if wire.ValidateLogin(login) != nil {
-			return nil, fmt.Errorf("static keys: entry %d: the login must match [A-Za-z0-9-]{1,%d}", n, wire.MaxLoginLen)
+			return nil, fmt.Errorf("static keys: entry %d: the login must match %s", n, wire.LoginRule)
 		}
 		key, _, err := parseKeyLine(line)
 		if err != nil {

@@ -376,6 +376,42 @@ func TestParity_BroadcastFanOutSenderExcluded(t *testing.T) {
 	wantBodies(t, "the sender", sendr.Receive(testTimeout))
 }
 
+// TestParity_LoginWithDotAndUnderscore: a login that holds a dot or an
+// underscore sends and receives direct messages on every surface like any
+// other.
+func TestParity_LoginWithDotAndUnderscore(t *testing.T) {
+	const from, to = "alice.smith", "bob_jones"
+	for _, fac := range []factory{
+		apiFactory, cliFactory, cliFollowFactory, ccFactory, genericFactory,
+		webhookFactory, mcpClassicFactory, mcpStatelessFactory,
+	} {
+		t.Run(fac.name, func(t *testing.T) {
+			f := newFixture(t, brokertest.WithLogins(from, to), brokertest.WithWebhooks())
+			sender := apiFactory.start(t, f.b, driverConfig{login: from, session: "one"})
+			d := fac.start(t, f.b, driverConfig{login: to, session: "two"})
+			if err := sender.Direct(to+"/two", text("hello")); err != nil {
+				t.Fatal(err)
+			}
+			got := d.Receive(testTimeout)
+			wantBodies(t, d.Self(), got, "hello")
+			if got[0].From != from+"/one" {
+				t.Errorf("from = %q, want %s/one", got[0].From, from)
+			}
+			if fac.name == webhookFactory.name {
+				return // receives only
+			}
+			if err := d.Direct(from+"/one", text("hello back")); err != nil {
+				t.Fatal(err)
+			}
+			back := sender.Receive(testTimeout)
+			wantBodies(t, sender.Self(), back, "hello back")
+			if back[0].From != to+"/two" {
+				t.Errorf("from = %q, want %s/two", back[0].From, to)
+			}
+		})
+	}
+}
+
 // TestParity_PushWakeNotification: a message for a cc adapter becomes exactly
 // one well-formed notifications/claude/channel push: the framed content and
 // identifier-safe meta. This is the automatable proxy for the push that wakes

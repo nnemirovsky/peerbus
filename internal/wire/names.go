@@ -24,6 +24,10 @@ const (
 	MaxSourceLen    = 64
 )
 
+// LoginRule is the rule of a login, for messages that must not repeat the
+// value they refuse.
+const LoginRule = "[A-Za-z0-9-][A-Za-z0-9._-]{0,38}"
+
 // The character sets hold no whitespace, quotes or angle brackets, so a valid
 // name is safe as a channel meta attribute without escaping.
 
@@ -32,7 +36,7 @@ func isUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 func isAlnum(c byte) bool { return isLower(c) || isUpper(c) || isDigit(c) }
 
-func isLoginChar(c byte) bool   { return isAlnum(c) || c == '-' }
+func isLoginChar(c byte) bool   { return isIDChar(c) }
 func isSessionChar(c byte) bool { return isLower(c) || isDigit(c) || c == '.' || c == '_' || c == '-' }
 func isTopicChar(c byte) bool   { return isIDChar(c) || c == '+' || c == '/' }
 func isIDChar(c byte) bool      { return isAlnum(c) || c == '.' || c == '_' || c == '-' }
@@ -72,12 +76,13 @@ func Echo(s string) string {
 // are compared and stored lowercase.
 func NormalizeLogin(login string) string { return strings.ToLower(login) }
 
-// ValidateLogin checks a login: [A-Za-z0-9-]{1,39}. Uppercase is accepted
-// here because a login is normalised with NormalizeLogin before it is stored;
+// ValidateLogin checks a login against LoginRule. The first character is no dot
+// or underscore, so no login is "." or "..". Uppercase is accepted here because a login is normalised with NormalizeLogin before it is stored;
 // the login part of a peer name must already be lowercase (see SplitPeer).
 func ValidateLogin(login string) error {
-	if len(login) < 1 || len(login) > MaxLoginLen || !all(login, isLoginChar) {
-		return invalid("login", login, "[A-Za-z0-9-]{1,39}")
+	if len(login) < 1 || len(login) > MaxLoginLen || !all(login, isLoginChar) ||
+		login[0] == '.' || login[0] == '_' {
+		return invalid("login", login, LoginRule)
 	}
 	return nil
 }
