@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -383,6 +384,28 @@ func TestRecheck_LostAnswerWithoutRotationIsClearedByTheNext200(t *testing.T) {
 	row := tb.refreshOf(t, "alice")
 	if row.State != store.RefreshNormal || !row.StateAt.IsZero() {
 		t.Errorf("row = %+v, want the normal state", row)
+	}
+	tb.wantKept(t, "alice", token)
+}
+
+// TestRecheck_ANonJSONAnswerKeepsTheLostAnswer: a 200 whose body is no JSON
+// object (a page in front of the issuer) is not the issuer's answer to the
+// token presented, so an unanswered row stays unanswered.
+func TestRecheck_ANonJSONAnswerKeepsTheLostAnswer(t *testing.T) {
+	tb := recheckBroker(t, nil)
+	token := tb.oidcToken(t, "alice")
+	tb.clock.Advance(time.Minute)
+	tb.idp.DropNextAnswer()
+	tb.recheckRefresh(t)
+	before := tb.refreshOf(t, "alice")
+	if before.State != store.RefreshUnanswered {
+		t.Fatalf("state = %q, want unanswered", before.State)
+	}
+	tb.clock.Advance(time.Minute)
+	tb.idp.NextTokenAnswer(http.StatusOK, `<html>sign in</html>`)
+	tb.recheckRefresh(t)
+	if row := tb.refreshOf(t, "alice"); row.State != store.RefreshUnanswered || !row.StateAt.Equal(before.StateAt) || row.ID != before.ID {
+		t.Errorf("row = %+v, want it unanswered as before (%+v)", row, before)
 	}
 	tb.wantKept(t, "alice", token)
 }
@@ -779,6 +802,104 @@ func TestRecheck_FailedWriteAfterARotationFailsClosed(t *testing.T) {
 	again.clock.Advance(time.Minute)
 	again.recheckRefresh(t)
 	again.wantRevoked(t, "alice", token, "issuer_refused", auditBefore)
+}
+
+// TestRecheck_ARoundEndsWithItsContext: a round whose context ends stops
+// before the next row and reports why.
+func TestRecheck_ARoundEndsWithItsContext(t *testing.T) {
+	tb := recheckBroker(t, nil)
+	tb.oidcToken(t, "alice")
+	tb.oidcToken(t, "bob")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := tb.hooked(t)
+	h.after = cancel
+	requests := tb.issuerTokenRequests()
+	tb.clock.Advance(time.Minute)
+	if err := tb.svc.RecheckRefresh(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RecheckRefresh = %v, want the context's end", err)
+	}
+	if got := tb.issuerTokenRequests(); got != requests+1 {
+		t.Errorf("token requests = %d, want the first row's alone (%d)", got-requests, 1)
+	}
+}
+
+// TestRecheck_AFailedStallWriteRevokesNothing: the store fails while the
+// stall of a row is written; the round reports it, nothing is revoked, and
+// the row is still unanswered for the next round.
+func TestRecheck_AFailedStallWriteRevokesNothing(t *testing.T) {
+	tb := recheckBroker(t, nil)
+	token := tb.oidcToken(t, "alice")
+	tb.clock.Advance(time.Minute)
+	tb.idp.DropNextAnswer()
+	tb.recheckRefresh(t)
+	tb.idp.Disable("sub-alice")
+	h := tb.hooked(t)
+	h.after = func() {
+		h.after = nil
+		_ = tb.store.Close()
+	}
+	tb.clock.Advance(time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	if err := tb.svc.RecheckRefresh(ctx); err == nil {
+		t.Fatal("RecheckRefresh did not report the failed write")
+	}
+	again := newTestBroker(t, rebuiltFrom(tb), withOIDC(recheckPolicy), withOAuth(""))
+	again.tokens = tb.tokens
+	again.wantKept(t, "alice", token)
+	if got := again.refreshOf(t, "alice").State; got != store.RefreshUnanswered {
+		t.Errorf("state = %q, want unanswered", got)
+	}
+}
+
+// TestRecheck_AFailedRevocationIsReported: the store fails while a verdict
+// is applied; the round reports it, and the next round revokes.
+func TestRecheck_AFailedRevocationIsReported(t *testing.T) {
+	tb := recheckBroker(t, nil)
+	token := tb.oidcToken(t, "alice")
+	tb.idp.Disable("sub-alice")
+	h := tb.hooked(t)
+	h.after = func() {
+		h.after = nil
+		_ = tb.store.Close()
+	}
+	tb.clock.Advance(time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	if err := tb.svc.RecheckRefresh(ctx); err == nil {
+		t.Fatal("RecheckRefresh did not report the failed revocation")
+	}
+	again := newTestBroker(t, rebuiltFrom(tb), withOIDC(recheckPolicy), withOAuth(""), withOIDCFake(tb.idp))
+	again.tokens = tb.tokens
+	auditBefore := len(again.auditEvents(t))
+	again.clock.Advance(time.Minute)
+	again.recheckRefresh(t)
+	again.wantRevoked(t, "alice", token, "issuer_refused", auditBefore)
+}
+
+// TestRecheck_AnUnsealableRotationFailsClosed: a rotated token that cannot
+// be sealed is not stored, the log says what that costs, and the next round
+// meets the old token's invalid_grant and revokes.
+func TestRecheck_AnUnsealableRotationFailsClosed(t *testing.T) {
+	tb := recheckBroker(t, []oidcfake.Option{oidcfake.WithRefreshRotation()})
+	token := tb.oidcToken(t, "alice")
+	key := tb.svc.oidc.key
+	h := tb.hooked(t)
+	h.after = func() {
+		h.after = nil
+		tb.svc.oidc.key = nil
+	}
+	tb.clock.Advance(time.Minute)
+	tb.recheckRefresh(t)
+	tb.svc.oidc.key = key
+	if !strings.Contains(tb.log.String(), "the rotated refresh token was not sealed") {
+		t.Errorf("the log does not say the rotated token was lost:\n%s", tb.log.String())
+	}
+	auditBefore := len(tb.auditEvents(t))
+	tb.clock.Advance(time.Minute)
+	tb.recheckRefresh(t)
+	tb.wantRevoked(t, "alice", token, "issuer_refused", auditBefore)
 }
 
 // TestRecheck_SkipsWhatItCannotAsk: a row sealed with another key is skipped
