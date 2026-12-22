@@ -5,7 +5,11 @@
 // the logins of a fixed login:token list. The GitHub provider (github.go)
 // signs users in through GitHub's OAuth device flow; a provider that does so
 // also implements DeviceFlow. Policy (policy.go) is the allow and deny rule
-// such a provider applies at login and on every request.
+// such a provider applies at login and on every request. The OIDC provider
+// (oidc.go) signs users in at any OpenID Connect issuer, through the device
+// flow or the authorization code flow (CodeFlow), admits them by claims
+// (OIDCPolicy) and re-checks their accounts with the refresh token it keeps
+// (RefreshChecker).
 //
 // The package holds no storage: the broker keeps identities and token hashes
 // in its store and asks the provider whether an identity is still welcome.
@@ -16,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -24,6 +29,9 @@ import (
 // the store records on the identity rows it creates from the static-token
 // configuration.
 const ProviderStatic = "static"
+
+// ProviderOIDC is the name of the OpenID Connect provider.
+const ProviderOIDC = "oidc"
 
 // The values of Identity.Via: how a login was admitted. A login admitted
 // through an org carries ViaOrg(org).
@@ -34,13 +42,31 @@ const (
 	ViaUser = "user"
 )
 
-// viaOrgPrefix starts the Via of a login admitted through an org.
-const viaOrgPrefix = "org:"
+// The prefixes of the Via of a login admitted through an org, an OIDC group
+// or an OIDC email domain.
+const (
+	viaOrgPrefix    = "org:"
+	viaGroupPrefix  = "group:"
+	viaDomainPrefix = "domain:"
+)
 
 // ErrNotAllowed is returned when the access rules refuse a login: it is
 // denied, or it is neither an allowed user nor admitted through an allowed
 // org, or the static configuration does not name it.
 var ErrNotAllowed = errors.New("identity: login not allowed")
+
+// ErrForeign is returned by a provider's Allowed for an identity that another
+// identity provider issued (another provider, or another issuer of the same
+// provider): the operator changed the configuration, so the identity is
+// refused on every use as "issued under another identity provider", and
+// nothing is revoked. Unlike ErrNotAllowed it does not mean the access rules
+// refuse the login.
+var ErrForeign = errors.New("identity: issued under another identity provider")
+
+// ErrNoRefreshToken is returned at an OIDC login for an issuer that sent no
+// refresh token while the re-check is on: the account could not be checked
+// again. It wraps ErrNotAllowed, and the user is told no more than that.
+var ErrNoRefreshToken = fmt.Errorf("%w: the login cannot be re-checked", ErrNotAllowed)
 
 // ErrUnknownHandle is returned by DeviceFlow.Poll for a handle that was
 // never issued, has expired, was denied by the user, or was already used.
@@ -58,9 +84,14 @@ type Identity struct {
 	// Subject is the login's stable id at the provider. A login that comes
 	// back with another subject belongs to someone else.
 	Subject string
-	// Via records how the login was admitted: ViaStatic, ViaUser or
-	// ViaOrg(org).
+	// Via records how the login was admitted: ViaStatic, ViaUser,
+	// ViaOrg(org), ViaGroup(group) or ViaDomain(domain).
 	Via string
+	// Upstream holds what the provider keeps of the login's session at the
+	// identity provider (the refresh token of an OIDC login). It is nil for
+	// the static and the GitHub provider. It prints as [redacted] and refuses
+	// to marshal; the store never sees it.
+	Upstream *Upstream
 }
 
 // ViaOrg returns the Via of a login admitted through org: "org:<name>".
@@ -74,6 +105,34 @@ func OrgOf(via string) (org string, ok bool) {
 		return "", false
 	}
 	return org, true
+}
+
+// ViaGroup returns the Via of a login admitted through an OIDC group:
+// "group:<name>".
+func ViaGroup(group string) string { return viaGroupPrefix + group }
+
+// GroupOf returns the group a Via names, and false when via does not record
+// an admission through a group.
+func GroupOf(via string) (group string, ok bool) {
+	group, ok = strings.CutPrefix(via, viaGroupPrefix)
+	if !ok || group == "" {
+		return "", false
+	}
+	return group, true
+}
+
+// ViaDomain returns the Via of a login admitted through an email domain:
+// "domain:<name>".
+func ViaDomain(domain string) string { return viaDomainPrefix + domain }
+
+// DomainOf returns the domain a Via names, and false when via does not record
+// an admission through an email domain.
+func DomainOf(via string) (domain string, ok bool) {
+	domain, ok = strings.CutPrefix(via, viaDomainPrefix)
+	if !ok || domain == "" {
+		return "", false
+	}
+	return domain, true
 }
 
 // HashToken returns the lowercase hex SHA-256 of a login token. The broker

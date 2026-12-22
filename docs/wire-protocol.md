@@ -26,6 +26,7 @@ Contents:
 15. [Minimal client checklist](#15-minimal-client-checklist)
 16. [Webhooks](#16-webhooks)
 17. [Remote MCP](#17-remote-mcp)
+18. [OAuth for the remote MCP](#18-oauth-for-the-remote-mcp)
 
 ## 1. Transport
 
@@ -35,14 +36,22 @@ session. There is no WebSocket. The broker listens on `PEERBUS_LISTEN`
 the deployment (a TLS reverse proxy or a private network); see
 [Known limits](#14-known-limits).
 
-- Base path: `/v2`.
+- Base path: `/v2`. Three groups of routes sit outside it and outside the rules
+  below: `POST /mcp` (section 17); with OAuth on (`PEERBUS_PUBLIC_URL` set
+  and the remote MCP on), the OAuth routes and the two `/.well-known/` metadata routes of section 18; and, on an `oidc` broker with its browser login on, the
+  pages `GET /oidc/login` and `GET /oidc/callback` and the page
+  `/oauth/authorize/oidc/go` of section 12. They
+  have their own methods, content types, limits and error shapes. The two
+  operations `auth/browser/start` and `auth/browser/finish` are under `/v2` and
+  follow its rules.
 - Every operation is `POST` with a JSON object as the body and
   `Content-Type: application/json`, and a JSON reply. The exceptions are
   `GET /v2/info` and `GET /v2/stream`.
 - A body must be exactly one JSON object. A member the operation does not
   know is `bad_request`. So is anything after the object.
 - Authentication is `Authorization: Bearer <token>` on every call except
-  `GET /v2/info`, `POST /v2/auth/device/start` and `POST /v2/auth/device/poll`.
+  `GET /v2/info`, `POST /v2/auth/device/start`, `POST /v2/auth/device/poll`,
+  `POST /v2/auth/browser/start` and `POST /v2/auth/browser/finish`.
 - Every authenticated call checks the caller against the access policy
   again. A login that was denied after it logged in is refused on its next
   call.
@@ -57,7 +66,7 @@ the deployment (a TLS reverse proxy or a private network); see
   times when escaped, and 133000 bytes hold the acks of the largest page (500
   entries of the longest log kind, name and seq), which do not grow with the
   payload limit, so a page the broker returned can always be acked. The body
-  of the two `auth/device` calls is limited to 4096 bytes. Over the limit is
+  of the four `auth/device` and `auth/browser` calls is limited to 4096 bytes. Over the limit is
   `too_large`.
 - The check order is: path, method, content type, token, body size, body
   syntax, then the operation. A request to an unknown path is `not_found`
@@ -561,7 +570,11 @@ A failed call answers with an HTTP status and this body:
 ```
 
 `retry_after_seconds` is present on `rate_limited` only; the same number is in
-the `Retry-After` header. A `401` carries `WWW-Authenticate: Bearer`.
+the `Retry-After` header. A `401` carries `WWW-Authenticate: Bearer`. A `401`
+at `/mcp` of a broker with OAuth on (section 18) carries
+`Bearer resource_metadata="<url>", scope="bus"` instead, with
+`, error="invalid_token"` when a token was sent, and the body is this object
+all the same. A facade token (section 18) is `unauthorized` on every `/v2` path.
 The `message` is for people. Match on `code`.
 
 | Code | Status | When |
@@ -571,28 +584,28 @@ The `message` is for people. Match on `code`.
 | `invalid_payload` | 400 | the payload breaks a rule of section 3 |
 | `invalid_signature` | 400 | an `sshsig` signature that is malformed or does not verify over the payload (section 4.2) |
 | `unsupported_sig` | 400 | a signature algorithm other than `hmac-sha256` and `sshsig`, or an `sshsig` blob that is well formed with a key type this broker does not take |
-| `unsupported` | 400 | the device flow on a static-provider broker; logout with a static token |
+| `unsupported` | 400 | the device flow on a broker that has none (static, or an `oidc` issuer without a device endpoint); the browser login on a broker that has none; logout with a static token |
 | `unauthorized` | 401 | a missing, unknown, expired or revoked token, or a token issued under another provider |
 | `forbidden` | 403 | the access policy denies the identity |
 | `sender_mismatch` | 403 | payload `from` is not the caller |
 | `webhooks_disabled` | 403 | `webhook/set` or `webhook/test` on a broker that runs no webhooks (no `PEERBUS_WEBHOOK_ALLOW` or no key), or a `webhook/test` of a webhook the broker's key cannot open (the key changed) |
 | `destination_not_allowed` | 403 | the webhook URL is refused by the broker's allowlist |
 | `signature_required` | 403 | the broker requires a broker-verified ssh signature and the post has none, or its key is not the sender's |
-| `not_allowed` | 403 | the login is not on the allowlist (device flow) |
+| `not_allowed` | 403 | the login is not on the allowlist (device flow, browser login). On an `oidc` broker also a login refused for a missing refresh token, a login claim that is no peer login, or a name another account of the issuer holds: the text is the same fixed one, and the cause is in the broker log |
 | `not_found` | 404 | unknown path |
 | `unknown_session` | 404 | the caller has no session of that name |
 | `unknown_recipient` | 404 | a direct message to a session that does not exist |
 | `unknown_topic` | 404 | no topic of that name |
 | `unknown_message` | 404 | no message of that id that the caller may read |
 | `unknown_webhook` | 404 | the session has no webhook |
-| `unknown_handle` | 404 | an unknown, expired or denied device-flow handle |
+| `unknown_handle` | 404 | an unknown, expired or denied device-flow handle; for `auth/browser/finish` also a wrong one-time code, a wrong verifier, or a handle that was finished already |
 | `method_not_allowed` | 405 | wrong HTTP method; the `Allow` header names the right one |
 | `id_conflict` | 409 | the message id exists with other content |
 | `session_exists` | 409 | `create_only` was set and the session exists |
 | `webhook_active` | 409 | an event stream attaches to a session that pushes to a webhook (section 16) |
 | `too_large` | 413 | a payload or a request body over its limit |
 | `unsupported_media_type` | 415 | a `POST` without `Content-Type: application/json` |
-| `rate_limited` | 429 | the send limit or the device-start limit |
+| `rate_limited` | 429 | the send limit or the sign-in start limit (device and browser) |
 | `internal` | 500 | the broker failed; details are in its log only |
 | `keys_unavailable` | 503 | the broker requires a verified ssh signature and could not look up the sender's keys now; retry later |
 
@@ -608,6 +621,8 @@ session.
 | `GET /v2/info` | no | | broker facts |
 | `POST /v2/auth/device/start` | no | `{}` | device code |
 | `POST /v2/auth/device/poll` | no | `{handle}` | `pending` or a token |
+| `POST /v2/auth/browser/start` | no | `{redirect_uri, state, code_challenge, code_challenge_method}` | `{handle, url, expires_in}` |
+| `POST /v2/auth/browser/finish` | no | `{handle, code, code_verifier}` | `pending` or a token |
 | `POST /v2/auth/whoami` | yes | `{}` | the caller |
 | `POST /v2/auth/logout` | yes | `{}` | `{}` |
 | `POST /v2/session/ensure` | yes | `{session, create_only?}` | the session |
@@ -630,19 +645,41 @@ session.
 | `POST /mcp` | yes | JSON-RPC | the remote MCP, section 17 |
 | `GET /v2/stream?session=NAME` | yes | | event stream, section 10 |
 
+With OAuth on (`PEERBUS_PUBLIC_URL` set and the remote MCP on) the broker also
+serves these routes, which are not `/v2` operations and answer in the OAuth
+shapes of section 18 (`<p>` is the path of the public URL, empty for a root
+mount, section 18.2):
+
+| Path | Auth | Request | Reply |
+| --- | --- | --- | --- |
+| `GET /.well-known/oauth-protected-resource/mcp` | no | | protected resource metadata |
+| `GET /.well-known/oauth-authorization-server<p>` | no | | authorization server metadata |
+| `POST /oauth/register` | no | client metadata (JSON) | `201` client |
+| `GET /oauth/authorize` | no | query | the sign-in page |
+| `POST /oauth/authorize/github`, `/token`, `/cancel` | page cookie | form | `303` |
+| `GET /oauth/authorize/wait`, `/return` | page cookie | query | page |
+| `POST /oauth/token` | client id | form | tokens |
+| `POST /oauth/revoke` | client id | form | `200` |
+
+On an `oidc` broker with the browser login on (`PEERBUS_PUBLIC_URL` set, section
+12) the broker also serves the pages `GET /oidc/login?b=<handle>` (a `302` to
+the issuer) and `GET /oidc/callback` (the result page or an error page), and,
+with OAuth on, `GET /oauth/authorize/oidc/go` (section 18.2).
+
 ### GET /v2/info
 
 ```
 $ curl -s http://broker.example:47821/v2/info
-{"protocol_version":"v2","broker_version":"0.0.0-dev","auth":{"provider":"static","device_flow":false},"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},"signing":{"algorithms":["hmac-sha256","sshsig"],"require_signed":false},"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}
+{"protocol_version":"v2","broker_version":"0.0.0-dev","auth":{"provider":"static","device_flow":false,"browser_login":false},"limits":{"max_message_bytes":262144,"rate_limit":30,"rate_window_seconds":600},"signing":{"algorithms":["hmac-sha256","sshsig"],"require_signed":false},"retention_seconds":2592000,"session_ttl_seconds":2592000,"keepalive_seconds":20}
 ```
 
 | Member | Meaning |
 | --- | --- |
 | `protocol_version` | `v2` |
 | `broker_version` | the broker build |
-| `auth.provider` | `static` or `github` |
-| `auth.device_flow` | `true` when `auth/device/start` works (the `github` provider) |
+| `auth.provider` | `static`, `github` or `oidc` |
+| `auth.device_flow` | `true` when `auth/device/start` works (the `github` provider, and an `oidc` issuer that has a device authorization endpoint) |
+| `auth.browser_login` | `true` when `auth/browser/start` works: an `oidc` broker with `PEERBUS_PUBLIC_URL` set whose issuer does not list `code_challenge_methods_supported` without `S256`. `false` on every other broker. A client that predates the member reads it as absent |
 | `limits.max_message_bytes` | the payload size limit |
 | `limits.rate_limit` | sends per session per log in one window; `0` means no limit |
 | `limits.rate_window_seconds` | the window |
@@ -652,16 +689,48 @@ $ curl -s http://broker.example:47821/v2/info
 | `session_ttl_seconds` | session inactivity limit |
 | `keepalive_seconds` | the stream ping interval |
 
-`info` names no key server and no key. A client takes `require_signed` from
+On an `oidc` broker with a device endpoint and `PEERBUS_PUBLIC_URL` set (recorded
+from a run against a local open-source issuer in a container, the broker on
+`127.0.0.1`), the `auth` member is
+
+```
+{"provider":"oidc","device_flow":true,"browser_login":true}
+```
+
+and the other operations of that run answer:
+
+```
+$ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:47991/v2/auth/whoami
+{"login":"alice","provider":"oidc","via":"group:eng","token":{"created_at":"2026-12-22T09:15:00.000000000Z","expires_at":null}}
+$ curl -s -X POST -H 'Content-Type: application/json' -d '{"redirect_uri":"http://127.0.0.1:51234/callback","state":"<state>","code_challenge":"<challenge>","code_challenge_method":"S256"}' http://127.0.0.1:47991/v2/auth/browser/start
+{"handle":"<opaque>","url":"http://127.0.0.1:47991/oidc/login?b=<handle>","expires_in":600}
+$ curl -s -X POST -H 'Content-Type: application/json' -d '{"handle":"<handle>","code":"pbbc_<code>","code_verifier":"<verifier>"}' http://127.0.0.1:47991/v2/auth/browser/finish
+{"error":{"code":"unknown_handle","message":"unknown handle or code: it was never issued, has expired, was refused or was used already"}}
+```
+
+(the last with a handle that was never issued: HTTP 404). In the same run the
+browser followed `GET /oidc/login?b=<handle>` (`302`, with the cookie
+`peerbus_oidc_<id>` set for `Path=/oidc/`, `Max-Age=600`, `HttpOnly`,
+`SameSite=Lax`) to the issuer's authorization endpoint with
+`response_type=code`, `client_id`, `redirect_uri=<public URL>/oidc/callback`,
+`scope=openid profile email offline_access`, `state`, `nonce`,
+`code_challenge`, `code_challenge_method=S256` and `prompt=consent`, and came
+back to `GET /oidc/callback?state=<state>&session_state=<issuer's>&iss=<issuer>&code=<code>`.
+The result page then sent it to `http://127.0.0.1:<port>/callback?code=pbbc_<code>&state=<the client's state>`.
+
+`info` names no key server, no key and no issuer. A client takes `require_signed` from
 `signing` and nothing else, and only to tell its user. In particular the
 client's choice to look up GitHub keys never comes from `info` after login
 ([section 6](#6-trust-tiers)).
 
 ### POST /v2/auth/device/start
 
-Only on a `github` broker (`unsupported` otherwise). The broker starts the
-GitHub device flow and keeps the device code. The client shows the code and
-polls.
+Only on a broker with a device flow: `github`, or `oidc` with an issuer that
+has a `device_authorization_endpoint` (`unsupported` otherwise). The broker
+starts the provider's device flow (RFC 8628) and keeps the device code. The
+client shows the code and polls. On an `oidc` broker the reply has the same
+members, `verification_uri` is the issuer's, and `verification_uri_complete` is
+never used.
 
 Request `{}`. Reply:
 
@@ -693,6 +762,86 @@ in that case.) Errors:
 `unknown_handle` (also after expiry or denial). Poll at least `interval`
 seconds apart.
 
+### POST /v2/auth/browser/start
+
+Only on a broker whose `info` says `auth.browser_login` (`unsupported`
+otherwise). It needs no token. The client listens on a loopback address,
+starts the login with it and a PKCE challenge it made, and shows the user the
+address to open in a browser. The login is the authorization code flow of the
+`oidc` provider (section 12), and the token reaches the client only by the
+loopback redirect plus the finish call below.
+
+```json
+{"redirect_uri":"http://127.0.0.1:51234/callback","state":"<24 random bytes, base64url>","code_challenge":"<S256 of the verifier, 43 characters>","code_challenge_method":"S256"}
+```
+
+- `redirect_uri`: an `http` URL whose host is `127.0.0.1`, `[::1]` or
+  `localhost`, with an explicit valid port, no query, fragment or user info,
+  printable ASCII, at most 256 bytes.
+- `state`: 16 to 256 characters of `[A-Za-z0-9-._~]`. The broker returns it
+  unchanged on the loopback redirect.
+- `code_challenge`: 43 to 128 characters of `[A-Za-z0-9-._~]`, the S256
+  challenge of a verifier the client keeps. `code_challenge_method` is `S256`
+  and nothing else.
+
+Reply:
+
+```json
+{"handle":"<opaque>","url":"https://broker.example/oidc/login?b=<handle>","expires_in":600}
+```
+
+The user opens `url`. The broker sends the browser to the issuer, takes the
+callback, applies the access policy and then sends the browser to the
+`redirect_uri` with a one-time code (below). The client calls
+`auth/browser/finish` with it. Errors: `unsupported`, `bad_request` (a
+`redirect_uri`, `state` or challenge that breaks a rule above) and
+`rate_limited` (past the 30 starts a minute that this shares with
+`auth/device/start`, or with 1000 logins waiting).
+
+What the browser is sent to, at the end of the sign-in. The broker sends it
+automatically only to the `redirect_uri` the client named, by the meta refresh
+of its result page, and with a link (and the address in a read-only field, for
+a browser on another machine, which hands it to `peerbus login --paste` on the
+client's machine):
+
+```
+http://127.0.0.1:51234/callback?code=pbbc_<43 characters>&state=<the client's state>
+http://127.0.0.1:51234/callback?error=access_denied&state=<the client's state>
+http://127.0.0.1:51234/callback?error=temporarily_unavailable&state=<the client's state>
+```
+
+The first is a signed-in user. `access_denied` is a refusal by the access
+policy, or a sign-in cancelled at the issuer, and `temporarily_unavailable`
+any other failure (the issuer's `error_description` is never shown or
+forwarded). The code is `pbbc_` and 32 random bytes in base64url, valid once.
+
+### POST /v2/auth/browser/finish
+
+It needs no token. Request, from the loopback redirect and the verifier of the
+challenge:
+
+```json
+{"handle":"<handle>","code":"pbbc_<43 characters>","code_verifier":"<the verifier>"}
+```
+
+The reply has the shape of `auth/device/poll`: `{"status":"pending"}` while the
+user has not finished at the issuer, and after the sign-in
+
+```json
+{"status":"ok","token":"pbt_<43 characters>","login":"alice","expires_at":"2026-12-22T12:00:00Z"}
+```
+
+(`expires_at` only when the token expires). The broker records the login, its
+stored refresh token and the token in one transaction only at this call, so a
+sign-in that is never finished leaves nothing behind. Errors: `not_allowed`
+(the issuer's account is refused, or the name is held by another account of the
+issuer) and `unknown_handle`. A wrong code is `unknown_handle` and changes
+nothing: the code cannot be guessed. A right code with a verifier that does not
+match the challenge is `unknown_handle` too, and the broker drops the
+login: whoever has the code is not the client that started it. A handle is
+good for 10 minutes to sign in and 5 more to finish (at most 15 after the
+start), and is spent by a finish.
+
 ### POST /v2/auth/whoami
 
 ```
@@ -700,7 +849,8 @@ $ curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' 
 {"login":"alice","provider":"static","via":"static","token":{"created_at":"2026-11-27T11:17:44.438081433Z","expires_at":null}}
 ```
 
-`via` is `static`, `user`, or `org:<name>`: how the login was admitted.
+`via` is `static`, `user`, `org:<name>`, `group:<name>` or `domain:<name>`: how
+the login was admitted (the last two on an `oidc` broker).
 `token.expires_at` is `null` when the token never expires.
 
 ### POST /v2/auth/logout
@@ -1135,7 +1285,9 @@ The payload text in `data:` is cut here for the page.
 
 ## 12. Identity and tokens
 
-A broker runs exactly one identity provider.
+A broker runs exactly one identity provider: `PEERBUS_STATIC_TOKENS` selects
+`static`, `PEERBUS_GITHUB_CLIENT_ID` selects `github` and `PEERBUS_OIDC_ISSUER`
+selects `oidc`. More than one, or none, is a fatal configuration error.
 
 **static.** `PEERBUS_STATIC_TOKENS=alice:<token>,bob:<token>`. Each token has
 at least 32 characters. The list is authoritative at every start: configured
@@ -1152,7 +1304,7 @@ and numeric id (`GET /user`) and, for each allowed org, the membership
 Then it discards the GitHub token and issues its own. A GitHub token never
 reaches a client and is not stored.
 
-**Policy**, checked at login, on every request and on every stream
+**Policy of the `github` provider**, checked at login, on every request and on every stream
 keep-alive:
 
 1. a login in `PEERBUS_GITHUB_DENIED_USERS` is refused;
@@ -1162,7 +1314,7 @@ keep-alive:
 
 At least one allowed user or org is required.
 
-**Re-check.** With `PEERBUS_GITHUB_ORG_TOKEN` the broker asks, every
+**Re-check of the `github` provider.** With `PEERBUS_GITHUB_ORG_TOKEN` the broker asks, every
 `PEERBUS_GITHUB_RECHECK` (default 1h), `GET /orgs/{org}/members/{login}` for
 each login admitted through an org. A `404` for every allowed org revokes all
 tokens of the login. Any other answer changes nothing and logs a warning.
@@ -1177,14 +1329,148 @@ they are for a renamed account whose name nobody took (audit reason
 nothing and logs a warning. The account that holds the name now gets the
 login when it logs in (it changes hands, see below).
 
+**oidc.** An OpenID Connect issuer (`PEERBUS_OIDC_ISSUER`, with
+`PEERBUS_OIDC_CLIENT_ID` and, for a confidential client,
+`PEERBUS_OIDC_CLIENT_SECRET`). The operator's guide is
+[`integrations/oidc.md`](integrations/oidc.md). The broker follows OpenID
+Connect Core 1.0 and Discovery 1.0, RFC 6749, 7636, 8252, 8628 and 9207.
+
+- **Discovery.** At start the broker reads `<issuer>/.well-known/openid-configuration`
+  (the issuer with one trailing `/` dropped), within 30 s, retrying a
+  transport error or a `5xx` with a doubling pause. The document's `issuer`
+  must equal the configured one byte for byte, and `authorization_endpoint`,
+  `token_endpoint`, `jwks_uri`, `response_types_supported` (with `code`),
+  `subject_types_supported` and a signing algorithm of the allowlist must be
+  there. Every endpoint is an absolute `https` URL (`http` on a loopback host
+  only for a loopback issuer). The document is kept for the life of the
+  broker: a changed endpoint needs a restart. A document that cannot be used
+  is a configuration error (exit 2) and so is an issuer with no login path (no
+  device endpoint and no browser login); an issuer that cannot be reached is
+  exit 1.
+- **ID tokens.** An ID token is accepted only with the algorithm `RS256`,
+  `ES256` or `EdDSA` (RSA keys of at least 2048 bits, P-256, Ed25519), never
+  `none` or an `HS*`, and only after: the signature verifies with the key of
+  its `kid` in the issuer's JWKS; `iss` equals the issuer; `aud` holds the
+  client id and no other member, and `azp`, when present, equals it; `exp`,
+  `iat` and `nbf` hold within 60 s of skew (a token at login must also be
+  younger than 10 minutes); `sub` is a string of at most 255 bytes; and, in
+  the code flow, `nonce` equals the one the broker sent. The JWKS is kept by
+  its `Cache-Control` (5 minutes to 24 hours, 1 hour without it) and fetched
+  again for an unknown `kid` at most once a minute, so a rotation of the
+  issuer's keys is followed at the first token signed with the new key.
+- **The device flow** is RFC 8628 against the issuer's
+  `device_authorization_endpoint`, with the broker's own `interval` and
+  `slow_down` handling, as for GitHub. A granted `auth/device/poll` validates
+  the ID token the issuer returned, reads the claims it lacks from the
+  `userinfo_endpoint` (`email` and `email_verified` together when the ID token
+  has neither, `email_verified` alone only for the same address), and applies
+  the policy.
+- **The code flow with PKCE (the browser login).** On when
+  `PEERBUS_PUBLIC_URL` is set and the issuer does not list
+  `code_challenge_methods_supported` without `S256`. The operator registers
+  `<PEERBUS_PUBLIC_URL>/oidc/callback` at the issuer. Two things start it:
+  `auth/browser/start` (the CLI, through `GET /oidc/login?b=<handle>`) and the
+  authorize page of section 18 (an MCP host, through its link
+  `GET /oauth/authorize/oidc/go?p=<id>`).
+  Both end on `GET /oidc/callback`. The broker's request to the issuer
+  carries `state` (`<id>.<secret>`), `nonce`, an S256 challenge of its own
+  verifier, `scope` and the parameters of `PEERBUS_OIDC_AUTH_PARAMS`, and no
+  `response_mode`. The cookie `peerbus_oidc_<id>` (`HttpOnly`,
+  `SameSite=Lax`, `Path=<p>/oidc/`, `Max-Age=600`, plus `Secure` for an
+  `https` public URL) binds the sign-in to its browser: `Lax` and not
+  `Strict`, because the callback is a top-level navigation from the issuer. A
+  callback without the cookie, with a wrong `state`, or that is repeated is an
+  error page and changes nothing. A sign-in lives 10 minutes and serves one
+  callback. `iss` is required when the document says
+  `authorization_response_iss_parameter_supported`, and must equal the issuer
+  whenever it is present (RFC 9207). The issuer's `error_description` and
+  `error_uri` are never shown or logged. These pages carry `Cache-Control:
+  no-store` and the page headers of section 18.5.
+- **The subject.** The account is the issuer and `sub`: the identity's
+  subject is `<issuer>#<sub>` and its provider `oidc`. Another `sub` is
+  another account.
+- **The login claim.** The login is the claim `PEERBUS_OIDC_LOGIN_CLAIM`
+  (default `preferred_username`; `email-local` takes the local part of a
+  verified `email` of the one allowed domain), lowercased, and it must pass the
+  login rule as it is. It is never rewritten: a claim that fails refuses the
+  login (`not_allowed`).
+- **The policy.** In this order: the pinned claims
+  (`PEERBUS_OIDC_REQUIRED_CLAIMS`, `claim=value`) hold; a login in
+  `PEERBUS_OIDC_DENIED_USERS` is refused; one in `PEERBUS_OIDC_ALLOWED_USERS`
+  is admitted (`via: "user"`); the first group of `PEERBUS_OIDC_ALLOWED_GROUPS`
+  that the groups claim (`PEERBUS_OIDC_GROUPS_CLAIM`, default `groups`) holds
+  is admitted (`via: "group:<name>"`); the first domain of
+  `PEERBUS_OIDC_ALLOWED_DOMAINS` that equals the domain of an `email` with
+  `email_verified` `true` is admitted (`via: "domain:<name>"`). At least one
+  user, group or domain is required. On every request and stream keep-alive
+  the policy asks nobody: a denied login is refused, and the `via` must still
+  be allowed. A denial lifts with the list and revokes nothing.
+- **Pins.** A pinned claim must be a string equal to its value at every
+  admission and re-check. It is how an operator of a multi-tenant issuer
+  closes domain admission to one tenant.
+- **The stored refresh token.** With the re-check on (the default), a login
+  needs a refresh token from the issuer (the `offline_access` scope, or the
+  issuer's own parameter in `PEERBUS_OIDC_AUTH_PARAMS`), or it is refused
+  (`not_allowed`, the cause in the broker log). The broker seals the token
+  with AES-256-GCM under `PEERBUS_OIDC_KEY` (bound to a generation id, the
+  provider and the subject), and stores it with the login in the transaction
+  that records the login. It is deleted with a hand-over, with a revocation,
+  and when the login has no live token, grant or unused code. The plain token
+  never reaches a client, a log, an audit row or an error.
+- **The re-check.** Every `PEERBUS_OIDC_RECHECK` (default `1h`) the broker
+  refreshes each stored token, one login at a time, holding nothing. It revokes
+  the login's tokens and facade grants (and an owned webhook stops) only on a
+  definitive answer, audited with the reason: `issuer_refused` (`invalid_grant`),
+  `account_changed` (another `sub`, or the login claim naming another login,
+  which also releases the name), `policy_denied` (a pinned claim present with
+  another value, or the present claims admit through no allowed user, group or
+  domain). A confirmed account gets its new `via` and the rotated refresh token
+  (the rotated token of every `200` is stored, unless the verdict revokes). An
+  absent claim, an ID token that fails validation, a network error, `429`,
+  `5xx`, `invalid_client` and every other answer decide nothing: the broker
+  logs and revokes nothing. Each verdict applies only to the account (provider
+  and subject) and the refresh generation it was taken about, so a login in
+  between is never hit by an older verdict. A refresh request that was sent in
+  full and got no answer marks the login (one that failed before it was sent,
+  a name that does not resolve or a refused connection, does not): an `invalid_grant` after that (the lost answer may
+  have rotated the token) stalls it instead of revoking, the issuer is not asked
+  again, and 24 hours later its tokens and grants end with `recheck_stalled`
+  (the name is not released) unless it logged in again.
+  `PEERBUS_OIDC_RECHECK=off` stores nothing and requires `PEERBUS_TOKEN_TTL`.
+- **A name held by another account.** A login whose name is held by another
+  account of the same issuer is refused (`not_allowed`): it never takes the
+  name over, because an issuer's username claim need not be unique and may be
+  editable. The name is released by `peerbus token revoke --login` or by an
+  `account_changed` re-check, and the next login of another account then
+  changes hands as below. A holder of another provider or another issuer is
+  handed over as always (the operator changed it).
+- **Another issuer.** An identity of another issuer than the broker runs now is
+  `unauthorized` on every `/v2` and `/mcp` use ("issued under another
+  identity provider: log in again"), nothing is revoked, and its webhooks are
+  inactive with the reason `other_issuer`, never disabled. Running the first
+  issuer again brings them back.
+- **Keys.** `PEERBUS_STATIC_KEYS` is accepted and is the source of the
+  broker's own `sig_check`. A client never takes keys from the broker: with
+  the provider `oidc` it uses its pins only.
+
+**Facade grants.** With OAuth on (section 18) a sign-in on the authorize page
+records the login as above, and the tokens an MCP host gets from it belong to
+a grant of that account. The grant ends with the client's revocation, with the
+`logout` of the login token it was pasted from, with `peerbus token revoke`,
+with the re-check and with a hand-over, and it is refused (and works again
+later) while the policy denies the login or the broker runs another provider
+or, for an `oidc` broker, another issuer.
+
 **Tokens.** `pbt_` followed by 32 random bytes in base64url. The broker stores
 only the SHA-256 hex of a token. Login tokens do not expire unless
 `PEERBUS_TOKEN_TTL` is set. They end by `auth/logout`, by the operator
-command `peerbus token revoke`, by the denied list, and by the re-check.
+command `peerbus token revoke`, by the denied list, and by the re-check (the GitHub one, or the OIDC one).
 
 A token issued while another provider was configured is `unauthorized`.
 When a login is admitted again under a new provider, or under a changed
-GitHub account id, it **changes hands**: its tokens, its sessions with their
+GitHub account id, it **changes hands** (on an `oidc` broker only from a
+provider or an issuer that is not the current one, or after the name was
+released, see above): its tokens, its sessions with their
 cursors and inboxes, and the old identity row are deleted, so a new holder of
 a login name never sees what the former one had.
 
@@ -1209,7 +1495,10 @@ Configurable (environment of the broker):
 | `PEERBUS_RATE_WINDOW` | `10m` | the window; the bucket refills evenly over it |
 | `PEERBUS_RETENTION` | `720h` | message age limit and topic inactivity limit |
 | `PEERBUS_SESSION_TTL` | `720h` | session inactivity limit |
-| `PEERBUS_TOKEN_TTL` | `0` | lifetime of a login token; `0` is no expiry |
+| `PEERBUS_TOKEN_TTL` | `0` | lifetime of a login token; `0` is no expiry. A facade grant is never valid longer than this after its creation |
+| `PEERBUS_PUBLIC_URL` | unset | the issuer of the OAuth facade, section 18.1 |
+| `PEERBUS_OAUTH_CIMD` | `on` | URL client ids of the OAuth facade, section 18.1 |
+| `PEERBUS_OIDC_*` | | the `oidc` provider, section 12 and [`integrations/oidc.md`](integrations/oidc.md) |
 
 Fixed (constants in the broker):
 
@@ -1217,16 +1506,23 @@ Fixed (constants in the broker):
 | --- | --- |
 | request header | must arrive within 10 s |
 | request body | within 30 s plus 30 s per MiB of its `Content-Length`; otherwise `bad_request` and the connection is closed |
-| body of the two `auth/device` calls | 4096 bytes |
+| body of the four `auth/device` and `auth/browser` calls | 4096 bytes |
 | reply | must be taken within 30 s plus 30 s per MiB of the reply; otherwise the connection is dropped |
 | event of a stream | must be taken within 30 s plus 30 s per MiB of the event; otherwise the stream is closed |
 | idle keep-alive connection | closed after 2 minutes |
 | page of unread records (a `pull` reply, one backlog query of a stream) | 500 records and 1 MiB of payload and signature bytes, at least one record |
-| device-flow starts | 30 per minute for the whole broker |
+| sign-in starts (`auth/device/start`, `auth/browser/start`, the authorize page's GitHub start) | 30 per minute for the whole broker |
+| sign-ins started at an OIDC issuer (`/oidc/login`, `/oauth/authorize/oidc/go`) | 60 per minute for the whole broker, and 1000 live (10 minutes each) |
+| pending browser logins | 1000 live (10 minutes to sign in, 5 more to finish, at most 15 from the start) |
+| refetch of the issuer's JWKS for an unknown `kid` | once a minute for the whole broker |
+| one request of the broker to an OIDC issuer | 15 s (a code exchange or a device poll 30 s in all, with the userinfo call) |
+| replies of an OIDC issuer | discovery 64 KiB, JWKS 256 KiB and 100 keys, a token or userinfo answer 64 KiB, an ID token 16 KiB, a refresh token 8 KiB |
+| OIDC re-check | one refresh per stored login per interval, one login at a time; a stalled login ends after 24 hours |
 | `webhook/set`, `webhook/test` | 10 each per login per hour |
 | one webhook POST | 10 s, of which at most 4 KiB of the answer is read |
 | webhook disable rule | 20 consecutive failures spanning at least 1 hour, or one `410` |
 | remote MCP request | `6 * max_message_bytes + 65536 + 177491` bytes (a `send` body and the largest `ack` token); a batch of at most 32 members and 4 MiB of replies |
+| OAuth facade | its rate limits, caps, lifetimes and body sizes, section 18.9 |
 
 A client that builds its own HTTP transport keeps its idle timeout under 2
 minutes, so that it closes an idle connection before the broker does.
@@ -1304,6 +1600,34 @@ minutes, so that it closes an idle connection before the broker does.
   `key_fp` are the broker's claim and decide nothing on a receiver.
 - **No topic access control.** Any accepted identity can read and post to any
   topic.
+- **The OIDC provider reads its issuer's document once.** The discovery document
+  is fetched at start, so a changed endpoint needs a restart. Only the JWKS is
+  refreshed. The device-start and browser-start limit (30 a minute) is
+  whole-broker, as above.
+- **One refresh token per login.** A second login of the same account replaces
+  the stored token with the latest login's. A login with the re-check off or
+  from before it was turned on stores none and is not re-checked: its token
+  lifetime (`PEERBUS_TOKEN_TTL`) is the only bound.
+- **Distributed claims are not followed.** A groups claim that the issuer
+  gives only as a reference (`_claim_names`, a user with very many groups)
+  counts as absent. `email-local` takes one allowed domain only.
+- **The re-check keeps the issuer's offline session alive** while the login has a
+  live token, grant or unused code. A rotated `PEERBUS_OIDC_KEY` stops the
+  re-check of the stored logins until they log in again, and revokes nothing.
+- **A refresh answer lost on the way back stalls a login.** On an issuer that
+  rotates refresh tokens, a timeout after the request was sent leaves the
+  broker with a token the issuer may have spent. The login keeps its access,
+  unchecked by the issuer, for up to 24 hours and then its tokens and grants end
+  (`recheck_stalled`) unless it logged in again.
+- **A name conflict between two accounts of an issuer needs the operator.** The
+  newcomer is refused until `peerbus token revoke --login` releases the name (or
+  a re-check finds that the issuer renamed the holder).
+- **A webhook of a login of a previous issuer is inactive** (`other_issuer`)
+  until the broker runs that issuer again.
+- **The device-code phishing limit of GitHub applies** to the issuer's device
+  flow: a user who types a code that someone else started gives that person a
+  login. The browser login ends on the user's own loopback and a code useless
+  without the verifier the client holds.
 - **A webhook blocks on a record its receiver refuses for good.** Delivery is
   in order, one POST at a time: a record answered with a permanent `4xx` holds
   back the later records of the session until the disable rule stops the
@@ -1322,9 +1646,11 @@ A client that sends and receives:
 1. `GET /v2/info`. Check `protocol_version` is `v2`. Keep `max_message_bytes`
    and `keepalive_seconds`.
 2. Get a token. On a `static` broker, the operator gives you one. On a
-   `github` broker call `auth/device/start`, show `user_code` and
-   `verification_uri`, and poll `auth/device/poll` until `status` is `ok`.
-   Store the token. Do not send it to any other address.
+   `github` broker (or an `oidc` one whose `info` says `auth.device_flow`)
+   call `auth/device/start`, show `user_code` and
+   `verification_uri`, and poll `auth/device/poll` until `status` is `ok`. On
+   an `oidc` broker that says `auth.browser_login` and not `device_flow`, use
+   `auth/browser/start` and `auth/browser/finish`. Store the token. Do not send it to any other address.
 3. `POST /v2/session/ensure` with your session name. Your peer name is
    `<login>/<session>` with the login from `auth/whoami`, lowercase.
 4. `POST /v2/subscribe` to each topic you want. Omit `from` to replay a new
@@ -1418,7 +1744,7 @@ that runs no webhooks too. `WebhookInfo`:
 | `url` | the URL with its query replaced by `?…` and its path cut after the first two segments, followed by `/…` (receivers often keep a token in the path) |
 | `format`, `header`, `prefix`, `encoding` | as set; the last three only for `github` |
 | `state` | `active`, `failing` (recent deliveries failed, still retried), `disabled` (the broker stopped), or `inactive` |
-| `inactive_reason` | for `inactive`: `webhooks_off` (the broker runs no webhooks now), `key` (its key cannot open the webhook) or `destination` (its allowlist now refuses the URL) |
+| `inactive_reason` | for `inactive`: `webhooks_off` (the broker runs no webhooks now), `key` (its key cannot open the webhook), `destination` (its allowlist now refuses the URL), `other_issuer` (the webhook's owner is an identity of an OIDC issuer other than the one the broker runs now, section 12; an identity of another provider is not one) or `oauth_off` (the webhook was set through an OAuth facade token and OAuth is off now, section 18.7) |
 | `failures`, `last_ok_at`, `last_error` | consecutive failures, the last success, the classified last error |
 | `disabled_at`, `disabled_reason` | when and why it was disabled |
 
@@ -1553,8 +1879,9 @@ tier (section 6).
   span at least an hour it is disabled with the classified reason. Messages
   stay in the log. `webhook/set` again re-enables.
 - **A webhook stops when the token that set it stops working.** It is bound to
-  that token: a revoked or expired token, or a login the policy no longer
-  serves, disables it (`token no longer works`; set it again). A broker
+  that token (one set through an OAuth access token at `/mcp` is bound to its
+  grant, section 18.7): a revoked or expired token, or a login the policy no
+  longer serves, disables it (`token no longer works`; set it again). A broker
   restart, a hand-over of the login and a deleted session never deliver to
   a webhook of the former holder.
 - A rewind (`subscribe` with `from`) resets delivery: the rest of the page is
@@ -1618,8 +1945,27 @@ the path is `not_found`).
   that says to send it again. A member in the stateless shape (below) is
   answered in that shape, without the header check, and the batch is `200`.
 - **Auth.** `Authorization: Bearer <token>` on every request, the token of
-  `peerbus login` or a static token, checked before the body is read
-  (`401` with `WWW-Authenticate: Bearer`, `403` for `forbidden`). An `Origin`
+  `peerbus login`, a static token or, when OAuth is on (section 18), an access
+  token a host got from the broker's authorize page, checked before the body is
+  read (`401` with `WWW-Authenticate: Bearer`, or with the OAuth challenge of
+  section 18.3 when OAuth is on, `403` for `forbidden`). Each tool call checks
+  it again under its hold (below), and every change of state a tool call
+  makes runs under that hold. When the first hold of a request refuses the
+  caller (the token expired or was revoked while the body was read, the login
+  changed hands, the policy denies it), nothing has changed yet and the whole
+  request gets the same `401` or `403`, not a JSON-RPC reply with a tool
+  error, so a host that refreshes on a `401` does so and sends the request
+  again, which repeats nothing. When a hold refuses the caller after one was
+  granted (a later member of a batch), a member before it may have changed
+  state, and sending the batch again would repeat it (a `bus_subscribe` with
+  `from` placed again at a later head skips what arrived meanwhile): the batch
+  is a `200`, the members that ran keep their replies, and the refused member
+  and each later `tools/call` that reaches the bus are an in-band tool error
+  (`isError`, the text starting with `unauthorized` or `forbidden`) that ran
+  nothing; a later `ping`, `tools/list` or `initialize` is answered as usual,
+  and a malformed call keeps its own validation error. The host's
+  next request meets the check before the body and gets the `401` or `403`.
+  `/v2` refuses a facade token. An `Origin`
   header is refused (`403`) unless it is listed in `PEERBUS_MCP_ALLOWED_ORIGINS`
   (a client that is no browser sends none), which keeps a web page from reaching
   a broker through DNS rebinding. The endpoint answers no CORS preflight and
@@ -1627,7 +1973,8 @@ the path is `not_found`).
   from a listed `Origin`: the list is for clients outside a browser that send
   an `Origin` header.
 - **Session.** The header `X-Peerbus-Session: <name>` or the query parameter
-  `?session=<name>` (the header wins). The session is created by the first tool
+  `?session=<name>` (the header wins). A host that signs in by OAuth must use
+  the header: its resource is `<public URL>/mcp` with no query (section 18.3). The session is created by the first tool
   call that needs it. A tool call without one gets an in-band tool error that
   says how to set it; `initialize`, `server/discover` and `tools/list` work
   without one.
@@ -1697,3 +2044,634 @@ the path is `not_found`).
 - **Holds.** Each tool call takes the caller's hold for its own store work and
   releases it; the test delivery of `bus_webhook_test` is POSTed after the
   release. Nothing in the remote MCP calls GitHub.
+
+## 18. OAuth for the remote MCP
+
+An MCP host that signs in by itself (Claude Code, the MCP SDKs) cannot use a
+bearer token that someone pasted into its config. With OAuth on, the broker is
+the authorization server of its own remote MCP. A host finds it from a `401`
+at `/mcp`, registers, sends the user to the broker's authorize page and gets
+tokens for `/mcp`. The sign-in behind the page is the identity provider the
+broker already runs: the GitHub device flow, the sign-in at the issuer of an
+`oidc` broker, or a pasted peerbus login token.
+Everything in this section is outside the rules of section 1: the routes are
+not under `/v2`, take form or JSON bodies, and answer errors in the OAuth
+shapes below, not the error object of section 7.
+
+The broker follows the MCP authorization specifications of
+[2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+and
+[2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization),
+which it serves side by side at `/mcp`, and these RFCs: 6749 and 6750 (OAuth,
+bearer tokens), 7009 (revocation), 7591 (dynamic client registration), 7636
+(PKCE), 8252 section 7.3 (loopback redirects), 8414 (server metadata), 8707
+(resource indicators), 9207 (the `iss` parameter), 9700 (security best
+practice) and 9728 (protected resource metadata), plus the OAuth Client ID
+Metadata Document draft. Clients are public clients and PKCE `S256` is the
+only method.
+
+### 18.1 Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PEERBUS_PUBLIC_URL` | unset | the broker's external base URL. An absolute `https` URL, or `http` with a loopback host (`127.0.0.1`, `[::1]`, `localhost`) for development, with no query, fragment or user info. A path (a proxy that mounts the broker under a prefix) has plain segments: none empty, `.` or `..`, and no space, control or non-ASCII byte, `%` or `;` (a cookie path cannot hold one). A trailing slash is dropped, scheme and host are lowercased and a default port is dropped. Anything else is fatal at start. It is the OAuth **issuer** and `<it>/mcp` is the **resource** |
+| `PEERBUS_OAUTH_CIMD` | `on` | `1`/`true`/`on` or `0`/`false`/`off` in any case, anything else is fatal. `off` refuses URL client ids and advertises `client_id_metadata_document_supported: false` |
+
+On an `oidc` broker the same variable also turns on the browser login (section
+12): the callback to register at the issuer is `<PEERBUS_PUBLIC_URL>/oidc/callback`.
+
+OAuth is on when `PEERBUS_PUBLIC_URL` is set and the remote MCP is on. There
+is no other switch. With the public URL set and `PEERBUS_MCP=off` the broker
+starts with OAuth off and says why. `serve` logs `oauth on` with the issuer, or
+`oauth off` with the reason. With OAuth off, every route below is `not_found`
+and the broker refuses every facade token.
+
+The broker never builds a URL from `Host` or `X-Forwarded-*`: a client controls
+those, and neither the issuer nor the audience may move with them. The issuer
+is stable. A 2026-07-28 client keys its credentials by it, so a changed
+`PEERBUS_PUBLIC_URL` means every client signs in again, and the grants of the
+old resource are refused (section 18.8).
+
+`GET /v2/info` does not change.
+
+### 18.2 Routes
+
+`<P>` is the public URL and `<p>` its path (empty for a root mount). The
+broker sees request paths without a proxy's prefix, so its routes are the
+paths below without `<p>`, except the two well-known routes that sit on the
+host root.
+
+| Route (broker side) | Method | Auth | Body | Answer |
+| --- | --- | --- | --- | --- |
+| `/.well-known/oauth-protected-resource/mcp` | GET | no | | protected resource metadata |
+| `/.well-known/oauth-protected-resource<p>/mcp`, only when `<p>` is not empty | GET | no | | the same, at the RFC 9728 path form on the host root |
+| `/.well-known/oauth-authorization-server<p>` | GET | no | | authorization server metadata, at the RFC 8414 form for the issuer, on the host root |
+| `/oauth/register` | POST | no | JSON, 16 KiB | `201` client |
+| `/oauth/authorize` | GET | no | query | HTML, or `302` to a loopback client with an error |
+| `/oauth/authorize/github` | POST | cookie and CSRF field | form, 8 KiB | `303` to `/oauth/authorize/wait` |
+| `/oauth/authorize/token` | POST | cookie and CSRF field | form | `303` to `/oauth/authorize/wait` |
+| `/oauth/authorize/oidc/go`, only on an `oidc` broker with the browser login | GET | cookie (`Sec-Fetch-Site: cross-site` refused) | query `p` | `302` to the issuer, with the upstream cookie of section 12 |
+| `/oidc/callback`, the same | GET | the upstream cookie | the issuer's query | the continue page, or an error page |
+| `/oauth/authorize/cancel` | POST | cookie and CSRF field | form | `303` to `/oauth/authorize/return` |
+| `/oauth/authorize/wait` | GET | cookie | query `p` | HTML: choose, wait, done, denied, failed or used |
+| `/oauth/authorize/return` | GET | cookie | query `p` | HTML that sends the browser to the client with `access_denied` |
+| `/oauth/token` | POST | client id | form, 8 KiB | token JSON |
+| `/oauth/revoke` | POST | client id | form, 8 KiB | `200` |
+
+- The metadata of an issuer with a path exists only on the host root, where
+  RFC 8414 puts it. A prefix mount needs the proxy to send
+  `/.well-known/oauth-authorization-server<p>` to the broker for every client.
+  The root-form protected resource route is needed only by a client that
+  ignores the `resource_metadata` of the challenge, which names
+  `<P>/.well-known/oauth-protected-resource/mcp` under the prefix.
+- The broker serves no `/.well-known/openid-configuration`, because it is no
+  OpenID provider, and no protected resource metadata at the origin root,
+  because its `resource` would have to be the origin. A 2025-03-26 client,
+  which looks for metadata on the origin root, finds it only on a root mount.
+- Every route has its own method check (`405` with `Allow`), body limit and
+  content type: `application/x-www-form-urlencoded` for the token, revoke and
+  page forms and `application/json` for registration. Another content type is
+  `400 invalid_request` on a JSON endpoint and a `400` page on a form. Every
+  answer has `Cache-Control: no-store`, and the token answer also
+  `Pragma: no-cache`.
+- No route sends a CORS header or answers a preflight: a browser-based MCP
+  client is not supported, as `/mcp` itself is not.
+
+### 18.3 Discovery
+
+A `401` at `/mcp` carries
+
+```
+WWW-Authenticate: Bearer resource_metadata="https://broker.example/.well-known/oauth-protected-resource/mcp", scope="bus"
+```
+
+and, for a token that is unknown, expired, revoked or of another audience,
+`, error="invalid_token"` after the scope (RFC 6750). The body stays the API
+error object. A `403` (the policy denies the login) does not change. On `/v2`,
+or with OAuth off, the challenge is `Bearer`, as in section 7.
+
+```
+POST /mcp
+(no Authorization header)
+
+401
+WWW-Authenticate: Bearer resource_metadata="https://broker.example/.well-known/oauth-protected-resource/mcp", scope="bus"
+{"error":{"code":"unauthorized","message":"a bearer token is required"}}
+
+POST /mcp
+Authorization: Bearer pbat_<unknown>
+
+401
+WWW-Authenticate: Bearer resource_metadata="https://broker.example/.well-known/oauth-protected-resource/mcp", scope="bus", error="invalid_token"
+```
+
+Protected resource metadata:
+
+```json
+{"resource":"https://broker.example/mcp","authorization_servers":["https://broker.example"],"bearer_methods_supported":["header"],"scopes_supported":["bus"],"resource_name":"peerbus"}
+```
+
+Authorization server metadata:
+
+```json
+{"issuer":"https://broker.example","authorization_endpoint":"https://broker.example/oauth/authorize","token_endpoint":"https://broker.example/oauth/token","registration_endpoint":"https://broker.example/oauth/register","revocation_endpoint":"https://broker.example/oauth/revoke","scopes_supported":["bus"],"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],"revocation_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true,"authorization_response_iss_parameter_supported":true}
+```
+
+With `PEERBUS_OAUTH_CIMD=off` the one member
+`client_id_metadata_document_supported` is `false`.
+
+**The scope.** There is one scope, `bus`: everything the remote MCP offers.
+A request may name it, name nothing, or name other scope tokens (`offline_access`
+among them), which are dropped. The granted scope is always `bus`, and the token
+answer says so. A `scope` that is not RFC 6749 scope syntax (tokens of the
+characters `%x21 / %x23-5B / %x5D-7E` separated by single spaces, at most 1 KiB)
+is `invalid_scope`. No `403 insufficient_scope` can happen.
+
+**The session.** The resource is `<P>/mcp` with no query. A host that signs in
+by OAuth names its session in the `X-Peerbus-Session` header. A host
+configured with `<P>/mcp?session=laptop` either refuses the metadata (its
+`resource` differs from the URL it requested, RFC 9728 section 3.3) or sends
+that URL as `resource` and gets `invalid_target`. The query form stays for
+bearer-token setups.
+
+### 18.4 Clients
+
+A client is public: no secret, `token_endpoint_auth_method` `none`. It is
+identified one of two ways.
+
+**Dynamic registration** (`POST /oauth/register`, RFC 7591), a JSON object:
+
+| Member | Rule |
+| --- | --- |
+| `redirect_uris` | required, 1 to 16 URIs (below) |
+| `client_name` | optional, 1 to 100 characters, valid UTF-8, no character of Unicode category Cc, Cf, Zl or Zp (controls, line and paragraph separators, bidi and other format characters), no U+FFFD (what a decoder writes for a lone surrogate escape), not only spaces. Otherwise `invalid_client_metadata`. A request body that is not valid UTF-8 is refused whole: a name is never taken rewritten |
+| `grant_types` | optional, a subset of `authorization_code` and `refresh_token`; checked, not kept: the answer always names both, because every exchange issues a refresh token |
+| `response_types` | optional, `["code"]` only |
+| `token_endpoint_auth_method` | optional, any value is answered as `none` |
+| `application_type` | optional, `native` or `web`, recorded and echoed |
+| `scope` | optional, scope syntax, ignored |
+| anything else | ignored, not stored, not echoed: the page shows no logo and no link the client chose |
+
+```
+POST /oauth/register
+{"redirect_uris":["http://localhost:33418/callback"],"client_name":"Example Client","application_type":"native"}
+
+201
+{"client_id":"pbcl_<22 characters>","client_id_issued_at":1798000000,"client_name":"Example Client","redirect_uris":["http://localhost:33418/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none","application_type":"native"}
+```
+
+There is no `client_secret`, no `registration_access_token` and no management
+API: a client registers again. Errors are `400` `invalid_redirect_uri` and
+`invalid_client_metadata` (an over-long body included: there is no `413`), `429`
+`temporarily_unavailable` past the rate limit, and `503`
+`temporarily_unavailable` when 1000 clients are registered and every one has a
+live code or grant. At that cap a registration first evicts the client with
+the oldest use that has no unexpired code and no live grant; below it nothing
+is evicted.
+
+**Client ID Metadata Documents** (CIMD). A `client_id` that is an `https` URL
+with no explicit port (so 443; `https://host:443/...` is not one), a path with no `.` or `..` segment, no fragment, no user
+info and no query, at most 512 bytes, names a metadata document. The broker
+fetches it at `/oauth/authorize` only, never at the token or revoke endpoint:
+`GET` with `Accept: application/json`, no cookies or credentials, no redirect
+followed (a `3xx` is a failure), at most 16 KiB, 5 s, through a dialer that
+accepts a public global unicast address only. The document is a JSON object
+with `client_id` equal to its URL byte for byte, a `client_name` (the same
+rules) and `redirect_uris` (below), and a `token_endpoint_auth_method` that is
+absent or `none`. The parsed document is cached in memory, at most 256
+entries, for the `max-age` of the answer clamped to 5 minutes to 24 hours (one
+hour without one, 5 minutes for `no-store` and `no-cache`). Nothing about a
+CIMD client is stored on disk: its codes and grants carry its id and name. A
+failed fetch or document is an error page that names the host and a fixed
+reason class and never the document's content. With `PEERBUS_OAUTH_CIMD=off` a
+URL client id is an unknown client.
+
+**Redirect URIs.** Each is an absolute URI of RFC 3986 characters only (no
+space, no raw non-ASCII, none of `"`, `<`, `>`, `\`, `^`, `` ` ``, `{`, `|`, `}`
+and `'`), at most 512 bytes, with no fragment and no user info, and either
+`https` with any host or `http` with the host `127.0.0.1`, `[::1]` or
+`localhost` (RFC 8252 section 7.3). Any other scheme is `invalid_redirect_uri`.
+A query may be registered, but none of its names may be `code`, `state`, `iss`,
+`error`, `error_description` or `error_uri`, which the broker appends. The URIs
+are stored byte for byte.
+
+A requested `redirect_uri` matches a registered one when the strings are equal,
+or, for a loopback `http` URI, when they are equal once the port is taken out
+of both (any port at request time, whether or not the registered URI names
+one). The host is compared as written, so `localhost` does not match
+`127.0.0.1`. Case, a trailing slash, percent-encoding and the query must be
+identical. An `https` URI never has its port relaxed. The matched value is the
+requested URI with its port, and every redirect goes to it. An omitted
+`redirect_uri` at the authorization request is the client's only registered URI
+when it has exactly one, and an error page otherwise. At the token endpoint it
+is optional and, when present, must equal the code's.
+
+### 18.5 Authorization
+
+`GET /oauth/authorize` takes `response_type=code`, `client_id`, `redirect_uri`,
+`state`, `code_challenge`, `code_challenge_method=S256`, `resource` and `scope`.
+`response_mode` may be absent or `query`. The checks run in this order:
+
+1. `client_id` is given once and names a registered client or a usable
+   metadata document. Otherwise it is the **error page** (`400`), never a
+   redirect. The page for an unknown `pbcl_` id says how to recover: the
+   registration is no longer known, so clear the sign-in in the MCP client and
+   sign in again.
+2. `redirect_uri` is given at most once and matches, or is absent for a client
+   with exactly one registered URI. Otherwise it is the error page, never a
+   redirect.
+3. From here a refusal is an **error response** with `error`,
+   `error_description` (a fixed text, never an input), `state` when given, and
+   `iss`. For a loopback redirect URI it is a `302` to it. For an `https` one
+   it is the error page (`400`), which names the client, shows the full
+   redirect URI and offers a link to that error response, because nothing yet
+   shows that the URI deserves an automatic redirect (RFC 9700 section
+   4.11.2). The refusals: another parameter given twice, `response_mode` other
+   than `query`, a bad challenge or method and a `state` over 1024 bytes are
+   `invalid_request`. `response_type` other than `code` is
+   `unsupported_response_type`, a `resource` other than `<P>/mcp` is
+   `invalid_target`, a bad `scope` is `invalid_scope`, and the rate limit or the
+   cap of pending authorizations is `temporarily_unavailable`.
+4. A pending authorization is created and the choose page is answered with its
+   cookie.
+
+`code_challenge` is 43 to 128 characters of `[A-Za-z0-9-._~]`. `resource` is
+canonicalized (lowercase scheme and host, a default port dropped, no fragment,
+query or user info) and must equal `<P>/mcp`. An absent `resource` is taken as
+`<P>/mcp`, the only resource. `state` is passed through unchanged. Query
+parameters of a redirect are appended to the registered URI's own query with
+URL query encoding.
+
+An error for a client registered with `http://localhost:33418/callback`,
+requested on another port (the port of a loopback URI is chosen at request
+time):
+
+```
+GET /oauth/authorize?response_type=code&client_id=pbcl_<22>&redirect_uri=http%3A%2F%2Flocalhost%3A51234%2Fcallback&state=xyz&code_challenge=<43>&code_challenge_method=plain
+
+302
+Location: http://localhost:51234/callback?error=invalid_request&error_description=code_challenge_method+must+be+S256&iss=https%3A%2F%2Fbroker.example&state=xyz
+```
+
+The same refusal for an `https` redirect URI is a `400` page that names the
+client, shows the URI and links to that address. A completed sign-in sends the
+browser (from the done page, after 3 seconds) to
+
+```
+http://localhost:51234/callback?code=pbac_<43>&iss=https%3A%2F%2Fbroker.example&state=st-123
+```
+
+and a cancelled one (from the return page, at once) to
+
+```
+http://localhost:51234/callback?error=access_denied&error_description=the+sign-in+was+cancelled&iss=https%3A%2F%2Fbroker.example&state=st-123
+```
+
+**The pending authorization** lives in memory: at most 1000, 15 minutes
+(extended to the device code's expiry on a GitHub start; once approved it
+lives as long as its code; at most 30 minutes in all, the life of its cookie).
+A restart drops them. Each has a cookie
+`peerbus_oauth_<id>=<binding>; Path=<p>/oauth/; HttpOnly; SameSite=Strict;
+Max-Age=1800` (plus `Secure` for an `https` issuer) and a CSRF field in every
+form, both compared in constant time. Several sign-ins in one browser have one
+cookie each. A request without them gets the error page "this sign-in was
+started in another browser or has expired" (`403`) and changes nothing. A POST
+with `Sec-Fetch-Site: cross-site` is refused outright.
+
+| State | Entered by | Page | Leaves to |
+| --- | --- | --- | --- |
+| `choose` | the authorization request | choose | `device`, `upstream`, `approved`, `cancelled`, `failed` (5 failed pastes) |
+| `device` | POST `/oauth/authorize/github` | wait: the user code, the verification link (it opens in a new tab, so the wait page keeps polling), a meta refresh at the device interval | `approved`, `denied`, `choose` with a notice, `cancelled` |
+| `upstream` | GET `/oauth/authorize/oidc/go`, the link of the choose page | the browser is at the issuer. A wait page that finds the entry here shows the choose page with "the sign-in at <issuer host> did not finish: try again" | `approved`, `denied`, `choose` with a notice, `cancelled` |
+| `approved` | a completed sign-in: the code is stored | done | `used`, or gone at the code's expiry |
+| `used` | the token endpoint | "signed in, you can close this tab" | gone |
+| `denied` | the policy refused the account (GitHub or the issuer's), or the name is held by another account of the issuer | denied, with a return button | `cancelled` |
+| `failed` | the fifth failed paste | failed, with a return button | `cancelled` |
+| `cancelled` | the cancel form | the return page, which sends the browser to the client with `error=access_denied`, `state` and `iss` | gone |
+| expired | the clock | the error page, no redirect | gone |
+
+**The pages** are server-rendered HTML with no script and no external
+resource, in one layout, under
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. The sign-in at
+the issuer of an `oidc` broker is a link of the choose page, not a form: a
+browser that applies `form-action` to the redirects that follow a form
+submission (Chromium does) would block the `302` to the issuer, and the issuer
+may redirect on to another host (a login host, a federated provider) before it
+answers with a page. A link is an ordinary navigation, so every page keeps
+`form-action 'self'`. Every value
+that came from a client goes through contextual HTML escaping. The client name
+is rendered inside `<bdi>`, followed by "(name chosen by the client, not
+verified)" for a registered client or "(metadata published at <host>)" for a
+metadata document. The full redirect URI is shown in its own `<code>` element
+with its host in `<strong>`, with a note for a loopback host that the code goes
+to a program on the computer where the sign-in started. `state` is never shown.
+
+The choose page is the consent: the broker signs users in through one GitHub
+OAuth app (or one client at the issuer) for every MCP client, so it asks every
+time, for every client. It
+says which client asks, where the sign-in returns to, what GitHub will be asked
+for (the public profile, and `read:org` when the broker allows an org, and that
+the broker keeps no GitHub token), and offers "Sign in with GitHub" on a
+GitHub broker, "Sign in at <issuer host>" on an `oidc` broker with the browser
+login (with the scopes the issuer will be asked for, and that the broker keeps a refresh
+token to re-check the account every interval, or keeps no token when the
+re-check is off), and "Use a peerbus token" always. An `oidc` broker offers no
+device flow on this page: the page always has the public URL, so the code flow
+is the better one. `POST /oauth/authorize/github` is refused unless the
+provider is GitHub. The wait page shows the user
+code and the link to the verification address and checks again every device
+interval. The done page says who signed in, redirects after 3 seconds with a
+meta refresh and a "Continue" link, and shows the redirect URL in a read-only
+field for a browser on another machine. That field is the first of three
+fallbacks:
+
+- **(a)** copy the redirect URL from the field. Claude Code asks for it at its
+  own prompt, and `peerbus login --paste` on the client's machine delivers it
+  to any client waiting on that machine's loopback.
+- **(b)** at the choose page, paste a peerbus login token instead of signing
+  in with GitHub: the `token` field of `credentials.json`, `PEERBUS_TOKEN` or a
+  static token.
+- **(c)** `peerbus login --paste`, which takes either a token or a redirect URL
+  (`docs/integrations/cli.md`).
+
+**No open redirect.** The broker sends the browser only to a `redirect_uri`
+that matched a registered one for the client of the same request (or stored in
+the pending entry), and otherwise only to `<P>/oauth/authorize/wait` and
+`<P>/oauth/authorize/return`. Before the user acts on a page it redirects
+automatically only to a loopback URI. An `https` URI is reached before a user
+action only by the user's click on the error page's link, which shows it. Every
+form POST answers a same-origin `303`. The `oidc` sign-in is a link to a GET
+page (`/oauth/authorize/oidc/go`) that answers `302` to the issuer (see the
+pages above). The browser reaches the client only from a GET page.
+
+**The sign-in.** On a GitHub broker the wait page polls the device flow once per
+load, on a context that a closed tab does not cancel, never while another poll
+of the same entry is in flight, and holding nothing. The provider throttles, so
+reloads cannot make the broker hammer GitHub. An approved account passes the
+access policy and is recorded as a login does (section 12), together with the
+authorization code, in one transaction. An account the policy refuses is
+`denied`. A pasted token is looked up among login tokens only (a facade token
+is "this token does not work on this broker"). It is never echoed, logged or
+kept. A failure counts: 5 per pending authorization and 30 a minute for the
+broker.
+
+**The sign-in at the issuer.** The link of the choose page,
+`GET /oauth/authorize/oidc/go?p=<id>` (the cookie of the entry, which is
+`SameSite=Strict` and so not sent from another site; a request with
+`Sec-Fetch-Site: cross-site` is refused as well), makes
+the sign-in at the issuer of section 12 (a second start replaces the first, so
+an older callback finds the entry moved on), moves the entry to `upstream` and
+answers `302` to the issuer. At `/oidc/callback` the broker checks the state
+and the cookie, exchanges the code (outside every hold and lock), applies the
+policy and records the login and the authorization code in one transaction
+(`admit`, method `oidc`). The answer is the **continue page**: a page whose
+meta refresh (`content="0;url=<P>/oauth/authorize/wait?p=<id>"`) and link lead
+to the wait page, never a `302`. The facade's cookie is `SameSite=Strict`, and a
+redirect chain that starts at the issuer is cross-site, so the cookie would not
+be sent; a navigation from the broker's own page is same-site. A policy refusal
+or a held name moves the entry to `denied`, a cancel at the issuer back to
+`choose` with the notice "the sign-in at <issuer host> was cancelled", and a
+failure back to `choose` with "the sign-in at <issuer host> could not be
+completed: try again". An entry that was cancelled, expired or restarted while
+its login was being recorded gets nothing, and the code is deleted.
+
+**The code** is `pbac_` followed by 32 random bytes in base64url, valid for 5
+minutes, used once, stored as its SHA-256 hash and bound to the client, the
+`redirect_uri`, the challenge, the resource, the account and, for a paste, the
+login token it came from. The pending entry holds the plain code until the code
+expires, so the done page can be shown again.
+
+### 18.6 Tokens
+
+`POST /oauth/token`, form, at most 8 KiB. An `Authorization: Basic` header is
+`401 invalid_client` with `WWW-Authenticate: Basic`: no client has a secret. The
+endpoint never reads the client table or the metadata cache: the code and the
+grant carry the client id, and the check is equality with the request's
+`client_id`. An unknown or evicted client id is `invalid_grant`.
+
+`grant_type=authorization_code` takes `code`, `client_id`, `code_verifier`
+(43 to 128 characters of `[A-Za-z0-9-._~]`), and optionally `redirect_uri`,
+`resource` and `scope` (ignored). In one transaction, under the read side of the
+hand-over lock, the broker checks that:
+
+1. the code exists and has not expired;
+2. `client_id`, a given `redirect_uri` and a given `resource` equal the code's,
+   and `BASE64URL(SHA256(code_verifier))` equals the challenge (constant-time
+   compare). Otherwise it is `invalid_grant` (`invalid_target` for the
+   resource) and nothing changes;
+3. the code is unused. A used code is `invalid_grant` and **revokes the grant
+   issued from it** (reason `code_reuse`), but only for a request that passed
+   step 2, which a thief without the verifier cannot send;
+4. the account may still use the login: the identity row has the code's
+   provider and subject, the provider is the broker's, the pasted token still
+   works and the access policy admits the identity. Otherwise `invalid_grant`,
+   and the code stays unused until it expires.
+
+It then marks the code used, creates the grant and inserts one access token and
+one refresh token.
+
+```
+POST /oauth/token
+grant_type=authorization_code&code=pbac_<43>&client_id=pbcl_<22>&code_verifier=<verifier>&redirect_uri=http%3A%2F%2Flocalhost%3A33418%2Fcallback&resource=https%3A%2F%2Fbroker.example%2Fmcp
+
+200
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<22>.<43>","scope":"bus"}
+```
+
+`grant_type=refresh_token` takes `refresh_token`, `client_id`, and optionally
+`resource` and `scope`. In one transaction under the same lock:
+
+1. the token is a refresh token, and its grant's `client_id` and a given
+   `resource` equal the request's. Otherwise `invalid_grant` (`invalid_target`
+   for the resource) and nothing is revoked, because the presenter is not the
+   client;
+2. a token already rotated is `invalid_grant` and revokes nothing within 30
+   seconds of its rotation (two refreshes of one client that raced: the other
+   one got the new pair). **Later, the grant is revoked** (reason
+   `refresh_reuse`). A rotated token whose row was deleted (step 5, or the
+   sweep of expired rows) is still known by the family secret it carries, and
+   it revokes the grant whenever it is presented, since when it was rotated is
+   no longer known;
+3. a revoked or expired token or grant, a grant `PEERBUS_TOKEN_TTL` or more
+   after its creation (a TTL lowered since its last refresh), or a lasting
+   refusal (the identity row gone or held by another subject, the pasted token
+   gone, another resource, OAuth off), is `invalid_grant`;
+4. a passing refusal (the policy denies the login, or the identity row belongs
+   to another provider) is `invalid_grant` and changes nothing: like a login
+   token, the grant and its refresh token work again once the deny is lifted or
+   the provider switched back;
+5. otherwise the token is marked rotated, a new access token and a new refresh
+   token are inserted, the grant's expiry moves to the new refresh token's, and
+   the grant's older rows beyond the newest 10 rotated refresh tokens and the
+   newest 10 live access tokens are deleted. The earlier access tokens stay
+   live to their own expiry, so requests in flight are not refused.
+
+The token endpoint is limited to 300 failed requests a minute for the broker (a
+success gives its token back), past which it answers `429` with `Retry-After`.
+
+An access token is `pbat_` followed by 32 random bytes in base64url. A refresh
+token is `pbrt_`, the family secret of its grant (16 random bytes in base64url,
+the same in every refresh token of the grant), `.` and 32 random bytes in
+base64url. Tokens are stored as SHA-256 hashes, and a grant keeps the hash of
+its family secret. A token is issued for the audience `<P>/mcp`.
+
+| Lifetime | Value |
+| --- | --- |
+| access token | 1 hour |
+| refresh token | 30 days from its issue |
+| grant | the expiry of its current refresh token, never later than `PEERBUS_TOKEN_TTL` after its creation when that is set |
+| refresh reuse grace | 30 seconds |
+| authorization code | 5 minutes |
+
+```
+POST /oauth/token
+grant_type=refresh_token&refresh_token=pbrt_<22>.<43>&client_id=pbcl_<22>
+
+200
+{"access_token":"pbat_<43>","token_type":"Bearer","expires_in":3600,"refresh_token":"pbrt_<22>.<43>","scope":"bus"}
+```
+
+A used code, or a rotated refresh token presented again (inside the grace or
+after it), gets the one fixed text:
+
+```
+400
+{"error":"invalid_grant","error_description":"the code or refresh token is invalid, expired, revoked or was already used"}
+```
+
+**Token errors.** `400` with `{"error":"<code>","error_description":"<fixed
+text>"}`: `invalid_request`, `invalid_grant`, `unsupported_grant_type`,
+`invalid_target`, `invalid_scope`. `401 invalid_client` for a Basic header.
+`429 temporarily_unavailable`. `500 server_error` with nothing else. No error
+repeats a code, a token, a verifier or a string the client chose, and every
+refusal of a code or refresh token carries the same fixed `invalid_grant` text.
+The one other `invalid_grant` text is "the code verifier does not match", for a
+`code_verifier` that is not 43 to 128 characters of `[A-Za-z0-9-._~]`: such a
+verifier matches no challenge, and the answer is given before the code is
+looked at, so it says nothing about the code (RFC 7636 section 4.6).
+
+### 18.7 Using the tokens
+
+`/mcp` takes a facade access token or a login token. `/v2` refuses a facade
+token (`401 unauthorized`, with the message "this token was issued for the
+remote MCP (/mcp) only: use a login token here"): the token was
+requested for the resource `<P>/mcp`, and a server must accept only tokens
+issued for it as audience. A host's OAuth token therefore grants nothing beyond
+`/mcp`: no streams, no signed sends, no `logout` of someone's login token.
+`/mcp` also takes login tokens, which are the broker's own credential issued by
+the same broker, so no other party's token is accepted, and a headless setup
+keeps working.
+
+A facade access token is checked at `/mcp` before the body is read, and every
+tool call checks it again under the hold, as for a login token; a refusal of
+the first hold of a request is answered like one before the body (section 17,
+Auth), with the challenge on a `401`, and a refusal after a hold was granted
+is an in-band tool error of the members it stops, so a member that ran is not
+sent again. A request is
+refused when the grant is revoked or expired, when its resource is not the
+current `<P>/mcp`, when the identity row is not held by the grant's account
+under the broker's provider (`401`), when the pasted token it came from is gone
+(`401`), or when the policy denies the login (`403`). The same conditions
+decide this for `/mcp`, the re-check, a refresh (inside its transaction) and the
+owner of a webhook.
+
+**Webhooks.** A webhook set through a facade token is bound to its grant, not to
+the access token, which lives an hour. It keeps delivering across refreshes and
+restarts, and the broker disables it when the grant is revoked, expires, loses
+its resource to a changed public URL or is denied by the policy. A broker that
+starts with OAuth off leaves such a webhook inactive, logs it and shows it as
+`inactive` with `inactive_reason: oauth_off`, and setting the public URL again
+brings it back at the next start.
+
+### 18.8 Revocation
+
+| Path | Effect on grants | Kind |
+| --- | --- | --- |
+| `POST /oauth/revoke` (RFC 7009), form `token`, optional `token_type_hint`, `client_id` | the grant of the access or refresh token, when the `client_id` matches the grant's (reason `client`). Always `200` with an empty body, an unknown token included. `400 invalid_request` without `token` or `client_id`. The hint is ignored and both kinds are looked up | permanent |
+| `POST /v2/auth/logout` with a login token | the token as today, and in the same transaction every grant that was pasted from it (reason `logout`) | permanent |
+| `peerbus token revoke --login L` | the login's tokens as today, all its grants and its unused codes. It writes no audit row (section 12) | permanent |
+| the GitHub re-check | the grants and unused codes of the account it judged, in the same transaction as the login tokens, so a code approved just before the re-check cannot be exchanged after it (reason `left_org`) | permanent |
+| the OIDC re-check | the same, for a definitive answer of the issuer (reasons `issuer_refused`, `account_changed`, `policy_denied`, `recheck_stalled`), applied only to the account and refresh generation it was decided about | permanent |
+| a login of another issuer (the operator changed `PEERBUS_OIDC_ISSUER`) | every use is refused (`401` at `/mcp`, `invalid_grant` at a refresh), nothing is revoked, and running the first issuer again restores it | temporary |
+| a hand-over | the login's codes, grants and tokens are deleted with its login tokens | permanent |
+| a static token taken out of `PEERBUS_STATIC_TOKENS`, or moved to another login | the start that reads the configuration revokes the grants pasted from it (reason `parent_gone`) and deletes the unused codes pasted from it, in the transaction that changes the token: putting the token back brings nothing back | permanent |
+| a pasted token that expired and was pruned | the grants pasted from it fail the parent check on their next use, and the sweeper revokes them (reason `parent_gone`) | permanent |
+| the policy denies the login | every use is refused (`403` at `/mcp`, `invalid_grant` at a refresh, an owned webhook disabled), nothing is revoked or audited, and the grant works again once the deny is lifted | temporary |
+| a provider switch | every use is refused (`401` at `/mcp`, `invalid_grant` at a refresh), nothing is revoked, and switching back restores it unless a login of the new provider took the name meanwhile (a hand-over) | temporary |
+| a changed `PEERBUS_PUBLIC_URL` | the grants of the old resource are refused and expire with their refresh tokens | lasting |
+
+`peerbus token list --login L` adds one line per live grant. A user cannot list
+or revoke their own grants: the client (`/oauth/revoke`), the operator, a logout
+of the pasted token, or the re-check can.
+
+The sweeper deletes codes an hour after their expiry, grants revoked or expired
+more than 24 hours ago with their tokens, expired access tokens and refresh
+tokens expired more than 24 hours ago, and registered clients that never
+exchanged a code 24 hours after registration or have had no live code or grant
+and no use for 365 days. A grant whose pasted token row is gone, revoked or
+another login's is revoked (reason `parent_gone`).
+
+The audit chain gets these events, none of which holds a token, code, verifier,
+`state`, redirect URI or client name:
+
+| Event | Members | When |
+| --- | --- | --- |
+| `login` | `login`, `provider`, `via` | a GitHub or an issuer sign-in on the authorize page, as for `auth/device/poll` |
+| `oauth_grant` | `login`, `client_id`, `grant`, `method` (`github`, `oidc` or `token`) | a code exchanged for a new grant |
+| `oauth_revoke` | `login`, `reason`, and `grant` with `client_id` for one grant or `grants` (a count) for several | every permanent revocation the broker carries out |
+
+Revocation reasons, on the grant row and in the `oauth_revoke` row: `client`,
+`logout`, `refresh_reuse`, `code_reuse`, `left_org`, `issuer_refused`,
+`account_changed`, `policy_denied` and `recheck_stalled` (the OIDC re-check,
+section 12), `superseded` (a login has
+at most 50 live grants and the 51st revokes the oldest) and `parent_gone` (a
+static token a grant was pasted from left the configuration or moved to another
+login, recorded at the start that read the configuration; or the sweeper found
+the login token a pasted grant came from gone or revoked without a logout: it
+expired and was pruned). A hand-over writes `oauth_revoke` with `subject_changed` or
+`provider_changed` and a count, and deletes the grants with the former holder.
+`operator` (`peerbus token revoke`) is on the grant row only: that command
+writes no audit row.
+
+### 18.9 Limits
+
+| What | Limit |
+| --- | --- |
+| `POST /oauth/register` | 30 a minute for the broker |
+| `GET /oauth/authorize` that creates a pending authorization | 60 a minute for the broker |
+| metadata document fetches (a fresh cached document costs nothing) | 30 a minute for the broker, a bucket of its own, taken before the authorize limit |
+| device-flow starts (the page and `/v2/auth/device/start` together) | 30 a minute for the broker |
+| sign-ins started at the issuer (`/oauth/authorize/oidc/go` and `/oidc/login` together) | 60 a minute for the broker, 1000 live |
+| failed token pastes | 5 per pending authorization (a paste being checked counts, so pastes sent at once check no more), 30 a minute for the broker (every refused token counts, a good one gives its share back) |
+| `POST /oauth/token` | 300 failed requests a minute for the broker |
+| `POST /oauth/revoke` | 300 a minute for the broker |
+| registered clients | 1000 |
+| cached metadata documents | 256 |
+| pending authorizations | 1000 |
+| live grants per login | 50 |
+| redirect URIs per client | 16, each at most 512 bytes |
+| `state` | 1024 bytes |
+| a metadata document | 16 KiB, fetched in 5 s |
+| bodies | `/oauth/register` 16 KiB, `/oauth/token`, `/oauth/revoke` and the page forms 8 KiB |
+
+The limits are whole-broker, as for device starts. The broker usually sits
+behind a proxy and sees one address, so whoever can reach it can use a limit up,
+which delays sign-ins and refreshes and never exposes anything.
+
+### 18.10 Errors
+
+| Where | Shape | Codes |
+| --- | --- | --- |
+| `/oauth/register` | RFC 7591 JSON | `invalid_redirect_uri`, `invalid_client_metadata` (400), `temporarily_unavailable` (429, 503) |
+| `/oauth/authorize` before the client and redirect URI are trusted | an HTML error page, 400 or 403 | an unknown client, an unusable metadata document, a missing, duplicated or unregistered `redirect_uri`, an expired or foreign sign-in |
+| `/oauth/authorize` after | loopback: `302` with `error`, `error_description`, `state`, `iss`. `https`: the error page with a link to that response | `invalid_request`, `unsupported_response_type`, `invalid_scope`, `invalid_target`, `temporarily_unavailable`, `server_error` |
+| `/oauth/authorize/return` | the return page, then the client gets `access_denied` | `access_denied` |
+| `/oauth/token` | RFC 6749 JSON | `invalid_request`, `invalid_client` (401, Basic only), `invalid_grant`, `unsupported_grant_type`, `invalid_scope`, `invalid_target`, `temporarily_unavailable` (429), `server_error` (500) |
+| `/oauth/revoke` | RFC 7009 | `200` always for a well-formed request, `invalid_request`, `temporarily_unavailable` (429), `server_error` (500) when the store fails |
+| `/mcp` | the API error object | `401 unauthorized` with the challenge of section 18.3, `403 forbidden`, before the body or at the first hold of a request (a later refusal in a batch is an in-band tool error) |
+| `/v2/*` with a facade token | the API error object | `401 unauthorized` |
+
+Every authorization response, error ones included, carries `iss` (RFC 9207),
+which a 2026-07-28 client compares with the issuer before it redeems the code.

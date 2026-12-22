@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -50,6 +51,18 @@ type Env struct {
 	// `mcp-config` prefers its answer for peerbus when it is the same file
 	// as Executable.
 	LookPath func(file string) (string, error)
+	// LookupIP resolves a host name to its addresses. Nil means the system
+	// resolver. `login --paste` resolves the host of a sign-in address with
+	// it and refuses one that is not a loopback address.
+	LookupIP func(ctx context.Context, host string) ([]net.IP, error)
+	// pasteTimeout replaces the bound of a `login --paste` delivery when it
+	// is not zero. A test shortens it.
+	pasteTimeout time.Duration
+	// listen replaces net.Listen for the loopback listener of `login
+	// --browser`, and after replaces time.After for its expiry. Tests set
+	// them.
+	listen func(network, address string) (net.Listener, error)
+	after  func(d time.Duration) <-chan time.Time
 }
 
 // exitError carries an exit code. An empty message prints nothing: the
@@ -164,7 +177,7 @@ func commands() []command {
 	return []command{
 		{
 			name:    "login",
-			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --start [--json] | --finish [--wait DURATION]]",
+			usage:   "login [--url URL] [--github-api-url URL] [--token-stdin | --paste | --browser | --start [--json] | --finish [--wait DURATION]]",
 			summary: "log in to a broker", run: (*app).login,
 		},
 		{name: "logout", usage: "logout", summary: "revoke the login token and forget it", run: (*app).logout},
@@ -216,7 +229,7 @@ func commands() []command {
 		},
 		{
 			name:    "mcp-config",
-			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME]",
+			usage:   "mcp-config claude|codex|stdio|remote [--session NAME] [--name NAME] [--oauth]",
 			summary: "print the MCP server config for a host", run: (*app).mcpConfig,
 		},
 		{name: "message", usage: "message get ID [--json]", summary: "show a message by id", run: (*app).message},
@@ -589,6 +602,10 @@ func keyLookups(r Resolved, clock func() time.Time) (lookup, fresh keys.Resolver
 
 // providerGitHub is the provider whose keys a client fetches from GitHub.
 const providerGitHub = "github"
+
+// providerOIDC is the provider of a broker that signs users in through an
+// OpenID Connect issuer, which publishes no keys of senders.
+const providerOIDC = "oidc"
 
 // savingResolver is a keys.Cache that saves itself to keys-cache.json after
 // every lookup that asked GitHub, so the next process starts with the answer,

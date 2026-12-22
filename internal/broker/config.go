@@ -10,6 +10,8 @@ import (
 
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/keys"
+	"github.com/nnemirovsky/peerbus/internal/oauth"
+	"github.com/nnemirovsky/peerbus/internal/seal"
 	"github.com/nnemirovsky/peerbus/internal/webhook"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 )
@@ -40,6 +42,23 @@ const (
 	EnvWebhookKey         = "PEERBUS_WEBHOOK_KEY"
 	EnvMCP                = "PEERBUS_MCP"
 	EnvMCPAllowedOrigins  = "PEERBUS_MCP_ALLOWED_ORIGINS"
+	EnvPublicURL          = "PEERBUS_PUBLIC_URL"
+	EnvOAuthCIMD          = "PEERBUS_OAUTH_CIMD"
+
+	EnvOIDCIssuer         = "PEERBUS_OIDC_ISSUER"
+	EnvOIDCClientID       = "PEERBUS_OIDC_CLIENT_ID"
+	EnvOIDCClientSecret   = "PEERBUS_OIDC_CLIENT_SECRET"
+	EnvOIDCScopes         = "PEERBUS_OIDC_SCOPES"
+	EnvOIDCAuthParams     = "PEERBUS_OIDC_AUTH_PARAMS"
+	EnvOIDCLoginClaim     = "PEERBUS_OIDC_LOGIN_CLAIM"
+	EnvOIDCGroupsClaim    = "PEERBUS_OIDC_GROUPS_CLAIM"
+	EnvOIDCAllowedUsers   = "PEERBUS_OIDC_ALLOWED_USERS"
+	EnvOIDCDeniedUsers    = "PEERBUS_OIDC_DENIED_USERS"
+	EnvOIDCAllowedGroups  = "PEERBUS_OIDC_ALLOWED_GROUPS"
+	EnvOIDCAllowedDomains = "PEERBUS_OIDC_ALLOWED_DOMAINS"
+	EnvOIDCRequiredClaims = "PEERBUS_OIDC_REQUIRED_CLAIMS"
+	EnvOIDCRecheck        = "PEERBUS_OIDC_RECHECK"
+	EnvOIDCKey            = "PEERBUS_OIDC_KEY"
 )
 
 // EnvLegacyTokens is the v1 name of the static-token list. A broker that
@@ -55,6 +74,7 @@ const (
 	DefaultListenAddr    = "127.0.0.1:47821"
 	DefaultDBPath        = "peerbus.db"
 	DefaultGitHubRecheck = time.Hour
+	DefaultOIDCRecheck   = time.Hour
 	DefaultRetention     = 720 * time.Hour
 	DefaultSessionTTL    = 720 * time.Hour
 	DefaultRateLimit     = 30
@@ -128,6 +148,43 @@ type Config struct {
 	GitHubURL    string
 	GitHubAPIURL string
 
+	// OIDCIssuer is the issuer of the OpenID Connect provider. Setting it
+	// selects that provider. It is used verbatim (see oidc.ValidIssuer).
+	OIDCIssuer string
+	// OIDCClientID is the broker's client id at the issuer. OIDCClientSecret
+	// is the secret of a confidential client, empty for a public one; it is a
+	// secret: never log it.
+	OIDCClientID     string
+	OIDCClientSecret string
+	// OIDCScopes are the scopes asked for after openid. Empty means profile
+	// and email (see OIDCScopeList).
+	OIDCScopes []string
+	// OIDCAuthParams are the extra parameters of the authorization request, in
+	// query form.
+	OIDCAuthParams string
+	// OIDCLoginClaim names the claim that holds the login, or is
+	// identity.LoginClaimEmailLocal. OIDCGroupsClaim names the claim that lists
+	// the groups. Empty means the defaults of identity.OIDCPolicy.
+	OIDCLoginClaim  string
+	OIDCGroupsClaim string
+	// OIDCAllowedUsers, OIDCDeniedUsers, OIDCAllowedGroups and
+	// OIDCAllowedDomains are the access lists, and OIDCRequiredClaims the
+	// "claim=value" pins of the OIDC provider.
+	OIDCAllowedUsers   []string
+	OIDCDeniedUsers    []string
+	OIDCAllowedGroups  []string
+	OIDCAllowedDomains []string
+	OIDCRequiredClaims []string
+	// OIDCRecheck is the time between two re-checks of the accounts of an OIDC
+	// broker. DisableOIDCRecheck switches the re-check off (the zero value
+	// re-checks): no refresh token is requested or stored, and TokenTTL is
+	// required.
+	OIDCRecheck        time.Duration
+	DisableOIDCRecheck bool
+	// OIDCKey is the 32-byte base64 key that seals the stored refresh tokens.
+	// It is required while the re-check is on. It is a secret: never log it.
+	OIDCKey string
+
 	// TokenTTL is the lifetime of a login token the broker issues. Zero means
 	// that such a token never expires.
 	TokenTTL time.Duration
@@ -162,6 +219,16 @@ type Config struct {
 	// request without an Origin header is always fine; with this list empty,
 	// one that has an Origin is refused.
 	MCPAllowedOrigins []string
+	// PublicURL is the external base URL of the broker, which is its OAuth
+	// issuer (<PublicURL>/mcp is the protected resource). Set, it turns the
+	// OAuth facade of the remote MCP on, as long as the remote MCP is on:
+	// see OAuthEnabled. LoadConfig and NewService refuse a value that
+	// oauth.ValidPublicURL refuses and use it in its one form.
+	PublicURL string
+	// DisableOAuthCIMD makes the facade refuse client ids that are URLs
+	// (client ID metadata documents) and say so in its metadata. The zero
+	// value serves them; PEERBUS_OAUTH_CIMD=0 sets this.
+	DisableOAuthCIMD bool
 
 	// keepAlive, sweepInterval, writeTimeout, readTimeout and pageBytes are
 	// knobs for tests, fixed in a real broker: the time between two
@@ -198,6 +265,12 @@ func LoadConfig(base Config) (Config, error) {
 	if err := loadMCP(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := loadOAuth(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := loadOIDCRecheck(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := loadDurations(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -207,6 +280,10 @@ func LoadConfig(base Config) (Config, error) {
 
 	cfg = cfg.withDefaults()
 	if err := cfg.checkLimits(); err != nil {
+		return Config{}, err
+	}
+	cfg, err := cfg.withPublicURL()
+	if err != nil {
 		return Config{}, err
 	}
 	if err := cfg.checkProvider(); err != nil {
@@ -235,6 +312,13 @@ func loadText(c *Config) {
 		{EnvGitHubAPIURL, &c.GitHubAPIURL},
 		{EnvWebhookAllow, &c.WebhookAllow},
 		{EnvWebhookKey, &c.WebhookKey},
+		{EnvOIDCIssuer, &c.OIDCIssuer},
+		{EnvOIDCClientID, &c.OIDCClientID},
+		{EnvOIDCClientSecret, &c.OIDCClientSecret},
+		{EnvOIDCAuthParams, &c.OIDCAuthParams},
+		{EnvOIDCLoginClaim, &c.OIDCLoginClaim},
+		{EnvOIDCGroupsClaim, &c.OIDCGroupsClaim},
+		{EnvOIDCKey, &c.OIDCKey},
 	} {
 		if s := os.Getenv(v.env); s != "" {
 			*v.dst = s
@@ -248,6 +332,12 @@ func loadText(c *Config) {
 		{EnvGitHubAllowedUsers, &c.GitHubAllowedUsers},
 		{EnvGitHubDeniedUsers, &c.GitHubDeniedUsers},
 		{EnvMCPAllowedOrigins, &c.MCPAllowedOrigins},
+		{EnvOIDCScopes, &c.OIDCScopes},
+		{EnvOIDCAllowedUsers, &c.OIDCAllowedUsers},
+		{EnvOIDCDeniedUsers, &c.OIDCDeniedUsers},
+		{EnvOIDCAllowedGroups, &c.OIDCAllowedGroups},
+		{EnvOIDCAllowedDomains, &c.OIDCAllowedDomains},
+		{EnvOIDCRequiredClaims, &c.OIDCRequiredClaims},
 	} {
 		if s := os.Getenv(v.env); s != "" {
 			*v.dst = splitList(s)
@@ -283,6 +373,77 @@ func loadMCP(c *Config) error {
 	}
 	c.DisableMCP = !on
 	return nil
+}
+
+// loadOAuth replaces the public URL and the client metadata document switch
+// of c with their variables, when they are set and not empty.
+func loadOAuth(c *Config) error {
+	if s := os.Getenv(EnvPublicURL); s != "" {
+		c.PublicURL = s
+	}
+	s := os.Getenv(EnvOAuthCIMD)
+	if s == "" {
+		return nil
+	}
+	on, err := ParseSwitch(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: %w", EnvOAuthCIMD, err)
+	}
+	c.DisableOAuthCIMD = !on
+	return nil
+}
+
+// loadOIDCRecheck replaces the re-check interval of the OIDC provider with its
+// variable, when that is set and not empty: a positive duration, or off in
+// any case.
+func loadOIDCRecheck(c *Config) error {
+	s := os.Getenv(EnvOIDCRecheck)
+	if s == "" {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(s), "off") {
+		c.DisableOIDCRecheck = true
+		return nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("broker config: %s: want a duration or off", EnvOIDCRecheck)
+	}
+	if d <= 0 {
+		return fmt.Errorf("broker config: %s: the duration must be positive", EnvOIDCRecheck)
+	}
+	c.OIDCRecheck, c.DisableOIDCRecheck = d, false
+	return nil
+}
+
+// withPublicURL returns c with its public URL in its one form, or an error
+// that names the variable (and not the value) when the URL cannot be used.
+func (c Config) withPublicURL() (Config, error) {
+	if c.PublicURL == "" {
+		return c, nil
+	}
+	u, err := oauth.ValidPublicURL(c.PublicURL)
+	if err != nil {
+		return c, fmt.Errorf("broker config: %s: %w", EnvPublicURL, err)
+	}
+	c.PublicURL = u
+	return c, nil
+}
+
+// OAuthEnabled reports whether the OAuth facade is on: the public URL is set
+// and the remote MCP is on. The facade serves nothing else, so a public URL
+// with the remote MCP off switches it off without an error.
+func (c Config) OAuthEnabled() bool { return c.PublicURL != "" && !c.DisableMCP }
+
+// OAuthOffReason says why the facade is off, and is empty when it is on.
+func (c Config) OAuthOffReason() string {
+	switch {
+	case c.OAuthEnabled():
+		return ""
+	case c.PublicURL == "":
+		return "no " + EnvPublicURL
+	}
+	return "the remote MCP is off (" + EnvMCP + ")"
 }
 
 // ParseSwitch parses an on/off value: 1, true or on, and 0, false or off, in
@@ -378,6 +539,9 @@ func (c Config) withDefaults() Config {
 	if c.GitHubRecheck == 0 {
 		c.GitHubRecheck = DefaultGitHubRecheck
 	}
+	if c.OIDCRecheck == 0 {
+		c.OIDCRecheck = DefaultOIDCRecheck
+	}
 	if c.Retention == 0 {
 		c.Retention = DefaultRetention
 	}
@@ -422,6 +586,7 @@ func (c Config) checkLimits() error {
 		d    time.Duration
 	}{
 		{"the membership re-check interval", c.GitHubRecheck},
+		{"the OIDC re-check interval", c.OIDCRecheck},
 		{"the retention", c.Retention},
 		{"the session lifetime", c.SessionTTL},
 		{"the rate window", c.RateWindow},
@@ -447,7 +612,7 @@ func (c Config) checkLimits() error {
 // allowlist needs a key, because a webhook URL and secret are never stored in
 // the clear. The policy of an empty list allows nothing; the key is nil
 // without one. An error names the variable and never repeats a value.
-func (c Config) webhookSetup() (*webhook.Policy, *webhook.Key, error) {
+func (c Config) webhookSetup() (*webhook.Policy, *seal.Key, error) {
 	policy, err := webhook.ParsePolicy(c.WebhookAllow)
 	if err != nil {
 		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookAllow, err)
@@ -459,7 +624,7 @@ func (c Config) webhookSetup() (*webhook.Policy, *webhook.Key, error) {
 		}
 		return policy, nil, nil
 	}
-	key, err := webhook.ParseKey(c.WebhookKey)
+	key, err := seal.ParseKey(c.WebhookKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("broker config: %s: %w", EnvWebhookKey, err)
 	}
@@ -473,7 +638,8 @@ func (c Config) checkProvider() error {
 	if err != nil {
 		return err
 	}
-	if name == identity.ProviderStatic {
+	switch name {
+	case identity.ProviderStatic:
 		// The error of ParseStaticTokens names an entry by its position and
 		// never repeats a part of it.
 		tokens, err := identity.ParseStaticTokens(c.StaticTokens)
@@ -481,10 +647,13 @@ func (c Config) checkProvider() error {
 			return fmt.Errorf("broker config: %s: %w", EnvStaticTokens, err)
 		}
 		return c.checkStaticKeys(tokens)
+	case identity.ProviderOIDC:
+		return c.checkOIDC()
 	}
 	if c.StaticKeys != "" {
-		return fmt.Errorf("broker config: %s needs the static provider (%s); a GitHub broker takes the keys of an account from GitHub",
-			EnvStaticKeys, EnvStaticTokens)
+		return fmt.Errorf("broker config: %s needs the static provider (%s) or the oidc provider (%s); "+
+			"a GitHub broker takes the keys of an account from GitHub",
+			EnvStaticKeys, EnvStaticTokens, EnvOIDCIssuer)
 	}
 	if err := c.Policy().Validate(); err != nil {
 		return fmt.Errorf("broker config: the github access lists (%s, %s, %s): %w",
@@ -511,22 +680,34 @@ func (c Config) checkStaticKeys(tokens map[string]string) error {
 
 // Provider returns the name of the identity provider the configuration
 // selects: identity.ProviderStatic when the static-token list is set,
-// identity.ProviderGitHub when the GitHub client id is set. Both or neither
-// is an error.
+// identity.ProviderGitHub when the GitHub client id is set and
+// identity.ProviderOIDC when the OIDC issuer is set. More than one, or none,
+// is an error that names all three variables.
 func (c Config) Provider() (string, error) {
-	static, github := c.StaticTokens != "", c.GitHubClientID != ""
-	switch {
-	case static && github:
-		return "", fmt.Errorf("broker config: both %s and %s are set: a broker runs exactly one identity provider",
-			EnvStaticTokens, EnvGitHubClientID)
-	case static:
-		return identity.ProviderStatic, nil
-	case github:
-		return identity.ProviderGitHub, nil
-	default:
-		return "", fmt.Errorf("broker config: no identity provider: set %s (a list of login:token entries) "+
-			"or %s (the client id of a GitHub OAuth app)", EnvStaticTokens, EnvGitHubClientID)
+	var set []string
+	var name string
+	for _, p := range []struct {
+		env, provider string
+		on            bool
+	}{
+		{EnvStaticTokens, identity.ProviderStatic, c.StaticTokens != ""},
+		{EnvGitHubClientID, identity.ProviderGitHub, c.GitHubClientID != ""},
+		{EnvOIDCIssuer, identity.ProviderOIDC, c.OIDCIssuer != ""},
+	} {
+		if p.on {
+			set, name = append(set, p.env), p.provider
+		}
 	}
+	switch len(set) {
+	case 1:
+		return name, nil
+	case 0:
+		return "", fmt.Errorf("broker config: no identity provider: set %s (a list of login:token entries), "+
+			"%s (the client id of a GitHub OAuth app) or %s (the issuer of an OpenID Connect provider)",
+			EnvStaticTokens, EnvGitHubClientID, EnvOIDCIssuer)
+	}
+	return "", fmt.Errorf("broker config: more than one identity provider is set (%s): a broker runs exactly one identity provider "+
+		"(%s, %s or %s)", strings.Join(set, " and "), EnvStaticTokens, EnvGitHubClientID, EnvOIDCIssuer)
 }
 
 // Policy returns the access policy of the GitHub provider.

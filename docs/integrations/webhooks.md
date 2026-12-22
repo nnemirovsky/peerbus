@@ -171,6 +171,8 @@ retry with a growing pause.
 A failing webhook shows `state: failing` in `peerbus webhook show`. A `410`
 disables it at once; 20 consecutive failures over at least an hour disable it
 too, and so does a token that no longer works (the webhook is bound to the
-token that set it). `webhook set` again re-enables. A message the receiver
-refuses for good (a `413`, say) blocks the later ones of that session until
-the webhook is disabled; the messages stay in the log and `pull` reads them.
+token that set it; one set through an OAuth access token at `/mcp` is bound to
+its grant, see [section 18.7](../wire-protocol.md#187-using-the-tokens)).
+`webhook set` again re-enables. A message the receiver refuses for good (a
+`413`, say) blocks the later ones of that session until the webhook is
+disabled; the messages stay in the log and `pull` reads them.

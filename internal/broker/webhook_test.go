@@ -87,7 +87,14 @@ func newReceiver(t *testing.T) *receiver {
 			entered <- struct{}{}
 		}
 		if release != nil {
-			<-release
+			// A test that fails before it releases the request must not
+			// leave the handler blocked: the server's cleanup waits for it.
+			select {
+			case <-release:
+			case <-time.After(streamTimeout):
+				http.Error(w, "receiver: never released", http.StatusInternalServerError)
+				return
+			}
 		}
 		if status >= 300 && status < 400 {
 			w.Header().Set("Location", "/elsewhere")

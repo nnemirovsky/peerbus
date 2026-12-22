@@ -19,6 +19,7 @@ import (
 	"github.com/nnemirovsky/peerbus/internal/broker"
 	"github.com/nnemirovsky/peerbus/internal/brokertest"
 	"github.com/nnemirovsky/peerbus/internal/identity"
+	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/keys"
 	"github.com/nnemirovsky/peerbus/internal/wire"
 	"golang.org/x/crypto/ssh"
@@ -210,6 +211,54 @@ func TestGitHub(t *testing.T) {
 	status, body := post(t, b, wire.PathDevicePoll, "", wire.DevicePollRequest{Handle: start.Handle})
 	if status != http.StatusForbidden || errorCode(t, body) != wire.CodeNotAllowed {
 		t.Errorf("login of a user outside the org = %d %s, want not_allowed", status, body)
+	}
+}
+
+// TestOIDC: with WithOIDC the broker signs the accounts of the fake issuer in,
+// Token does that for the test, the issuer and the stored tokens survive a
+// restart, and the policy is in force.
+func TestOIDC(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}))
+	if b.OIDC() == nil || b.GitHub() != nil {
+		t.Fatalf("OIDC() = %v, GitHub() = %v", b.OIDC(), b.GitHub())
+	}
+	b.OIDC().AddUser("sub-carol", oidcfake.Claims{"preferred_username": "carol", "groups": []string{"sales"}})
+
+	token := b.Token("alice")
+	who := call[wire.WhoAmIReply](t, b, wire.PathWhoAmI, token, wire.Empty{})
+	if who.Login != "alice" || who.Provider != identity.ProviderOIDC || who.Via != "group:eng" {
+		t.Errorf("whoami = %+v", who)
+	}
+	if again := b.Token("alice"); again != token {
+		t.Error("a second Token call signed the login in again")
+	}
+	resp, err := http.Get(b.URL() + wire.PathInfo)
+	if err != nil {
+		t.Fatalf("GET info: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var info wire.InfoReply
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode info: %v", err)
+	}
+	if info.Auth.Provider != identity.ProviderOIDC || !info.Auth.DeviceFlow || info.Auth.BrowserLogin {
+		t.Errorf("info auth = %+v", info.Auth)
+	}
+
+	start := call[wire.DeviceStartReply](t, b, wire.PathDeviceStart, "", wire.Empty{})
+	b.OIDC().ApproveDevice(start.UserCode, "sub-carol")
+	status, body := post(t, b, wire.PathDevicePoll, "", wire.DevicePollRequest{Handle: start.Handle})
+	if status != http.StatusForbidden || errorCode(t, body) != wire.CodeNotAllowed {
+		t.Errorf("login of an account outside the groups = %d %s, want not_allowed", status, body)
+	}
+
+	issuer := b.OIDC().URL()
+	b.Restart()
+	if b.OIDC().URL() != issuer {
+		t.Error("the issuer changed with the restart")
+	}
+	if who := call[wire.WhoAmIReply](t, b, wire.PathWhoAmI, token, wire.Empty{}); who.Login != "alice" {
+		t.Errorf("whoami after the restart = %+v", who)
 	}
 }
 
@@ -508,4 +557,66 @@ func TestWebhooks(t *testing.T) {
 
 	b.ClearWebhook("alice", "laptop")
 	attach(t, b, alice, "laptop")
+}
+
+// TestWithOAuth: a broker started with WithOAuth has its own address as its
+// public URL and serves its metadata there, before and after a restart.
+func TestWithOAuth(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOAuth())
+	check := func(when string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.URL()+wire.PathPRM, nil)
+		if err != nil {
+			t.Fatalf("%s: new request: %v", when, err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: GET %s: %v", when, wire.PathPRM, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("%s: read: %v", when, err)
+		}
+		var prm struct {
+			Resource string `json:"resource"`
+		}
+		if err := json.Unmarshal(body, &prm); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, body %s, err %v", when, resp.StatusCode, body, err)
+		}
+		if want := b.URL() + wire.PathMCP; prm.Resource != want {
+			t.Errorf("%s: resource = %q, want %q", when, prm.Resource, want)
+		}
+	}
+	check("before a restart")
+	b.Restart()
+	check("after a restart")
+
+	// Without the option the metadata is not served.
+	plain := brokertest.New(t)
+	status, body := post(t, plain, wire.PathPRM, "", struct{}{})
+	if status == http.StatusOK {
+		t.Errorf("a broker without WithOAuth answered %s: %s", wire.PathPRM, body)
+	}
+}
+
+// TestOIDCRecheck: the issuer refusing the refresh token of a login ends its
+// access when the re-check runs.
+func TestOIDCRecheck(t *testing.T) {
+	b := brokertest.New(t, brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}))
+	alice, bob := b.Token("alice"), b.Token("bob")
+	b.OIDC().Disable("sub-alice")
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := b.Service().RecheckRefresh(ctx); err != nil {
+		t.Fatalf("RecheckRefresh: %v", err)
+	}
+	if status, body := post(t, b, wire.PathWhoAmI, alice, wire.Empty{}); status != http.StatusUnauthorized {
+		t.Errorf("whoami of alice after the issuer refused her token = %d %s, want 401", status, body)
+	}
+	if status, body := post(t, b, wire.PathWhoAmI, bob, wire.Empty{}); status != http.StatusOK {
+		t.Errorf("whoami of bob = %d %s, want 200", status, body)
+	}
 }

@@ -49,9 +49,9 @@ type Client struct {
 	// "https://host". A path prefix is kept.
 	BaseURL string
 	// Token is the bearer token of the login. It is sent with every call
-	// except the three that take none (Info, DeviceStart, DevicePoll): those
-	// go out without it even when it is set, so asking an address who it
-	// is never hands that address a token.
+	// except the five that take none (Info, DeviceStart, DevicePoll,
+	// BrowserStart, BrowserFinish): those go out without it even when it is
+	// set, so asking an address who it is never hands that address a token.
 	Token string
 	// HTTP is the HTTP client. Nil means a client with the default
 	// transport. It must have no Timeout, or it would cut a stream off.
@@ -330,6 +330,19 @@ func (c *Client) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error)
 // no token and sends none.
 func (c *Client) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	return callOpen[wire.DevicePollReply](ctx, c, wire.PathDevicePoll, req)
+}
+
+// BrowserStart begins a browser login on a broker that runs the OIDC
+// provider. It needs no token and sends none.
+func (c *Client) BrowserStart(ctx context.Context, req wire.BrowserStartRequest) (wire.BrowserStartReply, error) {
+	return callOpen[wire.BrowserStartReply](ctx, c, wire.PathBrowserStart, req)
+}
+
+// BrowserFinish completes a browser login with the one-time code of its
+// loopback redirect and the verifier of its challenge. It needs no token and
+// sends none.
+func (c *Client) BrowserFinish(ctx context.Context, req wire.BrowserFinishRequest) (wire.DevicePollReply, error) {
+	return callOpen[wire.DevicePollReply](ctx, c, wire.PathBrowserFinish, req)
 }
 
 // WhoAmI returns the identity and token the broker sees.

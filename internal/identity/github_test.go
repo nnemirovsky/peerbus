@@ -471,7 +471,7 @@ func TestGitHubPollSlowDownInterval(t *testing.T) {
 			if _, pending, err := g.Poll(testContext(t), ds.Handle); err != nil || !pending {
 				t.Fatalf("Poll = pending %v, %v, want pending", pending, err)
 			}
-			p := g.pending[ds.Handle]
+			p := g.logins.pending[ds.Handle]
 			if p == nil {
 				t.Fatal("the login is not pending any more")
 			}
@@ -510,7 +510,7 @@ func TestGitHubPollEndedLogins(t *testing.T) {
 			if got := gt.count(tokenRoute); got != tc.wantCalls {
 				t.Fatalf("token requests = %d, want %d", got, tc.wantCalls)
 			}
-			if n := len(gt.g.pending); n != 0 {
+			if n := len(gt.g.logins.pending); n != 0 {
 				t.Fatalf("%d logins still pending, want none", n)
 			}
 		})
@@ -538,17 +538,17 @@ func TestGitHubStartForgetsExpiredLogins(t *testing.T) {
 	if first.Handle == second.Handle {
 		t.Fatal("two logins share a handle")
 	}
-	if n := len(gt.g.pending); n != 2 {
+	if n := len(gt.g.logins.pending); n != 2 {
 		t.Fatalf("pending = %d, want 2", n)
 	}
 
 	// The first login is past its 15 minutes now, the second is not.
 	gt.clock.Advance(5 * time.Minute)
 	third := gt.start(t)
-	if n := len(gt.g.pending); n != 2 {
+	if n := len(gt.g.logins.pending); n != 2 {
 		t.Fatalf("pending = %d, want 2 (the first one forgotten)", n)
 	}
-	if _, kept := gt.g.pending[first.Handle]; kept {
+	if _, kept := gt.g.logins.pending[first.Handle]; kept {
 		t.Fatal("the expired login is still pending")
 	}
 	for _, ds := range []DeviceStart{second, third} {
@@ -569,7 +569,7 @@ func TestGitHubWrongClientID(t *testing.T) {
 	if !strings.Contains(err.Error(), "status 404") {
 		t.Fatalf("Start = %v, want it to name the status", err)
 	}
-	if n := len(gt.g.pending); n != 0 {
+	if n := len(gt.g.logins.pending); n != 0 {
 		t.Fatalf("pending = %d, want none", n)
 	}
 }
@@ -590,7 +590,7 @@ func TestGitHubServerErrors(t *testing.T) {
 		if _, err := gt.g.Start(testContext(t)); err == nil || isSentinel(err) {
 			t.Fatalf("Start = %v, want a plain error", err)
 		}
-		if n := len(gt.g.pending); n != 0 {
+		if n := len(gt.g.logins.pending); n != 0 {
 			t.Fatalf("pending = %d, want none", n)
 		}
 	})
@@ -805,7 +805,7 @@ func TestGitHubStartOddReplies(t *testing.T) {
 				if strings.Contains(err.Error(), "dc-secret") {
 					t.Fatalf("the error repeats a part of the reply: %v", err)
 				}
-				if n := len(g.pending); n != 0 {
+				if n := len(g.logins.pending); n != 0 {
 					t.Fatalf("pending = %d, want none", n)
 				}
 				return
@@ -904,7 +904,7 @@ func TestGitHubPollOddReplies(t *testing.T) {
 			if err != nil && strings.Contains(err.Error(), "gho_stub-secret") {
 				t.Fatalf("the error holds the GitHub token: %v", err)
 			}
-			if _, kept := g.pending[ds.Handle]; kept != tc.wantKept {
+			if _, kept := g.logins.pending[ds.Handle]; kept != tc.wantKept {
 				t.Fatalf("handle still pending = %v, want %v", kept, tc.wantKept)
 			}
 		})
@@ -957,9 +957,9 @@ func TestGitHubNeverLeaksAToken(t *testing.T) {
 	}
 	login := func(approver string) {
 		ds := gt.start(t)
-		gt.g.mu.Lock()
-		secrets = append(secrets, gt.g.pending[ds.Handle].deviceCode)
-		gt.g.mu.Unlock()
+		gt.g.logins.mu.Lock()
+		secrets = append(secrets, gt.g.logins.pending[ds.Handle].deviceCode)
+		gt.g.logins.mu.Unlock()
 		gt.gh.Approve(ds.UserCode, approver)
 		_, _, err := gt.g.Poll(testContext(t), ds.Handle)
 		note(err)

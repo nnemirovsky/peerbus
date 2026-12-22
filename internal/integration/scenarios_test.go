@@ -602,25 +602,62 @@ func TestScenarioRetention(t *testing.T) {
 	wantBodies(t, "after the sweep", bob.Receive(testTimeout), "fresh")
 }
 
+// revokeCause is one way a login ends: it makes a fixture of its own and ends
+// the access of alice.
+type revokeCause struct {
+	name   string
+	start  func(t *testing.T) *fixture
+	revoke func(t *testing.T, f *fixture)
+}
+
+// revokeCauses are the ways TestScenarioRevokedToken ends the access of alice:
+// the operator revokes her tokens on a GitHub broker, and the issuer of an
+// OIDC broker refuses her refresh token when the re-check asks.
+func revokeCauses() []revokeCause {
+	return []revokeCause{{
+		name: "token revoked",
+		start: func(t *testing.T) *fixture {
+			f := newFixture(t, brokertest.WithGitHub(identity.Policy{AllowedUsers: []string{"alice", "bob"}}))
+			f.b.GitHub().AddUser("alice", 1)
+			f.b.GitHub().AddUser("bob", 2)
+			return f
+		},
+		revoke: func(t *testing.T, f *fixture) {
+			t.Helper()
+			revoked, err := f.b.Store().RevokeTokensFor("alice")
+			if err != nil || revoked.Tokens == 0 {
+				t.Fatalf("revoke the tokens of alice: revoked %+v, %v", revoked, err)
+			}
+		},
+	}, {
+		name: "issuer refuses the refresh token",
+		start: func(t *testing.T) *fixture {
+			return newFixture(t, brokertest.WithOIDC(identity.OIDCPolicy{AllowedGroups: []string{"eng"}}))
+		},
+		revoke: func(t *testing.T, f *fixture) {
+			t.Helper()
+			f.b.OIDC().Disable("sub-alice")
+			if err := f.b.Service().RecheckRefresh(flowCtx(t)); err != nil {
+				t.Fatalf("the re-check: %v", err)
+			}
+		},
+	}}
+}
+
 // TestScenarioRevokedToken: a revoked token is refused on the next call on
-// every surface, and its open stream is closed.
+// every surface, and its open stream is closed, whatever ended the login: an
+// operator, or the issuer of an OIDC broker refusing the refresh token.
 func TestScenarioRevokedToken(t *testing.T) {
-	newGitHubFixture := func(t *testing.T) *fixture {
-		f := newFixture(t, brokertest.WithGitHub(identity.Policy{AllowedUsers: []string{"alice", "bob"}}))
-		f.b.GitHub().AddUser("alice", 1)
-		f.b.GitHub().AddUser("bob", 2)
-		return f
+	for _, cause := range revokeCauses() {
+		t.Run(cause.name, func(t *testing.T) { revokedToken(t, cause) })
 	}
-	revoke := func(t *testing.T, f *fixture) {
-		t.Helper()
-		revoked, _, err := f.b.Store().RevokeTokensFor("alice")
-		if err != nil || revoked == 0 {
-			t.Fatalf("revoke the tokens of alice: revoked %d, %v", revoked, err)
-		}
-	}
+}
+
+func revokedToken(t *testing.T, cause revokeCause) {
+	fresh, revoke := cause.start, cause.revoke
 	t.Run("next call", func(t *testing.T) {
 		forEachReceiver(t, func(t *testing.T, rf factory) {
-			f := newGitHubFixture(t)
+			f := fresh(t)
 			d := rf.start(t, f.b, driverConfig{login: "alice", session: "s"})
 			if err := d.Post(scenarioTopic, text("before")); err != nil {
 				t.Fatalf("a post before the revocation: %v", err)
@@ -633,7 +670,7 @@ func TestScenarioRevokedToken(t *testing.T) {
 		})
 	})
 	t.Run("open stream", func(t *testing.T) {
-		f := newGitHubFixture(t)
+		f := fresh(t)
 		c := f.ensure("alice", "s")
 		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 		defer cancel()
@@ -670,7 +707,7 @@ func TestScenarioRevokedToken(t *testing.T) {
 	})
 	t.Run("attached surfaces", func(t *testing.T) {
 		forEachStream(t, func(t *testing.T, rf factory) {
-			f := newGitHubFixture(t)
+			f := fresh(t)
 			rf.start(t, f.b, driverConfig{login: "alice", session: "s"})
 			f.b.WaitAttached("alice/s", true)
 			revoke(t, f)

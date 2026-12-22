@@ -1,8 +1,8 @@
-// Package webhook holds what the broker needs to push a session's messages to
-// an HTTP endpoint: the sealing of a webhook's URL and secret at rest, the
-// destination policy and the guarded client, the delivery body and its
-// signatures, and the classified errors.
-package webhook
+// Package seal seals small values at rest with AES-256-GCM under a 32-byte
+// key, binding each blob to additional data so a blob never opens for another
+// owner. The broker seals webhook URLs and secrets, and the refresh tokens of
+// an OpenID Connect login, with it. It imports nothing of this module.
+package seal
 
 import (
 	"crypto/aes"
@@ -20,7 +20,7 @@ const KeySize = 32
 // ErrOpen is returned by Open for a blob that was not sealed with the key and
 // the additional data, or that was changed. It says nothing more, so a caller
 // cannot tell the causes apart.
-var ErrOpen = errors.New("webhook: cannot open sealed value")
+var ErrOpen = errors.New("seal: cannot open sealed value")
 
 // Key seals and opens values with AES-256-GCM. The zero Key is unusable;
 // build one with ParseKey.
@@ -38,18 +38,18 @@ func ParseKey(s string) (*Key, error) {
 		raw, err = base64.RawStdEncoding.DecodeString(s)
 	}
 	if err != nil {
-		return nil, errors.New("webhook key: not valid base64")
+		return nil, errors.New("seal key: not valid base64")
 	}
 	if len(raw) != KeySize {
-		return nil, fmt.Errorf("webhook key: %d bytes, want %d", len(raw), KeySize)
+		return nil, fmt.Errorf("seal key: %d bytes, want %d", len(raw), KeySize)
 	}
 	block, err := aes.NewCipher(raw)
 	if err != nil {
-		return nil, fmt.Errorf("webhook key: %w", err)
+		return nil, fmt.Errorf("seal key: %w", err)
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, fmt.Errorf("webhook key: %w", err)
+		return nil, fmt.Errorf("seal key: %w", err)
 	}
 	return &Key{aead: aead}, nil
 }
@@ -59,7 +59,7 @@ func ParseKey(s string) (*Key, error) {
 func (k *Key) Seal(plain, aad []byte) ([]byte, error) {
 	nonce := make([]byte, k.aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, fmt.Errorf("webhook seal: %w", err)
+		return nil, fmt.Errorf("seal: %w", err)
 	}
 	return k.aead.Seal(nonce, nonce, plain, aad), nil
 }

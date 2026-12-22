@@ -53,6 +53,34 @@ type Service struct {
 	// deviceStarts limits how many device-flow logins are started, over all
 	// callers.
 	deviceStarts *bucket
+	// registrations limits POST /oauth/register, over all callers.
+	registrations *bucket
+	// authorizes limits the pending authorizations GET /oauth/authorize
+	// creates, over all callers.
+	authorizes *bucket
+	// pasteFailures limits the failed token pastes of the authorize page,
+	// over all callers.
+	pasteFailures *bucket
+	// tokenFailures limits the failed requests to POST /oauth/token, over
+	// all callers. A success refunds its token.
+	tokenFailures *bucket
+	// revocations limits POST /oauth/revoke, over all callers.
+	revocations *bucket
+	// maxGrants is the number of live grants a login keeps.
+	maxGrants int
+	// pending holds the authorizations that wait for a sign-in.
+	pending pendingMap
+	// browsers holds the browser logins of the CLI, and upstream the sign-ins
+	// at the issuer they and the facade's pages send the browser to.
+	browsers browserMap
+	upstream upstreamMap
+	// upstreamStarts limits the sign-ins at the issuer the broker starts,
+	// over all callers.
+	upstreamStarts *bucket
+	// maxClients is the cap of the clients registered by DCR.
+	maxClients int
+	// cimd is the client metadata document machinery of the OAuth facade.
+	cimd cimdClients
 	// sends limits how many messages a peer posts to a log.
 	sends *rateLimiter
 	// keyLookups is the lookup budget of each login (keyLookupBudget).
@@ -71,6 +99,13 @@ type Service struct {
 	holders sync.RWMutex
 	// hooks lets a test of this package watch an event stream from inside.
 	hooks streamHooks
+	// oidc is the state of an OIDC provider: the key that seals the stored
+	// refresh tokens and the issuer. It is zero for any other provider.
+	oidc oidcState
+	// stallLimit is how long the re-check leaves a login whose refresh answer
+	// was lost stalled before it revokes the login (recheck_stalled). Tests
+	// shorten it.
+	stallLimit time.Duration
 }
 
 // Option configures a Service at NewService.
@@ -161,6 +196,18 @@ func WithDeliveryBackoff(d time.Duration) Option {
 	}
 }
 
+// WithCIMDClient replaces the client that fetches client metadata documents,
+// which is otherwise a webhook.Client that dials public addresses only (with
+// the resolver of WithWebhookResolver). Tests inject one that reaches a
+// loopback document server. A nil client changes nothing.
+func WithCIMDClient(f DocumentFetcher) Option {
+	return func(s *Service) {
+		if f != nil {
+			s.cimd.fetcher = f
+		}
+	}
+}
+
 // brokerKeyTTL is how long the broker serves an answer with keys: shorter than
 // a client's, so a key removed from GitHub stops verifying sooner.
 const brokerKeyTTL = 10 * time.Minute
@@ -169,7 +216,9 @@ const brokerKeyTTL = 10 * time.Minute
 // with another name has no key source, and the resolver is then nil.
 func (s *Service) defaultKeyResolver() (keys.Prober, error) {
 	switch s.provider.Name() {
-	case identity.ProviderStatic:
+	case identity.ProviderStatic, identity.ProviderOIDC:
+		// An OIDC broker has no login list to compare the keys with; they are
+		// the broker's own source of sig_check, and no client takes them.
 		static, err := keys.ParseStatic(s.cfg.StaticKeys)
 		if err != nil {
 			return nil, fmt.Errorf("broker: %s: %w", EnvStaticKeys, err)
@@ -208,6 +257,10 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 	if err := cfg.checkLimits(); err != nil {
 		return nil, err
 	}
+	cfg, err := cfg.withPublicURL()
+	if err != nil {
+		return nil, err
+	}
 	policy, key, err := cfg.webhookSetup()
 	if err != nil {
 		return nil, err
@@ -220,9 +273,17 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		now:      time.Now,
 		log:      slog.New(slog.DiscardHandler),
 		deliver:  defaultDeliverTiming(),
+
+		stallLimit: StallLimit,
+
+		maxClients: maxDCRClients,
+		maxGrants:  maxGrantsPerLogin,
 	}
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.oidc, err = newOIDCState(cfg, provider); err != nil {
+		return nil, err
 	}
 	if s.keys == nil {
 		r, err := s.defaultKeyResolver()
@@ -232,6 +293,13 @@ func NewService(cfg Config, st *store.Store, provider identity.Provider, appende
 		s.keys = r
 	}
 	s.deviceStarts = newBucket(deviceStartLimit, deviceStartWindow, s.now())
+	s.upstreamStarts = newBucket(upstreamStartLimit, upstreamStartWindow, s.now())
+	s.registrations = newBucket(registerLimit, registerWindow, s.now())
+	s.authorizes = newBucket(authorizeLimit, authorizeWindow, s.now())
+	s.pasteFailures = newBucket(pasteBrokerLimit, pasteBrokerWindow, s.now())
+	s.tokenFailures = newBucket(tokenFailureLimit, tokenFailureWindow, s.now())
+	s.revocations = newBucket(revokeLimit, revokeWindow, s.now())
+	s.cimd.init(s.now(), s.webhooks.resolver)
 	s.sends = newRateLimiter(s.cfg.rateLimit(), s.cfg.RateWindow, s.now)
 	s.keyLookups = newRateLimiter(keyLookupBudget, keyLookupWindow, s.now)
 	s.hub = newHub(st, s.log)
@@ -259,17 +327,22 @@ type Caller struct {
 	Login string
 	// TokenHash is the hash of the token the caller presented.
 	TokenHash string
+	// Grant is the id of the OAuth grant behind the token, "" for a login
+	// token. A grant's webhook owner has a TokenHash of "oauth:<Grant>".
+	Grant string
 }
 
 // Info describes the broker to a client that has no token yet.
 func (s *Service) Info() wire.InfoReply {
-	_, deviceFlow := s.provider.(identity.DeviceFlow)
+	_, deviceFlow := identity.DeviceFlowOf(s.provider)
+	_, browserLogin := identity.CodeFlowOf(s.provider)
 	return wire.InfoReply{
 		ProtocolVersion: wire.ProtocolVersion,
 		BrokerVersion:   version.Version,
 		Auth: wire.InfoAuth{
-			Provider:   s.provider.Name(),
-			DeviceFlow: deviceFlow,
+			Provider:     s.provider.Name(),
+			DeviceFlow:   deviceFlow,
+			BrowserLogin: browserLogin,
 		},
 		Signing: wire.InfoSigning{
 			Algorithms:    []string{wire.AlgHMAC, wire.AlgSSHSig},

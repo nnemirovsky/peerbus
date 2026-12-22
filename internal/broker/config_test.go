@@ -25,7 +25,10 @@ var allEnv = []string{
 	EnvGitHubClientID, EnvGitHubAllowedOrgs, EnvGitHubAllowedUsers, EnvGitHubDeniedUsers,
 	EnvGitHubOrgToken, EnvGitHubRecheck, EnvGitHubURL, EnvGitHubAPIURL, EnvStaticKeys, EnvRequireSigned,
 	EnvTokenTTL, EnvRetention, EnvSessionTTL, EnvRateLimit, EnvRateWindow, EnvMaxMessageBytes,
-	EnvWebhookAllow, EnvWebhookKey, EnvMCP, EnvMCPAllowedOrigins,
+	EnvWebhookAllow, EnvWebhookKey, EnvMCP, EnvMCPAllowedOrigins, EnvPublicURL, EnvOAuthCIMD,
+	EnvOIDCIssuer, EnvOIDCClientID, EnvOIDCClientSecret, EnvOIDCScopes, EnvOIDCAuthParams,
+	EnvOIDCLoginClaim, EnvOIDCGroupsClaim, EnvOIDCAllowedUsers, EnvOIDCDeniedUsers, EnvOIDCAllowedGroups,
+	EnvOIDCAllowedDomains, EnvOIDCRequiredClaims, EnvOIDCRecheck, EnvOIDCKey,
 }
 
 // setEnv clears every variable LoadConfig reads, so the environment of the
@@ -51,6 +54,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 		DBPath:          "peerbus.db",
 		StaticTokens:    configStaticTokens,
 		GitHubRecheck:   time.Hour,
+		OIDCRecheck:     time.Hour,
 		TokenTTL:        0,
 		Retention:       720 * time.Hour,
 		SessionTTL:      720 * time.Hour,
@@ -169,6 +173,7 @@ func TestLoadConfig_EnvOverridesStruct(t *testing.T) {
 		}
 		want := base
 		want.GitHubRecheck = DefaultGitHubRecheck
+		want.OIDCRecheck = DefaultOIDCRecheck
 		want.SessionTTL = DefaultSessionTTL
 		want.RateWindow = DefaultRateWindow
 		want.sweepInterval = defaultSweepInterval

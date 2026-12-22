@@ -633,8 +633,8 @@ func TestCC_RefusedLoginTellsTheSession(t *testing.T) {
 	h.nextSystem()
 	b.WaitAttached("bob/work", true)
 
-	if revoked, _, err := b.Store().RevokeTokensFor("bob"); err != nil || revoked == 0 {
-		t.Fatalf("revoke the tokens of bob: revoked %d, %v", revoked, err)
+	if revoked, err := b.Store().RevokeTokensFor("bob"); err != nil || revoked.Tokens == 0 {
+		t.Fatalf("revoke the tokens of bob: revoked %+v, %v", revoked, err)
 	}
 	s := h.nextSystem()
 	if s.Meta[channel.MetaEvent] != channel.EventStopped {
