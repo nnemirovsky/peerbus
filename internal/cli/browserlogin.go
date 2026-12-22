@@ -106,6 +106,9 @@ func (a *app) loginBrowser(ctx context.Context, c *client.Client, r Resolved, o 
 		if srv.Shutdown(sctx) != nil {
 			_ = srv.Close()
 		}
+		// The server closes only a listener that Serve has taken already, and
+		// a refused start can get here before that.
+		_ = ln.Close()
 	}()
 
 	begun, err := c.BrowserStart(ctx, wire.BrowserStartRequest{
