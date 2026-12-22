@@ -440,11 +440,17 @@ func (o *OIDC) Start(ctx context.Context) (DeviceStart, error) {
 		DeviceCode      string `json:"device_code"`
 		UserCode        string `json:"user_code"`
 		VerificationURI string `json:"verification_uri"`
+		// VerificationURL is the name an issuer that predates RFC 8628
+		// gives the member; it is read only without verification_uri.
+		VerificationURL string `json:"verification_url"`
 		ExpiresIn       int64  `json:"expires_in"`
 		Interval        *int64 `json:"interval"`
 	}
 	if json.Unmarshal(body, &reply) != nil {
 		return DeviceStart{}, errors.New("identity: oidc: device authorization: the reply is not the expected JSON")
+	}
+	if reply.VerificationURI == "" {
+		reply.VerificationURI = reply.VerificationURL
 	}
 	if reply.DeviceCode == "" || len(reply.DeviceCode) > maxDeviceCodeLen ||
 		reply.UserCode == "" || len(reply.UserCode) > maxDeviceCodeLen ||

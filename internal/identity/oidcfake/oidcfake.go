@@ -148,6 +148,7 @@ type Server struct {
 	secret          string
 	redirects       []string
 	noDevice        bool
+	verificationURL bool
 	noUserinfo      bool
 	noRefresh       bool
 	noRefreshIDTok  bool
@@ -261,6 +262,11 @@ func WithRedirectURI(uri string) Option {
 // WithoutDevice leaves the device authorization endpoint out of the
 // discovery document and refuses requests to it.
 func WithoutDevice() Option { return func(s *Server) { s.noDevice = true } }
+
+// WithVerificationURLMember makes the device authorization endpoint name
+// the verification address verification_url, as an issuer that predates
+// RFC 8628 does, in place of verification_uri.
+func WithVerificationURLMember() Option { return func(s *Server) { s.verificationURL = true } }
 
 // WithoutUserinfo leaves the userinfo endpoint out of the discovery document
 // and answers 404 there.
@@ -845,12 +851,16 @@ func (s *Server) deviceAuthorization(w http.ResponseWriter, r *http.Request) {
 	code := strings.ToLower(rand.Text())
 	s.devices[code] = d
 	s.lastUser = d.userCode
+	verification := "verification_uri"
+	if s.verificationURL {
+		verification = "verification_url"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_code":      code,
-		"user_code":        d.userCode,
-		"verification_uri": s.base + "/device/verify",
-		"expires_in":       defaultExpiresIn,
-		"interval":         d.interval,
+		"device_code": code,
+		"user_code":   d.userCode,
+		verification:  s.base + "/device/verify",
+		"expires_in":  defaultExpiresIn,
+		"interval":    d.interval,
 	})
 }
 

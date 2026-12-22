@@ -452,6 +452,62 @@ func TestOIDCDeviceLoginEachAlgorithm(t *testing.T) {
 	}
 }
 
+func TestOIDCDeviceVerificationURLMember(t *testing.T) {
+	ot := newOIDCTest(t, usersPolicy(), []oidcfake.Option{oidcfake.WithVerificationURLMember()}, nil)
+	ds, err := ot.o.Start(testContext(t))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if ds.VerificationURI != ot.fake.URL()+"/device/verify" {
+		t.Fatalf("verification address %q", ds.VerificationURI)
+	}
+	if id := ot.mustLogin(t, "sub-alice"); id.Login != "alice" {
+		t.Fatalf("identity %+v", id)
+	}
+
+	fake := oidcfake.New(t)
+	var reply atomic.Value
+	srv := stubIssuer(t, fake, func(doc map[string]any, base string) {
+		doc["device_authorization_endpoint"] = base + "/device"
+	}, map[string]http.HandlerFunc{
+		"POST /device": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(reply.Load().(string)))
+		},
+	})
+	o, err := NewOIDC(testContext(t), stubConfig(srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tt := range map[string]struct {
+		body string
+		want string // the verification address, "" for a refusal
+	}{
+		"verification_uri wins": {
+			`{"device_code":"dc","user_code":"UC","verification_uri":"https://idp.example/uri","verification_url":"https://idp.example/url","expires_in":900}`,
+			"https://idp.example/uri",
+		},
+		"verification_url alone": {
+			`{"device_code":"dc","user_code":"UC","verification_url":"https://idp.example/url","expires_in":900}`,
+			"https://idp.example/url",
+		},
+		"verification_url not a usable address": {
+			`{"device_code":"dc","user_code":"UC","verification_url":"javascript:alert(1)","expires_in":900}`,
+			"",
+		},
+		"neither": {`{"device_code":"dc","user_code":"UC","expires_in":900}`, ""},
+	} {
+		reply.Store(tt.body)
+		ds, err := o.Start(testContext(t))
+		switch {
+		case tt.want == "" && (err == nil || !strings.Contains(err.Error(), "incomplete reply")):
+			t.Errorf("%s: %+v, %v; want an incomplete reply", name, ds, err)
+		case tt.want != "" && (err != nil || ds.VerificationURI != tt.want):
+			t.Errorf("%s: %q, %v; want %q", name, ds.VerificationURI, err, tt.want)
+		}
+	}
+}
+
 func TestOIDCDeviceSlowDownDenyExpire(t *testing.T) {
 	ot := newOIDCTest(t, usersPolicy(), nil, nil)
 	ctx := testContext(t)
