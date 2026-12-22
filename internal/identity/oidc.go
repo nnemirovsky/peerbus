@@ -456,7 +456,13 @@ func (o *OIDC) Start(ctx context.Context) (DeviceStart, error) {
 	if !o.DeviceEnabled() {
 		return DeviceStart{}, ErrUnsupported
 	}
-	form := url.Values{"scope": {strings.Join(o.scopes, " ")}}
+	// client_id is in the form next to a Basic header too: RFC 8628 section 3.1
+	// defines it as a parameter of this request, and an issuer may refuse the
+	// request without it (invalid_request). It is no second authentication.
+	form := url.Values{
+		"client_id": {o.clientID},
+		"scope":     {strings.Join(o.scopes, " ")},
+	}
 	status, body, err := o.postForm(ctx, o.disco.DeviceAuthorizationEndpoint, form, maxDeviceReply)
 	if errors.Is(err, errTooLarge) {
 		return DeviceStart{}, errors.New("identity: oidc: device authorization: the reply is too large")

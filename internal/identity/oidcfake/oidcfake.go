@@ -149,6 +149,7 @@ type Server struct {
 	redirects       []string
 	noDevice        bool
 	verificationURL bool
+	deviceClientID  bool
 	noUserinfo      bool
 	noRefresh       bool
 	noRefreshIDTok  bool
@@ -266,6 +267,12 @@ func WithoutDevice() Option { return func(s *Server) { s.noDevice = true } }
 // the verification address verification_url, as an issuer that predates
 // RFC 8628 does, in place of verification_uri.
 func WithVerificationURLMember() Option { return func(s *Server) { s.verificationURL = true } }
+
+// WithDeviceClientIDRequired makes the device authorization endpoint refuse
+// a request without client_id in its form (invalid_request), however the
+// client authenticated: some issuers do not take the id from a Basic header
+// there.
+func WithDeviceClientIDRequired() Option { return func(s *Server) { s.deviceClientID = true } }
 
 // WithoutUserinfo leaves the userinfo endpoint out of the discovery document
 // and answers 404 there.
@@ -844,6 +851,10 @@ func (s *Server) deviceAuthorization(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.authClient(r) {
 		oauthError(w, "invalid_client")
+		return
+	}
+	if s.deviceClientID && r.PostForm.Get("client_id") != ClientID {
+		oauthError(w, "invalid_request")
 		return
 	}
 	d := &device{
