@@ -50,9 +50,8 @@ type Client struct {
 	BaseURL string
 	// Token is the bearer token of the login. It is sent with every call
 	// except the five that take none (Info, DeviceStart, DevicePoll,
-	// BrowserStart, BrowserFinish): those
-	// go out without it even when it is set, so asking an address who it
-	// is never hands that address a token.
+	// BrowserStart, BrowserFinish): those go out without it even when it is
+	// set, so asking an address who it is never hands that address a token.
 	Token string
 	// HTTP is the HTTP client. Nil means a client with the default
 	// transport. It must have no Timeout, or it would cut a stream off.
