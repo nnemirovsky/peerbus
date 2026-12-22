@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -354,6 +355,24 @@ func TestOIDC_DeviceLoginStoresASealedRefreshToken(t *testing.T) {
 	next := tb.refreshRows(t)
 	if len(next) != 1 || next[0].ID == rows[0].ID {
 		t.Errorf("rows after the second login = %+v, want one with a new generation (was %s)", next, rows[0].ID)
+	}
+}
+
+// TestOIDC_DevicePollOutlivesItsCaller: once the issuer granted the login the
+// handle is spent, so a poll whose caller went away still identifies and
+// records the login instead of losing it half way.
+func TestOIDC_DevicePollOutlivesItsCaller(t *testing.T) {
+	tb := newTestBroker(t, withOIDC(engPolicy))
+	start := decodeReply[wire.DeviceStartReply](t, tb.post(t, wire.PathDeviceStart, "", wire.Empty{}))
+	tb.idp.ApproveDevice(start.UserCode, "sub-alice")
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	reply, err := tb.svc.DevicePoll(gone, wire.DevicePollRequest{Handle: start.Handle})
+	if err != nil || reply.Status != wire.DeviceStatusOK || reply.Login != "alice" || reply.Token == "" {
+		t.Fatalf("DevicePoll on a cancelled context = %+v, %v", reply, err)
+	}
+	if rows := tb.refreshRows(t); len(rows) != 1 {
+		t.Errorf("refresh rows = %+v, want the login's", rows)
 	}
 }
 

@@ -360,12 +360,19 @@ func (s *Service) DeviceStart(ctx context.Context) (wire.DeviceStartReply, error
 // token. While the user has not approved the code the reply is "pending".
 // Once the provider admits the login, the reply carries a fresh login token:
 // see admit, which also deals with a login that changed hands.
+//
+// The poll runs on a context the caller's going away does not cancel, bounded
+// to devicePollTimeout: once the provider granted the login the handle is
+// spent, so a poll cut short between the grant and the identification would
+// lose a login the user approved.
 func (s *Service) DevicePoll(ctx context.Context, req wire.DevicePollRequest) (wire.DevicePollReply, error) {
 	flow, err := s.deviceFlow()
 	if err != nil {
 		return wire.DevicePollReply{}, err
 	}
-	id, pending, err := flow.Poll(ctx, req.Handle)
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), devicePollTimeout)
+	defer cancel()
+	id, pending, err := flow.Poll(pctx, req.Handle)
 	switch {
 	case errors.Is(err, identity.ErrUnknownHandle):
 		return wire.DevicePollReply{}, wire.UnknownHandle(
