@@ -204,7 +204,7 @@ func (s *Service) RunBackground(ctx context.Context) {
 		recheck = ticker.C
 	}
 	var oidcRecheck <-chan time.Time
-	if _, ok := s.provider.(identity.RefreshChecker); ok && s.cfg.OIDCRecheckOn() {
+	if s.ticksOIDCRecheck() {
 		ticker := time.NewTicker(s.cfg.OIDCRecheck)
 		defer ticker.Stop()
 		oidcRecheck = ticker.C
@@ -232,4 +232,11 @@ func (s *Service) RunBackground(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// ticksOIDCRecheck reports whether RunBackground runs the OIDC re-check: for
+// a provider that re-checks refresh tokens, while the re-check is on.
+func (s *Service) ticksOIDCRecheck() bool {
+	_, ok := s.provider.(identity.RefreshChecker)
+	return ok && s.cfg.OIDCRecheckOn()
 }

@@ -862,20 +862,17 @@ func TestRecheck_RunBackgroundTicks(t *testing.T) {
 	})
 }
 
-// TestRecheck_RunBackgroundWithTheRecheckOffDoesNotAsk.
-func TestRecheck_RunBackgroundWithTheRecheckOffDoesNotAsk(t *testing.T) {
+// TestRecheck_RunBackgroundWithTheRecheckOffHasNoTicker: the background loop
+// runs the OIDC re-check only on an OIDC broker with the re-check on.
+func TestRecheck_RunBackgroundWithTheRecheckOffHasNoTicker(t *testing.T) {
 	on := recheckBroker(t, nil)
-	on.oidcToken(t, "alice")
-	off := newTestBroker(t, rebuiltFrom(on), withOIDC(recheckPolicy), withConfig(func(c *Config) {
-		c.DisableOIDCRecheck, c.TokenTTL, c.OIDCRecheck = true, time.Hour, 5*time.Millisecond
+	off := newTestBroker(t, withOIDC(recheckPolicy), withConfig(func(c *Config) {
+		c.DisableOIDCRecheck, c.TokenTTL = true, time.Hour
 	}))
-	requests := off.issuerTokenRequests()
-	stop := off.runBackground(t)
-	off.clock.Advance(time.Minute)
-	time.Sleep(50 * time.Millisecond) // the absence of a request has nothing to wait on
-	stop()
-	if got := off.issuerTokenRequests(); got != requests {
-		t.Errorf("the background loop asked the issuer %d times with the re-check off", got-requests)
+	static := newTestBroker(t)
+	if !on.svc.ticksOIDCRecheck() || off.svc.ticksOIDCRecheck() || static.svc.ticksOIDCRecheck() {
+		t.Errorf("ticks: on %v, off %v, static %v, want on only", on.svc.ticksOIDCRecheck(),
+			off.svc.ticksOIDCRecheck(), static.svc.ticksOIDCRecheck())
 	}
 }
 
