@@ -74,8 +74,12 @@ because an issuer may ignore the scope without it, unless
 `PEERBUS_OIDC_AUTH_PARAMS` sets `prompt` itself.
 
 Some issuers grant offline access through a parameter of their own instead of
-the scope. Put it in `PEERBUS_OIDC_AUTH_PARAMS` as a query string, for example
-`access_type=offline`. The broker refuses a value that does not parse and a
+the scope. Put it in `PEERBUS_OIDC_AUTH_PARAMS` as a query string, together
+with `prompt=consent`, for example `access_type=offline&prompt=consent`: the
+broker adds `prompt=consent` only with the `offline_access` scope, and an
+issuer of this kind sends a refresh token only at the first consent, so without
+it a user's second browser login has no refresh token and is refused while the
+re-check is on. The broker refuses a value that does not parse and a
 name it sets itself (`response_type`, `client_id`, `redirect_uri`, `scope`,
 `state`, `nonce`, `code_challenge`, `code_challenge_method`, `response_mode`,
 `request`, `request_uri`). The device flow has no `prompt`: whether an issuer
