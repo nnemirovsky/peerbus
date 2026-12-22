@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/nnemirovsky/peerbus/internal/broker"
+	"github.com/nnemirovsky/peerbus/internal/client"
 	"github.com/nnemirovsky/peerbus/internal/identity"
 	"github.com/nnemirovsky/peerbus/internal/identity/oidcfake"
 	"github.com/nnemirovsky/peerbus/internal/store"
+	"github.com/nnemirovsky/peerbus/internal/wire"
 )
 
 // oidcTestKey is a PEERBUS_OIDC_KEY a test builds: 32 bytes in base64.
@@ -235,17 +237,6 @@ func TestBrokerServe_OIDCExitCodes(t *testing.T) {
 			t.Errorf("stderr = %q", errb.String())
 		}
 	})
-	t.Run("no secret reaches the output", func(t *testing.T) {
-		fake := oidcfake.New(t, oidcfake.WithDiscoveryIssuer("https://other.example"), oidcfake.WithClientSecret("client-secret-value"))
-		setBrokerEnv(t, oidcEnv(fake, map[string]string{broker.EnvOIDCClientSecret: "client-secret-value"}))
-		var out, errb bytes.Buffer
-		serveUntil(context.Background(), []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &out, &errb)
-		for _, secret := range []string{"client-secret-value", oidcTestKey(7)} {
-			if strings.Contains(errb.String(), secret) || strings.Contains(out.String(), secret) {
-				t.Errorf("the output repeats a secret: %q", errb.String())
-			}
-		}
-	})
 	t.Run("a missing database is not created for a bad configuration", func(t *testing.T) {
 		fake := oidcfake.New(t)
 		db := filepath.Join(t.TempDir(), "peerbus.db")
@@ -280,5 +271,80 @@ func TestBrokerServe_OIDCWarningsOfTheConfiguration(t *testing.T) {
 	}
 	if strings.Contains(errb.String(), "gh-org-token-value") || strings.Contains(errb.String(), oidcTestKey(7)) {
 		t.Errorf("stderr repeats a secret:\n%s", errb.String())
+	}
+}
+
+// TestBrokerServe_OIDCNoSecretReachesTheOutput: a broker over a working
+// issuer that uses its client secret logs one account in, refuses one the
+// policy denies and one the issuer answers with an error; nothing it prints
+// holds the client secret, the key, a token or the issuer's own words.
+func TestBrokerServe_OIDCNoSecretReachesTheOutput(t *testing.T) {
+	secret := strings.Repeat("c", 40)
+	fake := oidcfake.New(t, oidcfake.WithClientSecret(secret))
+	fake.AddUser("sub-alice", oidcfake.Claims{"preferred_username": "alice", "groups": []string{"eng"}})
+	fake.AddUser("sub-mallory", oidcfake.Claims{"preferred_username": "mallory", "groups": []string{"sales"}})
+	setBrokerEnv(t, oidcEnv(fake, map[string]string{
+		broker.EnvOIDCClientSecret: secret, broker.EnvListen: "127.0.0.1:0",
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout syncBuffer
+	stderr := newAddrWatcher()
+	exit := make(chan int, 1)
+	go func() {
+		exit <- serveUntil(ctx, []string{"--db", filepath.Join(t.TempDir(), "peerbus.db")}, &stdout, stderr)
+	}()
+	var c *client.Client
+	select {
+	case addr := <-stderr.addrs:
+		c = client.New("http://"+addr, "")
+	case code := <-exit:
+		t.Fatalf("serve exited %d before it listened (stderr=%q)", code, stderr.String())
+	case <-time.After(testTimeout):
+		t.Fatalf("serve never listened (stderr=%q)", stderr.String())
+	}
+	login := func(sub string) (wire.DevicePollReply, error) {
+		t.Helper()
+		rctx, rcancel := context.WithTimeout(context.Background(), testTimeout)
+		defer rcancel()
+		start, err := c.DeviceStart(rctx)
+		if err != nil {
+			t.Fatalf("DeviceStart: %v", err)
+		}
+		fake.ApproveDevice(start.UserCode, sub)
+		return c.DevicePoll(rctx, wire.DevicePollRequest{Handle: start.Handle})
+	}
+
+	alice, err := login("sub-alice")
+	if err != nil || alice.Token == "" {
+		t.Fatalf("the login of alice = %+v, %v", alice, err)
+	}
+	if _, err := login("sub-mallory"); !wire.IsCode(err, wire.CodeNotAllowed) {
+		t.Fatalf("the login of mallory = %v, want not_allowed", err)
+	}
+	const words = "issuer-words-that-stay-out"
+	fake.NextTokenAnswer(400, `{"error":"invalid_grant","error_description":"`+words+`"}`)
+	if _, err := login("sub-alice"); err == nil {
+		t.Fatal("a login the issuer refused succeeded")
+	}
+
+	cancel()
+	select {
+	case <-exit:
+	case <-time.After(testTimeout):
+		t.Fatal("serve did not return after its context ended")
+	}
+	issued := fake.Issued()
+	if len(issued) == 0 {
+		t.Fatal("the issuer handed out nothing")
+	}
+	out := stdout.String() + stderr.String()
+	if !strings.Contains(out, "not allowed") && !strings.Contains(out, "not_allowed") {
+		t.Errorf("the output does not show the refusal:\n%s", out)
+	}
+	for _, s := range append(issued, secret, oidcTestKey(7), alice.Token, words, "eyJ") {
+		if strings.Contains(out, s) {
+			t.Errorf("the output holds a secret it must not show:\n%s", out)
+		}
 	}
 }
