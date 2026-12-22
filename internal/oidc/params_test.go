@@ -82,24 +82,6 @@ func TestScopes(t *testing.T) {
 	}
 }
 
-func TestParseScopes(t *testing.T) {
-	got, err := ParseScopes(" profile, email ,,groups:read")
-	if err != nil || !reflect.DeepEqual(got, []string{"profile", "email", "groups:read"}) {
-		t.Errorf("got %v, %v", got, err)
-	}
-	if got, err := ParseScopes(""); err != nil || got != nil {
-		t.Errorf("empty = %v, %v", got, err)
-	}
-	for _, bad := range []string{"a b", "a\"b", `a\b`, "café", "a\x01", strings.Repeat("a", MaxScopeLen+1)} {
-		if _, err := ParseScopes(bad); err == nil {
-			t.Errorf("ParseScopes(%q) = nil", bad)
-		}
-	}
-	if !ValidScopeToken(strings.Repeat("a", MaxScopeLen)) {
-		t.Error("a scope of the longest length is refused")
-	}
-}
-
 func TestConsentPrompt(t *testing.T) {
 	for _, tt := range []struct {
 		name    string

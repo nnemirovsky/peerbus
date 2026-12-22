@@ -24,7 +24,6 @@ const (
 	CodeExpiredToken         = "expired_token"
 	CodeAccessDenied         = "access_denied"
 	CodeInvalidGrant         = "invalid_grant"
-	CodeInvalidClient        = "invalid_client"
 )
 
 // ErrTokenAnswer is a token endpoint answer that is neither a grant nor a
@@ -40,10 +39,6 @@ type TokenAnswer struct {
 	AccessToken  string
 	IDToken      string
 	RefreshToken string
-	// ExpiresIn is the lifetime of the access token in seconds (0 when absent).
-	ExpiresIn int64
-	// Scope is the granted scope, "" when the answer has none.
-	Scope string
 }
 
 // Format implements fmt.Formatter: an answer never prints its members.
@@ -95,8 +90,9 @@ func SafeCode(s string) string {
 
 // ParseTokenAnswer reads the answer of a token endpoint. A 200 is a grant: a
 // JSON object with a non-empty access_token and a token_type of Bearer (any
-// case); id_token, refresh_token (at most 8 KiB), expires_in and scope are read
-// when present. A 400 or 401 (any 4xx) with a JSON object body is a
+// case); id_token and refresh_token (at most 8 KiB) are read when present, and
+// no other member (expires_in and scope are of no use to the broker, and an
+// issuer that sends expires_in as a string loses nothing). A 400 or 401 (any 4xx) with a JSON object body is a
 // *TokenError carrying the code of its error member. Anything else is
 // ErrTokenAnswer. Nothing of the body is repeated in an error.
 func ParseTokenAnswer(status int, body []byte) (*TokenAnswer, error) {
@@ -124,7 +120,6 @@ func ParseTokenAnswer(status int, body []byte) (*TokenAnswer, error) {
 		{"access_token", &a.AccessToken, true},
 		{"id_token", &a.IDToken, false},
 		{"refresh_token", &a.RefreshToken, false},
-		{"scope", &a.Scope, false},
 	} {
 		v, present, ok := obj.str(m.name)
 		if !ok || m.required && (!present || v == "") {
@@ -137,11 +132,6 @@ func ParseTokenAnswer(status int, body []byte) (*TokenAnswer, error) {
 	}
 	if len(a.IDToken) > MaxIDTokenBytes || len(a.RefreshToken) > MaxRefreshTokenBytes {
 		return nil, ErrTokenAnswer
-	}
-	if exp, present, ok := obj.number("expires_in"); !ok {
-		return nil, ErrTokenAnswer
-	} else if present {
-		a.ExpiresIn = exp.Unix()
 	}
 	return &a, nil
 }

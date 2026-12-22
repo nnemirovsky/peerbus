@@ -66,24 +66,6 @@ func ValidScopeToken(s string) bool {
 	return true
 }
 
-// ParseScopes reads the operator's comma-separated scopes, without spaces
-// around them being significant. Each must be a scope token. An empty string
-// is none.
-func ParseScopes(list string) ([]string, error) {
-	var scopes []string
-	for _, part := range strings.Split(list, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if !ValidScopeToken(part) {
-			return nil, errors.New("oidc: a scope is no scope token")
-		}
-		scopes = append(scopes, part)
-	}
-	return scopes, nil
-}
-
 // Scopes returns the scope list of a request: openid first, the extra scopes
 // in order without repeats, and offline_access last when offline is asked and
 // not already there. The caller sets offline from the re-check being on and

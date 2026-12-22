@@ -11,15 +11,19 @@ func TestParseTokenAnswerGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.AccessToken != "at" || a.IDToken != "idt" || a.RefreshToken != "rt" || a.ExpiresIn != 3600 || a.Scope != "openid email" {
+	if a.AccessToken != "at" || a.IDToken != "idt" || a.RefreshToken != "rt" {
 		t.Errorf("answer = %#v", *a)
 	}
 	minimal, err := ParseTokenAnswer(200, []byte(`{"access_token":"at","token_type":"Bearer"}`))
-	if err != nil || minimal.IDToken != "" || minimal.RefreshToken != "" || minimal.ExpiresIn != 0 {
+	if err != nil || minimal.IDToken != "" || minimal.RefreshToken != "" {
 		t.Errorf("minimal answer = %v, %v", minimal, err)
 	}
 	if a, err := ParseTokenAnswer(200, []byte(`{"access_token":"at","token_type":"BEARER","refresh_token":null}`)); err != nil || a.RefreshToken != "" {
 		t.Errorf("null refresh token: %v, %v", a, err)
+	}
+	// expires_in and scope are not read: an odd shape of either loses nothing.
+	if a, err := ParseTokenAnswer(200, []byte(`{"access_token":"at","token_type":"Bearer","expires_in":"3599","scope":["openid"]}`)); err != nil || a.AccessToken != "at" {
+		t.Errorf("expires_in a string, scope an array: %v, %v", a, err)
 	}
 }
 
@@ -35,7 +39,7 @@ func TestParseTokenAnswerProtocolErrors(t *testing.T) {
 		{"expired_token", 400, `{"error":"expired_token"}`, CodeExpiredToken},
 		{"access_denied", 400, `{"error":"access_denied"}`, CodeAccessDenied},
 		{"invalid_grant", 400, `{"error":"invalid_grant"}`, CodeInvalidGrant},
-		{"invalid_client", 401, `{"error":"invalid_client"}`, CodeInvalidClient},
+		{"invalid_client", 401, `{"error":"invalid_client"}`, "invalid_client"},
 		{"429", 429, `{"error":"rate_limited"}`, "rate_limited"},
 		{"error is no code", 400, `{"error":"Bad Thing! SECRET-9"}`, ""},
 		{"error too long", 400, `{"error":"` + strings.Repeat("a", 65) + `"}`, ""},
@@ -77,7 +81,6 @@ func TestParseTokenAnswerUnusable(t *testing.T) {
 		"no token type":         {200, `{"access_token":"at"}`},
 		"mac token type":        {200, `{"access_token":"at","token_type":"mac"}`},
 		"id token a number":     {200, `{"access_token":"at","token_type":"Bearer","id_token":5}`},
-		"expires_in a string":   {200, `{"access_token":"at","token_type":"Bearer","expires_in":"3600"}`},
 		"repeated member":       {200, `{"access_token":"a","access_token":"b","token_type":"Bearer"}`},
 		"id token over 16 KiB":  {200, `{"access_token":"at","token_type":"Bearer","id_token":"` + strings.Repeat("a", MaxIDTokenBytes+1) + `"}`},
 		"refresh token over 8K": {200, `{"access_token":"at","token_type":"Bearer","refresh_token":"` + strings.Repeat("a", MaxRefreshTokenBytes+1) + `"}`},

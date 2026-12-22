@@ -1194,10 +1194,8 @@ func TestCheckRefreshVerdicts(t *testing.T) {
 	// A 200 that ParseTokenAnswer refuses still hands over the rotated
 	// token: the issuer has spent the old one already.
 	for name, edit := range map[string]func(map[string]any){
-		"expires_in a string":    func(m map[string]any) { m["expires_in"] = "3599" },
 		"another token type":     func(m map[string]any) { m["token_type"] = "mac" },
 		"an ID token not a text": func(m map[string]any) { m["id_token"] = 5 },
-		"scope an array":         func(m map[string]any) { m["scope"] = []string{"openid"} },
 		"no access token":        func(m map[string]any) { delete(m, "access_token") },
 	} {
 		t.Run("an unusable grant still carries the rotated token: "+name, func(t *testing.T) {

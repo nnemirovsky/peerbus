@@ -13,7 +13,7 @@
 //     algorithm allowlist of RFC 8725.
 //   - idtoken.go: VerifyIDToken (OpenID Connect Core 1.0 section 3.1.3.7) and
 //     Claims.
-//   - params.go: ParseAuthParams, ParseScopes, Scopes and ConsentPrompt.
+//   - params.go: ParseAuthParams, Scopes and ConsentPrompt.
 //   - token.go: ParseTokenAnswer (RFC 6749 sections 5.1 and 5.2, RFC 8628
 //     section 3.5) and RotatedRefreshToken.
 //

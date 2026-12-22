@@ -48,9 +48,6 @@ type Discovery struct {
 	JWKSURI                     string
 	DeviceAuthorizationEndpoint string
 	UserinfoEndpoint            string
-	// SigningAlgs is the intersection of the document's algorithms with the
-	// allowlist, in the order of Algorithms.
-	SigningAlgs []string
 
 	scopes          []string
 	scopesListed    bool
@@ -141,12 +138,7 @@ func ParseDiscovery(body []byte, issuer string) (*Discovery, error) {
 	if !present || !ok {
 		return nil, discoveryErr("id_token_signing_alg_values_supported", "missing")
 	}
-	for _, a := range Algorithms() {
-		if slices.Contains(algs, a) {
-			d.SigningAlgs = append(d.SigningAlgs, a)
-		}
-	}
-	if len(d.SigningAlgs) == 0 {
+	if !slices.ContainsFunc(Algorithms(), func(a string) bool { return slices.Contains(algs, a) }) {
 		return nil, discoveryErr("id_token_signing_alg_values_supported", "no algorithm the broker accepts")
 	}
 

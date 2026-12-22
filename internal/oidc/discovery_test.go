@@ -39,9 +39,6 @@ func TestParseDiscoveryFull(t *testing.T) {
 	if !d.DeviceFlow() || !d.CodeFlowS256() || !d.IssParameter() || !d.OfflineAccess() || !d.ScopesListed() {
 		t.Errorf("flags: device=%v s256=%v iss=%v offline=%v", d.DeviceFlow(), d.CodeFlowS256(), d.IssParameter(), d.OfflineAccess())
 	}
-	if got := strings.Join(d.SigningAlgs, ","); got != "ES256,RS256" {
-		t.Errorf("SigningAlgs = %s, want the allowlist intersection ES256,RS256", got)
-	}
 	if got := d.AuthMethod(true); got != AuthBasic {
 		t.Errorf("AuthMethod(true) = %v, want basic when both are listed", got)
 	}
@@ -147,12 +144,8 @@ func TestParseDiscoveryHTTPLoopbackIssuer(t *testing.T) {
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"EdDSA"},
 	}
-	d, err := parseDisc(t, doc, issuer)
-	if err != nil {
+	if _, err := parseDisc(t, doc, issuer); err != nil {
 		t.Fatal(err)
-	}
-	if len(d.SigningAlgs) != 1 || d.SigningAlgs[0] != "EdDSA" {
-		t.Errorf("SigningAlgs = %v", d.SigningAlgs)
 	}
 }
 
